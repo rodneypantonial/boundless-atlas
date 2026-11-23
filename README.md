@@ -11,7 +11,16 @@ Status: **planning**. Nothing is released yet.
   - a patched CAW: lift the 2048 m map and placement limits, fix the save and layer limits and the known crashes, and make Edit in Game work with the EA app;
   - an automated test harness for CAW: an agent inside CAW that builds, edits and saves worlds from code, plus checks of the saved world file and a load test in the game;
   - a world generator for large test worlds.
-- **Performance** work that keeps cost proportional to what is near the player (far-Sim and far-object models) lives in sims3-modernization and is required here.
+- **CAW fixes** live here: bugs and crashes in EA's Create a World tool itself, not only the size limits.
+
+## Baseline
+
+Boundless Atlas builds on, and is always tested on top of:
+
+- [sims3-modernization](https://github.com/rodneypantonial/sims3-modernization): its ts3native and ts3fixes builds. Every **performance** change that bigger worlds need (far-Sim and far-object models, caps in its own code, offload work) is made there, not here.
+- [Apex Radiance](https://github.com/loinyx/Sims3-ApexRadiance) with its RTX Remix bridge: the renderer and memory baseline, the same stack sims3-modernization tests on.
+
+This repo adds only what is specific to larger worlds: the world-size patches, streaming, the CAW patch and fixes, the CAW test harness and the world generator.
 
 ## Rules
 
