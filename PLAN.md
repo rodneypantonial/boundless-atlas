@@ -9,6 +9,8 @@ Resume point after a context reset. Standards: sims3-modernization (see AGENTS.m
 
 ## Next tasks
 
+Parked until the Thursday 2026-11-26 usage reset (Rodney 2026-11-23); performance fixes in sims3-modernization first.
+
 1. CAW static analysis (install + measure done, docs/001): find the 2048 m map and placement limits, the layer save limit and the known crash sites.
 2. CAW agent and test harness: build, edit and save worlds from code; world file checks; game load job on the sims3-modernization + Apex baseline.
 3. CAW patch and fixes, behind switches, each with an automated check.
