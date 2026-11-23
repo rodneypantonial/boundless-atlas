@@ -1,0 +1,38 @@
+# Published on GitHub later: keep EA game files, decompiled code, saves and large outputs out of git.
+
+# Game and tool binaries, copied EA files (never commit these)
+*.exe
+*.exe.orig
+*.dll
+*.asi
+*.package
+*.dbc
+*.dbp
+*.world
+*.sims3pack
+game-copy/
+caw-copy/
+
+# Decompiled or extracted EA code (analysis stays local)
+decompiled/
+
+# Saves (EA content and personal data)
+*.sims3/
+*.sims3.backup
+*.nhd
+
+# Ghidra / REA projects
+*.gpr
+*.rep/
+/ghidra/
+rea-out/
+
+# Debug and build output
+*.dmp
+*.etl
+build/
+out/
+bin/
+obj/
+node_modules/
+probe-out/
