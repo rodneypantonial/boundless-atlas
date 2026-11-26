@@ -132,7 +132,9 @@ static int ParseCmd(const char* line, u64* arg) {
   int code = 0;
   for (int i = 1; i < 9; i++) if (!strcmp(w, kWords[i])) code = i;
   if (!code || !*a || !strcmp(a, "auto")) return code;
-  if (!strcmp(a, "same")) { *arg = ~0ull; return code; } // the lot of the last page (script half)
+  // picks made by the script half: the lot of the last page, or a pageable lot by object count
+  static const char* const kPick[] = { "same", "small", "median", "dense" };
+  for (int i = 0; i < 4; i++) if (!strcmp(a, kPick[i])) { *arg = ~(u64)i; return code; }
   char* end = NULL;
   *arg = _strtoui64(a, &end, (a[0] == '0' && (a[1] == 'x' || a[1] == 'X')) ? 16 : 10);
   return end && !*end && *arg ? code : 0;
@@ -190,6 +192,7 @@ static bool SelfCheck() {
   Chk(ParseCmd("verify", &a) == 5, "command: verify");
   Chk(ParseCmd("clean", &a) == 8, "command: clean");
   Chk(ParseCmd("out same", &a) == 2 && a == ~0ull, "command: out same");
+  Chk(ParseCmd("out dense", &a) == 2 && a == ~3ull, "command: out dense");
   Chk(ParseCmd("format c:", &a) == 0 && ParseCmd("out 12x", &a) == 0 && ParseCmd("", &a) == 0, "command: junk refused");
   Log("p1 self-check: %s (%d checks, %d failed), page format version 1, header %d bytes", g_fails ? "FAIL" : "PASS", g_checks, g_fails, (int)sizeof(PageHeader));
   return !g_fails;
@@ -495,6 +498,22 @@ static int OutWrite(DWORD count, DWORD census) {
   return 0;
 }
 
+// docs/023 §6: page-in step timers. Milliseconds from the performance counter.
+static double Now() {
+  LARGE_INTEGER c, f; QueryPerformanceCounter(&c); QueryPerformanceFrequency(&f);
+  return c.QuadPart * 1000.0 / f.QuadPart;
+}
+// begin and end of the script state load are calls EA makes through the script context's vtable (slots +8 and +0xC,
+// 0x950240 and 0x94FB60, both two stack arguments, `ret 8` [verified, capstone]). They are timed without a hook: for
+// the one call of the lot load the context points at a private copy of its vtable with these two thunks in it, and
+// gets EA's vtable back before the set is destroyed. EA's shared vtable is never written. Slot +8 runs twice per
+// load, so the thunks sum.
+static DWORD g_vt[9], g_eaBegin, g_eaEnd;
+static double g_tBegin, g_tEnd;
+static DWORD __fastcall BeginThunk(P self, P, DWORD a, DWORD b) { double t = Now(); DWORD r = T2(g_eaBegin, self, a, b); g_tBegin += Now() - t; return r; }
+static DWORD __fastcall EndThunk(P self, P, DWORD a, DWORD b) { double t = Now(); DWORD r = T2(g_eaEnd, self, a, b); g_tEnd += Now() - t; return r; }
+static DWORD g_lastList, g_lastScript; // sizes of the two streams of the page LastPage checked
+
 // the last page: header path from p1-last.txt, header and package checked. NULL = good.
 static const char* LastPage(PageHeader* h, wchar_t* page) {
   wchar_t last[MAX_PATH], hdr[MAX_PATH];
@@ -517,6 +536,7 @@ static const char* LastPage(PageHeader* h, wchar_t* page) {
   else if (Dbpf(p, n, kTypeObjects, h->lotId, &objs, NULL) < 0 || !objs) why = "page has no object list for the lot";
   else if (Dbpf(p, n, kTypeScript, 1, &script, NULL) < 0 || !script) why = "page has no script stream";
   free(p);
+  g_lastList = objs; g_lastScript = script;
   return why;
 }
 
@@ -535,43 +555,66 @@ static int In(u64 guid, const char* world) {
   if (g.stage) return -1;
   const char* busy = Busy(); if (busy) { Log("p1 in: REFUSED %s", busy); return -2; }
   PageHeader h; wchar_t page[MAX_PATH];
+  double tFile = Now(), tOpen = 0, tTable = 0, tLoad = 0, tNames = 0, tScene = 0, tEa = -1;
   const char* why = LastPage(&h, page);
+  tFile = Now() - tFile;
   if (why) { Log("p1 in: REFUSED page: %s", why); return -3; }
   char wk[128]; Key(world, "world", wk, sizeof wk);
   if (h.gameGuid != guid || h.worldHash != Fnv(wk)) { Log("p1 in: REFUSED the page was written by another game or world (guid %s, world %s)", h.gameGuid == guid ? "same" : "differs", h.worldHash == Fnv(wk) ? "same" : "differs"); return -6; }
   DWORD lot = FindLot(h.lotId);
   if (!lot || !RD(lot + 0x2D0)) { Log("p1 in: REFUSED lot 0x%016I64X not found or without object layer", h.lotId); return -4; }
   int before = LotObjects(lot, NULL);
+  tOpen = Now();
   DWORD pkg = OpenPackage(page, false);
   if (!pkg) { Log("p1 in: FAIL package not opened: %S", Rel(page)); return -5; }
   CRITICAL_SECTION* cs = (CRITICAL_SECTION*)(DWORD_PTR)(lot + 0xD0);
   int idx = -1, n = 0, err = 0;
   DWORD r = 0; BYTE flag = 1, ctxOk = 0;
   bool locked = false, table = false;
+  DWORD script = 0, swapped = 0;
+  unsigned __int64 eaRaw = 0; DWORD eaMode = 0;
   __try {
     g_step = "stream context"; T2(aCtxCtor, g.ctx, pkg, 1);
+    tOpen = Now() - tOpen;
     g_step = "io set";
     memset(g.set, 0, sizeof g.set);                          // 0x936EB0 leaves set+0x19 alone
     T0(aSetInit, g.set);
     T0(aReaderCtor, g.rw);
     T2(aSetFill, g.set, g.rw, 0);
-    DWORD script = ScriptCtx(g.set, &idx, &n);
+    script = ScriptCtx(g.set, &idx, &n);
     err = !script ? -10 : RB(script + 0x42) ? -11 : RB(script + 0x41) || RB(script + 0x40) ? -12 : 0;
     if (!err) {
       g_step = "resource table load"; T1(aTableCtor, g.table, 0); table = true;
+      tTable = Now();
       T5(aTableLoad, g.table, g.ctx, kTableGroup, (DWORD)h.lotId, (DWORD)(h.lotId >> 32), 0);
+      tTable = Now() - tTable;
+      // private vtable copy for this one context (never EA's table); only when the two slots are EA's own
+      memcpy(g_vt, (const void*)(DWORD_PTR)kScriptCtxVtable, sizeof g_vt);
+      g_tBegin = g_tEnd = 0;
+      if (g_vt[2] == 0x00950240 && g_vt[3] == 0x0094FB60) {
+        g_eaBegin = g_vt[2]; g_eaEnd = g_vt[3];
+        g_vt[2] = (DWORD)(DWORD_PTR)BeginThunk; g_vt[3] = (DWORD)(DWORD_PTR)EndThunk;
+        RD(script) = (DWORD)(DWORD_PTR)g_vt; swapped = script;
+      } else Log("p1 in: script context slots are 0x%08X / 0x%08X, begin and end not timed", g_vt[2], g_vt[3]);
       EnterCriticalSection(cs); locked = true;               // as Lot_FinishLoad
       g_step = "lot object load (vtable +0x24)";
       DWORD slot = VT(lot, 0x24);
       if (slot != aLotLoad) Log("p1 in: lot vtable +0x24 is 0x%08X, not 0x%08X (another module's hook; called as it is)", slot, aLotLoad);
+      tLoad = Now();
       r = T4(slot, lot, g.ctx, g.table, g.set, &flag);
+      tLoad = Now() - tLoad;
       ctxOk = g.ctx[0x14];
+      if (Readable(script, 0x5C)) { eaRaw = *(const unsigned __int64*)(DWORD_PTR)(script + 0x50); eaMode = RD(script + 0x58); } // EA's own stopwatch, before the set goes
       // the scene part of Lot_LoadObjectLayer 0xACE0D0; 0xAB5130 runs only when the flag stays set (old record versions)
       if (flag) Log("p1 in: load left the transform flag set (record version <= 0x11), 0xAB5130 not called");
+      tNames = Now();
       g_step = "object names (0xC71740)"; if (ctxOk) T3(aLotNames, lot, g.ctx, (DWORD)h.lotId, (DWORD)(h.lotId >> 32));
+      tNames = Now() - tNames; tScene = Now();
       g_step = "scene add (0xAC1130)"; T2(aLotToScene, lot, 1, RB(lot + 0xC1) == 0);
+      tScene = Now() - tScene;
     }
   } __finally { // also when a fault or a script exception unwinds through here
+    if (swapped) RD(swapped) = kScriptCtxVtable; // EA's vtable back before the set is destroyed
     if (locked) LeaveCriticalSection(cs);
     if (table) Quiet("resource table", aTableDtor, g.table);
     Quiet("stream context", aCtxDtor, g.ctx); Quiet("io set", aSetDtor, g.set); Quiet("reader", aReaderDtor, g.rw);
@@ -581,6 +624,10 @@ static int In(u64 guid, const char* world) {
   Log("p1 in: io set %d contexts, script index %d (%d); load returned 0x%X, stream context ok %d, objects in the lot vector %d -> %d (page %lu)",
       n, idx, err, r & 0xFF, ctxOk, before, after, h.objectCount);
   if (err) return err;
+  if (eaMode != 1) { LARGE_INTEGER f; QueryPerformanceFrequency(&f); tEa = (double)(__int64)eaRaw * 1000.0 / f.QuadPart; }
+  else Log("p1 time in: EA's script stopwatch is in rdtsc mode, raw sum %I64u ticks", eaRaw);
+  Log("p1 time in: file %.2f open %.2f table %.2f load %.2f (begin %.2f create %.2f end %.2f, ea %.2f) names %.2f scene %.2f ms; %d objects, list %lu B, script %lu B",
+      tFile, tOpen, tTable, tLoad, g_tBegin, tLoad - g_tBegin - g_tEnd, g_tEnd, tEa, tNames, tScene, (int)h.objectCount, g_lastList, g_lastScript);
   if (!(r & 1) || !ctxOk) return -20;
   return after - before == (int)h.objectCount ? 0 : -21;
 }
@@ -673,11 +720,12 @@ static int Inspect() {
 // enough; World.RegenImposter from script is not blocked here]. op 0 = note, 1 = after drop, 2 = after page-in.
 static BYTE g_dirtyWas;
 static DWORD g_dirtyLot;
+static int g_inCount;
 static int Imposter(u64 lotId, int op) {
   DWORD lot = FindLot(lotId);
   if (!lot) return -1;
   BYTE now = RB(lot + 0xBA);
-  if (op == 0) { g_dirtyWas = now; g_dirtyLot = lot; Log("p1 imposter: lot+0xBA (imposter dirty) is %d before page-out", now); return now; }
+  if (op == 0) { if (lot != g_dirtyLot) g_inCount = 0; /* memory reuse is compared per lot */ g_dirtyWas = now; g_dirtyLot = lot; Log("p1 imposter: lot+0xBA (imposter dirty) is %d before page-out", now); return now; }
   if (lot != g_dirtyLot) return -1;
   if (now != g_dirtyWas) RB(lot + 0xBA) = g_dirtyWas;
   Log("p1 imposter: lot+0xBA %d %s, %s %d", now, op == 1 ? "after drop" : "after page-in", now != g_dirtyWas ? "put back to" : "unchanged from", g_dirtyWas);
@@ -689,7 +737,6 @@ static int Imposter(u64 lotId, int op) {
 // that needs a static read of the heap at [0x11CB864] first. Reuse note: Rodney's rule is that cores EA does not
 // return are fine as long as the freed space is used again, so the second cycle is compared with the first.
 static double g_inCommit[2];
-static int g_inCount;
 static int Mem(const char* tag) {
   MEMORY_BASIC_INFORMATION m;
   unsigned __int64 priv = 0, freeAll = 0, largest = 0;
@@ -769,6 +816,7 @@ static int __cdecl IcIn(DWORD gLo, DWORD gHi, const void* world) { GUARDED("In",
 static int __cdecl IcClean() { return Clean(); }
 static int __cdecl IcImposter(DWORD lo, DWORD hi, int op) { int r = -1; __try { r = Imposter(lo | (u64)hi << 32, op); } __except (OurFault(GetExceptionInformation()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) { r = -1; } return r; }
 static int __cdecl IcMem(const void* tag) { char t[64]; Str(tag, t, sizeof t); return Mem(t); }
+static u64 __cdecl IcMicros() { return (u64)(Now() * 1000.0); }
 static DWORD __cdecl IcLast(int what) {
   PageHeader h;
   if (LastPage(&h, NULL)) return 0;
@@ -800,7 +848,8 @@ static DWORD WINAPI Boot(LPVOID) {
     { "Atlas.Native::Inspect", (const void*)IcInspect }, { "Atlas.Native::OutBegin", (const void*)IcOutBegin }, { "Atlas.Native::OutWrite", (const void*)IcOutWrite },
     { "Atlas.Native::PageOk", (const void*)IcPageOk }, { "Atlas.Native::In", (const void*)IcIn }, { "Atlas.Native::Last", (const void*)IcLast },
     { "Atlas.Native::FarM", (const void*)IcFarM }, { "Atlas.Native::Clean", (const void*)IcClean },
-    { "Atlas.Native::Imposter", (const void*)IcImposter }, { "Atlas.Native::Mem", (const void*)IcMem } };
+    { "Atlas.Native::Imposter", (const void*)IcImposter }, { "Atlas.Native::Mem", (const void*)IcMem },
+    { "Atlas.Native::Micros", (const void*)IcMicros } };
   for (int i = 0; i < (int)(sizeof kIcs / sizeof kIcs[0]); i++) ((void(__cdecl*)(const char*, const void*))(DWORD_PTR)aAddIcall)(kIcs[i].name, kIcs[i].fn);
   Log("paged lots: probe on (Probe=1, FarM=%d), %d internal calls registered, command file atlas-cmd.txt next to the asi", g_farM, (int)(sizeof kIcs / sizeof kIcs[0]));
   return 0;

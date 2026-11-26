@@ -282,3 +282,37 @@ pools) [gap; "no new cores" cannot be shown yet, only "committed did not grow"].
 household autonomy off from before the first page-out to after the last page-in, save, reload, `verify`, `clean`
 (also in `cleanup`). `"rewind": false`. The save `AtlasP1-SV` stays: the harness has no command that deletes a save.
 A `RESULT REFUSED` is not kill evidence.
+
+## 10. Step timers of docs/023 §6 (2026-11-26)
+
+Built as docs/023 §6 asks, with one correction to it.
+
+- **Native, in page-in** (performance counter, ms): `file` (the last-page check: read, CRC, index, header), `open`
+  (package open and stream context), `table` (`0x7D71C0`), `load` (lot vtable `+0x24`), `names` (`0xC71740`),
+  `scene` (`0xAC1130`).
+- **`begin` / `end`** through a private copy of the script context's vtable: nine slots copied from `0x1043F8C`,
+  two `__fastcall` thunks in slots `+8` and `+0xC`, the copy's address written into the one context of our I/O set
+  after the table load, EA's vtable put back in the `__finally` before `0x936CE0`. EA's shared vtable is never
+  written. The swap is skipped (and logged) when the two slots are not `0x950240` / `0x94FB60`. `create` = `load`
+  minus both.
+- **Correction to docs/023:** `0x950240` (slot `+8`) takes **two** stack arguments, `ret 8`, not one; `0x94FB60`
+  (slot `+0xC`) is `ret 8` as written [verified, capstone, every `ret` form of both]. Both thunks pass two.
+- **EA's stopwatch**: the 64-bit sum at `ctx+0x50` and the mode at `ctx+0x58`, read after the load and before the
+  set is destroyed; converted with the performance frequency, or logged raw when the mode is 1 (`rdtsc`).
+- **Init tick, script half**: 20 base ticks (`Simulator.Sleep(0)`) before the native page-in, one after it, two more
+  when the first is not above the base; `GC.CollectionCount(0)` before, after page-in and after the tick. The game's
+  class library has no `Stopwatch`, so the script half reads the performance counter through an internal call.
+
+Lines, one pair per page-in:
+
+```
+p1 time in: file %.2f open %.2f table %.2f load %.2f (begin %.2f create %.2f end %.2f, ea %.2f) names %.2f scene %.2f ms; %d objects, list %lu B, script %lu B
+p1 time init: tick after page-in %.2f ms, base %.2f ms (20 ticks), gc %d / %d / %d
+```
+
+**Which lots.** `out small`, `out median` and `out dense` pick among the pageable lots by native object count: the
+lot at the 10th percentile, the median, the largest (`p1 pick` line with the count and the range). `out auto` stays
+the farthest lot. The queue runs the three picks, two cycles each: six page-ins, so both ordinary and dense numbers
+and the warm second cycle. The memory reuse line is now per lot (three lines). The numbers are recorded, not gated.
+
+Not timed: page-out (not asked for), and `begin` / `end` when another module has changed the two slots.

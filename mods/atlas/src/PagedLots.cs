@@ -61,6 +61,8 @@ namespace Atlas
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int Imposter(ulong lotId, int op);
         // one address-space line in the log for this step; "after in" lines are compared between cycles
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int Mem(string tag);
+        // performance counter in microseconds (the game's class library has no Stopwatch)
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern ulong Micros();
     }
 
     public class Instantiator
@@ -188,6 +190,7 @@ namespace Atlas
     {
         public const int kCmdInspect = 1, kCmdOut = 2, kCmdDrop = 3, kCmdIn = 4, kCmdVerify = 5, kCmdRun = 6, kCmdStatus = 7, kCmdClean = 8;
         static readonly string[] kWords = { "", "inspect", "out", "drop", "in", "verify", "run", "status", "clean" };
+        static readonly string[] kPicks = { "same", "small", "median", "dense" };
         static readonly string[] kGameplay = { "Sims3GameplaySystems", "Sims3GameplayObjects", "Sims3StoreObjects" };
         // stages: 0 none, 1 page written, 2 lot dropped, 3 paged in, 4 paged in and the world was left since
         const int kNone = 0, kWritten = 1, kDropped = 2, kIn = 3, kInReloaded = 4;
@@ -201,6 +204,7 @@ namespace Atlas
         static string sQueued, sResult, sCommand; // harness command waiting for the task; its result line
         static bool sBusy;
         static FieldInfo sExitSlot;
+        static int sPick;               // how "out" without a lot id chooses: 0 farthest, 1 small, 2 median, 3 dense
 
         public static void Say(string line)
         {
@@ -261,7 +265,8 @@ namespace Atlas
             string[] w = (text ?? "").Trim().Split(' ');
             int cmd = Array.IndexOf(kWords, w[0]);
             ulong arg = 0;
-            if (w.Length > 1 && w[1] == "same") { arg = sLot; if (arg == 0) cmd = -1; } // the lot of the last page, for a second cycle
+            int pick = w.Length > 1 ? Array.IndexOf(kPicks, w[1]) : -1; // same, small, median, dense
+            if (pick >= 0) arg = ulong.MaxValue - (ulong)pick;
             else if (w.Length > 1 && w[1] != "auto")
             {
                 bool hex = w[1].StartsWith("0x") || w[1].StartsWith("0X");
@@ -277,7 +282,9 @@ namespace Atlas
             try
             {
                 if (Native.Version() <= 0) return "p1: RESULT REFUSED native probe off";
-                if (arg == ulong.MaxValue) { arg = sLot; if (arg == 0) { Say("p1: RESULT REFUSED no last paged lot for 'same'"); return "p1: RESULT REFUSED no last paged lot for 'same'"; } } // file drop: "out same"
+                sPick = 0;
+                if (arg == ulong.MaxValue) { arg = sLot; if (arg == 0) { Say("p1: RESULT REFUSED no last paged lot for 'same'"); return "p1: RESULT REFUSED no last paged lot for 'same'"; } }
+                else if (arg > ulong.MaxValue - 4) { sPick = (int)(ulong.MaxValue - arg); arg = 0; } // 1 small, 2 median, 3 dense
                 if (sDamaged && cmd != kCmdStatus) r = "REFUSED session damaged by an earlier step: do not save, restart the game";
                 else switch (cmd)
                 {
@@ -558,8 +565,21 @@ namespace Atlas
             return (native == 0 ? "PASS" : "FAIL native inspect " + native + ",") + " inspect lots " + all + " pageable " + ok + " auto 0x" + (best == null ? 0UL : best.LotId).ToString("X16");
         }
 
+        // By object count among the pageable lots (docs/023 §6): the lot nearest the 10th percentile, the median, the largest.
+        static Lot ByCount(Scope s, int pick)
+        {
+            List<KeyValuePair<int, Lot>> ok = new List<KeyValuePair<int, Lot>>();
+            foreach (Lot l in LotManager.AllLots) if (Refusal(l, s) == null) ok.Add(new KeyValuePair<int, Lot>(Native.LotCount(l.LotId), l));
+            if (ok.Count == 0) return null;
+            ok.Sort(delegate(KeyValuePair<int, Lot> a, KeyValuePair<int, Lot> b) { return a.Key.CompareTo(b.Key); });
+            int at = pick == 1 ? ok.Count / 10 : pick == 2 ? ok.Count / 2 : ok.Count - 1;
+            Say("p1 pick: " + kPicks[pick] + " = lot 0x" + ok[at].Value.LotId.ToString("X16") + " with " + ok[at].Key + " objects (pageable lots " + ok.Count + ", " + ok[0].Key + " to " + ok[ok.Count - 1].Key + " objects)");
+            return ok[at].Value;
+        }
+
         static Lot Auto(Scope s)
         {
+            if (sPick > 0) return ByCount(s, sPick);
             Lot best = null; float bestD = -1;
             Vector3 cam = CameraController.GetTarget();
             foreach (Lot l in LotManager.AllLots)
@@ -772,18 +792,37 @@ namespace Atlas
 
         // ---- page-in ----
 
+        // one script tick, in ms: the task yields and comes back on the next tick
+        static double Tick()
+        {
+            ulong t = Native.Micros();
+            Simulator.Sleep(0);
+            return (Native.Micros() - t) / 1000.0;
+        }
+
         static string In()
         {
             if (sStage != kDropped) return "REFUSED nothing dropped (stage " + sStage + ")";
+            double tickBase = 0;
+            for (int i = 0; i < 20; i++) tickBase += Tick();
+            tickBase /= 20;
+            if (sStage != kDropped) return "REFUSED the world changed while the base ticks were timed (stage " + sStage + ")";
             // id clash guard (docs/016 §7): an id of the page handed out again while it was out
             int clash = 0;
             foreach (string line in sBefore)
                 if (Simulator.GetProxy(new ObjectGuid(ulong.Parse(line.Substring(0, 16), System.Globalization.NumberStyles.HexNumber))) != null) clash++;
             if (clash != 0) return "REFUSED " + clash + " page ids are live (left by drop or reissued); the lot stays dropped";
             PageMarshaler.sRead = PageMarshaler.sUnresolved = 0; PageMarshaler.sFirstUnresolved = null;
+            int gc0 = GC.CollectionCount(0);
             sCritical = true;
             int rc = Native.In(LoadSaveManager.GetCurrentGameGuid(), GameUtils.GetCurrentWorld().ToString());
             sCritical = false;
+            // docs/023 step 8: the new objects' OnLoad / OnStartup run on the next script tick
+            int gc1 = GC.CollectionCount(0);
+            double tick1 = Tick(), tick2 = -1, tick3 = -1;
+            if (tick1 <= tickBase) { tick2 = Tick(); tick3 = Tick(); } // the init ran at another point of the tick than assumed
+            Say("p1 time init: tick after page-in " + tick1.ToString("F2") + " ms, base " + tickBase.ToString("F2") + " ms (20 ticks), gc " + gc0 + " / " + gc1 + " / " + GC.CollectionCount(0)
+                + (tick2 < 0 ? "" : "; not above base, next two ticks " + tick2.ToString("F2") + " and " + tick3.ToString("F2") + " ms"));
             Say("p1 in: native " + rc + ", tokens read " + PageMarshaler.sRead + ", unresolved " + PageMarshaler.sUnresolved + (PageMarshaler.sFirstUnresolved == null ? "" : " first " + PageMarshaler.sFirstUnresolved));
             if (rc == -20 || rc == -21 || rc == -99) { Damage("page-in " + rc + ": the lot may be partly created"); return "FAIL page-in " + rc; }
             if (rc != 0) return "REFUSED page-in " + rc + " (nothing loaded, the lot stays dropped; 'in' can be retried)";
