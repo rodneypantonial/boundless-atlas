@@ -1,0 +1,156 @@
+// Self-check of the far description store's host client (native/atlas/fardesc.cpp, protocol 5) against the real
+// plugin code: an x86 build of atlas-oop.dll loaded in this process, reached through a stand-in of ApexOop_Call that
+// can lose the host on demand. Checks: the store opens in the host, put / get / drop / scan / commit / Save As go
+// there and land in the file store's layout, a host loss at a put and during a commit falls back with nothing lost,
+// later calls and the next Begin run on the file store, Quit drops the host copy, Host=0 never asks the host.
+// Usage: fdclient.exe <atlas-oop-x86.dll> <scratch dir>. Built and run by fd.ps1. No game, no Apex.
+#define FD_SELFTEST 1
+#include "../../atlas/fardesc.cpp"
+#include <stdio.h>
+
+bool AtlasIcallsAdd(int, const char*, const AtlasIcall*, int) { return true; }
+void AtlasPatchRegister(const char*, AtlasInstallFn) {}
+bool AtlasStartBoot(LPTHREAD_START_ROUTINE) { return true; }
+
+struct FakeStr { void* vt; int len; wchar_t s[64]; };
+struct FakeArr { void* vt; void* sync; void* bounds; unsigned int max; unsigned char d[700 << 10]; };
+
+static int g_checks, g_fails;
+static void Check(bool ok, const char* what) { g_checks++; if (!ok) { g_fails++; printf("FAIL %s\n", what); } }
+static FakeStr Str(const char* a) { FakeStr s = {}; s.len = (int)strlen(a); for (int i = 0; i < s.len; i++) s.s[i] = (wchar_t)a[i]; return s; }
+
+static ApexOopHandler g_h;
+static unsigned char g_io[256 << 10];
+static bool g_lost;
+static int g_lostAfter = -1;  // >= 0: the host is lost after this many more calls
+static long g_calls;
+static uint32_t __cdecl FakeAbi() { return kApexOopAbi; }
+static uint32_t __cdecl FakeHostState() { return kApexOopHostReady; }
+static uint32_t __cdecl FakeService(uint32_t tag, ApexOopServiceInfo*) { return tag == kAtlsTag ? 16 : 0; }
+static uint32_t __cdecl FakeCall(uint32_t svc, uint32_t op, uint32_t arg, const void* in, uint32_t inLen, void* out, uint32_t cap, uint32_t* outLen, uint32_t) {
+  *outLen = 0;
+  if (g_lostAfter == 0) {  // the host process ends: its fd thread stops at the next file (a dead process stops at once)
+    g_lost = true, g_lostAfter = -1;
+    AoFdIn q = {};
+    uint32_t n = 0;
+    memcpy(g_io, &q, sizeof q);
+    g_h(kAoFdQuit, 1, g_io, sizeof q, &n);
+    for (int i = 0; i < 5000; i++) { memcpy(g_io, &q, sizeof q); if (g_h(kAoFdStatus, 0, g_io, sizeof q, &n) && !((AoFdStatus*)g_io)->busy) break; Sleep(1); }
+  }
+  if (g_lostAfter > 0) g_lostAfter--;
+  if (g_lost) return kOopHostGone;
+  if (svc != 16 || inLen > sizeof g_io) return kOopFailed;
+  g_calls++;
+  if (inLen) memcpy(g_io, in, inLen);
+  uint32_t n = 0;
+  if (!g_h(op, arg, g_io, inLen, &n)) return kOopFailed;
+  if (n > cap) return kOopFailed;
+  if (n) memcpy(out, g_io, n);
+  *outLen = n;
+  return kOopOk;
+}
+static void HostLog(const wchar_t*) {}
+
+static FakeArr a, b, c, big, out;
+static bool SameFile(const wchar_t* path, const unsigned char* d, int n) {
+  HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+  if (f == INVALID_HANDLE_VALUE) return false;
+  static unsigned char buf[700 << 10];
+  DWORD got = 0;
+  BOOL ok = ReadFile(f, buf, sizeof buf, &got, NULL);
+  CloseHandle(f);
+  return ok && (int)got == n && !memcmp(buf, d, (size_t)n);
+}
+static bool Round(const FakeStr* key, unsigned long long g, const FakeArr& want, int n) {
+  if (IcFdGetLen(key, g) != n) return false;
+  out.max = sizeof out.d;
+  return IcFdGetCopy(&out) == n && !memcmp(out.d, want.d, (size_t)n);
+}
+
+int wmain(int argc, wchar_t** argv) {
+  if (argc < 3) return printf("usage: fdclient <atlas-oop-x86.dll> <scratch dir>\n"), 2;
+  HMODULE dll = LoadLibraryW(argv[1]);
+  ApexOopPluginInitFn init = dll ? (ApexOopPluginInitFn)GetProcAddress(dll, "ApexOopPluginInit") : NULL;
+  if (!init) return printf("cannot load %S\n", argv[1]), 2;
+  ApexOopHostApi api = { kApexOopAbi, 2, sizeof g_io, GetCurrentProcessId(), HostLog };
+  ApexOopPluginInfo info = {};
+  if (init(&api, &info) != kApexOopAbi) return printf("plugin init failed\n"), 2;
+  g_h = info.handler;
+
+  // scratch: <dir>\ts3native\atlas\fd\ (the root the host accepts), atlas.log in <dir>\ ;
+  wchar_t dir[MAX_PATH], fd[MAX_PATH];
+  wcscpy(dir, argv[2]);
+  CreateDirectoryW(dir, NULL);
+  _snwprintf(fd, MAX_PATH, L"%s\\ts3native", dir); CreateDirectoryW(fd, NULL);
+  wcscat(fd, L"\\atlas"); CreateDirectoryW(fd, NULL);
+  wcscat(fd, L"\\fd"); CreateDirectoryW(fd, NULL);
+  SetEnvironmentVariableW(L"FD_TEST_ROOT", fd);
+  wcscpy(g_fdDir, dir); wcscat(g_fdDir, L"\\");
+  g_fdVerbose = 1, g_fdWaitMs = 10000;
+  pFdAbi = FakeAbi, pFdHostState = FakeHostState, pFdService = FakeService, pFdCall = FakeCall;
+
+  FakeStr key = Str("00000000000000f1"), key2 = Str("00000000000000f2"), sw = Str("Host");
+  a.max = b.max = c.max = big.max = sizeof a.d;
+  for (int i = 0; i < 3000; i++) a.d[i] = (unsigned char)(i * 13);
+  for (int i = 0; i < 100; i++) b.d[i] = (unsigned char)(255 - i);
+  for (int i = 0; i < 500; i++) c.d[i] = (unsigned char)(i ^ 0x5A);
+  for (int i = 0; i < (600 << 10); i++) big.d[i] = (unsigned char)(i * 7 + (i >> 11));
+  const int kBig = 600 << 10;
+
+  IcFdClean();
+  Check(IcFdBegin(&key) == 0 && IcFdSwitch(&sw) == kFdHost, "begin opens the store in the host");
+  long calls0 = g_calls;
+  Check(IcFdPut(&key, 0x1122334455667788ULL, &a, 3000) == 0 && IcFdPut(&key, 5, &big, kBig) == 0 && g_calls - calls0 == 4, "put: one call, then three chunks");
+  Check(Round(&key, 0x1122334455667788ULL, a, 3000) && Round(&key, 5, big, kBig), "get round trip from the host (chunked)");
+  Check(IcFdGetLen(&key, 99) == -1, "missing record = -1");
+  Check(IcFdPut(&key2, 1, &a, 10) == 7 && IcFdGetLen(&key2, 1) == -2, "another key while the host holds one: refused");
+  Check(IcFdScan(&key) == 2 && IcFdBytes(&key) == (3000 + kBig) / 1024, "scan and bytes from the host");
+  wchar_t work[MAX_PATH], host[MAX_PATH], save[MAX_PATH], p[MAX_PATH];
+  _snwprintf(work, MAX_PATH, L"%s\\00000000000000f1\\work\\", fd); _snwprintf(host, MAX_PATH, L"%s\\00000000000000f1\\host\\", fd);
+  _snwprintf(save, MAX_PATH, L"%s\\00000000000000f1\\save\\", fd);
+  _snwprintf(p, MAX_PATH, L"%s0000000000000005.fdr", work);
+  Check(GetFileAttributesW(p) == INVALID_FILE_ATTRIBUTES, "nothing written by the game side in host mode");
+  Check(IcFdCommit(&key, &key) == 0 && g_fdPendN == 0, "commit through the host; every op on disk");
+  _snwprintf(p, MAX_PATH, L"%s0000000000000005.fdr", save);
+  Check(SameFile(p, big.d, kBig), "save\\ in the file store's layout, written by the host");
+  Check(IcFdDrop(&key, 5) == 0 && IcFdScan(&key) == 1, "drop in the host");
+  Check(IcFdBegin(&key) == 2 && IcFdSwitch(&sw) == kFdHost && Round(&key, 5, big, kBig), "begin restores the saved set in the host");
+
+  // Save As through the host
+  Check(IcFdCommit(&key, &key2) == 0 && IcFdScan(&key2) == 2 && IcFdPut(&key, 1, &a, 10) == 7, "Save As: the host store moves to the new key");
+  _snwprintf(p, MAX_PATH, L"%s\\00000000000000f2\\save\\1122334455667788.fdr", fd);
+  Check(SameFile(p, a.d, 3000), "Save As: saved under the new key");
+
+  // host lost at a put: the put that never reached the host and everything before it survive in the file store
+  Check(IcFdPut(&key2, 6, &b, 100) == 0, "put before the loss");
+  g_lostAfter = 0;
+  Check(IcFdPut(&key2, 7, &c, 500) == 0, "put at the loss: replayed into the file store");
+  Check(IcFdSwitch(&sw) == kFdFellBack && g_fdLost && g_fdPendN == 0 && g_fdFinished, "fell back, latched lost, nothing kept");
+  Check(Round(&key2, 6, b, 100) && Round(&key2, 7, c, 500) && Round(&key2, 5, big, kBig) && Round(&key2, 0x1122334455667788ULL, a, 3000), "no data lost: every record in the file store");
+  Check(IcFdDrop(&key2, 6) == 0 && IcFdScan(&key2) == 3, "file store goes on: drop, scan");
+  Check(IcFdCommit(&key2, &key2) == 0 && IcFdBegin(&key2) == 3 && IcFdSwitch(&sw) == kFdFile, "file commit, next begin on the file store (host latched lost)");
+  Check(Round(&key2, 7, c, 500), "the replayed put is in the saved set");
+
+  // host lost during a commit: the file store commits the same set
+  g_lost = false, g_lostAfter = -1, g_fdLost = false;
+  Check(IcFdBegin(&key2) == 3 && IcFdSwitch(&sw) == kFdHost, "host back (new process in real life): begin in the host");
+  Check(IcFdPut(&key2, 8, &b, 100) == 0, "put");
+  g_lostAfter = 2;  // the commit's status call and the commit request get through, the wait loses the host
+  Check(IcFdCommit(&key2, &key2) == 0 && IcFdSwitch(&sw) == kFdFellBack, "commit at a host loss: the file store's commit");
+  g_lost = false, g_lostAfter = -1, g_fdLost = false;
+  Check(IcFdBegin(&key2) == 4 && Round(&key2, 8, b, 100), "the save holds the put made before the loss");
+
+  // world quit drops the host copy; Host=0 never asks the host
+  long q0 = g_calls;
+  Check(IcFdQuit() == 0 && IcFdSwitch(&sw) == kFdFile && g_calls > q0, "quit: the host drops its copy");
+  AoFdIn st = {};
+  uint32_t n = 0;
+  Check(FdCall(kAoFdStatus, 0, &st, sizeof st, g_fdIo, kFdIo, &n) && ((AoFdStatus*)g_fdIo)->records == 0 && ((AoFdStatus*)g_fdIo)->bytes == 0, "host holds nothing after quit");
+  g_fdHostOn = 0;
+  q0 = g_calls;
+  Check(IcFdBegin(&key2) == 4 && IcFdSwitch(&sw) == kFdFile && g_calls == q0, "Host=0: the file store, no call");
+  Check(IcFdClean() == 2, "clean");
+  printf("fardesc host client selftest: %s (%d checks, %d failed), %ld channel calls, %ld fallbacks, %ld ops replayed\n", g_fails ? "FAIL" : "PASS", g_checks, g_fails, g_calls,
+         g_fdFallbacks, g_fdReplayed);
+  return g_fails ? 1 : 0;
+}

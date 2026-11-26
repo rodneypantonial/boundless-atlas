@@ -5,8 +5,9 @@
 #include <stdint.h>
 
 static const uint32_t kAtlsTag = 0x534C5441;       // 'ATLS'
-static const uint32_t kAtlasOopProto = 2;          // bump on any change below (2: Hello carries the page root, Forget all, erased)
-static const uint32_t kAtlasOopPluginVersion = 1;
+static const uint32_t kAtlasOopProto = 5;          // bump on any change below (2: Hello carries the page root, Forget all, erased; 3-4: the
+                                                   // terrain and paint stores of feature/terrain-tile-pager-1126, ops 9-18; 5: far description store ops 19-27)
+static const uint32_t kAtlasOopPluginVersion = 4;  // 2-3: the tile pager's (protocol 3-4); 4: far description store (protocol 5, docs/045 §3.8)
 
 enum AtlasOp : uint32_t {
   kAoHello = 0,    // AoHelloIn -> AoHelloOut
@@ -18,6 +19,19 @@ enum AtlasOp : uint32_t {
   kAoForget = 6,   // AoKey with gen = 0: every generation of the lot; else that one; lotId 0: every entry (world quit)
   kAoLiveIds = 7,  // arg 0: replace, 1: append; uint64 ids[] (sorted or not) -> uint32 snapshot size
   kAoDrain = 8,    // nothing -> AoDrain + key log lines (NUL-terminated, back to back); also the client's liveness ping
+  // 9-18: terrain and paint stores (feature/terrain-tile-pager-1126); never reuse them here.
+  // Far description store (docs/045 §3.8, fardesc.cpp): records of one game key in host memory, written behind to
+  // fd\<key16>\host\ on the plugin's fd thread; Commit writes save\ the way the file store does. Every op takes AoFdIn
+  // and needs FdHello first (not the page Hello); an op whose epoch is not the current Begin's fails.
+  kAoFdHello = 19,   // AoFdHelloIn -> AoFdHelloOut; ends a stand-down
+  kAoFdBegin = 20,   // AoFdIn (epoch, key) -> nothing; drops any other store, then on the fd thread: repair, host\ = save\, load (poll FdStatus)
+  kAoFdStatus = 21,  // AoFdIn (epoch ignored) -> AoFdStatus + fd key log lines (NUL-terminated, back to back)
+  kAoFdPut = 22,     // AoFdIn (key, group, total, offset) + bytes -> AoFdAck; the record goes in on its last chunk (seq != 0)
+  kAoFdGet = 23,     // AoFdIn (key, group, offset) -> AoFdGetOut + up to one payload of the record
+  kAoFdDrop = 24,    // AoFdIn (key, group) -> AoFdAck
+  kAoFdList = 25,    // AoFdIn (key, offset = first row) -> AoFdListOut + rows AoFdRow[n]
+  kAoFdCommit = 26,  // AoFdIn (key = from, group = to) -> nothing; on the fd thread: flush, Save As copy, save\ rotation (poll FdStatus)
+  kAoFdQuit = 27,    // AoFdIn (arg 1: stand down until the next FdHello) -> nothing; drops the store from memory (world quit, fallback)
 };
 
 // Why a page is bad (AoStatus.reason, AoStatus.verifyReason). Text: AoReasonText.
@@ -69,3 +83,27 @@ struct AoDrain {
 
 static_assert(sizeof(AoKey) == 16 && sizeof(AoPage) == 16 + kAoPath * 2 && sizeof(AoFetchIn) == 24, "atlas oop: one layout for x86 and x64");
 static_assert(sizeof(AoVerifyIn) == sizeof(AoPage) + 24 && sizeof(AoStatus) == 40 && sizeof(AoDrain) == 80 && sizeof(AoHelloIn) == 24 + kAoPath * 2, "atlas oop: one layout for x86 and x64");
+
+// Far description store (protocol 5). key: the game guid (the 16 hex digits of the folder name); group: the record id.
+enum AoFdState : uint32_t { kAoFdNone = 0, kAoFdLoading, kAoFdReady, kAoFdCommitting, kAoFdBad, kAoFdStoodDown };
+// fdRoot: ...	s3nativetlasd\ with a trailing backslash; the plugin writes only below its final path
+struct AoFdHelloIn { uint32_t proto, verbose, reserved[2]; wchar_t fdRoot[kAoPath]; };
+struct AoFdHelloOut { uint32_t proto, pluginVersion, rootOk, reserved; };
+struct AoFdIn { uint32_t epoch, arg; uint64_t key, group; uint32_t total, offset; };
+struct AoFdAck { uint64_t seq, durable; };      // seq: this op's number (0: a Put chunk short of the end); durable: every op <= it is on disk
+struct AoFdGetOut { uint32_t found, total; uint64_t seq; };
+struct AoFdListOut { uint32_t total, n; uint64_t bytes; };
+struct AoFdRow { uint64_t group; uint32_t bytes, reserved; };
+struct AoFdStatus {
+  uint32_t state, epoch, records, commits;      // commits: finished Commit jobs since FdHello
+  uint64_t key, bytes, seq, durable;            // bytes: every record held; seq: the last op; durable: as AoFdAck
+  int32_t beginRc, commitRc;                    // Begin: records or -(step); Commit: 0 or the file store's step code
+  uint32_t writes, writeErrors, worstWriteUs, worstJobMs;
+  uint64_t largestGroup;
+  uint32_t largestBytes, lines, suppressed, dropped;
+  uint32_t busy, reserved;                      // busy: the fd thread is at work (a file may still be written)
+};
+static const uint32_t kAoFdMaxRecord = 8u << 20;  // FarDescCore.kMaxRecordBytes
+
+static_assert(sizeof(AoFdHelloIn) == 16 + kAoPath * 2 && sizeof(AoFdHelloOut) == 16 && sizeof(AoFdIn) == 32 && sizeof(AoFdAck) == 16, "atlas oop: one layout for x86 and x64");
+static_assert(sizeof(AoFdGetOut) == 16 && sizeof(AoFdListOut) == 16 && sizeof(AoFdRow) == 16 && sizeof(AoFdStatus) == 104, "atlas oop: one layout for x86 and x64");
