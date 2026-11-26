@@ -36,3 +36,8 @@ Result doc: `docs/006-game-world-size-limits.md`.
 ## Rules that applied
 
 - Only our own copy was read. No leaked EA source. No game run. No decompiled code or EA bytes in the docs.
+
+## Addendum: 8192 m plan (same day)
+
+- `docs/008-game-8192-patch-plan.md`: patch table B1-B7, packages P0-P6. docs/006 row 5 corrected (routing node chunk field is 14 bits, exactly 4096 m).
+- Next: P0 (generator world, physics root data write, ini line, three load jobs on Rodney's go), then P1 static follow-ups (physics slot 4 timing, paint header version check `0xC21A20`, users of the flag byte of node `+0x4C`, CAW routing rebuild).

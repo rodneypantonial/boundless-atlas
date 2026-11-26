@@ -17,6 +17,8 @@ Resume point after a context reset. Standards: sims3-modernization (see AGENTS.m
 
 - Paged-lot save path designed (docs/007, handoff docs/handoffs/paged-lot-save-1126.md): far lots in page files next to the save, one script index space per page, `.sims3` stays EA format without the paged objects. Go for 4096 m behind proofs P0-P2, no-go at 2048 m, 8192 m blocked. **Waits for Rodney: docs/007 §14 item 8 (visible price) and the folder place.** First package P0 is an offline census, no game run.
 
+- 8192 m patch plan written (docs/008): in-memory patches only; routing is the hard item (14-bit chunk field in the planner node, exactly 4096 m); packages P0-P6. **First package: P0, an empty 8192 m world with the physics root write and the scene tree ini line; its load job waits for Rodney's go.**
+
 ## Next tasks
 
 0. WS-0 stage A (docs/003 accepted): the heightmap generator (docs/003 §5 item 1), then his CAW build (WS-0c), then the world file check and ring report.

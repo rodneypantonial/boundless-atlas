@@ -16,8 +16,8 @@ Tags: **[verified]** = read in the disassembly, bytes or decompiled code of our 
 
 | World | Load | Run | Why |
 |---|---|---|---|
-| 4096 m | **go for a test load** (static) | open: memory and scene culling | No size compare, fixed table or 16-bit field breaks at 4096 m. Three limits sit exactly at 4096 m and all fit. One ini line is wanted (scene quadtree). The world origin must be (0, 0). |
-| 8192 m | **no-go without patches** | no-go | Physics tree drops every shape past 4096 m; terrain paint cannot address 3/4 of the world; the routing chunk index is full and its last value collides with a marker; terrain grids alone need several hundred MB in a 32-bit process. |
+| 4096 m | **go for a test load** (static) | open: memory and scene culling | No size compare, fixed table or 16-bit field breaks at 4096 m. Three limits sit exactly at 4096 m and all fit (physics root, paint tile index, routing node chunk field). One ini line is wanted (scene quadtree). The world origin must be (0, 0). |
+| 8192 m | **no-go without patches** | no-go | Physics tree drops every shape past 4096 m; terrain paint cannot address 3/4 of the world; the routing node holds only 14 bits of chunk index (4096 m); terrain grids alone need several hundred MB in a 32-bit process. |
 
 No static pass can give the two things that decide 4096 m in practice: address space with lots and Sims loaded,
 and frame cost. Both need the load job of PLAN task 2.
@@ -33,7 +33,7 @@ and frame cost. Both need the load job of PLAN task 2.
 | 2 | Physics loose quadtree root | constant 4096.0f at `0xFEFBCC` (file offset `0xBEFBCC`), one reader in the whole image (`0x682337`), passed to the tree build `0x681A70` (one caller). Insert `0x6818F0` tests the shape box against 0 and the root size on every axis; outside: counter `+0x14` goes up, returns false, shape is not in the tree. Both callers (`0x6819C1`, `0x682470`) pass the result up without acting on it | fits **only if the world minimum is (0, 0)** and nothing lies on the far edge | **fails**: every shape with a coordinate above 4096 or below 0 is dropped | 4096 m: none. Larger: 4-byte data edit at `0xFEFBCC` (8192.0f / 16384.0f), or a hook at `0x682337` that passes the next power of two above the world maximum. Depth stays 11 levels, so leaves double in size | Atlas | constant, single reader and reject [verified]; what a dropped shape breaks (ray tests, picking) [inferred] |
 | 3 | Terrain paint (blend) map 0x3D8632D0, tile index | loader `0xC238E0`: index built from two bytes (`0xC23BD4..0xC23BE1`), then checked against the tile count (`0xC23BE3`, skip when not below). Tile count = ceil(w / 16) x ceil(h / 16) as 32-bit (`0xC23880`) | fits exactly (65,536 tiles, last index 65,535) | **fails softly**: only the first 65,536 of 262,144 tiles can be named; the rest stay unpainted. No out-of-range write (the check holds) | wider index needs the format, this loader, the saver `0xC22A70` and the CAW writer (docs/005 §4) changed together. Cheaper: several paint maps, one per 4096 m region (streaming design) | Atlas | [verified] loader; unpainted look [inferred] |
 | 4 | Scene quadtree (renderer culling) | build `0xEC9CD0`: default box from 2048.0f at `0x10795A8` (read at `0xEC9D23`), depth 6 (`0xEC9D49`), then the config key `SceneQuadTree` (`0x10F575C`, parsed by `0x58B160`) may replace it. Never sized from the world | no failure; objects past 2048 m pile into edge nodes, so culling gets slow | same, worse | ini line `SceneQuadTree=4096,512,7` (8192: `8192,512,8`), no code patch. Unbounded: hook after `0xEC9D4E` to set the box from the world bounds | Atlas (ini in the test kit); cost S3M | constant, key and parse [verified]; ini section and frame cost [inferred] |
-| 5 | Routing graph R 0x05CD4BB3, chunk index | 32 m chunks; search keys pack chunk << 16 \| waypoint, chunk is 16-bit; neighbour refs are chunk-relative (10-bit waypoint, delta -3..+3); a virtual node uses chunk value 0xFFFF as a marker (docs/99) | fits (128 x 128 = 16,384 chunks) | **at the limit**: 65,536 chunks, and the last chunk index equals the 0xFFFF marker | above 4096 m: region-local R (one graph per region) is the streaming design anyway; widening the key touches every search structure | Atlas | [verified 320 / docs/99]; marker collision [inferred] |
+| 5 | Routing graph R 0x05CD4BB3, chunk index (corrected, docs/008 §0) | 32 m chunks; the planner's search node packs chunk in **14 bits**, waypoint in 10, flags in 8 at node `+0x4C` (writer `0x6213E9..0x621422`, readers `0x63DC60`, `0x654E83`, `0x655514`, `0x65C47C`, `0x65C786`, `0x65CA9B`); other forms are 16-bit (`0x6212D6..0x6212FE`, map keys, 0xFFFF marker, docs/99) | **fits exactly** (128 x 128 = 16,384 chunks, last index 16,383) | **fails**: chunk numbers above 16,383 are cut, the planner reads the wrong chunk | docs/008 §2.3: widen the field, 64 m chunks, or one graph per 4096 m region | Atlas | [verified]; marker collision at 65,535 [inferred] |
 | 6 | Routing road resource 0x9063660E | loader `0xB80E40` (id pushed at `0xB80EE8`): seven list counts are read and looped as 16-bit values (`0xB810C5`, `0xB811DE`, `0xB8131C`, `0xB81439`, `0xB81559`, `0xB816AC`, `0xB81C8E`) | fits unless one list passes 65,535 entries; the stitcher must check | same check, 4x more likely | stitcher check and refuse; no game patch | Atlas (stitcher rule) | counts [verified]; which list is roads, intersections etc. [inferred] |
 | 7 | Routing quadtrees (footprints) | get-or-create `0x62F8A0` per lot and level (level + 4 must be <= 16, `0x62F8C6`); box comes from a virtual call on the lot object plus a margin (`0x62F9B1..0x62FA2D`); init `0x6646F0` derives the depth from the box and the cell size with 32-bit math (`0x664736..0x66496F`) | fits | fits | none | cost S3M (docs/676 §15: segment tests walk every crossed cell) | sizing [verified]; node key width unread [inferred] |
 | 8 | Lot hash grid | lookup `0xC688A0`: key = z cell << 16 \| x cell, cell size from `WM+0x1D0`, origin from the world minimum | fits | fits while there are fewer than 65,536 cells per side | none | - | key [verified]; cell size value unread [inferred] |
@@ -100,7 +100,7 @@ With ~1.5-1.7 GB free after 10 minutes on a 2048 m world (docs/320 §4), a fille
 8192 m:
 1. Physics root `0xFEFBCC` (row 2): patchable in 4 bytes.
 2. Paint tile index `0xC23BD4` (row 3): format change or per-region maps.
-3. Routing chunk index and the 0xFFFF marker (row 5): per-region graphs.
+3. Routing node chunk field, 14 bits (row 5): docs/008 §2.3.
 4. Memory (row 17).
 
 ## 5. Open
@@ -131,7 +131,7 @@ With ~1.5-1.7 GB free after 10 minutes on a 2048 m world (docs/320 §4), a fille
 | V-006-8 | The lot hash key and the terrain cell resource key pack two 16-bit halves without a mask | `0xC688E9..0xC6891F`, `0xC2EDF2..0xC2EDF8` | verified |
 | V-006-9 | Managed code has no world-size constant and no 16-bit position | grep of the decompiled assemblies | verified |
 | I-006-1 | A 4096 m world with origin (0, 0) loads without a code patch | rows 1-13 | inferred, check: Open 1 |
-| I-006-2 | At 8192 m the last routing chunk index collides with the 0xFFFF marker | docs/99 key layout | inferred |
+| I-006-2 | At 8192 m the last routing chunk index collides with the 0xFFFF marker (the first limit is the 14-bit node field, docs/008 V-008-1) | docs/99 key layout | inferred |
 | I-006-3 | A dropped physics shape is invisible to ray tests and picking | V-006-3 | inferred, check: Open 3 |
 | I-006-4 | The 32767.0f and remaining 4096.0f sites are not world coordinates | §2 pattern read | inferred, check: Open 6 |
 | I-006-5 | Memory figures of §3 | docs/320 §4.3, file sizes | inferred |
@@ -141,3 +141,5 @@ With ~1.5-1.7 GB free after 10 minutes on a 2048 m world (docs/320 §4), a fille
 A capstone script over the mapped image: disassembly at a given address, address-match reference scan, call
 scan, constant scan in the data sections, string scan. It lived in a session scratch folder and takes minutes to
 rewrite. Ghidra was not started (machine under load).
+
+The 8192 m patch plan is docs/008.
