@@ -38,7 +38,7 @@
 #error ATLAS_PAGECORE_HASH: build with build.cmd (node pagecore-hash.ts)
 #endif
 
-#define OOP_CLIENT_VERSION 1
+#define OOP_CLIENT_VERSION 3  // 2: protocol 3, terrain store calls for terrainpager.cpp (docs/044); 3: protocol 4, paint store calls for paintpager.cpp
 
 enum { kOopOff = 0, kOopGate, kOopArmed, kOopStoodDown, kOopHostLost };
 static const char* const kStateText[] = { "off", "gate", "armed", "stood down", "host lost" };
@@ -54,7 +54,7 @@ static volatile LONG g_at;           // the gate check in progress (1-7), for a 
 static volatile LONG g_passed;       // the worker passed D1-D7; the sim thread arms at world load start
 static volatile LONG g_forgetAll;    // world quit: the worker tells the plugin to drop every cache entry
 static volatile LONG g_worldStarts, g_worldQuits;  // reported by the script half: OopGate with wait, OopWorldQuit
-extern const int g_verOop = 1;  // feature integer on atlas.cpp's start line (docs/031 §5.2)
+extern const int g_verOop = 3;  // feature integer on atlas.cpp's start line (docs/031 §5.2)
 static volatile LONG g_scriptGate = -1;  // D6: -1 no report yet, 0 ok, else the script half's reason code
 static DWORD g_scriptWaitMs = 600000;
 static DWORD g_stamp;                // TS3W.exe link stamp: pages are sealed with it
@@ -411,8 +411,22 @@ void AtlasOopLotDropped(u64 lot) {
 // The lot is live again (page-in over, pagedlots.cpp Imposter op 2 / 3): every store entry of the lot goes (Forget).
 void AtlasOopLotLive(u64 lot) { LotQueue(lot, 0, kAoForget); }
 
+// Terrain and paint pagers (terrainpager.cpp, paintpager.cpp, docs/044): their store calls go straight to the channel from the calling thread
+// (Apex claims one of 8 slots per call; every terrain call answers well under kCallMs, the long work is polled).
+bool AtlasOopArmed() { return g_state == kOopArmed; }
+bool AtlasOopTerCall(uint32_t op, uint32_t arg, const void* in, uint32_t inLen, void* out, uint32_t cap, uint32_t* outLen, const char* name) {
+  if (g_state != kOopArmed) return false;
+  return Call(g_svc, op, arg, in, inLen, out, cap, outLen, name);
+}
+void AtlasTilePagerWorldQuit();  // terrainpager.cpp
+void AtlasPaintPagerWorldQuit();  // paintpager.cpp
+void AtlasHeightPagerWorldQuit();  // heightpager.cpp
+
 // World quit (script half): the verify slots belong to the old world; the plugin's cache entries go too.
 void AtlasOopWorldQuit() {
+  AtlasTilePagerWorldQuit();
+  AtlasPaintPagerWorldQuit();
+  AtlasHeightPagerWorldQuit();
   if (!g_on) return;
   InterlockedIncrement(&g_worldQuits);  // D8
   int n = 0;
