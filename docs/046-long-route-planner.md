@@ -1,0 +1,331 @@
+# 046. Long routes past the live window: what EA does today, a two-level planner, seam stitching (2026-11-26)
+
+Static research only: no game run, no CAW run, no build. Closes the knowledge gap behind docs/022 §8.9 (branch
+`feature/rebase-p3-1126`: 512 m routing tiles in the out-of-process store, ~185 KB per tile, 32-51 h). Read with
+capstone on our Steam 1.67 `TS3W.exe` copy (image base `0x400000`), the sims3-modernization ("s3") routing docs
+(s3 docs/11, 60, 94, 99, 141, 142, 676) and a grep of the local script decompile (`game-copy/analysis/decomp`, never
+committed; methods are named and paraphrased, no code is quoted). EA 1.69 not checked.
+
+Tags: **[verified]** = read in the disassembly or the decompile in this pass; **[verified NN]** = verified in that
+doc, not re-read; **[inferred]** = reasoned from verified facts, with the test that settles it; **[community]** =
+player or modder report. Claims are numbered V-046-n / I-046-n (§8); gaps are G-493..G-503 (§9, docs/030).
+
+## 0. Verdict
+
+- **Confidence in the design: medium.** The planner side is well mapped (s3 has spent ~20 docs on EA's router) and
+  nothing in it needs a world-sized graph: EA's A* is a plain point-to-point search with a Euclidean heuristic, so
+  "plan to a seam waypoint" is an ordinary vanilla call. What is weak is the live half: re-keying chunks under a
+  running game (two new stale holders found here, §4.3) and the script-side leg driver (where EA's interactions
+  decide "walk / drive / give up" on a single plan result, §2).
+- **Hard stops: none found.** The 16-bit chunk id caps one live graph at 8192 m (docs/037 HS-2, `0x6565A1`), which
+  the tile design accepts by construction. Two items are close to hard and become rules: (1) the A* closed-list
+  offset table is built once per process and silently goes stale when a chunk's waypoint count grows (§4.3, H-1);
+  (2) a household Sim whose route leaves the window cannot be served by EA's planner, so it must pin the window,
+  never be faked (§3.4, H-2). Neither needs a code path EA lacks.
+- **What EA does today with a goal outside the loaded graph** (§1): it cannot happen in vanilla (R is the whole
+  world). In an Atlas window it fails cheaply and cleanly: no goal waypoint within the closest-waypoint band
+  (about 100-200 m from the goal) gives planner code 5, script `FailedBecauseNoPathToDestination`, then EA's
+  route-fail behaviour (balloon, retries, `PlanToLot` fallback). Inside the band the planner snaps to the window
+  edge and appends a straight last segment into unloaded land [inferred]: that case must be intercepted.
+- **Packages** (§6): 9 packages, **38-60 h** of Claude-with-agents time plus 7-9 game jobs, up from 32-51 h: the
+  extra is the closed-list and chunk-cache re-init (H-1, §4.3), the s3 clone invalidation and the script-side leg
+  driver being larger than docs/022 §8.9.3 assumed (§2).
+
+## 1. EA's planner when the goal is not in the graph
+
+Vanilla loads the whole world's waypoint graph R (`world+0x54`) at world load; every lot's portals and every
+open-ground point has a waypoint within a few metres [verified s3 99]. So "goal outside the loaded graph" never
+occurs in a stock game; it is new with the window. What the code does with it:
+
+| Case (Atlas window) | What EA's code does | Tag |
+|---|---|---|
+| Goal point beyond the world extents (x or z >= `WM+0xBC/+0xC0`, or < 0) | the closest-waypoint gather `0x654790` steps over sample columns at 32 m (table `0xFED2A8`: -32 .. 160 m, shifted by -32 m per try, up to 3 tries) and **skips every sample < 0 or >= the world size** (`fcomi` at `0x654830`, `comiss [WM+0xBC]` at `0x654844`); samples are skipped, not clamped | verified |
+| Goal inside the extents but in empty chunks (count 0: outside the live window, or a stashed tile) | the gather finds no candidate unless a live waypoint lies inside the sample band (about 100-200 m from the goal, from the table) | band [inferred from the constants; widening per try not fully read] |
+| No goal waypoint (open-ground goal, one record) | `PathPlanner_PlanHierarchical 0x65E0D0`: `ClosestWaypoints_Find 0x65BB90` fails, cleanup, **return 5** (no route); no A* runs, so the failure is cheap | verified (decompile, `0x65FA1E` -> return 5) |
+| Several goal records | one closest-waypoint try per record in score order; all fail -> 5 | verified s3 99 §2.8 |
+| Goal waypoint found at the window edge (goal within the band) | A* to the edge waypoint, then a goal node (type 7) from it to the goal point: **a straight leg into unloaded land**; the routability test `0x659390` checks the candidate, not the leg's far end | flow verified s3 99 §2.8; the straight leg [inferred, test T-L1] |
+| Goal inside a lot that is not live (paged, frozen, stashed) | `World_LotLookup` finds no live lot or the world lot -> open-ground case above; a live lot record with no live portal -> code 4 (no lot entry) | inferred from s3 99 §2.8 step 7 |
+| Planner code -> job status -> script | 4 -> 7, 5 -> 8: both map to `FailedBecauseNoPathToDestination` (with blocker id and location from path `+0x160/+0x164`); 6 (no goal) -> `FailedBecauseNoDestinationSpecified` | verified s3 11 Q1 |
+| Destination object at `OutOfWorld` / invalid | script `Route.IsDestObjectInvalid` returns `FailedBecausePlannerAborted` before any native call | verified (§2) |
+| Amplifiers after the failure | `PathPlan_WithRetries 0x661B50` re-runs on 6, and once per distinct goal lot on 5 with > 2 goals; `RoutingJob 0x81C67A` runs a second plan with relaxed flags (`ReplanToFindObstacleWhenPathPlanFails` is set for every Sim route) | verified s3 11 Q1 |
+| Cost | a goal with no waypoint costs a few gather passes per try; a goal whose waypoint exists but is unreachable floods the start's reachable part (s3 142: up to seconds) | verified s3 142 |
+
+So the hook for long routes cannot be "let EA fail and react": the failure is cheap, but the script layer turns it
+into a visible route fail (§2), and the band case produces a wrong path. The long-route decision has to be taken
+before EA's planner sees the far goal.
+
+Other native entries that plan without a script caller: `World_FindPlaceOnRoadOffScreen 0xC7BF70` calls
+`Route_PlanLocked 0x82C6E0` twice [verified s3 11] (NPC car spawn points); it searches near the camera, so it stays
+inside the window [inferred].
+
+## 2. Script side: who asks for long routes and what they do on a failure
+
+Grep of the local script decompile (Sims3GameplaySystems, ScriptCore, SimIFace); methods named, behaviour
+paraphrased. Line numbers are left out on purpose (they belong to the local decompile only).
+
+### 2.1 What the script does with a failed plan
+
+| Where | Behaviour | Tag |
+|---|---|---|
+| `ScriptCore.Route.Plan` / `IsDestObjectInvalid` | destination object at `OutOfWorld`, invalid or origin -> `FailedBecausePlannerAborted` before any native call (the only writer of that result, matches s3 11) | verified |
+| `SimRoutingComponent.DoRoute` | a failed plan runs the failure behaviour, exit reason `RouteFailed`, returns false; **no re-plan of a failed plan**; re-plans only when pushed mid-route or the goal is blocked by a Sim | verified |
+| `DoRouteFailureBehavior`, `GetRouteFailPath*`, `Sim.PlayRouteFailure` | route-fail balloon and animation; with `ReplanToFindObstacleWhenPathPlanFails` (on by default) a route to the blocker first | verified |
+| `GoHome.Run` (NPCs and household with a home lot) | three tries (`PlanRouteIntoLot`, `PlanToLot`, `PlanToLot` with water); then gives up; **no teleport** | verified |
+| `Sim.GoToVirtualHomeInternal` | route toward the lot, then fade out and destroy; a failed route also fades out and destroys | verified |
+| `Lot.TryTeleportAndReplan` (`RouteToDoor`, `RouteToMailbox`) | when the remaining route exceeds the caller's `maxRouteLength`, fade, teleport to that distance before the goal, re-plan; service cars, pizza, police use 30 m (`Service.kMaxDistanceToRouteFromServiceCarToLotWithoutTeleporting`) | verified |
+| `ServiceSituation.RouteToLot.OnRouteFailed` | three retries then exit; `Immediate` places the worker on the lot | verified |
+| `GoHereWithSituation.HandleGoHereFailure`, `MovingSituation`, `MovingWorldUtil` | fail behaviour `Teleport` or `RemoveFromWorld` | verified |
+| `CarNpcManager.DriveFromPointToMatrixWithinTime`, `CarpoolManager` | an always-saved alarm teleports the car to its parking spot after the travel time; a failed drive teleports at once | verified |
+| `Sim.AttemptToPutInSafeLocation` (reset) | `FindGoodLocation`, front door, home / current lot position | verified |
+| unseen or low-LOD Sims | no script "teleport if off-screen" option; only fade priorities | verified (absence by grep) |
+
+So a far goal that reaches EA's planner ends, for most callers, in a visible route fail and a cancelled
+interaction; for a few callers in an EA teleport or destroy. Neither is acceptable for household Sims, and the
+visible failure is wrong for everyone. The decision has to be taken before the plan.
+
+### 2.2 Who asks for long routes
+
+| Kind | Where | Fact | Tag |
+|---|---|---|---|
+| walk vs drive | `SimRoutingComponent.SetRouteOptions`; `Car.Startup` -> `Route.SetMinimumDistanceForCarTravel` (30 m, every world); `DriveToLotInServiceCar` lowers it to 10 m while planning | car planning is on for every Sim child or older; **the native planner picks walk or car per plan** | verified |
+| community lots, dates, rabbit holes | `GoToCommunityLot`, `VisitCommunityLot`, `VisitLotWithDate`, `RabbitHole` | 50 % (`Lot.kChanceOfGoingToCommunityLotByCar`) turn car planning off: the Sim walks the whole way | verified |
+| getting into the car | `GetInVehicleRouteAction.PerformAction`, `Sim.GetNpcVehicle` | car placed at the route's first point under a fade; NPC non-drivers get a taxi or a conjured car | verified |
+| arriving NPC cars | `CarNpcManager.InitCarForLotRoute`, `World.FindPlaceOnRoadOffScreen` | start point = an off-screen road point at about travel time x car speed from the parking spot; no fixed edge spawn | verified |
+| leaving NPC cars | `CarNpcManager.DriveAwayInNpcCar`, `DriveOffscreenAndRelease` | drive to an off-screen road point about 100 m away, then destroy car and driver | verified |
+| carpool, school bus, taxi | `CarpoolManager`, `Vehicle.CreateTaxi` | start off-screen within the travel time; empty car drives off and is released | verified |
+| NPC spawn on foot | `SimDescription.Instantiate(Lot)` / `InstantiateOffScreen`, `Service.GetPositionInRandomLot` | off-screen footpath point within 30 m then 200 m of the lot entry | verified |
+| going home | `Sim.MakeSimGoHome` (~141 call sites) | home lot: `GoHome` routes the whole way (car, boat or foot); no home lot: `GoToVirtualHome` | verified |
+| subway, hover train | `SimRoutingComponent.CheckAndUpdateRouteForStations` | stations when they save >= 10 m; skipped when start or end lot is the no-lot id | verified |
+| work, school | rabbit-hole and carpool paths above | Sim fades out at the rabbit-hole entry | verified |
+| move-in, story progression | `GameplayMovingModel.TryInstantiateSim`, `MovingSituation` | spawn off-screen at the home lot, or walk with fail behaviour `Teleport` | verified |
+| bikes, horses | `Sim.GetBikeIfAvailable`; `GoHome` horse riders | exist; choice not traced | open (G-503) |
+
+### 2.3 Route state that lives across ticks and saves
+
+- **Routes and route-action queues are saved** (`ScriptCore.Route` with a native handle through
+  `RouteHandleWrapper`, `RoutingComponent.mRouteActions`), and **every one is re-planned at world load**
+  (`RoutingComponent.PostWorldLoad` -> `ForceRouteReplan`; `GetInVehicleRouteAction.OnLoad` re-plans as a car)
+  [verified; the caller of `PostWorldLoad` not traced]. Long-lived route fields: `FollowRouteAction.mRoute`,
+  `RouteContext.mActiveRoute`, `GetInVehicle*.mOriginalRoute`, `LeaderGoHereWith.mRouteToFollow`,
+  `TravelUtil.mRoute`, `Houseboat.mCurrentRoute` and others [verified].
+- Runtime re-plans of everything: `LotManager.ForceReplanOfAllSimRoutes` (options, edit town), and
+  `OnBuildBuyExit` / `OnRoutingDataChanged` insert a re-plan action [verified].
+- The `CarNpcManager` arrival alarms hold a target transform and are always saved [verified].
+- No script-side chunk or waypoint id anywhere; positions only (agrees with docs/022 §8.2) [verified by grep].
+- Bounds: `World.GetTerrainExtents` is the only bounds API; its one gameplay reader is
+  `GameObject.ValidRoamingPathPoint` [verified]. `World.IsPositionOutside` means outdoors.
+
+Consequences for the design:
+
+1. **The leg loop sits in `DoRoute`, the plan decision in the plan funnels.** A far goal at `Route.Plan*` gets the
+   first leg planned instead and the route is marked long (side table keyed by the route object, never a field in
+   a saved type); `DoRoute` follows a marked route leg by leg and returns one result to the interaction. The
+   interaction sees EA's success or EA's failure, nothing else.
+2. **Saves mid-trip** (G-502): the saved `Route` is the current leg (an in-window point: vanilla data); the long
+   part is in the Atlas sidecar (no mod data in saves). Load with Atlas: the leg re-plans (EA's `ForceRouteReplan`)
+   and the side table is restored from the sidecar. Load without Atlas: the Sim walks to the last leg goal and the
+   interaction ends there as if arrived; acceptable only because a no-Atlas load of a world above 8192 m is refused
+   anyway (Atlas requires Apex + Modernization; dependency gate). Window-origin restore at load is still the open
+   R-1 half of docs/022.
+3. **NPC trips already have EA's off-screen exits**: `GoToVirtualHome`, `DriveAwayInNpcCar` (100 m off-screen),
+   carpool and service-car timers. For a non-household NPC with a far destination these are where the hand-off to
+   the far-sim machine goes (G-500); EA's own arrival alarms (travel time x speed) are the vanilla precedent for
+   computing arrival instead of driving it.
+4. **Walk vs drive stays EA's per-plan choice** for in-window legs. For the whole trip the leg driver needs one
+   mode, decided once: car when the caller left car planning on and the tile-graph car cost wins, as EA's native
+   choice would on one graph [inferred; G-501: read the native walk/car decision and `SetMinimumDistanceForCarTravel`].
+5. **`GoHome` with a far home lot is the main caller** (routes the whole way, no fallback). Household: legs.
+   Non-household: hand-off.
+
+## 3. Two-level design
+
+### 3.1 Levels
+
+- **Tile graph (64-bit host, off the sim thread).** Nodes = tile entrances (border waypoint groups per side and
+  component, docs/022 §8.9.1), edges = per-tile entrance distance tables plus seam links. One query: (tile, point)
+  to (tile, point) under a travel mode (walk, car on byte-3 edges, boat) -> entrance list + cost. Separate graphs
+  per mode, because EA's cost modes wall different edges (mode 2 car walls every non-byte-3 edge; s3 99 §10.1)
+  [verified s3 99]. Built when a tile is cut; a far tile never changes (no build on far lots), so it is static data.
+- **Legs (TS3W.exe, sim thread, EA's planner).** Each leg is one ordinary script plan to an open-ground point: the
+  next entrance waypoint position that lies at least 3 chunks (96 m) inside the window edge, so the goal is never
+  in the seam band where references are stashed (docs/022 §8.8.12 R-3). EA's heuristic is Euclidean and its A* has
+  no world-size assumption [verified s3 99 §2.4], so a leg is exactly a vanilla call.
+
+### 3.2 Where to hook
+
+| Option | Site | For | Against | Pick |
+|---|---|---|---|---|
+| A. script funnel | the `Sims3.SimIFace.Route` plan funnels and `SimRoutingComponent.DoRoute` (all 648 direct callers go through 47 funnels, s3 141) | sees the interaction, the Sim, the route options and the result; can loop legs inside the same task; household test in managed code (`Fixes.HouseholdExempt` pattern) | Mono method swaps on hot methods (s3 has the swap machinery) | **yes: decision and leg loop** |
+| B. native plan entry | `Route_PlanCommon 0x7606E0` / `Route_PlanLocked 0x82C6E0` goal points | catches every caller, including native ones | the script still believes the route ends at the far goal; arrival at a seam waypoint reads as "arrived" and the interaction proceeds at the wrong place | **only a guard**: a far goal that reached native code without the script decision is refused with `FailedBecauseNoDestinationSpecified` and counted (`lrUnrouted`), never sent to the band case of §1 |
+| C. follow layer | `RouteFollow_A 0x846B70` / route action replans | none needed | too late: the plan already exists | no |
+
+Leg loop (option A), per long request:
+
+1. Destination test: goal point outside the live window, or goal lot not live -> long route. Everything else goes
+   to EA untouched (the vanilla path; no planner call, no counter in the hot path beyond one bounds test).
+2. Ask the host for the entrance list (async; the Sim waits in the interaction with EA's own idle, like a route
+   job; the tile graph answers in microseconds-milliseconds [inferred]).
+3. Plan leg k with EA (`PlanToPoint` with the entrance position, the Sim's own route options), follow it with EA's
+   `DoRoute`, check the result. A failed leg asks the host for an alternative entrance once, then returns EA's
+   failure to the caller exactly as EA reports it (route fail balloon and all). No fake, no teleport.
+4. On arrival the window has slid (it follows the selected Sim, docs/022 §8.1) or has not; the next leg is planned
+   from the live graph either way. The last leg is the vanilla request with the original goal, once the goal is
+   live.
+
+Cars: the leg goal is the road entrance nearest the next tile entrance (road splines are tile data re-keyed with the
+tile, docs/022 §8.8.11), planned with the caller's car options (mode 2 / 3); the car stays one EA vehicle across
+legs. Taxi, carpool and bus follow §2's split: the ones EA hides off-screen become far-sim state, the ones that
+drive in view use the car legs.
+
+### 3.3 Non-household Sims
+
+- Inside the window, destination inside: EA unchanged plus s3's existing unseen-routing rules.
+- Inside the window, destination outside: unseen and not household -> no legs. The Sim routes to the nearest exit
+  point of the window (EA plan to an open-ground point near the edge, or EA's own off-screen exits of §2) and is
+  handed to the far-sim state machine with an arrival time from the tile-graph cost (s3 docs/350 far-object model,
+  Atlas far-sim lane). Seen -> legs as for household (no fade in view).
+- Outside the window: never routed; state machine only; instantiated when they enter the window.
+
+### 3.4 Household, selected and unknown-scope Sims
+
+- **Inside-window routes are vanilla by construction**: no hook acts (step 1 only tests the goal), and the leg
+  planner is EA's planner on EA's graph. Vanilla has no world larger than the window, so the routes that exist in
+  vanilla are exactly the in-window ones. `[Experimental] HouseholdToo` changes nothing here.
+- **Cross-window routes have no vanilla result.** The rule that applies is "never a teleport, fake, skip or cut":
+  each leg is an EA plan followed by EA's follow code, failures are EA's failures.
+- **H-2 (rule, not a stop): a household Sim with a cross-window route pins the window.** The slide code already
+  refuses to drop a household Sim (docs/022 §8.5, P2 refusal). A household Sim walking or driving out of the
+  window while the selected Sim stays makes the window unable to follow either way; the selected Sim reaching the
+  edge then takes the switch-mode exit (EA's world switch with a loading screen, docs/022 §8.5, counter
+  `slideVetoed`). That is honest and loses nothing; how often it happens is the open gameplay question (G-499).
+  Faking the far Sim's trip is not allowed by the household rule; freezing it with its region is the left-behind
+  Sim of docs/022 §6 and needs Rodney's call per case.
+- Unknown scope counts as household: a Sim the scope test cannot place gets legs (never the far-sim hand-off).
+
+## 4. Seam stitching: chunk ids and who holds them
+
+### 4.1 How a chunk id is formed
+
+Chunk c = cz * w + cx over 32 m chunks; a waypoint ref is (c << 16 | wp) in planner nodes and map keys, and a
+record's neighbour is relative (wp 10 bits, dx + 3, dz + 3; target c + dz * w + dx, no bounds check) [verified s3
+99 §1.3, docs/022 V-022-61]. Records hold no absolute chunk, so a tile moves by rewriting the chunk offset table
+only (docs/022 §8.9.1). Everything below holds an absolute c or a per-chunk derived value.
+
+### 4.2 Census of holders
+
+| Holder | Where | Lifetime | On enter / leave | Tag |
+|---|---|---|---|---|
+| R chunk offset table, record area | R `+0x08`, `+0x0C`, size `+0x10` | world | rewrite slots; record room per docs/022 §8.9.1 (a) / (b) | verified s3 99 |
+| R colours: per-chunk first index, per-waypoint colour | R `+0x18..+0x24`, `+0x28..+0x34`, built flag `+0x14` | until the next flood `0x66CE10` | one flood after each enter (EA's own) | verified s3 99 |
+| **A* closed-list offset table and bitset** | PathContainer (`W+0x18`): `+0x08` byte offset per chunk (`(count + 7) >> 3` bytes per chunk, prefix sum, first at `0x100`), bitset `+0x0C`, size `+0x04` | **built once**: `0x6735C0` -> `0x673500`, only caller `0x6540EE` in `PathPlannerWorld_Init 0x654060` (only caller `0x829FE3`); EA's whole-world rebuild `0x8349C0` (R `0x810720`, G `0x6734A0`) does **not** rebuild it | **re-run `0x6735C0` after every enter / leave, under the routing lock** (H-1) | verified (this pass) |
+| **Per-chunk obstacle-ring cache** | `W+0xC0` EASTL hash, filled lazily per chunk from R by `0x6580F0` (callers `0x658754`, `0x6591D4`: closest-waypoint point and segment tests) | until W reset `0x657EA0` (callers `0x6583D0`, `0x82D17E`: routing teardown) | **clear on every enter / leave** (stale rings for a reused slot would make the closest-waypoint step test the old tile's outlines) | verified fill and reset sites; staleness [inferred, T-L3] |
+| Lot-edge group hash | `W+0xA0`, key `chunk << 16 \| wp`, written only by `0x656120` (ApplyLotUpdate) and `0x656150` (LoadLotData) | per lot load | re-key the tile's lots' entries (or run EA's two writers for those lots again) | verified s3 94 (I-94-227) |
+| Per-plan sets | `W+0xFC` (cleared per plan at `0x65FBD6`), `W+0x100` tried set, `W+0x128` / `+0x160` exit / entry vectors | one plan | none: no plan runs during a re-key (routing lock) | verified s3 94 / 99 |
+| Water-link trees | G `+0x30` key `chunk << 16 \| wp`, G `+0x4C` by body | world | P3 `GridKeys` re-key; new tile: insert its shoreline links | verified docs/022 §8.8.12 |
+| Blocked-node map | G `+0x360`, cell keys | world | P3 `GridKeys` | verified docs/022 §8.8.12 |
+| Water grid cells, pass maps | G `+0x1C`, `+0x7B0`, `+0x7C0` (4 m cells) | world | block move per tile (docs/022 §8.2 row "water and footprint grid") | verified s3 676; move [inferred] |
+| Lot portal records | packed ref, 14-bit chunk at `+0x4C`, position `+0x50 / +0x54`; saved to a stream | lot | none if the docs/010 reader hooks rebuild the chunk from the position (they do) and the lot sits at its slot's world position | verified docs/010; [inferred] for re-key |
+| World-lot tree | routing world lot | world | in `kUnmapped` today (docs/022 §8.8.12) | open |
+| Search nodes, candidates, path record converter | node `+0x08` u16 chunk, candidate `+0x16`, `0x656596` | one plan | none (routing lock) | verified docs/037 HS-2 |
+| Finished paths (script `Route` peers) | path nodes hold positions, no chunk | route | none for re-key (positions shift with the window only) | verified docs/022 §8.2 |
+| s3 ts3native: `[RouteEarlyOut]` car labels and memo | own union-find over R; memo keyed by a print of R (pointer, size, per-chunk counts, flags) | ours | memo: the print changes, so it self-invalidates [verified s3 142 §9.2]; labels: the live BFS check catches staleness | verified s3 142 |
+| s3 `[RouteSnap]` clone / replay, `routehost` | a copy of R, W', P (s3 94, 194) | ours | **must get a DISCARD / SYNC from the re-key**: our re-key writes R outside the EA writers the replay hooks see | inferred (G-497) |
+
+### 4.3 New findings that change docs/022 §8.9
+
+- **H-1, closed-list table** [verified build site and caller chain, consequence inferred]: the A* bit for (c, wp)
+  is `table[(c + 1) & 0xFFFF] * 8 + wp` (s3 142 §2.1). The table is a prefix sum of each chunk's count at the time
+  of `PathPlannerWorld_Init`. A slot whose new tile has more waypoints than the old content makes the search alias
+  bits of the next chunk (false "closed": a path is missed, not vanilla) and, in the last chunks, write past the
+  bitset (heap corruption). docs/022 §8.9.1's "compact on leave, count 0" is safe on its own (fewer bits used);
+  "re-key on enter" is not. Fix: call `0x6735C0` (thiscall, `ecx = W+0x18`, two stack args as at `0x6540E9`:
+  `push ebp; push edi`) after every enter, under the routing lock, or size the table once for the maximum count
+  per chunk (the per-search `memset` of the whole bitset at `0x6762FB` then costs 128 B per chunk = 8 MB per search
+  at 65,536 chunks: rejected). The same latent issue exists in vanilla after `0x8349C0` if a rebuild changes counts
+  (EA's world rebuild re-derives the same counts, so it never shows) [inferred].
+- **W+0xC0 per-chunk ring cache**: lazily filled, cleared only at routing teardown. A reused slot must clear it.
+- **No new chunk holder in finished routes, the script layer or saves beyond the portal field** (§2, docs/022
+  §8.2 census, docs/010). The script side holds positions only.
+
+### 4.4 Re-key order (enter), all under the routing lock `world+0x918` with the s3 route worker drained
+
+1. Records into R (room per §8.9.1 (a) or (b)), offset table entries for the slot.
+2. Seam links: restore through the P3 stash; links to non-live tiles stay out.
+3. Water grid block, G shoreline and blocked keys for the tile.
+4. Lot portal and lot-edge hash entries of the tile's lots (`W+0xA0`).
+5. `0x6735C0` (closed-list table), clear `W+0xC0`.
+6. Bounds scan (P3), then EA's flood `0x66CE10`.
+7. Notify s3 clones (`[RouteSnap]` DISCARD) and the host (tile live, epoch).
+
+Leave is the same in reverse: compact into the tile (docs/022 §8.9.1), stash cross-seam refs, counts to 0, then
+steps 5-7.
+
+## 5. Hard stops
+
+| Candidate | Result | Tag |
+|---|---|---|
+| 16-bit chunk id in planner nodes, map keys, path converter (`0x6565A1`) | caps one live graph at 8192 m; the window is at most that; **not a stop for tiles** | verified docs/037 |
+| Planner needs the whole route in one graph | no: point-to-point A*, Euclidean heuristic, no world-size term; legs are vanilla calls | verified s3 99 |
+| Closed-list table stale after re-key (H-1) | would corrupt memory; fixed by re-running EA's own init | verified site, consequence inferred |
+| Household Sims leaving the window (H-2) | no EA path to route them out of the window; rule: pin the window, never fake | design rule |
+| Script interactions that need the whole trip in one plan (e.g. a route cost used for scoring) | none: the script never limits distance or reads a route cost for scoring; it reacts to one plan result (§2) | verified by grep |
+| Saved routes re-planned at load (§2.3) | not a stop: the saved route is the current in-window leg | verified |
+| A* cost limits | none: no node, time or cost cap (s3 11 Q1); legs are short anyway | verified s3 11 |
+
+## 6. Packages and estimates
+
+Wall-clock for Claude with agents; game jobs listed separately (one job at a time on Atlas generated test worlds;
+no realistic big-world judgments yet).
+
+| Package | Work | Hours | Game jobs |
+|---|---|---|---|
+| LR-0 | census of R on Sunset Valley and an Atlas test world (waypoints per chunk, refs, seam links per 512 m tile); freeze the tile format; read the band width of `0x654790` per try | 2-3 | 1 (census dump) |
+| LR-1 | static: record room (a) vs (b), `0x6735C0` call contract, `W+0xC0` clear, world-lot tree keys, lot-edge hash re-key | 3-5 | 0 |
+| LR-2 | compact-on-leave into a tile, host protocol (put, verify-before-drop) | 4-6 | 0 (offline) |
+| LR-3 | re-key-on-enter incl. §4.4 steps 3-7, `[RouteSnap]` discard | 5-8 | 1 (T-L2) |
+| LR-4 | host tile graph: entrances, per-tile distance tables, per-mode graphs, query | 4-6 | 0 (offline vs full A*) |
+| LR-5 | native guard (option B): far goal refused + counter | 1-2 | 0 |
+| LR-6 | script leg driver for walking (decision, leg loop, failure pass-through, household test) | 7-11 | 2 (T-L4, T-L5) |
+| LR-7 | car and service-vehicle legs, off-screen exits handed to far-sim | 7-11 | 2 (T-L6) |
+| LR-8 | far-Sim arrival times from the tile graph into the far-sim state machine | 3-5 | 1 |
+| **total** | | **38-60** (was 32-51) | **7** (+2 reruns) |
+
+Order: LR-0 and LR-1 first (static, no build), then LR-2/3 with LR-4 in parallel, then LR-5/6, then LR-7/8.
+LR-3 depends on the rebase P3 code (seam stash) running in game first.
+
+## 7. Tests
+
+- T-L1 (static + 1 job): goal 150 m past the window edge -> plan result and the last segment's end; confirms or
+  refutes the band case of §1 (I-046-2).
+- T-L2: enter a tile with more waypoints per chunk than the slot's last content; without `0x6735C0` a canary on the
+  bitset end trips, with it no trip (H-1).
+- T-L3: closest-waypoint queries next to a reused slot before and after the `W+0xC0` clear.
+- T-L4: in-window household routes, leg driver on vs off: same waypoints and times (vanilla equality).
+- T-L5: walk across 3 tiles with the window following; T-L6 car across 3 tiles; both end at the goal with no
+  `lrUnrouted`.
+- Offline: tile cut and re-insert byte-equal; 100 random enter / leave cycles with the bounds scan clean; tile
+  graph on synthetic grids against a full A* (path found whenever one exists, cost within the measured bound).
+
+## 8. Claims
+
+| id | claim | where | tag |
+|---|---|---|---|
+| V-046-1 | the closest-waypoint gather `0x654790` skips samples below 0 or at / past the world size `WM+0xBC` (`0x654830`, `0x654844`); sample offsets are the 32 m table at `0xFED2A8` (-32 .. 160) minus 32 m per try, up to 3 tries (`+0x24 < 3` at `0x6547D5`) | capstone | verified |
+| V-046-2 | an open-ground goal with no closest waypoint makes `0x65E0D0` return 5 without running the A* | decompile `0x65FA1E` | verified |
+| V-046-3 | the A* closed-list init `0x6735C0` has one caller, `0x6540EE` in `PathPlannerWorld_Init 0x654060`, whose only caller is `0x829FE3`; the whole-world rebuild `0x8349C0` calls `0x810720` and `0x6734A0` but not it | E8 scan + capstone | verified |
+| V-046-4 | `0x673500` sizes the closed bitset from R's w x h + 1 chunks and each chunk's u16 count, `(count + 7) >> 3` bytes per chunk, first offset `0x100` | capstone `0x673527..0x673595` | verified |
+| V-046-5 | the per-chunk cache filler `0x6580F0` is called from `0x658754` and `0x6591D4`; the W reset `0x657EA0` from `0x6583D0` and `0x82D17E` | E8 scan | verified |
+| I-046-1 | a goal 100-200 m outside the window snaps to an edge waypoint (band width per try not fully read) | §1 | inferred, LR-0 / T-L1 |
+| I-046-2 | the planner then appends a straight goal leg into unloaded land | §1 | inferred, T-L1 |
+| I-046-3 | a re-keyed slot with a larger count aliases closed bits and can write past the bitset | §4.3 | inferred, T-L2 |
+| I-046-4 | stale `W+0xC0` rings change closest-waypoint answers in a reused slot | §4.3 | inferred, T-L3 |
+| I-046-5 | `[RouteSnap]` replay does not see our R writes and keeps a stale clone | §4.2 | inferred, LR-3 |
+
+## 9. Gaps (registered in docs/030)
+
+G-493 band width of the closest-waypoint gather per try (LR-0); G-494 straight goal leg past the window edge
+(T-L1); G-495 closed-list table re-init contract and cost (LR-1, T-L2); G-496 `W+0xC0` clear without a full W
+reset (LR-1); G-497 `[RouteSnap]` / routehost discard on re-key (LR-3); G-498 world-lot tree keys (LR-1, was
+`kUnmapped`); G-499 how often a household Sim's cross-window route pins the window (H-2, gameplay census);
+G-500 NPC hand-off at EA's off-screen exits (LR-7); G-501 native walk / car choice (LR-1); G-502 save during a
+cross-window trip (LR-6); G-503 bike and horse choice (LR-7).

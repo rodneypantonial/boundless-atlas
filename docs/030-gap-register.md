@@ -550,6 +550,17 @@ Severity: **GAME** = blocks a game run, **SHIP** = blocks a ship, **NICE** = nic
 | G-444 | 039 §2.3 | largest-free-block loss per world switch over many legs (one round trip measured: 0 MB) | regions | NICE | T6: s3 `travel-3x-session`, five legs | 1 job |
 | G-445 | 039 §3.2, I-039-3 | native limit on world entries per save; away-to-away travel leg (region A to B, neither home); Traveler's handling of it not read | regions | SHIP | read Traveler's departure flow (cite only); T7 trip to three installed worlds + reload | 30 min static + 1-2 jobs |
 | G-446 | 039 §3.2 item 3 | compat with NRaas Traveler when both replace the departure flow | regions, compat | SHIP | stand-down rule per s3 compat track | design 30 min |
+| G-493 | 046 §1, I-046-1 | band width of the closest-waypoint gather `0x654790` per try (how far outside the window a goal still snaps to an edge waypoint) | longRoute | SHIP | LR-0 static read of the widening (`+0x18`, `+0x14` per try) | 30-60 min |
+| G-494 | 046 §1, I-046-2 | a goal inside that band gets a straight goal leg into unloaded land | longRoute | SHIP | T-L1 (one job) after LR-5's guard is in | 1 job |
+| G-495 | 046 §4.3 H-1, I-046-3 | A* closed-list table `0x6735C0` is built once (`PathPlannerWorld_Init`); after a re-key with larger chunk counts bits alias and the bitset can overflow; call contract and cost of re-running it live | longRoute, rebase | RUN | LR-1 static (args at `0x6540E9`), T-L2 canary job | 1-2 h + 1 job |
+| G-496 | 046 §4.3, I-046-4 | per-chunk obstacle-ring cache `W+0xC0` (`0x6580F0`) is cleared only by the W reset `0x657EA0`; how to clear it alone | longRoute, rebase | SHIP | LR-1: EASTL hash clear under the routing lock; T-L3 | 1 h + 1 job |
+| G-497 | 046 §4.2, I-046-5 | s3 `[RouteSnap]` clone / replay and `routehost` do not see Atlas R writes; need a DISCARD / SYNC on re-key | longRoute, compat | SHIP | LR-3: call the s3 discard export; selftest on replay-fake | 1-2 h |
+| G-498 | 046 §4.2 | routing world-lot tree keys under a tile re-key (`kUnmapped` since docs/022 §8.8.12) | longRoute, rebase | SHIP | LR-1 static read | 1-2 h |
+| G-499 | 046 §3.4 H-2 | how often a household Sim's cross-window route pins the window (selected Sim then meets the edge and switch mode) | longRoute | NICE | gameplay census on an Atlas test world (household trips per Sim-day by distance) | 1 job |
+| G-500 | 046 §2.3 item 3, §3.3 | hand-off of non-household NPCs with a far destination at EA's off-screen exits (`GoToVirtualHome`, `DriveAwayInNpcCar`, carpool and service timers) into the far-sim machine: which exits cover which callers (~141 `MakeSimGoHome` sites) | longRoute, farSim | SHIP | static caller sweep in LR-7 | 2-3 h |
+| G-501 | 046 §2.3 item 4 | the native walk / car choice per plan (`SetMinimumDistanceForCarTravel`, 30 m) not read; the leg driver needs one mode per trip | longRoute | SHIP | LR-1 static read of the planner's car branch | 1-2 h |
+| G-502 | 046 §2.3 item 2 | save during a cross-window trip: current leg saved as a vanilla route, rest in the sidecar; load re-plans the leg; window-origin restore (docs/022 R-1) still open | longRoute, rebase | SHIP | LR-6 save / load job | 1 job |
+| G-503 | 046 §2.2 | bike and horse choice for long trips not traced | longRoute | NICE | static read in LR-7 | 30-60 min |
 
 ## 5. docs/022 kill criteria status (§10)
 
