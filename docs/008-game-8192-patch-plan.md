@@ -35,6 +35,10 @@ docs/006 row 5 (from docs/320) put the routing chunk index at 16 bits (8192 m). 
 
 docs/006 row 5, its blocker list and claim I-006-2 are corrected in the same commit.
 
+**Corrected by docs/010 (static pass, same day):** the field is in the lot portal record, not in the planner's
+search node; there are 10 pack / unpack sites, not 7 (two more writers, one more reader); and the constant count
+is 45 with the world-side functions. See §7.
+
 ## 1. Patch table
 
 Effort = wall-clock for an agent with Rodney's help; game and CAW runs are listed apart in §4.
@@ -102,6 +106,9 @@ Vanilla loading a patched world must fail safely:
   offset. Risky because 32.0f at some sites may not mean "chunk size".
 - (c) One graph per 4096 m region. No bit-field change at all; the world search becomes two-level. This is the
   design region streaming wants anyway (docs/320 §7.3), but it is days of work and belongs to that package.
+- **Decided in docs/010:** (a), as seven reader hooks that rebuild the chunk from the stored 14 bits and the
+  portal's own world position. No writer change, no flag move, no format change. (b) and the flag move are
+  rejected; (c) only above 8192 m.
 - Whichever is taken, CAW's routing rebuild has the same code family in `Sims3Common.dll` [inferred, unread];
   until that is read, the 8192 m graph is written by our generator, not by CAW.
 
@@ -192,7 +199,22 @@ P5 and P6 are days each and depend on docs/007 and the far-Sim work.
 | V-008-4 | The physics tree is built from service vtable slot 4, depth 11 | `0x687386`, `0x686ACA`, `0x682344`, `0x681B2F`, table `0xFEFE0C` | verified |
 | V-008-5 | 14 of 18 callers of the terrain-cell lookup do not test for null | call scan, 4 instructions after each call | verified |
 | I-008-1 | The physics tree is built before any world is loaded | V-008-4, no world read on the path | inferred, check: P1 |
-| I-008-2 | Vanilla refuses a paint map with an unknown version byte | not read | inferred, check: P1 |
+| I-008-2 | Vanilla refuses a paint map with an unknown version byte | docs/010 §6: yes at the reader, when the version (second byte of the tag) is 4 or more; the lowest byte is ignored | verified (docs/010 V-010-8); the effect on the world load stays inferred |
 | I-008-3 | An 8192 m world with no waypoints above chunk 16,383 loads and routes inside that strip | V-008-1 | inferred, check: P0 / P3 |
 | I-008-4 | Memory figures of §3 | docs/006 §3, docs/320 §4.3, docs/344 | inferred |
 | I-008-5 | CAW's routing rebuild has the same 14-bit field | same code family | inferred, check: P1 |
+
+## 7. Static pass results (docs/010)
+
+- **B3:** option (a) as "rebuild on read": patches at `0x63DC60`, `0x654E83`, `0x655514`, `0x65C47C`,
+  `0x65C786`, `0x65CA9B`, `0x82A1D4`, behind `[Atlas] RoutePortalRef`, installed only above 16,384 chunks. The
+  last site is already patched by sims3-modernization's `PortalFlagRefs`; Atlas stands down there and the mod's
+  stub gets the same rebuild. P3 drops from 5-8 h to about 2-3 h plus its 3-4 jobs, after one measuring job on an
+  EA world (docs/010 J2).
+- **B2:** the header check `0xC21A20` passes versions 1-3 and ignores the lowest tag byte, so the wide format
+  must use version 4 or more; the refusal has no side effects in the reader. The saver's tile index is written
+  in `0xC22770` (`0xC2289C..0xC228BC`), shared by the savers `0xC22A70` and `0xC22C30`; the B2 row's "mirror in
+  the game saver `0xC22A70`" means that function. Also to patch: the tag constants `0xC22A9B`, `0xC22C54` and
+  the check's upper bound `0xC21A85`. Second reader `0xC23CB0` still unread.
+- P1 items left: physics slot 4 timing, CAW routing rebuild, camera and minimap.
+
