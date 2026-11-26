@@ -1786,6 +1786,7 @@ static int RunImpl(int dx, int dz, int oneWay) {
     FreeRun();
     InterlockedExchange(&g_busy, 0);
   }
+  if (g_r7On) R7Counters("run end");
   return r;
 }
 
