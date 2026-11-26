@@ -10,7 +10,6 @@
 // The file holds a world seed and a stamp, nothing per Sim and nothing of the .sims3 (docs/361 §1.4). With the switch
 // off nothing is registered, the script half's first call throws and it stays off. Steam 1.67 only (addresses as
 // pagedlots.cpp / freeze.cpp).
-// Hook-in: add seedsims.cpp to the cl line of build.cmd and the [Regions] keys to atlas.ini (see docs/361 §6.6).
 #define _CRT_RAND_S
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -20,6 +19,7 @@
 #include <wchar.h>
 
 #define SD_VERSION 1
+extern const int g_verSeed = SD_VERSION;  // atlas.cpp start line
 
 static const DWORD kSdHostStamp = 0x52DEC247, kSdHostSize = 0x00E5A000;  // TS3W.exe Steam 1.67
 static const DWORD kSdScriptHostPP = 0x011EE514, aSdAddIcall = 0x00E82550;

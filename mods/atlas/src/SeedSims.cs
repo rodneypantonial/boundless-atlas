@@ -10,10 +10,9 @@
 // same seed, a save made without the mod -> stale -> new seed (docs/361 §2.3).
 //
 // Needs atlas.asi with seedsims.cpp (internal calls Atlas.SeedNative::*, registered only with SeedSims=1); without them
-// the first call throws and the feature stays off. Hook-in: one line in Atlas.Instantiator's static constructor,
-// "SeedSims.Boot();". The sidecar is written from EA's own ObjectGroupSaving event (ScriptCore.LoadSaveManager, raised per
-// object group inside every save, travel saves included), once per save: no game method is swapped. It runs before EA's
-// save has finished, so a save that then fails leaves a file one stamp ahead: the next load reads it as stale (new seed).
+// the first call throws and the feature stays off. Booted from Atlas.Instantiator (SeedSims.Boot). The sidecar is written
+// by the shared SaveBracket's Post handler (order 40), after EA's save body and only when it returned kNoError (0), for
+// normal and travel saves: never from inside EA's object writer, and never ahead of a save that failed (docs/361 §6.6).
 using System;
 using System.Collections.Generic;
 using System.Reflection;
@@ -47,7 +46,7 @@ namespace Atlas
         public const string kVersion = "0.1.0-seed1";
         static int sState;          // 0 not tried, 1 on, -1 off
         static int sVerbose;
-        static long sWrittenTicks = -1;  // one write per save: the first object group of a save at this tick
+        static string sBracket = "not tried";
         static string sKey, sWorld, sStatus;
         static SeedCore.World sCur;  // this world's seed and pg; null = stand down for this world
         static int sLots = -1, sMembers = -1;  // last generation of this world; -1 none
@@ -73,10 +72,10 @@ namespace Atlas
             if (sw != 1) return false;
             string bad = SeedCore.SelfCheck();
             if (bad != null) { Say("atlas:seed self-check FAIL " + bad + ": feature off"); return false; }
-            ScriptCore.LoadSaveManager.Instance.ObjectGroupSaving += delegate { OnSaving(); };
+            sBracket = SaveBracket.Register("seed", 40, null, delegate(object token, string kind, uint result) { SavePost(kind, result); }) ?? "ok";
             sState = 1;
             Say("atlas:seed on " + kVersion + " (SeedSims=1, Verbose=" + sVerbose + "), native " + native + ", pg newest " + SeedCore.kPgNewest
-                + ", self-check PASS, save hook ObjectGroupSaving");
+                + ", self-check PASS, save bracket " + sBracket);
             return true;
         }
 
@@ -92,7 +91,7 @@ namespace Atlas
 
         static void OnLoad()
         {
-            sCur = null; sKey = null; sWorld = null; sStatus = null; sWrittenTicks = -1; sLots = -1; sMembers = -1; sHash = 0;
+            sCur = null; sKey = null; sWorld = null; sStatus = null; sLots = -1; sMembers = -1; sHash = 0;
             if (!On()) return;
             try
             {
@@ -206,13 +205,13 @@ namespace Atlas
             return c;
         }
 
-        // inside EA's save (paused, so the clock is the one EA writes): the stamp, the seed and the hash of G at this tick
-        static void OnSaving()
+        // after EA's save body (the game is paused through the save, so the clock and the description count are the ones EA
+        // just wrote): the stamp, the seed and the hash of G at this tick. A failed save writes nothing.
+        static void SavePost(string kind, uint result)
         {
             if (sState != 1 || sCur == null || sKey == null) return;
+            if (result != 0) { Say("atlas:seed write skipped " + kind + ": save result " + result); return; }
             long ticks = SimClock.CurrentTicks;
-            if (ticks == sWrittenTicks) return;
-            sWrittenTicks = ticks;
             try
             {
                 Census c = Run(sCur.Seed, sCur.Pg, ticks);
@@ -222,7 +221,7 @@ namespace Atlas
                 string text = SeedCore.Format(kVersion, sKey, SeedCore.Merge(ReadFile(sKey), w));
                 int rc = SeedNative.Write(sKey, text);
                 if (rc == 0) cWrites++; else cWriteFail++;
-                Say("atlas:seed write world=" + sWorld + " ticks=" + ticks + " sims=" + w.Sims + " lots=" + w.Lots + " hash=" + SeedCore.Hex16(w.Hash) + " rc=" + rc);
+                Say("atlas:seed write " + kind + " world=" + sWorld + " ticks=" + ticks + " sims=" + w.Sims + " lots=" + w.Lots + " hash=" + SeedCore.Hex16(w.Hash) + " rc=" + rc);
             }
             catch (Exception e) { cErrors++; Say("atlas:seed ERROR S2 write: " + e.GetType().Name + " " + e.Message); }
         }

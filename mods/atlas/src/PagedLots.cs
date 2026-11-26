@@ -87,6 +87,7 @@ namespace Atlas
         static Instantiator()
         {
             Freeze.Boot();  // [Regions] FreezeLeftBehind (Freeze.cs): swaps go in here, before the game compiles the methods
+            SeedSims.Boot();  // [Regions] SeedSims (SeedSims.cs): event handlers only; the switch is read at world load
             World.OnStartupAppEventHandler += delegate { Freeze.BootLate(); };
             World.OnWorldLoadStartedEventHandler += delegate { Freeze.BootLate(); };
             World.OnWorldLoadFinishedEventHandler += delegate { try { PollTask.Start(); } catch (Exception) { } try { RingsTask.Start(); } catch (Exception) { } try { RebaseTask.Start(); } catch (Exception) { } };

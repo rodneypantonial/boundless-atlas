@@ -28,8 +28,9 @@
 // 0.<minor>.<patch>, no feature tag (docs/031 §5.2): main bumps <patch> once per merged branch. Each feature keeps
 // its own integer, all printed on the start line; queues read back the feature integer plus "atlas 0\.3\.\d+".
 #define ATLAS_VERSION "0.3.6"
-extern const int g_verP1, g_verLoadA, g_verW8192, g_verRings, g_verFz, g_verRb;  // pagedlots.cpp, loadera.inl,
-                                                                    // world8192.cpp, rings.cpp, freeze.cpp, rebase.cpp
+extern const int g_verP1, g_verLoadA, g_verW8192, g_verRings, g_verFz, g_verRb, g_verSeed;  // pagedlots.cpp, loadera.inl,
+                                                                    // world8192.cpp, rings.cpp, freeze.cpp, rebase.cpp,
+                                                                    // seedsims.cpp
 
 void World8192Install(const char* ini, DWORD stamp);  // world8192.cpp
 
@@ -150,8 +151,8 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD why, LPVOID) {
   DWORD stamp = 0; const BYTE* img = (const BYTE*)GetModuleHandleA(NULL);
   if (img) stamp = *(const DWORD*)(img + *(const LONG*)(img + 0x3C) + 8);
   const char* name = strrchr(exe, '\\');
-  Log("atlas " ATLAS_VERSION " p1=%d loadA=%d w8192=%d rings=%d fz=%d rebase=%d built " __DATE__ " " __TIME__ ", %s link stamp 0x%08X",
-      g_verP1, g_verLoadA, g_verW8192, g_verRings, g_verFz, g_verRb, name ? name + 1 : exe, stamp);
+  Log("atlas " ATLAS_VERSION " p1=%d loadA=%d w8192=%d rings=%d fz=%d rebase=%d seed=%d built " __DATE__ " " __TIME__ ", %s link stamp 0x%08X",
+      g_verP1, g_verLoadA, g_verW8192, g_verRings, g_verFz, g_verRb, g_verSeed, name ? name + 1 : exe, stamp);
   strcpy(path + n - 3, "ini");
   PhysicsRoot(path);
   World8192Install(path, stamp);
