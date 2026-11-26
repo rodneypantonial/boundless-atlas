@@ -371,3 +371,48 @@ Self-checks of the merged build: P1 30/30, W8192 212/212, loader A 20/20, rings 
 savebracket 17/17, caw-b7 (self-check, build, rundll32 check), world-empty, world-pack, world-stitch (+ split, repair,
 check), lot-census, caw-run, caw-setup. No game run. Staged: s3 `game-copy/atlas-main/atlas.asi` and
 `game-copy/mod-sets/atlas-main/` (package + `set.json` sha256).
+
+### 11.1 Wave 2 (2026-11-26, Atlas main)
+
+Merged with `git merge --no-ff` on top of `ce7c648` (always-on `Atlas.AtlasNative::Log`), each built (`atlas.asi`,
+`atlas.package`, x64 `atlas-oop.dll`) and self-checked before the commit: `oop-plugin` (8d164be) 0.3.7 as 7e45a0a,
+`seed-sims` (0171723) 0.3.8 as 9b5ea24. Not merged (in progress): `rebase-p2`, `born-paged`, `stream-reader`.
+Start line of the merged build: `atlas 0.3.8 p1=2 loadA=4 w8192=1 rings=2 fz=1 rebase=2 oop=1 seed=1`.
+
+| # | State on main | How |
+|---|---|---|
+| C4 | fixed | patch registry (`AtlasPatchRegister`, `AtlasStartBoot`, docs/025 §6.1): physics root, W8192, rings, freeze, rebase, loader A and now seed. `[PagedLots] Oop=0` releases it in `DllMain` (unchanged behaviour); `Oop=1` holds every install until the store arms on the sim thread, or never on a stand-down [verified: rundll32 start lines `patches: release of n installs`, `patches: seed installed (released)`] |
+| C10 | fixed (Atlas side) | `Oop.cs` registers its own SaveBracket gate "oop" order 30; no ts3fixes `SaveGates` dependency |
+
+Text conflicts: `atlas.cpp` (oop: both sides added code after `SceneQuadTree`, kept both; the merge dropped the closing
+brace of `AtlasNativeBoot`, restored; seed: version line and start line, `oop=%d seed=%d`), `build.cmd` (one `cl` line
+with the page-core hash, sources `atlas pagedlots world8192 rings freeze rebase oop seedsims`), `PagedLots.cs`
+(Instantiator: `Oop.Report(false)`, then `SeedSims.Boot()`). `atlas.ini` merged clean (`[PagedLots] Oop, OopVerbose`;
+`[Regions] SeedSims`).
+
+Merge fixes:
+- **Seed behind the install gate.** `seedsims.cpp` registers 7 internal calls (`Atlas.SeedNative::*`, only with
+  `[Regions] SeedSims=1`) from a static starter; it now goes through `AtlasPatchRegister("seed", ...)` like rings,
+  freeze and rebase. `SeedSims` reads its switch at world load finished, after `Oop.Report(true)` released the
+  registry at world load start; after a stand-down its first call throws and it stays off. Seed patches no code or data.
+- **`Atlas.AtlasNative::Log` stays outside the registry** (log only; the save bracket and the store's own gate must log
+  a stand-down). Comment in `atlas.cpp`.
+- **`Oop.cs` logs through `AtlasNative.Say`**, not `PagedLots.Say`: `Native.Log` is registered only with
+  `[PagedLots] Probe=1`, so the gate's D6, refusal and stand-down lines were lost with Probe off.
+
+SaveBracket orders on main: gates 10 rings, 20 rebase, 30 oop; handlers 10 loader A, 20 freeze, 40 seed (Post only).
+Internal calls: `Atlas.AtlasNative::Log` 1 (always, own line), P1 24 (`Probe=1`, count on its line), OOP 5
+(`Oop=1`, `script calls registered: OopGate, OopState, OopSaveOk, OopStatus, OopWorldQuit`), seed 7
+(`SeedSims=1`, `7 internal calls registered`). No name is registered twice.
+
+Leak table (§7) after wave 2: OOP plugin `g_cache` gets `Forget` all at world quit (`oop.cpp`, "world quit: the
+store's cache was cleared") and an entry counter (`cachePages`); a `Forget` per dropped lot is still not sent (LRU cap
+256 MB bounds the bytes). Plugin `g_seen` stays unbounded by key count (partial, as before). Seed: one file buffer
+(64 KB, static) and no per-Sim state in native code.
+
+Self-checks of the merged build (after each merge): P1 30/30, W8192 212/212, loader A 20/20, rings 41/41, rebase
+195/195, savebracket 17/17, freeze 440/440, seedsims 53333/53333 (after seed), store unit 67/67, round trip 9 modes
+(Apex PR #158 at 2d0907a6), atlas-oop-install, world-empty, world-pack, world-stitch, lot-census, caw-run, caw-setup,
+caw-b7. No game run. Staged: s3 `game-copy/atlas-main2/` (`atlas.asi` sha256 `b96ef1a4...`, `atlas-oop.dll`
+`488a3333...`) and `game-copy/mod-sets/atlas-main2/` (`atlas.package` `5780848d...`, `set.json`). `game-copy/atlas-main`
+(0.3.6) is unchanged; s3 queues still pin it or the branch builds (re-pin open).
