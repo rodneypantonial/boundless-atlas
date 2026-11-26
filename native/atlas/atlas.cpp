@@ -25,7 +25,10 @@
 #include <stdarg.h>
 #include <string.h>
 
-#define ATLAS_VERSION "0.2.1-w8192"
+// 0.<minor>.<patch>, no feature tag (docs/031 §5.2): main bumps <patch> once per merged branch. Each feature keeps
+// its own integer, all printed on the start line; queues read back the feature integer plus "atlas 0\.3\.\d+".
+#define ATLAS_VERSION "0.3.1"
+extern const int g_verP1, g_verW8192;  // pagedlots.cpp, world8192.cpp
 
 void World8192Install(const char* ini, DWORD stamp);  // world8192.cpp
 
@@ -99,7 +102,8 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD why, LPVOID) {
   DWORD stamp = 0; const BYTE* img = (const BYTE*)GetModuleHandleA(NULL);
   if (img) stamp = *(const DWORD*)(img + *(const LONG*)(img + 0x3C) + 8);
   const char* name = strrchr(exe, '\\');
-  Log("atlas " ATLAS_VERSION " built " __DATE__ " " __TIME__ ", %s link stamp 0x%08X", name ? name + 1 : exe, stamp);
+  Log("atlas " ATLAS_VERSION " p1=%d w8192=%d built " __DATE__ " " __TIME__ ", %s link stamp 0x%08X",
+      g_verP1, g_verW8192, name ? name + 1 : exe, stamp);
   strcpy(path + n - 3, "ini");
   PhysicsRoot(path);
   World8192Install(path, stamp);

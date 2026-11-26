@@ -143,7 +143,7 @@ manifest). Switch mode ships first; block and window follow on the same files.
 ```
 <set>/
   <set>.atlas.json            manifest (§3.2)
-  <set>_r00_00.world          the main world, grid (0, 0), 2048 m, loads in an unmodded game
+  <Set>.world                 the main world, grid (0, 0), 2048 m, loads in an unmodded game (no "_": docs/027 rule 8)
   <set>_r01_00.world ...      one per region, 2048 m, local origin (0, 0)
   blocks/<set>_b00_00_2.world derived: 2 x 2 regions from grid (0, 0)      (block and window mode only)
   proxies/<set>_r01_00.package  baked neighbour proxy, docs/019 §3          (switch mode only)
@@ -153,9 +153,14 @@ manifest). Switch mode ships first; block and window follow on the same files.
 World files go to `InstalledWorlds`; the manifest, blocks and proxies sit beside them or under the mod's own
 folder [layout to settle with the installer]. Every world name is unique.
 
-**2026-11-26, docs/027 §2.2:** Apex side settled: only `.world` files in `InstalledWorlds` top level (installed by
-the Atlas tool, never Apex's Add), main world named without `_`, manifest / proxies / `src` under
-`ts3native\atlas\sets\<set>\`, files resolved by name in both world folders.
+**Launcher rules (2026-11-26):** sets, manifests and sidecars must also load through the Apex launcher and its
+restart host; the rules come from docs/027 §2, which settles the layout above: world files at the top level of
+`InstalledWorlds` (installed by the Atlas tool, never through Apex's Add), unique names with no `"` and no `(k)`
+suffix, the main world `<Set>.world` without `_`; `<set>.atlas.json`, `proxies\` and `src\` under
+`ts3native\atlas\sets\<set>\`, never under `Mods\` or `Saves\`; each world file under 200,000 index entries and
+4 GB; the main world stays 2048 m with version 3 paint; nothing of ours inside a `.sims3` folder. The tools spell
+every name and path in one block (`NAMES`, `RULES` in `tools/world-regions.ts`), and `split`, `repair` and `check`
+refuse a set that breaks these rules (§5.3).
 
 ### 3.2 Manifest
 
@@ -271,6 +276,90 @@ stitcher's `drop-seam` test [verified 004]); a region whose size, origin, height
 from the set; an id clash once a save uses the set; a palette or tile count over the limits.
 
 The game cannot do step 4 (only CAW builds routing), which is why the game does not repair.
+
+### 5.3 Built: split, repair, check (2026-11-26, tools only, no CAW or game run)
+
+`tools/world-regions.ts`, reached through `world-stitch.ts` (Node >= 22.18, no npm deps):
+
+```
+node tools/world-stitch.ts split <block.world> --set <Set> --root <root> [--sea 0] [--game-worlds <dir>]   <root> = Documents\Electronic Arts\The Sims 3
+node tools/world-stitch.ts repair <manifest> [--band 96] [--slope 0.5] [--save-uses-set | --no-save-uses-set] [--game-worlds <dir>]
+node tools/world-stitch.ts check <manifest> [--json] [--game-worlds <dir>]   exit 1: a region closed or the set refused
+# worlds: <root>\InstalledWorlds\<Set>.world, <Set>_rXX_ZZ.world; manifest: <root>\ts3native\atlas\sets\<Set>\<Set>.atlas.json
+node tools/world-stitch.ts split|repair|check --self-check              synthetic worlds; plain --self-check runs all
+```
+
+- **split** cuts heights (raw samples, so seam rows are bit-equal by construction), bounds and `0x06CE4804` sizes,
+  paint header cells (re-keyed; the undecoded cell block stays valid because every region keeps the whole layer
+  list), paint and mask tiles, roads (a piece crossing a seam refuses the split; a junction on a seam lands in both
+  regions and is the gate), terrain cell keys, the block-free `0x06DC847E` 4 m grid, lots with every resource under
+  their id (lot record position made local; a lot crossing a seam refuses), layer lot lists. R is written empty
+  (routing `stale` until the CAW job). Layer object data (`0x4D1A5589`, `0x04A4D951`) stays in the main region only.
+  Undecoded types are carried whole into every region.
+- **Manifest** as §3.2 with these choices: the edge hash per side has three parts (height row, paint edge tiles, gate
+  list), so seam equality compares the height part only; per region the lot and object id lists (the check needs
+  them for clashes); `saveUsesSet` (set by `repair --save-uses-set`; the game never writes the manifest);
+  `seaLevelM` from `--sea` (where a world stores its sea level is not known, docs/004 Q4); `blocks: []`.
+- **repair** in owner order (x + z ascending): owner rows copied raw, the non-owner blended with the stitcher's band
+  and slope cap (no `--smooth` or sea rule: the owner row is fixed); per line the band stops at the nearest lot; edge
+  rows are stamped last so corners agree. Gates paired within 1 m and snapped (junction and piece ends); unpaired ends
+  close the gate, logged. A lot id clash is re-keyed in the later region (every resource of that instance, layer lot
+  lists) while no save uses the set. Palette: new keys appended. Written regions get `rev` + 1 and routing `stale`.
+  The manifest is restamped last (write beside, rename). Refusals leave the region unwritten and `closed` in the
+  manifest: terrain under a lot moving more than 0.05 m, size / origin / height scale / max height unlike the set, a
+  lot id clash once a save uses the set, an object id clash (object data not decoded, so no re-key), paint over 256
+  layers or 65,536 tiles. A refused main world stops the run.
+- **docs/027 rules** (`pathRules`, `nameRules`, `fileRules`, `setRules`): manifest at `ts3native\atlas\sets\<set>\`, not
+  under `Mods`, `Saves` or a `.sims3` folder; set name without `_` or `"`; region names as `NAMES`, no `(k)` suffix, none
+  twice; each world file under 200,000 index entries (DBPF header) and 4 GB; the main world 2048 m with version 3
+  paint and mask. Worlds are found by name in `InstalledWorlds`, then in the game's Worlds folder (`--game-worlds`); a
+  name in both folders with different contents breaks rule 8. split refuses before writing (set name, path, grid) and
+  after (file rules); repair logs `SET REFUSED` and exits 1; check marks the set refused and closes every region but
+  the main world.
+- **Write safety (rule review of 2026-11-26):** split and repair refuse while `TS3W`, `TS3`, `CAW` or `AtlasCawHost`
+  runs (or when the process list cannot be read). split refuses when the manifest or any target name already exists in
+  `InstalledWorlds` or the game's Worlds folder. repair runs the docs/027 set rules first and stops on any failure; the
+  main world is grid (0, 0) / `<Set>.world`, never the manifest flag (a flag that disagrees breaks the set rules).
+  Order in repair: ids (refusals and re-key), then seam heights, gates, palette, writes. Save use: `--save-uses-set`,
+  then the sticky manifest flag, then a scan of `Saves\*.sims3` for `<world>_0x<8 hex>.nhd` naming a world of the set
+  (sets the flag); when the scan cannot tell (no `Saves` folder, unreadable), a lot id clash is refused unless
+  `--no-save-uses-set`. Writes: the manifest first with the touched regions `pending`, then the regions, then the final
+  manifest; a rerun after a crash logs the pending regions, bumps their `rev` and keeps their routing `stale`; check
+  closes a pending region. Every write is staged in `sets\<set>\` (same volume) and renamed, retried on EPERM / EBUSY /
+  EACCES (AV scanner); no write lands under `Saves`, in a `.sims3` folder or in the game's Worlds folder. One log line
+  per step and per refusal, with the reason.
+- **check** (`checkSet()`, the reference for MR-4 in `atlas.asi`): size and time, then SHA-256, then edge hashes.
+  Result per region: `ok`, `drift-logged` (changed, seams still equal; the new hashes are returned for the sidecar)
+  or `closed`. An unequal seam or a lost gate closes the non-owner side, so the main world is never closed; an id
+  clash closes the changed region; a missing or unreadable manifest gives main world only.
+
+Self-checks: name regexes; split (four 256 m regions from a 512 m block: seams, owner, gate, lots at and across
+seams, a road crossing refused, grid and set-name refusals); repair (non-owner raised, main edited by hand, corner
+region, lot at the seam refused, band stopping before a lot 20 m in, size refusal, gate snap and close, lot id re-key
+and the saved-set refusal, object id clash, palette append, main refused); check (missing / bad manifest, time-only
+change, drift, owner-side seam change, missing file, refused region; docs/027: entries, bytes, main size, manifest
+under `Mods`, a name in both world folders, a file found only in the game Worlds folder, main paint version 4);
+names (region, copy-suffix, set-folder, `.nhd` and process regexes, path and name rules). Review cases: split with origin
+5, 0, a root under `Saves`, existing targets in either world folder, CAW running; repair with a missing and an
+unreadable file, a height scale and a max height difference alone, both paint limits, a set-rule refusal (nothing
+written), the game running, a lying main flag, a world only in the game Worlds folder (write refused), save use
+found by a scan / unknown / overridden, a crash mid-write and its rerun. Twelve mutations of the rules (lot limit, seam
+compare, gate distance, paint version, index entries, Mods / Saves path, pending close, save scan, existing
+target, busy process, pending mark, main flag) each fail the self-check.
+
+Round trip on `AtlasCawFlat_4096.world` (scratch root, not in git; docs/027 layout: four files in `InstalledWorlds`,
+main `AtlasFlatRt.world`, manifest under `ts3native\atlas\sets\AtlasFlatRt\`): split into four 2048 m regions, 12.7 MB and one
+lot each, 2 s; `world-gen.ts` check of each: 2048 m sizes, heightmap 2049, 64 + 128 terrain cells, R 64 x 64 chunks
+with no bad refs. repair: nothing written; check: 4 ok. A 30 m hill put on region (1, 0) at its west seam: check
+closed (1, 0) only (exit 1); repair moved 108,426 samples, rev 2, routing stale; check: 4 ok (exit 0).
+
+Gaps: no CAW open of a region file yet (MR-2 job); lot sub-resources other than the lot record, and the per-cell
+`0x033B2B66` / `0xAE39399F` bodies, are not re-positioned or rebuilt (CAW rebuilds the cells; lot contents need a CAW
+open to prove); layer objects are not cut (transforms not decoded); `0x00B2D882` and other undecoded resources are
+copied into every region; the block form of `0x06DC847E` is refused; road width is not decoded, so a gate pairs on
+offset and road type only; blocks and proxies (rebuild, staleness) not built; the installer step (copy into the
+real `InstalledWorlds`, docs/027 rule 7) and the `.sims3` / save-side rules beyond the manifest path are not part
+of these tools.
 
 ## 6. Q7: the frozen left-behind Sim
 
@@ -1212,9 +1301,9 @@ before the purpose-built test world exists (standing rule).
 | Phase | Work | Effort | Runs |
 |---|---|---|---|
 | **F0** | first static check (§11) | 1-2 h | 0 |
-| MR-1 | manifest writer and `check`; `world-stitch.ts split`; self-check on synthetic regions (seam rows, ids, gates, palette limits) | 2-4 h | 1 CAW job |
+| MR-1 | manifest writer and `check`; `world-stitch.ts split`; self-check on synthetic regions (seam rows, ids, gates, palette limits). **Tools built 2026-11-26 (§5.3); CAW open of a region left** | 2-4 h | 1 CAW job |
 | MR-2 | harness: post-save repair + routing + export per region, job queue (docs/009 §8 items 3, 4, 8) | 2-3 h | 3-5 CAW jobs |
-| MR-3 | `repair` with the refuse table, gate pairing, restamp; block and proxy staleness | 2-4 h | 2 CAW jobs |
+| MR-3 | `repair` with the refuse table, gate pairing, restamp; block and proxy staleness. **Repair built 2026-11-26 (§5.3); blocks and proxies left** | 2-4 h | 2 CAW jobs |
 | MR-4 | load check in `atlas.asi` (closed regions, message, sidecar hashes), default off | 2-3 h | 2 game jobs |
 | S-1 | switch mode: read-ahead of the destination files; with RG-3 of docs/019 §7 | 1-2 h on top of RG-3 | 2 game jobs |
 | FZ-1 | F0b hold census (static, same agent as F0) | 1-2 h | 0 |

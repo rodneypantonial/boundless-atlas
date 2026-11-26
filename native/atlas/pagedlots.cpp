@@ -30,6 +30,7 @@
 #include <string.h>
 
 #define P1_VERSION 1
+extern const int g_verP1 = P1_VERSION;  // atlas.cpp start line
 typedef unsigned __int64 u64;
 typedef void* P;
 

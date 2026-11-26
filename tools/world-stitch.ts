@@ -20,7 +20,8 @@
 //        node tools/world-stitch.ts layout --sea a,b,c,d <w1> <w2> <w3> <w4>
 //        node tools/world-stitch.ts stitch --out <dir> --sea a,b,c,d [--layout i,j,k,l] [--seam 96] [--max-height 300]
 //          [--slope 0.5] [--smooth 16] [--no-carry] <w1> <w2> <w3> <w4>
-//        node tools/world-stitch.ts --self-check        synthetic fixtures, no game data
+//        node tools/world-stitch.ts split|repair|check ...   region files of a world set (docs/022 §3-§5): tools/world-regions.ts
+//        node tools/world-stitch.ts --self-check        synthetic fixtures, no game data (also runs the region self-checks)
 // --slope caps the slope the seam blend adds (m per m; the band widens where the mismatch is large), --smooth is the
 // radius in metres of the mean taken along the seam line. stitch also runs step 2 unless --no-carry is given.
 // --layout lists the world index (0..3) for the quadrants (0,0), (1,0), (0,1), (1,1) as (column x, row z).
@@ -853,12 +854,14 @@ function selfCheck() {
   console.log('world-stitch self-check OK');
 }
 
-function main() {
+async function main() {
+  const [first, ...rest] = process.argv.slice(2);
+  if (['split', 'repair', 'check'].includes(first)) return (await import('./world-regions.ts')).regionsMain(first, rest);
   const { values: o, positionals: [cmd, ...files] } = parseArgs({ allowPositionals: true, options: {
     'self-check': { type: 'boolean' }, out: { type: 'string' }, sea: { type: 'string' }, layout: { type: 'string' },
     seam: { type: 'string', default: '96' }, 'max-height': { type: 'string', default: '300' },
     slope: { type: 'string', default: '0.5' }, smooth: { type: 'string', default: '16' }, 'no-carry': { type: 'boolean' } } });
-  if (o['self-check']) return selfCheck();
+  if (o['self-check']) { selfCheck(); const wr = await import('./world-regions.ts'); wr.selfCheckNames(); wr.selfCheckSplit(); wr.selfCheckRepair(); wr.selfCheckCheck(); return; }
   const nums = (s: string | undefined, what: string) => { const a = (s ?? '').split(',').map(Number); if (a.length !== 4 || a.some(v => !Number.isFinite(v))) throw new Error(`${what} needs four numbers`); return a; };
   if (cmd === 'info') return files.forEach(f => console.log(info(loadWorld(f))));
   if (cmd !== 'layout' && cmd !== 'stitch') throw new Error('usage: info | layout | stitch | --self-check (see the file header)');
@@ -885,4 +888,4 @@ function main() {
   put('carry-report.txt', c.report.join('\n') + '\n');
   console.log(c.report.join('\n'));
 }
-if (import.meta.main) main();
+if (import.meta.main) main().catch(e => { console.error(e); process.exitCode = 1; }); // no top-level await: world-regions.ts imports this module back

@@ -39,6 +39,8 @@
 #include <math.h>
 
 void AtlasLogV(const char* fmt, va_list a);  // atlas.cpp
+// Site-set version of the W8192 patches (R1-R7, paint index v4): read back on the atlas start line.
+extern const int g_verW8192 = 1;
 static bool g_quiet;  // the self-check's own install test: its FAILED / rolled back lines are not the game's
 static void Log(const char* fmt, ...) { if (g_quiet) return; va_list a; va_start(a, fmt); AtlasLogV(fmt, a); va_end(a); }
 
