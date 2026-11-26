@@ -32,6 +32,9 @@ Tags: **[verified]** = read in the decompile or the decompiled scripts of our co
 > hole, urnstone or other docs/011 row 8 class stay resident), a resident budget set from the largest free
 > block, and an in-game bake that makes the world born paged and replaces the blocked offline writer B5. P7
 > stays dropped. The allow-list reduction above applies only to the filled 4096 m reserve R1.
+>
+> **After LZ-0 (docs/012 §3.3):** the imposter cap does not exist, so filled 4096 m likely needs this whole-lot
+> design too; the allow-list R1 returns none of the load-burst heap cores and is no longer the 4096 m reserve.
 
 ## 0. Verdict
 

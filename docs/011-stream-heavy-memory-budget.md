@@ -13,8 +13,8 @@ to stream and costs little stays instantiated (resident). Rank by memory saved a
 ## 0. Decision
 
 > **Overruled by Rodney 2026-11-26 for 8192 m:** he rejected the content budget below. A filled 8192 m world
-> (sixteen towns' worth) **stays a goal**; the path is docs/012 (resident set of one to three towns, far lots
-> paged with the world born paged, imposter cap, far Sims, paint out of the process). The 4096 m decision, the
+> (sixteen towns' worth) **stays a goal**; the path is docs/012 (resident set of one to two towns, far lots
+> paged with the world born paged, far Sims, paint out of the process; no imposter cap, see M1 below). The 4096 m decision, the
 > table of §2 and the rule "stream only what is heavy" stand. The 8192 m bullet, §3.2 and the docs/007 and
 > docs/008 lines of §5 are kept as written and no longer hold for 8192 m.
 
@@ -127,6 +127,10 @@ filled 4096 m run measures under 800 MB free with S1 and S2 on.
 
 After M1 the S1 rows above do not hold. S2 alone meets the +700 MB line only in the lower half of the range, so R1
 is likely needed if row 1 grows as estimated; M2 on the first filled 4096 m load decides [inferred].
+
+> Re-check 2026-11-26, docs/012 §3.3: R1 pages objects after load, so it returns none of row 1 and none of the
+> managed share. If M2 misses the line, the 4096 m plan needs whole-lot paging with the world born paged
+> (docs/012 part C: +232-722 MB at two towns resident), not R1. `[LotPool] Trim` goes on for every large-world run.
 
 ### 3.2 8192 m
 
