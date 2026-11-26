@@ -123,6 +123,11 @@ Keep `tools/world-empty.ts` for 8192 m, where CAW has no path yet. Change in sim
 
 Estimate: 30-45 min for the generator change and checks; one load job (thin 4096 m) proves it.
 
+**Built 2026-11-26 (docs/026 §9), not loaded yet:** `tools/world-empty.ts build ... --grow-paint` (in this repo's
+`tools/world-stitch.ts`, `growWtxt` / `checkWtxt`, not in `world-gen.ts`). Version 12 headers only: the "same
+record frame" of step 1 holds, but the version 11 header before the records does not parse with the version 12
+layout, so an EA world as template is refused (docs/026 gap 10).
+
 ### 2.5 Shortcut built now: an all-uniform id grid (`--uniform-grid`)
 
 docs/018 §4 decoded the world form of 0x06DC847E: a 16-byte header (1, size x, size z, byte count of the blocks),

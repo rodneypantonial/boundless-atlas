@@ -313,21 +313,29 @@ const strb = (s: string) => Buffer.concat([u32b(s.length), Buffer.from(s, 'utf16
 //   u32 size of the rest of the record, u32 tiles, u8 record number, per tile: index high byte, index low byte,
 //   flag, then one value for the whole tile (flag 1) or 256 values (flag 0; one per metre, row = z, column = x);
 //   zero bytes up to a multiple of 4. Tile index = (z / 16) x tiles per row + (x / 16); a missing tile is empty.
+// Version 4 (ours, docs/026 §3.1; the game reads it only with atlas.asi [World8192] PaintIndex=1): tag 0xA5FF0400 and
+//   per tile two more index bytes after the flag: index high byte, low byte, flag, bits 16-23, bits 24-31, then the
+//   values. Written only for a map of more than 65,536 tiles, as the patched saver does; smaller maps stay version 3.
+// paintIdx / tagWide / saveTagFor are the reader and saver math of native/atlas/world8192.cpp, line for line.
+export const paintIdx = (hi: number, lo: number, e0: number, e1: number) => e1 * 0x1000000 + (e0 << 16 | hi << 8 | lo);
+export const tagWide = (tag: number) => tag >>> 16 === 0xa5ff && (tag >>> 8 & 0xff) === 4; // lowest byte ignored, as EA's check
+export const saveTagFor = (tiles: number) => (tiles > 65536 ? 0xa5ff0400 : 0xa5ff0300);
 export type Tile = number | Buffer;
 export type BlendMap = { w: number; h: number; layers: Map<number, Tile>[] };
 export function parseBlend(b: Buffer, type: number): BlendMap {
   const r = new Rd(b);
-  if (r.u32() !== 0xa5ff0300) throw new Error('blend map tag');
+  const tag = r.u32(), wide = tagWide(tag);
+  if (tag !== 0xa5ff0300 && !wide) throw new Error('blend map tag');
   const w = r.u32(), h = r.u32(), tiles = Math.ceil(w / 16) * Math.ceil(h / 16);
   if (r.u32() !== 16 || r.u32() !== 16) throw new Error('blend map tile size is not 16');
   const n = r.u32();
-  if (n > 256 || tiles > 65536 || (type === T_BLEND && r.u32() !== n)) throw new Error(`blend map header: ${n} records, ${tiles} tiles`);
+  if (n > 256 || (!wide && tiles > 65536) || (type === T_BLEND && r.u32() !== n)) throw new Error(`blend map header: ${n} records, ${tiles} tiles`);
   const layers: Map<number, Tile>[] = [];
   for (let i = 0; i < n; i++) {
     const size = r.u32(), start = r.o, count = r.u32(), m = new Map<number, Tile>();
     if (r.u8() !== i || count > tiles) throw new Error(`blend record ${i}: number or tile count`);
     for (let k = 0; k < count; k++) {
-      const idx = r.u8() * 256 + r.u8(), flag = r.u8();
+      const hi = r.u8(), lo = r.u8(), flag = r.u8(), idx = wide ? paintIdx(hi, lo, r.u8(), r.u8()) : paintIdx(hi, lo, 0, 0);
       if (idx >= tiles || flag > 1 || m.has(idx)) throw new Error(`blend record ${i}: tile ${idx} flag ${flag}`);
       m.set(idx, flag ? r.u8() : r.bytes(256));
     }
@@ -339,16 +347,30 @@ export function parseBlend(b: Buffer, type: number): BlendMap {
   return { w, h, layers };
 }
 export function writeBlend(m: BlendMap, type: number): Buffer {
-  const parts = [u32b(0xa5ff0300, m.w, m.h, 16, 16, m.layers.length, ...(type === T_BLEND ? [m.layers.length] : []))];
+  const wide = tagWide(saveTagFor(Math.ceil(m.w / 16) * Math.ceil(m.h / 16))), x = wide ? 2 : 0; // x: extra index bytes per tile
+  const parts = [u32b(wide ? 0xa5ff0400 : 0xa5ff0300, m.w, m.h, 16, 16, m.layers.length, ...(type === T_BLEND ? [m.layers.length] : []))];
   m.layers.forEach((layer, i) => {
     const tiles = [...layer].sort((a, b) => a[0] - b[0]);
-    const size = 5 + tiles.reduce((s, [, t]) => s + (typeof t === 'number' ? 4 : 259), 0), rec = Buffer.alloc((4 + size + 3) & ~3);
+    const size = 5 + tiles.reduce((s, [, t]) => s + (typeof t === 'number' ? 4 : 259) + x, 0), rec = Buffer.alloc((4 + size + 3) & ~3);
     rec.writeUInt32LE(size, 0); rec.writeUInt32LE(tiles.length, 4); rec[8] = i;
     let o = 9;
-    for (const [idx, t] of tiles) { rec[o] = idx >> 8; rec[o + 1] = idx & 255; if (typeof t === 'number') { rec[o + 2] = 1; rec[o + 3] = t; o += 4; } else { t.copy(rec, o + 3); o += 259; } }
+    for (const [idx, t] of tiles) {
+      rec[o] = idx >>> 8 & 255; rec[o + 1] = idx & 255; rec[o + 2] = typeof t === 'number' ? 1 : 0;
+      if (wide) { rec[o + 3] = idx >>> 16 & 255; rec[o + 4] = idx >>> 24; }
+      if (typeof t === 'number') { rec[o + 3 + x] = t; o += 4 + x; } else { t.copy(rec, o + 3 + x); o += 259 + x; }
+    }
     parts.push(rec);
   });
   return Buffer.concat(parts);
+}
+// A map grown to a square of `to` metres, the old map in the origin corner (tile rows re-numbered to the new row length).
+// fill: every tile that layer does not have becomes one whole-tile value (CAW paints the base layer on every tile).
+export function growBlend(m: BlendMap, to: number, fill?: { layer: number; value: number }): BlendMap {
+  const T = m.w / 16, T2 = to / 16;
+  if (m.w !== m.h || m.w % 16 || to % 16 || to < m.w) throw new Error(`paint map ${m.w} x ${m.h} cannot grow to ${to}`);
+  const layers = m.layers.map(l => new Map<number, Tile>([...l].map(([idx, t]) => [Math.floor(idx / T) * T2 + idx % T, t])));
+  if (fill) { const l = layers[fill.layer]; if (!l) throw new Error(`paint map has no layer ${fill.layer}`); for (let i = 0; i < T2 * T2; i++) if (!l.has(i)) l.set(i, fill.value); }
+  return { w: to, h: to, layers };
 }
 // Tile index in the joined map: row-major with the joined row length (docs/005 §7 item 3).
 export const moveTile = (idx: number, T: number, c: number, r: number) => (Math.floor(idx / T) + r * T) * 2 * T + idx % T + c * T;
@@ -368,16 +390,19 @@ export function mergeBlend(maps: BlendMap[], layerMaps: number[][], quads: numbe
 //   string (source path or name); u32 names, per name: u32, string; u32 cells, per 256 m cell: u32 size, u32 x, u32 z,
 //   u32 256, u32 256, f32 centre x, f32 centre z, u32 n, n layer numbers (u8), u32 flag and, when the flag is set, a
 //   block that is not decoded (it holds layer numbers again, so it blocks a joined header).
-export type Wtxt = { w: number; h: number; maxHeight: number; layers: { key: string; name: string }[]; names: string[]; cells: { x: number; z: number; ids: number[]; extra: number }[] };
+//   cellsAt = offset of the cell count; the records are the last block.
+export type Wtxt = { version: number; w: number; h: number; maxHeight: number; layers: { key: string; name: string }[]; names: string[]; cells: { x: number; z: number; ids: number[]; extra: number }[]; cellsAt: number };
+const VERSIONS = [12];
 export function parseWtxt(b: Buffer): Wtxt {
   const r = new Rd(b);
-  if (r.u32() !== 12 || r.u16() !== 0) throw new Error('paint header version is not 12');
+  const version = r.u32();
+  if (!VERSIONS.includes(version) || r.u16() !== 0) throw new Error(`paint header version is not ${VERSIONS.join(' or ')}`);
   const w = r.u32(), h = r.u32(), one = r.u32(), maxHeight = r.u32(), n = r.u32();
   if (one !== 1 || n > 256) throw new Error(`paint header: field ${one}, ${n} layers`);
   const layers = Array.from({ length: n }, () => ({ key: `${hex(r.u32())}:${hex(r.u32())}:${hex(r.u64(), 16)}`, name: r.str() }));
   const n2 = r.u32(); if (n2 > 256) throw new Error(`paint header: ${n2} names`);
   const names = Array.from({ length: n2 }, () => (r.u32(), r.str()));
-  const nc = r.u32(); if (nc > 65536) throw new Error(`paint header: ${nc} cells`);
+  const cellsAt = r.o, nc = r.u32(); if (nc > 65536) throw new Error(`paint header: ${nc} cells`);
   const cells = Array.from({ length: nc }, () => {
     const size = r.u32(), end = r.o + size, x = r.u32(), z = r.u32(); r.bytes(16);
     const ids = [...r.bytes(r.u32())], flag = r.u32();
@@ -386,7 +411,29 @@ export function parseWtxt(b: Buffer): Wtxt {
     return { x, z, ids, extra };
   });
   r.end();
-  return { w, h, maxHeight, layers, names, cells };
+  return { version, w, h, maxHeight, layers, names, cells, cellsAt };
+}
+// docs/017 §2.4: the header grown to a square of `to` metres. Every 256 m cell without a record gets the record CAW
+// writes for a flat cell (33 bytes: x, z, 256, 256, centre, one layer number, no block), so the game's cell table has
+// no null entry. Returns the layer number used: the one most one-layer cells of the template use.
+export function growWtxt(b: Buffer, to: number): { data: Buffer; added: number; id: number } {
+  const p = parseWtxt(b), have = new Set(p.cells.map(c => `${c.x},${c.z}`)), count = new Map<number, number>(), add: Buffer[] = [];
+  if (to % 256 || to < p.w || to < p.h) throw new Error(`paint header ${p.w} x ${p.h} cannot grow to ${to}`);
+  for (const c of p.cells) if (c.ids.length === 1) count.set(c.ids[0], (count.get(c.ids[0]) ?? 0) + 1);
+  const id = [...count].sort((x, y) => y[1] - x[1])[0]?.[0] ?? 0;
+  if (id >= p.layers.length) throw new Error('paint header has no layer for the new cells');
+  for (let z = 0; z < to; z += 256) for (let x = 0; x < to; x += 256) if (!have.has(`${x},${z}`))
+    add.push(Buffer.concat([u32b(33, x, z, 256, 256), f32b(x + 128, z + 128), u32b(1), Buffer.from([id]), u32b(0)]));
+  const data = Buffer.concat([b, ...add]);
+  data.writeUInt32LE(to, 6); data.writeUInt32LE(to, 10); data.writeUInt32LE(p.cells.length + add.length, p.cellsAt);
+  return { data, added: add.length, id };
+}
+// Failed rules as text: one record per 256 m cell of the size fields, each cell once (layer numbers: parseWtxt).
+export function checkWtxt(b: Buffer): string[] {
+  const p = parseWtxt(b), seen = new Set<string>(), bad: string[] = [], want = Math.ceil(p.w / 256) * Math.ceil(p.h / 256);
+  if (p.cells.length !== want) bad.push(`paint header: ${p.cells.length} cell records, want ${want}`);
+  for (const c of p.cells) { const k = `${c.x},${c.z}`; if (c.x % 256 || c.z % 256 || c.x >= p.w || c.z >= p.h || seen.has(k)) { bad.push(`paint header: cell ${k} twice, off the grid or outside`); break; } seen.add(k); }
+  return bad;
 }
 // Joined layer list: a texture two worlds share becomes one layer when that keeps each world's own layer order
 // (later layers are assumed to lie over earlier ones [inferred]); otherwise it is listed again.
@@ -686,6 +733,33 @@ function selfCheck() {
   assert.throws(() => mergeBlend([0, 1, 2, 3].map(() => ({ w: 2064, h: 2064, layers: [] })), [[], [], [], []], QUADS, 1), /65,536/);
   const maskFix = writeBlend({ w: 256, h: 256, layers: [new Map<number, Tile>([[0, 128]])] }, T_MASK);
   assert.equal(maskFix.length, 40); assert.equal(parseBlend(maskFix, T_MASK).layers[0].get(0), 128);
+  // paint format version 4 (docs/026 §3.1): the same vectors as the self-check of native/atlas/world8192.cpp
+  assert.deepEqual([paintIdx(0xff, 0xff, 0, 0), paintIdx(0, 0, 1, 0), paintIdx(0xff, 0xff, 3, 0), paintIdx(0x34, 0x12, 0x56, 0x78)], [65535, 65536, 262143, 0x78563412]);
+  assert.deepEqual([0xa5ff0400, 0xa5ff04c7, 0xa5ff0300, 0xa5ff0100, 0xa5ff0500, 0x12340400, 0xa5ff0304].map(tagWide), [true, true, false, false, false, false, false]);
+  assert.deepEqual([65536, 65537, 262144, 0].map(saveTagFor), [0xa5ff0300, 0xa5ff0400, 0xa5ff0400, 0xa5ff0300]);
+  for (let idx = 0; idx < 262144; idx += 4099) assert.equal(paintIdx(idx >> 8 & 255, idx & 255, idx >> 16 & 255, idx >>> 24), idx);
+  const g3 = growBlend(bm, 4096), b3 = writeBlend(g3, T_BLEND);                     // 65,536 tiles: still version 3
+  assert.equal(b3.readUInt32LE(0), 0xa5ff0300); assert.equal(b3.readUInt32LE(28), 5 + 3 * 4 + 259); assert.deepEqual(parseBlend(b3, T_BLEND), g3);
+  assert.deepEqual([...g3.layers[0].keys()], [0, 1, 256, 257]);                    // 2 x 2 tiles re-numbered to rows of 256
+  const wideMap: BlendMap = { w: 8192, h: 8192, layers: [new Map<number, Tile>([[0, 9], [65535, 10], [65536, 11], [0x30201, rawT], [262143, 12]]), new Map<number, Tile>([[0x12345, 200]])] };
+  const b4 = writeBlend(wideMap, T_BLEND);
+  assert.equal(b4.readUInt32LE(0), 0xa5ff0400); assert.equal(b4.length % 4, 0);
+  assert.equal(b4.readUInt32LE(28), 5 + 4 * 6 + 261);                               // record 0: four whole-tile values, one tile of 256
+  assert.deepEqual([...b4.subarray(37, 37 + 18)], [0, 0, 1, 0, 0, 9, 0xff, 0xff, 1, 0, 0, 10, 0, 0, 1, 1, 0, 11]); // high, low, flag, bits 16-23, bits 24-31, value
+  assert.deepEqual([...b4.subarray(55, 60)], [0x02, 0x01, 0, 0x03, 0]); assert.ok(b4.subarray(60, 316).equals(rawT));
+  // the game's loop with the stub of docs/026 §2.2: three vanilla bytes, then PaintRead takes two more when the tag is wide
+  const port = (b: Buffer) => { let o = 28; const tag = b.readUInt32LE(0), out: [number, number, number][] = [];
+    for (let rec = 0; rec < b.readUInt32LE(20); rec++) { const end = o + 4 + b.readUInt32LE(o); let n = b.readUInt32LE(o + 4); o += 9;
+      while (n--) { const hi = b[o], lo = b[o + 1], flag = b[o + 2]; o += 3; let idx = paintIdx(hi, lo, 0, 0); if (tagWide(tag)) { idx = paintIdx(hi, lo, b[o], b[o + 1]); o += 2; } out.push([rec, idx, flag]); o += flag ? 1 : 256; }
+      assert.equal(o, end); o = (o + 3) & ~3; }
+    assert.equal(o, b.length); return out; };
+  assert.deepEqual(port(b4), [[0, 0, 1], [0, 65535, 1], [0, 65536, 1], [0, 0x30201, 0], [0, 262143, 1], [1, 0x12345, 1]]);
+  assert.deepEqual(port(b3).map(t => t[1]), [0, 1, 256, 257, 1]);
+  assert.deepEqual(parseBlend(b4, T_BLEND), wideMap);
+  const g4 = growBlend(bm, 8192, { layer: 1, value: 77 }), p4 = parseBlend(writeBlend(g4, T_BLEND), T_BLEND);
+  assert.deepEqual(p4, g4); assert.equal(p4.layers[1].size, 262144); assert.deepEqual(p4.layers[1].get(1), rawT); assert.equal(p4.layers[1].get(262143), 77); assert.deepEqual([...p4.layers[0].keys()], [0, 1, 512, 513]);
+  assert.throws(() => parseBlend(Buffer.concat([u32b(0xa5ff0300), b4.subarray(4)]), T_BLEND), /blend map header/); // a wide map under the version 3 tag
+  assert.throws(() => growBlend(bm, 16), /cannot grow/);
   assert.deepEqual(mergeLayers([['a', 'b'], ['b', 'a'], ['c'], ['a', 'c']]), { merged: ['a', 'b', 'a', 'c'], maps: [[0, 1], [1, 2], [3], [0, 3]] });
   assert.throws(() => mergeLayers([0, 1, 2, 3].map(w => Array.from({ length: 65 }, (_, i) => `${w}-${i}`))), /limit is 256/);
 
@@ -699,6 +773,12 @@ function selfCheck() {
   assert.deepEqual([wt.w, wt.maxHeight, wt.layers[1].key, wt.layers[1].name, wt.names[1]], [256, 300, '0x00B2D882:0x00000008:0x0000000000000006', 't6', 'Layer1']);
   assert.deepEqual(wt.cells, [{ x: 0, z: 0, ids: [0], extra: 5 }]);
   assert.throws(() => parseWtxt(wtxt([[0, 5n]]).subarray(0, 40)), RangeError);
+  const gw = growWtxt(wtxt([[0, 5n], [8, 6n]], true), 768), gp = parseWtxt(gw.data);   // docs/017 §2.4
+  assert.deepEqual([gw.added, gw.id, gp.w, gp.h, gp.cells.length], [8, 0, 768, 768, 9]); assert.deepEqual(checkWtxt(gw.data), []);
+  assert.deepEqual(gp.cells[0], wt.cells[0]); assert.deepEqual(gp.cells[8], { x: 512, z: 512, ids: [0], extra: 0 });
+  assert.equal(gw.data.readFloatLE(gw.data.length - 17), 640); assert.equal(gw.data.length, wtxt([[0, 5n], [8, 6n]], true).length + 8 * 37);
+  assert.ok(checkWtxt(Buffer.concat([u32b(12), u16b(0), u32b(512, 512), wtxt([[0, 5n]]).subarray(14)])).some(l => /1 cell records, want 4/.test(l)), 'size fields alone leave null cells');
+  assert.equal(growWtxt(gw.data, 768).added, 0); assert.throws(() => growWtxt(gw.data, 512), /cannot grow/);
 
   // roads: write, read back, join with new ids, the 16-bit limits
   const rtype = (name: string) => Buffer.concat([strb(name), ...Array.from({ length: 7 }, () => Buffer.concat([Buffer.alloc(40, 1), strb('a.dds'), strb('')]))]);

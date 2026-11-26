@@ -23,6 +23,9 @@ verified in that doc; **[inferred]**.
   the second reader does branch on the version.
 - Not proven by anything here: that the game runs with the hooks in place. The first job of the queue (§6) is that
   proof and needs no large world.
+- Added later the same day (§9): the generator writes paint format version 4 and the paint header's cell records,
+  and the strip world `AtlasStrip_8192.world` is built from them (two lots and 3,973 waypoints above chunk 16,383,
+  262,144 paint tiles). Job 4 of the queue loads it. Offline checks only, no game run.
 
 ## 1. Switches
 
@@ -181,6 +184,7 @@ merge that first. Dry-run passed on a throwaway merge of the two branches. The m
 | `atlas-8192-install-2048` | thin 2048 m (loads, docs/014) | self-check in the game process, 6 + 7 sites installed with read-back, R7 skipped with its reason, physics root 8192, the game alive for 2 min with every hook in place and vanilla results | 8 min |
 | `atlas-8192-load-thinu-8192` | thin 8192 m with the uniform id grid (docs/017 §2.5) | load with all three switches; counters line with a 256 x 256 graph, rebuilt above 0, fallback 0 (docs/010 I-010-2 on real portals) | 15 min |
 | `atlas-8192-load-thinu-8192-r7` | same | the same with the mod's `PortalFlagRefs=0`: 7 of 7 routing sites, Atlas owns R7 | 15 min |
+| `atlas-8192-load-strip-8192` (added with §9, dry-run only) | strip world `AtlasStrip_8192.world` (§9.3) | with `PortalFlagRefs=0`: the version-4 paint map goes through the reader stub (wide tiles read above 0, largest index 262,143, no read fail); a routing result above chunk 16,383 with fallback 0, if a portal reader runs without a Sim (else not reached, §9.4) | 15 min |
 
 - Job 1 can run as soon as the P0 branch is merged. Jobs 2 and 3 wait for an 8192 m world that loads at all
   (docs/014: the thin 8192 m world without the uniform grid crashed in the blend-layer pass).
@@ -192,14 +196,17 @@ merge that first. Dry-run passed on a throwaway merge of the two branches. The m
 | # | Gap | Effect | Next | Effort |
 |---|---|---|---|---|
 | 1 | No game run | hooks unproven in the process | queue job 1 | 1 job, 8 min |
-| 2 | No world has a waypoint above chunk 16,383 | the rebuilt value is never above 14 bits in jobs 2-3 | strip world of docs/008 P3 (a lot in each quarter), docs/010 J3 / J4 | world work + 3-4 jobs |
-| 3 | Nothing writes a version-4 paint map | the wide read path is not exercised | `tools/world-empty.ts` / the stitcher write version 4 per §3.1 with one marked tile per quadrant; then a paint query at four points | 1-2 h + 1 job |
+| 2 | ~~No world has a waypoint above chunk 16,383~~ **World built (§9.3), not loaded.** It has no road and no Sim, and its lots are in the origin 4096 m only | whether a portal reader runs at all in job 4 is open; no route across x = 4096 or z = 4096 | job 4; then a household in the lot at (500, 3500) and a route to (4000, 4000) (docs/010 J3); a world with a road and a lot in each 4096 m quarter needs CAW (§9.4) | 1 job, 15 min; J3 repro 30-45 min + 1-2 jobs |
+| 3 | ~~Nothing writes a version-4 paint map~~ **The generator writes it (§9.1), checked offline against the reader math.** Not read by the game yet | a wrong reader stub shows as a failed load of job 4 | job 4 (every tile of the map is a wide read); then a paint query at four points | 1 job |
 | 4 | Saver hooks unexercised; when the game saves a paint map is not traced (callers `0xC2C7B2`, `0xC2C812`) | a wrong saver hook would write a bad map | static read of the two callers (30 min), then a save / reload job on a wide map | 30 min + 1 job |
 | 5 | Mod's R7 stub keeps 14 bits | wrong waypoint gets its blocked flag back, above chunk 16,383, with `PortalFlagRefs=1` | same rebuild in the mod's stub | 30 min, mod repo |
 | 6 | CAW side (paint writer / reader, physics root `0x10ABF334`, size list) | CAW cannot write version 4 or pick past 4096 m | CAW proxy, docs/008 B7 | 3-5 h |
 | 7 | Second reader's resource not identified (§3.2) | none for the patch; needed to say which data uses it | static, with gap 4 | with gap 4 |
 | 8 | EA 1.69 | module stands down | signature scan per site before an EA build | not planned |
 | 9 | One module carries both lanes | none: built from commit `6d7e0c8` (paged-lot probe) plus this lane, both self-checks pass in the one binary (p1 29 of 29, w8192 163 of 163); staged apart from the P1 pin, in `game-copy/atlas-w8192/` | re-pin when either lane changes the source | 5 min |
+| 10 | EA's version 11 paint header is not decoded (the name list differs from version 12) | `--grow-paint` and `--strip` refuse an EA world as template; the Sunset Valley thin worlds keep their null cell entries | decode the version 11 header in `parseWtxt`, or find the cell block from the end of the resource | 30-45 min |
+| 11 | The stitcher's `mergeBlend` still refuses a joined map above 65,536 tiles | four 4096 m quarters cannot be joined to one 8192 m paint map yet | lift the limit (the writer below it already picks version 4) and add a joined version-4 case to its self-check | 15 min |
+| 12 | The strip world's version-4 map needs `PaintIndex=1` | a game without the switch refuses the map at the header check [verified 010]; what the world then looks like is docs/010 I-010-4 | none; the job sets the switch | - |
 
 docs/008 items with no build: B4 (road list counts: world file check, built in the stitcher, docs/018), B5 (ini
 line `SceneQuadTree=8192,512,8`, set by the queue), B6 (memory, docs/012), B7 (CAW).
@@ -221,3 +228,64 @@ line `SceneQuadTree=8192,512,8`, set by the queue), B6 (memory, docs/012), B7 (C
 | I-026-3 | Both savers work on the map class whose tile count is at `+0x18` | saver 1 reads other fields of that layout; saver 2 by symmetry | inferred, check: gap 4 |
 | I-026-4 | The mod's entry detours on `0x654CC0` and `0x65BC20` run the original body | mod docs/68 row only | inferred, check: job 2 counters with the mod on |
 | I-026-5 | A thread-local variable works in a module the ASI loader loads late | Windows Vista and later | inferred, check: job 1 loads the module |
+| V-026-9 | The generator's version-4 map has the byte order of §3.1 and reads back tile for tile through a port of the reader math; a map of 65,536 tiles or fewer is written as version 3, byte for byte as before | §9.2 | verified (offline) |
+| V-026-10 | In `AtlasStrip_8192.world` two lots and 3,973 waypoints are above chunk 16,383, and the rebuild formula gives the true chunk for every waypoint within 100 m of each lot | §9.3 | verified (offline, file) |
+| I-026-6 | The game accepts the grown paint data: 768 added cell records with one layer and no block, and the base layer painted on every new tile | the shape CAW writes for a flat cell (docs/017 §2.3) | inferred, check: job 4 |
+| I-026-7 | A portal reader (R1-R7) runs in a world with lots but no Sim | not traced | inferred, check: job 4 counters |
+
+## 9. Generator: paint version 4, cell records, strip world (2026-11-26, later pass)
+
+Tools only, **no game run and no CAW run**. Sources: `tools/world-stitch.ts` (paint and header code),
+`tools/world-empty.ts` (switches and rules).
+
+### 9.1 What was built
+
+| Part | Where | What |
+|---|---|---|
+| Version-4 writer and reader | `writeBlend`, `parseBlend` | tag `0xA5FF0400` and two more index bytes after the flag byte when the map has more than 65,536 tiles; else version 3 as before. `paintIdx`, `tagWide`, `saveTagFor` are the three functions of `world8192.cpp`, ported line for line |
+| Grown paint map | `growBlend` | template tiles keep their place in the origin corner (tile rows re-numbered to the new row length); the new cells' layer gets one whole-tile value on every other tile, as CAW paints its base layer. The mask `0x05DA8AF6` is re-numbered only |
+| Cell records (docs/017 §2.4) | `growWtxt`, `checkWtxt` | one 33-byte record per 256 m cell that has none, with the layer most one-layer cells of the template use; rule: one record per cell, each cell once. Built here, not in the mod's `world-gen.ts`, because that tool stops at 4096 m |
+| Switches | `world-empty.ts build` | `--grow-paint` = the two rows above; `--strip` = `--thin --uniform-grid --grow-paint` plus the strip rules. Without either switch the output is unchanged |
+| Rules | `world-empty.ts check --strip` | a waypoint and a lot above chunk 16,383, none in chunk 65,535, complete cell records, paint map at the world size with the right version and a tile in every quarter |
+
+Limits: version 12 paint headers only (gap 10); the stitcher's join limit is unchanged (gap 11).
+
+### 9.2 Self-checks
+
+| Check | Result |
+|---|---|
+| `node tools/world-stitch.ts --self-check` | OK. New: the index, tag and tile-count vectors of the module's own self-check (§5 "Paint math"); a version-4 map compared byte by byte with §3.1 (high, low, flag, bits 16-23, bits 24-31, value); the same map walked by a port of the game's loop with the stub (three vanilla bytes, two more when the tag is wide) and by `parseBlend`, both equal to what was written; a 4096 m map stays version 3; a wide map under the version-3 tag is refused; cell records grown and re-parsed |
+| `node tools/world-empty.ts --self-check` | OK. New: without `--grow-paint` the paint map is the template's, byte for byte; with it the header has a record for every cell, tiles are re-numbered, the layer is filled, the mask is not; strip rules fail on a small world; a template without a version 12 header is refused |
+| Old tool against new tool, same template and switches (`AtlasCawFlat_4096.world`, 4096 m, `--thin --uniform-grid`) | same sha256 |
+| Version 3 re-write of real maps (Sunset Valley paint map and mask, CAW flat paint map) | byte-identical, 3 of 3 |
+| `AtlasStrip_8192.world`, paint map walked with the port | tag `0xA5FF0400`, 1,572,940 bytes, the walk ends on the last byte; 262,144 tiles, 196,608 above index 65,535, largest 262,143, 65,536 per quarter; all 65,536 template tiles found at their new index |
+| Same file, header and rules | 1,024 cell records for 1,024 cells; `check --size 8192 --strip`: rules OK; `check --thin` fails as it must (waypoints in chunk 32,639) |
+
+### 9.3 The strip world
+
+`game-copy/worlds/p0/AtlasStrip_8192.world` in the mod checkout (outside git), 161,800,602 bytes, sha256
+`ca2fe15a...c03cdc74`. Built in 3 s:
+
+`node tools/world-empty.ts build <p0>/AtlasCawFlat_4096.world <p0>/AtlasStrip_8192.world --size 8192 --strip`
+
+- Template: the CAW-made flat 4096 m world (docs/009, docs/017): 4 empty lots, 6,998 waypoints, version 12 header.
+- 256 x 256 chunk graph. 3,973 of the 6,998 waypoints are above chunk 16,383; top chunk 32,639.
+
+| Lot | Chunk | Stored 14 bits | Waypoints within 100 m | Rebuilt exactly |
+|---|---|---|---|---|
+| 30 x 40 at (500, 500) | 3,855 | same | 270 | 270 |
+| 30 x 40 at (3500, 500) | 3,949 | same | 287 | 287 |
+| 30 x 40 at (500, 3500) | 27,919 | 11,535 | 289 | 289 |
+| 64 x 64 at (4000, 4000) | 32,125 | 15,741 | 345 | 345 |
+
+"Rebuilt exactly" = the formula of §2.1 with the lot's position as the portal position gives the waypoint's own
+chunk from its low 14 bits.
+
+### 9.4 What the strip world is not
+
+- **No road.** The template has none (road resource of 16 bytes), the generator cannot lay one, and the CAW
+  harness has no road step. Routing between the lots is over open terrain.
+- **No Sim, empty lots.** Whether a portal reader runs at load without a Sim is not known (I-026-7). A counters
+  line with "rebuilt 0" in job 4 is "not reached"; the routing proof then needs a household and a route.
+- **Lots only in the origin 4096 m.** The generator keeps the template in the origin corner; it does not move
+  lots. A lot in each quarter (docs/008 P3) needs a CAW-made 8192 m world (docs/017 §4.3) or four moved quarters.
