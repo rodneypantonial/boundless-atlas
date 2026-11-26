@@ -55,6 +55,7 @@ Resume point after a context reset. Standards: sims3-modernization (see AGENTS.m
 
 - Terrain tile pager (docs/044, branch `feature/terrain-tile-pager-1126`): census and approach done; the host owns the 8192 m optimizer copy (TP-1 exact port, TP-2 store, TP-3 game side behind `[Terrain] TilePager=0`, all checked offline, not run in the game); TP-4 queue next, then the paint pager (TP-6).
 - docs/047 CW-1, CW-2, CW-6 built (2026-11-27, branch `feature/caw-region-path-1126`, offline only): B7 `UndoLimit` switch (off) + 4096 m undo memory jobs, `tools/caw/region-chain.ts` (region open with stand-ins, post-save strip / pack / install / repair / routing job, finish), creator rules in `check`, creator guide in the README. Not run: DLL self-check (game was running), every CAW job (docs/047 §7 O-1..O-5).
+- Seed-only far Sims P2-P4 built (2026-11-27, branch `feature/seed-sims-p2-p4-1127`, offline only, docs/048): looks pool bake, `tools/looks-pool.ts` and reader (P2); shadow household create from G, hourly far pass with evict or promote (P3); save gate and pre-save audit, born-paged virtual slots (P4). Switches `SeedLooksBake`, `SeedShadow`, `SeedSave` default 0. Queues `atlas-seed2-bake-1127` then `atlas-seed2-p3p4-1127` (s3 branch `feature/atlas-seed-p2p4-queues-1127`), dry-run only.
 
 ## Next tasks
 
