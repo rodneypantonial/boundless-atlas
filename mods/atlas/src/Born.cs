@@ -6,7 +6,12 @@
 //   (no household lives there, no household property, no Sim on or near, no rabbit hole, urnstone or houseboat,
 //   only EA gameplay classes) and are not of a purchasable venue type (real estate prices a lot by its contents).
 //   Residential lots are never listed: story progression moves families into vacant homes and NPC residents need
-//   their home. Each line carries the lot's vanilla object count and class census for the page-in check.
+//   their home. Pinned (never listed, docs/038 §5): a lot holding a class whose world-start fixup walks every lot or
+//   object once (beds, counters, vehicles, parking, mailboxes, elevators, tomb objects, ...; PinClasses), a lot with a
+//   tomb room manager, an apartment or buildable shell (cached flags that save wrong on an empty lot). Each line
+//   carries the lot's vanilla object count, class census and lot worth for the page-in check (T9).
+// - After a page-in the lot's cached values (cost through World.GetLotWorth, purchasable venue, buildable shells,
+//   virtual resident slots) are recomputed; the empty lot cached and may have saved its land value only.
 // - Every second in live mode with a known household: a born lot that the household or selected Sim nears or refers
 //   to, that becomes active, owned or a home, or that any Sim stands on, is paged in from the world file (one per tick
 //   through loader A's dispatch). Edit Town pages every born lot in. With no active household (a new game before the
@@ -33,6 +38,41 @@ namespace Atlas
         static long sSaveTicks;
 
         static void Say(string line) { PagedLots.Say(line); }
+
+        // docs/038 §5: classes with a post-world-load fixup that never runs for an object created later (type or base)
+        static readonly Dictionary<string, bool> PinClasses = new Dictionary<string, bool>();
+        static Born()
+        {
+            foreach (string c in new string[] { "Bed", "Crib", "Counter", "BarProfessional", "PoolBar", "DigitalFishTank", "FishTank",
+                "HoloGraphicPlantObject", "StereoCommunity", "TV", "HorseJump", "MinorPetBirdLarge", "BuffetTable", "TimePortal",
+                "VelvetRopes", "ClothingPedestal", "KeystonePanel", "TombRoomMarker", "ObjectSpawner", "Mailbox", "BuyModeSuite",
+                "SeasonalLotMarker", "TreasureSpawnPoint", "TubeElevator", "ElevatorInterior", "Scrap", "BikeRack", "MooringPost",
+                "ParkingSpace", "Vehicle", "PublicRoomMarker", "BuildableShell" }) PinClasses[c] = true;
+        }
+
+        // null = the lot may be skipped; else the reason it is pinned
+        internal static string Pin(Lot lot)
+        {
+            if (lot.TombRoomManager != null) return "tomb room manager";
+            if (lot.HasVirtualResidentialSlots || lot.IsApartmentLot) return "apartment shell";
+            int n = Native.LotCount(lot.LotId);
+            for (int i = 0; i < n; i++)
+            {
+                IScriptProxy p = Simulator.GetProxy(new ObjectGuid(Native.LotObject(lot.LotId, i)));
+                object o = p == null ? null : p.Target;
+                for (Type t = o == null ? null : o.GetType(); t != null && t != typeof(object); t = t.BaseType)
+                    if (PinClasses.ContainsKey(t.Name)) return "world-start fixup class " + t.Name;
+            }
+            return null;
+        }
+
+        // recompute what the empty lot cached (docs/038: cost, purchasable venue, shells; virtual resident slots)
+        static void Recompute(ulong id)
+        {
+            Lot lot = PagedLots.Find(id);
+            if (lot == null) return;
+            try { lot.UpdateVirtualResidentialSlots(); lot.UpdateCachedValues(true); } catch (Exception e) { Say("atlas:born recompute lot=0x" + id.ToString("X16") + " threw " + e.GetType().Name); }
+        }
         static int Count() { try { return Native.BornCount(); } catch (Exception) { return -1; } }
 
         // the class census of a lot: count and FNV-1a over the sorted class names (ids differ between new games)
@@ -140,12 +180,15 @@ namespace Atlas
             }
             finally { if (rc == 1) { Native.LoadAAbort(); rc = -32; } }
             int now = Native.BornDone(id, rc);
+            if (now > 0) Recompute(id);
             int count = now; uint census = now > 0 ? ClassCensus(id, out count) : 0;
-            uint wantN = Native.BornExpect(id, 0), wantC = Native.BornExpect(id, 1);
-            string cmp = now <= 0 ? "none" : wantN == 0 ? "unknown" : count == wantN && census == wantC ? "equal" : "differs";
+            uint wantN = Native.BornExpect(id, 0), wantC = Native.BornExpect(id, 1), wantW = Native.BornExpect(id, 2);
+            uint worth = 0; try { worth = (uint)World.GetLotWorth(id); } catch (Exception) { }
+            string cmp = now <= 0 ? "none" : wantN == 0 ? "unknown" : count == wantN && census == wantC && worth == wantW ? "equal" : "differs";
             if (rc != 0 && now > 0) PagedLots.Damage("born page-in " + rc + ": the lot is partly built");
             return "atlas:born pagein lot=0x" + id.ToString("X16") + " why=" + why + " rc=" + rc + " path=" + (Native.LoadAPath() == 2 ? "A" : "EA") + " ticks=" + steps
-                + " ms=" + ((Native.Micros() - t0) / 1000.0).ToString("F1") + " objects=" + count + " vanilla=" + wantN + " census=" + cmp + (cmp == "differs" ? " (" + census.ToString("X8") + " vs " + wantC.ToString("X8") + ")" : "");
+                + " ms=" + ((Native.Micros() - t0) / 1000.0).ToString("F1") + " objects=" + count + " vanilla=" + wantN + " worth=" + worth + " vanilla-worth=" + wantW
+                + " census=" + cmp + (cmp == "differs" ? " (" + census.ToString("X8") + " vs " + wantC.ToString("X8") + ")" : "");
         }
 
         // "born mark <n>", "born in <lot|all>", "born status"; the result line starts "p1: RESULT PASS|FAIL|REFUSED"
@@ -167,27 +210,55 @@ namespace Atlas
                 int want = w.Length > 2 ? int.Parse(w[2]) : 20;
                 PagedLots.Scope s = PagedLots.BuildScope();
                 List<KeyValuePair<float, Lot>> pick = new List<KeyValuePair<float, Lot>>();
+                Dictionary<string, int> pins = new Dictionary<string, int>();
+                int community = 0;
                 Vector3 cam = CameraController.GetTarget();
                 foreach (Lot lot in LotManager.AllLots)
                 {
                     if (lot == null || lot.IsWorldLot || !lot.IsCommunityLot || lot.Household != null) continue;
                     if (RealEstateData.IsPurchasableType(lot.CommercialLotSubType)) continue;
                     if (PagedLots.Refusal(lot, s) != null) continue;
+                    community++;
+                    string pin = Pin(lot);
+                    if (pin != null) { int k; pins.TryGetValue(pin, out k); pins[pin] = k + 1; continue; }
                     pick.Add(new KeyValuePair<float, Lot>(-PagedLots.Dist(cam, lot), lot));
                 }
                 pick.Sort(delegate(KeyValuePair<float, Lot> a, KeyValuePair<float, Lot> b) { return a.Key.CompareTo(b.Key); });
+                // T8: what the pins cost (docs/038 §5), one line per reason
+                foreach (KeyValuePair<string, int> kv in pins) Say("atlas:born pin-census " + kv.Key + " lots=" + kv.Value);
+                Say("atlas:born pin-summary candidates=" + community + " pinned=" + (community - pick.Count) + " skippable=" + pick.Count);
                 if (pick.Count == 0) return "REFUSED born mark: no lot passes the rules";
-                if (Native.BornMark(0, pick[0].Value.LotId, 0, 0) != 0) return "REFUSED born mark: this session was not loaded from the world file";
+                if (Native.BornMark(0, pick[0].Value.LotId, 0, 0, 0) != 0) return "REFUSED born mark: this session was not loaded from the world file";
                 int n = 0, objects = 0;
                 foreach (KeyValuePair<float, Lot> p in pick)
                 {
                     if (n >= want) break;
                     int c; uint h = ClassCensus(p.Value.LotId, out c);
                     if (c <= 0) continue;
-                    Native.BornMark(1, p.Value.LotId, (uint)c, h); n++; objects += c;
+                    Native.BornMark(1, p.Value.LotId, (uint)c, h, (uint)World.GetLotWorth(p.Value.LotId)); n++; objects += c;
                 }
-                int r = Native.BornMark(2, 0, 0, 0);
+                int r = Native.BornMark(2, 0, 0, 0, 0);
                 return r > 0 ? "PASS born mark lots " + r + " objects " + objects + " of " + pick.Count + " candidates" : "FAIL born mark write " + r;
+            }
+            if (op == "compare")
+            {
+                // T9: a lot that was never skipped, through the same recompute and census, against itself before
+                // "auto": the first community lot with no household that is not an empty born lot
+                Lot lot = null;
+                if (w.Length < 3 || w[2] == "auto")
+                {
+                    Dictionary<ulong, bool> empty = new Dictionary<ulong, bool>();
+                    for (int i = 0; i < Count(); i++) empty[Native.BornId(i)] = true;
+                    foreach (Lot l in LotManager.AllLots)
+                        if (l != null && !l.IsWorldLot && l.IsCommunityLot && l.Household == null && !empty.ContainsKey(l.LotId) && Native.LotCount(l.LotId) > 0) { lot = l; break; }
+                }
+                else lot = PagedLots.Find(ulong.Parse(w[2].StartsWith("0x") ? w[2].Substring(2) : w[2], System.Globalization.NumberStyles.HexNumber));
+                if (lot == null) return "FAIL born compare: no such lot";
+                int c0; uint h0 = ClassCensus(lot.LotId, out c0); int w0 = World.GetLotWorth(lot.LotId);
+                Recompute(lot.LotId);
+                int c1; uint h1 = ClassCensus(lot.LotId, out c1); int w1 = World.GetLotWorth(lot.LotId);
+                string t = "born compare lot 0x" + lot.LotId.ToString("X16") + " objects " + c1 + " worth " + w1;
+                return (c0 == c1 && h0 == h1 && w0 == w1 ? "PASS " : "FAIL ") + t + (w0 != w1 ? " (worth before " + w0 + ")" : "");
             }
             if (op == "in")
             {

@@ -88,7 +88,7 @@ namespace Atlas
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int BornGate();
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int BornSave(string saveId, string world, ulong gameGuid, long clockTicks);
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int BornOpen(string saveId, string world, ulong gameGuid, long clockTicks);
-        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int BornMark(int op, ulong lotId, uint objects, uint census);
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int BornMark(int op, ulong lotId, uint objects, uint census, uint worth);
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int BornQuit();
     }
 

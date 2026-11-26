@@ -16,7 +16,8 @@
 //     at +0x24 (begin) / +0x28 (end), as its slot +0x28 0x6E8400 returns it;
 //   - the lot is on the skip list of that world file, ts3native\lw\born-skip\<world file key>.txt, written by the
 //     script half's "born mark" with P1's rules (community lot, no household, not a purchasable venue type, no
-//     rabbit hole, urnstone or houseboat, only EA gameplay classes). Lines "<lot id hex> <objects> <class census>".
+//     rabbit hole, urnstone or houseboat, only EA gameplay classes) and the docs/038 pins (classes with a world-start fixup, apartment shells). Lines
+//     "<lot id hex> <objects> <class census> <lot worth>".
 // The page of a skipped lot is the world file itself: page-in = P1's In with the world file opened read-only as the
 // page (key table group 0xF0B54D, lot vtable +0x24, transform fix-up 0xAB5130 as EA, names), through loader A when
 // LoaderA=1 (W1 checks the file's size and time instead of a page header).
@@ -38,7 +39,7 @@ static const DWORD kBornSlot = 0x0106528C, kBornTransformFix = 0x00AB5130;
 static const int kBornVersion = 1, kBornMax = 512, kBornKeep = 5;
 static int g_born, g_bornVerbose;
 static bool g_bornLive;                        // the slot holds BornThunk
-struct BornLot { u64 id; DWORD count, census; };
+struct BornLot { u64 id; DWORD count, census, worth; };  // vanilla object count, class census, lot worth (T9)
 static BornLot g_skip[kBornMax]; static int g_skipN;          // skip list of g_skipFor
 static wchar_t g_skipFor[MAX_PATH];
 static BornLot g_set[kBornMax]; static int g_setN;            // lots empty by born paged in this world
@@ -58,14 +59,14 @@ static bool BornListPath(const wchar_t* world, wchar_t* out) {
   char n[MAX_PATH], k[128]; BornNarrow(world, n, sizeof n); Key(n, "world", k, sizeof k);
   return Root() && _snwprintf(out, MAX_PATH, L"%sborn-skip\\%S.txt", g_root, k) > 0;
 }
-// "<id hex> <objects> <census hex>" lines, '#' comments; returns entries read
+// "<id hex> <objects> <census hex> <worth>" lines, '#' comments; returns entries read
 static int BornParseList(const char* p, size_t n, BornLot* out, int cap) {
   int k = 0; char line[160];
   for (size_t i = 0; i < n && k < cap;) {
     size_t j = 0; while (i < n && p[i] != '\n') { if (j + 1 < sizeof line) line[j++] = p[i]; i++; } i++; line[j] = 0;
-    u64 id = 0; unsigned long c = 0, h = 0;
-    if (line[0] == '#' || sscanf(line, "%I64x %lu %lx", &id, &c, &h) < 1 || !id) continue;
-    out[k].id = id; out[k].count = c; out[k].census = h; k++;
+    u64 id = 0; unsigned long c = 0, h = 0, w = 0;
+    if (line[0] == '#' || sscanf(line, "%I64x %lu %lx %lu", &id, &c, &h, &w) < 1 || !id) continue;
+    out[k].id = id; out[k].count = c; out[k].census = h; out[k].worth = w; k++;
   }
   return k;
 }
@@ -75,7 +76,7 @@ static int BornFormat(char* out, size_t cap, u64 guid, u64 ticks, u64 size, u64 
   char path[MAX_PATH * 3]; if (!WideCharToMultiByte(CP_UTF8, 0, src, -1, path, sizeof path, NULL, NULL)) return -1;
   int k = _snprintf(out, cap, "atlas-born 1 guid=%016I64x ticks=%016I64x size=%I64u time=%016I64x src=%s\n", guid, ticks, size, time, path);
   for (int i = 0; i < n && k > 0 && (size_t)k < cap; i++) {
-    int m = _snprintf(out + k, cap - k, "%016I64x %lu %08lx\n", lots[i].id, lots[i].count, lots[i].census);
+    int m = _snprintf(out + k, cap - k, "%016I64x %lu %08lx %lu\n", lots[i].id, lots[i].count, lots[i].census, lots[i].worth);
     k = m < 0 ? -1 : k + m;
   }
   return k > 0 && (size_t)k < cap ? k : -1;
@@ -187,7 +188,7 @@ static int __cdecl IcBornCount() { if (!g_bornLive) return -1; BornSummary(); re
 static u64 __cdecl IcBornId(int i) { return i >= 0 && i < g_setN ? g_set[i].id : 0; }
 static DWORD __cdecl IcBornExpect(DWORD lo, DWORD hi, int what) {
   int k = BornFind(g_set, g_setN, lo | (u64)hi << 32);
-  return k < 0 ? 0 : what ? g_set[k].census : g_set[k].count;
+  return k < 0 ? 0 : what == 2 ? g_set[k].worth : what ? g_set[k].census : g_set[k].count;
 }
 static int BornBeginImpl(u64 id, u64 guid, const void* world, int base, int pace) {
   if (!g_bornLive || BornFind(g_set, g_setN, id) < 0) return -40;
@@ -252,7 +253,7 @@ static int BornSaveImpl(const void* saveId, const void* world, u64 guid, u64 tic
   if (!n) return 0;
   if (!BornDir(saveId, world, dir)) { Log("atlas:born manifest-fail lots=%d page root or key not available", n); return -1; }
   _snwprintf(f, MAX_PATH, L"%s\\born.%016I64x.txt", dir, ticks); f[MAX_PATH - 1] = 0;
-  static char buf[kBornMax * 40 + MAX_PATH * 3 + 200];
+  static char buf[kBornMax * 52 + MAX_PATH * 3 + 200];
   int len = BornFormat(buf, sizeof buf, guid, ticks, g_bornSrcSize, g_bornSrcTime, g_bornSrc, empty, n);
   bool ok = len > 0 && WriteAll(f, buf, (DWORD)len);
   if (ok) BornPrune(dir);
@@ -297,24 +298,24 @@ static int __cdecl IcBornOpen(const void* saveId, const void* world, DWORD gLo, 
 }
 // "born mark": op 0 begin (needs a world-file session: the lots' source is a DBPF file), 1 add, 2 write the skip list
 static BornLot g_mark[kBornMax]; static int g_markN; static wchar_t g_markFor[MAX_PATH];
-static int BornMarkImpl(int op, u64 id, DWORD count, DWORD census) {
+static int BornMarkImpl(int op, u64 id, DWORD count, DWORD census, DWORD worth) {
   if (op == 0) {
     g_markN = 0; g_markFor[0] = 0;
     DWORD lot = FindLot(id);
     return lot && BornSource(lot, g_markFor) ? 0 : -1;
   }
   if (!g_markFor[0]) return -1;
-  if (op == 1) { if (g_markN >= kBornMax) return -2; g_mark[g_markN].id = id; g_mark[g_markN].count = count; g_mark[g_markN].census = census; return ++g_markN; }
+  if (op == 1) { if (g_markN >= kBornMax) return -2; g_mark[g_markN].id = id; g_mark[g_markN].count = count; g_mark[g_markN].census = census; g_mark[g_markN].worth = worth; return ++g_markN; }
   wchar_t f[MAX_PATH]; if (!BornListPath(g_markFor, f)) return -3;
   wchar_t dir[MAX_PATH]; wcscpy(dir, f); *wcsrchr(dir, L'\\') = 0; CreateDirectoryW(dir, NULL);
-  static char buf[kBornMax * 40 + 64]; int k = _snprintf(buf, sizeof buf, "# atlas born-skip 1: lot id, vanilla objects, class census\n");
-  for (int i = 0; i < g_markN; i++) k += _snprintf(buf + k, sizeof buf - k, "%016I64x %lu %08lx\n", g_mark[i].id, g_mark[i].count, g_mark[i].census);
+  static char buf[kBornMax * 52 + 64]; int k = _snprintf(buf, sizeof buf, "# atlas born-skip 1: lot id, vanilla objects, class census, lot worth\n");
+  for (int i = 0; i < g_markN; i++) k += _snprintf(buf + k, sizeof buf - k, "%016I64x %lu %08lx %lu\n", g_mark[i].id, g_mark[i].count, g_mark[i].census, g_mark[i].worth);
   bool ok = WriteAll(f, buf, (DWORD)k);
   g_skipFor[0] = 0;                            // read again at the next load
   Log("atlas:born mark-%s lots=%d %S", ok ? "written" : "fail", g_markN, Rel(f));
   return ok ? g_markN : -4;
 }
-static int __cdecl IcBornMark(int op, DWORD lo, DWORD hi, DWORD count, DWORD census) { GUARDED("BornMark", BornMarkImpl(op, lo | (u64)hi << 32, count, census)) }
+static int __cdecl IcBornMark(int op, DWORD lo, DWORD hi, DWORD count, DWORD census, DWORD worth) { GUARDED("BornMark", BornMarkImpl(op, lo | (u64)hi << 32, count, census, worth)) }
 static int __cdecl IcBornQuit() {
   int n = g_setN;
   g_setN = 0; g_bornReq = 0; g_bornSrc[0] = 0; memset(&bc, 0, sizeof bc);
@@ -327,14 +328,14 @@ static int __cdecl IcBornQuit() {
 static int BornSelfCheck() {
   int c0 = g_checks, f0 = g_fails;
   BornLot l[4];
-  const char* txt = "# x\n00000000004f3a21 214 0a0b0c0d\r\nzz\n0000000000000007 3\n\n";
+  const char* txt = "# x\n00000000004f3a21 214 0a0b0c0d 5120\r\nzz\n0000000000000007 3\n\n";
   int n = BornParseList(txt, strlen(txt), l, 4);
-  Chk(n == 2 && l[0].id == 0x4F3A21 && l[0].count == 214 && l[0].census == 0x0A0B0C0D && l[1].id == 7 && l[1].count == 3 && l[1].census == 0, "born: skip list parsed, junk and comments left out");
+  Chk(n == 2 && l[0].id == 0x4F3A21 && l[0].count == 214 && l[0].census == 0x0A0B0C0D && l[0].worth == 5120 && l[1].id == 7 && l[1].worth == 0 && l[1].count == 3 && l[1].census == 0, "born: skip list parsed, junk and comments left out");
   Chk(BornParseList(txt, strlen(txt), l, 1) == 1, "born: skip list capped");
   static char buf[4096]; static BornLot back[4]; u64 gid, t, s, tm; wchar_t src[MAX_PATH];
   int k = BornFormat(buf, sizeof buf, 0x1122334455667788ull, 0x99, 123456789ull, 0xABCDEFull, L"C:\\G\\Sunset Valley.world", l, 2);
   Chk(k > 0 && BornParse(buf, (size_t)k, &gid, &t, &s, &tm, src, back, 4) == 2 && gid == 0x1122334455667788ull && t == 0x99 && s == 123456789ull && tm == 0xABCDEF
-      && !wcscmp(src, L"C:\\G\\Sunset Valley.world") && back[0].id == 0x4F3A21 && back[1].count == 3, "born: manifest round trip (path with a space)");
+      && !wcscmp(src, L"C:\\G\\Sunset Valley.world") && back[0].id == 0x4F3A21 && back[0].worth == 5120 && back[1].count == 3, "born: manifest round trip (path with a space)");
   Chk(BornParse("atlas-born 2 guid=1\n", 20, &gid, &t, &s, &tm, src, back, 4) < 0 && BornParse("x", 1, &gid, &t, &s, &tm, src, back, 4) < 0, "born: bad manifest refused");
   DWORD slot = 0x00C70320, mine = 0x12345678;
   Chk(!BornSwap((DWORD)(DWORD_PTR)&slot, 0x00C70320, mine) && slot == mine, "born: slot swap writes and reads back");
