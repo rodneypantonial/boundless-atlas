@@ -376,7 +376,7 @@ Severity: **GAME** = blocks a game run, **SHIP** = blocks a ship, **NICE** = nic
 | G-263 | 018 I-018-3 | Per-lot 4-byte grids 0xB125533A / 0x05FF6BA4 are lot terrain heights | P0 | NICE | static read loader of 0xB125533A | 30 min |
 | G-264 | 018 I-018-4 | Per-lot 0x06DC847E = lot paint; third layout (82-107 entries per file) undecoded | P0, CAW | NICE | file parse + loader near `0xAF0CB3` | 1 h |
 | G-265 | 005 §8.3 | PNG loader `0x1025DDC0` internals; sea, road-network, weather init after terrain create in `InitFromImage 0x10240110` not read for size limits | CAW, W8192 | NICE | static, Sims3Common.dll | 30-60 min |
-| G-266 | 006 §5.9, I-008-1, 014 | physics tree built once at service start (slot 4 `0x687310`) before world load: still inferred (014: no job reached it); matters for unbounded / world change | W8192, regions | NICE | game job logging tree build time vs world load (atlas.log) | 1 job |
+| G-266 | 006 §5.9, I-008-1, 014 | ~~physics tree built once at service start (slot 4 `0x687310`) before world load: still inferred~~ **closed static by 039 §1.1** (V-039-1: once per process, app init, service manager `0x59EDC0`); a game log line stays a cheap confirmation; matters for unbounded / world change | W8192, regions | NICE | - | - |
 | G-267 | 006 §5.5, 008 §5 | routing quadtree node key width not found (leaf 0x20 bytes `0x667A3E`) | W8192 | NICE | static `0x6646F0` / `0x667A3E` | 30-60 min |
 | G-268 | 006 §5.5, row 8 | lot hash grid cell size `WM+0x1D0` unread (key fails at >= 65,536 cells per side) | W8192, regions | NICE | static writer of `WM+0x1D0` or live read | 30 min |
 | G-269 | 006 §5.6, §2, I-006-4 | 4096.0f sites `0x6EB7DA`, `0x8A4937`, `0x8A55CB`, `0xA5E156`, `0xA5F3B4`, `0xA7E634`, `0xA859BD` and 16 x 32767.0f sites classified by pattern only; int immediates 0x800 / 0x1000 never scanned | W8192 | NICE | static caller trace per site | 1 h |
@@ -541,6 +541,15 @@ Severity: **GAME** = blocks a game run, **SHIP** = blocks a ship, **NICE** = nic
 | G-428 | s3 361 §7 Q3-Q5 | cross-household life (new `pg`), demotion of untouched promoted households, far-region role Sims | seedSims | NICE | after P3 / P4 | - |
 | G-429 | s3 361 §6.4 open | callees >1 level under `TraitManager.AddElement` and skill add (draws); career event timer draws on path (inferred); L3 native outfit cache, L4 stale id lists harmless (inferred); `Dispose` wish events (3971, 4040) handlers not read | seedSims | NICE | static | 1 h |
 | G-430 | s3 361 §5.1, §3.1 | description/Sim-object split by class name, not reference walk; looks pool ~10 MB (inferred) | seedSims | NICE | reference walk in save-sources; P2 bake size | 30 min |
+| G-440 | 039 §1.2, V-039-3/4 | gate D8 tests routing world `[0x011D9128]`, set at app init by the routing service Start `0x836210`: every `Oop=1` run stands down at D8. Not unknown, a bug; what to test instead is open | OOP | GAME | change D8 to a per-world signal; T1 job shows `armed` | 15-30 min + 1 job |
+| G-441 | 039 §1.2 | world manager `[0x011ECBC4]` set time: `0xC671E0` via `0xEC7140` from `0xEC73C0` (slot 6 of table `0x10F4738`) at app start or per world? | OOP | GAME | static pass up from `0xEC73C0` or a log line at `DllMain` and at D6 | 15 min |
+| G-442 | 039 §1.3, §8 | physics root with `Oop=1`: tree built before the gate, `PhysicsRoot` SKIPs, shapes past 4096 m dropped. Static closed (§8): rebuild at the gate is feasible (truncate levels, `0x681A70`, re-insert the realm vector with `0x6818F0`); option A is the fallback | OOP, W8192 | SHIP | build `PhysicsRebuild=1` per 039 §8.5, then T4 | 1-2 h + 2 jobs |
+| G-447 | 039 §8.6, I-039-5 | main-thread picking or the route worker reading the tree while the gate rebuilds it (unlocked readers) | OOP, W8192 | GAME | T4 with a reader-entry counter on `0x681820` / `0x681E00` during the rebuild | in T4 |
+| G-448 | 039 §8.6 | EA 1.69 addresses of `0x681A70` / `0x6818F0` (+0x1450 inferred) not byte-checked | OOP, W8192 | NICE | byte check on the 1.69 copy | 10 min |
+| G-443 | 039 §2.2, I-039-2 | address-space floor of a filled 8192 m world never measured (+233-607 MB inferred); high end leaves under one town | W8192, regions | SHIP | T5: thin 8192 m load to live mode with the memory line, after the `0xC2C1B5` fix | 1 job |
+| G-444 | 039 §2.3 | largest-free-block loss per world switch over many legs (one round trip measured: 0 MB) | regions | NICE | T6: s3 `travel-3x-session`, five legs | 1 job |
+| G-445 | 039 §3.2, I-039-3 | native limit on world entries per save; away-to-away travel leg (region A to B, neither home); Traveler's handling of it not read | regions | SHIP | read Traveler's departure flow (cite only); T7 trip to three installed worlds + reload | 30 min static + 1-2 jobs |
+| G-446 | 039 §3.2 item 3 | compat with NRaas Traveler when both replace the departure flow | regions, compat | SHIP | stand-down rule per s3 compat track | design 30 min |
 
 ## 5. docs/022 kill criteria status (§10)
 
