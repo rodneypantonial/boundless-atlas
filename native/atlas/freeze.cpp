@@ -78,6 +78,13 @@ static DWORD WINAPI FzBoot(LPVOID) {
   return 0;
 }
 
+// patch registry (atlas.cpp, docs/025 §6.1): the boot thread starts when the registry is released ([PagedLots] Oop=0:
+// in DllMain, as before; Oop=1: when the region store arms on the sim thread), never after a stand-down
+typedef bool (*AtlasInstallFn)();
+void AtlasPatchRegister(const char* name, AtlasInstallFn fn);
+bool AtlasStartBoot(LPTHREAD_START_ROUTINE fn);
+static bool FzInstall() { return AtlasStartBoot(FzBoot); }
+
 static struct FzStarter {
   FzStarter() {
     HMODULE self = NULL;
@@ -86,7 +93,6 @@ static struct FzStarter {
     while (n && g_fzDir[n - 1] != L'\\') n--;
     if (!n) return;
     g_fzDir[n] = 0;
-    HANDLE t = CreateThread(NULL, 0, FzBoot, NULL, 0, NULL);
-    if (t) CloseHandle(t);
+    AtlasPatchRegister("freeze", FzInstall);
   }
 } g_fzStarter;

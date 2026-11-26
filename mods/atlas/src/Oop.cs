@@ -1,0 +1,153 @@
+// Boundless Atlas script half of the region store gate (docs/025 §6). Does nothing unless atlas.asi runs with
+// [PagedLots] Oop=1: without it the internal calls below are not registered, the first one throws and this stays idle.
+//
+//   D6 report   at script load only a pass (static constructor of Instantiator; may come before the native side
+//               registered its calls, then it is dropped), and the real code at world load start with wait = 1: the
+//               native side then holds the sim thread up to 10 s for its verdict and, on a pass with no world in
+//               memory yet (D8), puts every held atlas.asi patch in on this thread before the world loads; else Atlas
+//               is off for the session.
+//   Big world   stood down and the loaded world is larger than 4096 m (an Atlas-made world): a notice that it cannot run
+//               without Atlas, and every save is refused (never "plays as without Atlas").
+//   Notice      the stand-down and the host-loss sentence as an EA notification, once each per session, at world load
+//               finished and from the probe's task.
+//   Save gate   SaveBracket gate "oop", order 30 (after rings 10 and rebase 20): after a host loss a save to another file
+//               than the loaded save (Save As, a first save) is refused with SaveBracket.kRefuseCode, because its page
+//               copies cannot be verified (docs/025 §6.2 item 3). A save to the loaded file goes on. A travel save
+//               cannot be refused: the bracket logs travel-unrefusable. Registered only with Oop=1 (OopState answers).
+//
+// D6 codes: 0 gate registered with both SaveBracket swaps live, 2 a swap refused (SaveBracket.Status() in the line).
+// Household Sims: nothing here pages or changes any Sim; the store only carries pages of lots the probe chose.
+using System;
+using System.Runtime.CompilerServices;
+using Sims3.SimIFace;
+using Sims3.UI;
+
+namespace Atlas
+{
+    public static partial class Native
+    {
+        // Registered by atlas.asi only with [PagedLots] Oop=1 (oop.cpp).
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern void OopGate(int code, int wait);
+        // low byte: 0 off, 1 gate, 2 armed, 3 stood down, 4 host lost; next byte: the failed check (1-7)
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int OopState();
+        // 0 = the save may run; 2 = refused (host lost and the save needs page copies)
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int OopSaveOk(int needsPageCopies);
+        // writes the store's summary line to atlas.log; returns OopState
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int OopStatus();
+        // world quit: verify slots reset, the plugin's cache cleared
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern void OopWorldQuit();
+    }
+
+    public static class Oop
+    {
+        static bool sGateAdded, sToldStoodDown, sToldLost, sBigWorldRefused;
+        static string sGateWhy; // null = registered with both swaps live
+
+        public static void Report(bool wait)
+        {
+            try { Native.OopState(); }
+            catch (Exception) { return; } // Oop=0, no asi, or the calls are not registered yet: nothing swapped
+            if (!sGateAdded)
+            {
+                sGateAdded = true;
+                sGateWhy = SaveBracket.RegisterGate("oop", 30, SaveGate);
+                AtlasNative.Say("atlas:oop save gate oop order 30 " + (sGateWhy == null ? "live" : "NOT live: " + sGateWhy));
+            }
+            int code = sGateWhy == null ? 0 : 2;
+            // At script load only a pass is reported; a refused swap is reported at world load (wait 1), where it decides.
+            if (!wait && code != 0) return;
+            try { Native.OopGate(code, wait ? 1 : 0); }
+            catch (Exception) { return; }
+            AtlasNative.Say("atlas:oop script D6 " + (code == 0 ? "ok" : "code " + code + " (" + SaveBracket.Status() + ")") + (wait ? " at world load" : " at script load"));
+        }
+
+        // Same file as the loaded save (ids compared without case and the .sims3 ending), so no new page copies.
+        static bool SameFile(LoadSaveFileInfo info)
+        {
+            if (info == null) return false;
+            string target = info.ID, loaded = null;
+            using (LoadSaveFileInfo cur = LoadSaveManager.GetCurrentSaveGameInfo()) if (cur != null) loaded = cur.ID;
+            if (string.IsNullOrEmpty(target) || string.IsNullOrEmpty(loaded)) return false; // a first save: a new file
+            return string.Compare(Strip(target), Strip(loaded), StringComparison.OrdinalIgnoreCase) == 0;
+        }
+        static string Strip(string id)
+        {
+            return id.EndsWith(".sims3", StringComparison.OrdinalIgnoreCase) ? id.Substring(0, id.Length - 6) : id;
+        }
+
+        // SaveBracket gate: 0 = allow, else SaveBracket.kRefuseCode. On a travel save the bracket logs travel-unrefusable.
+        public static uint SaveGate(string kind, LoadSaveFileInfo info, bool travelling)
+        {
+            bool travel = kind == "travel-save";
+            if (sBigWorldRefused)
+            {
+                if (!travel) Show("Boundless Atlas: this world is larger than 4096 m and Atlas is off this session. Saving is refused so the save is not damaged. Quit without saving and fix the Atlas install (atlas.log).");
+                AtlasNative.Say("atlas:oop save refused (" + kind + "): world over 4096 m with Atlas stood down");
+                return SaveBracket.kRefuseCode;
+            }
+            bool same = !travel && SameFile(info);
+            int r;
+            try { r = Native.OopSaveOk(same ? 0 : 1); }
+            catch (Exception) { return 0; }
+            if (r == 0) return 0;
+            if (!travel) Show("Boundless Atlas: region streaming stopped this session, so a save to a new file cannot copy its region pages. Save under the current name, then restart the game.");
+            AtlasNative.Say("atlas:oop save refused (" + kind + ", " + (travel ? "travel" : "new file " + (info != null ? info.ID : "?")) + "): host lost");
+            return SaveBracket.kRefuseCode;
+        }
+
+        public static void WorldQuit()
+        {
+            try { Native.OopWorldQuit(); } catch (Exception) { }
+        }
+
+        // Once per session each: the stand-down and the host-loss notice.
+        public static void NoticeIfNeeded()
+        {
+            int s;
+            try { s = Native.OopState(); } catch (Exception) { return; }
+            int state = s & 0xFF, check = s >> 8;
+            if (state == 3 && !sToldStoodDown)
+            {
+                sToldStoodDown = true;
+                float w = 0, h = 0;
+                try { Rect r = World.GetTerrainExtents(); w = r.Width; h = r.Height; } catch (Exception) { }
+                if (w > 4096f || h > 4096f)
+                {
+                    // An Atlas-made world without Atlas: never "plays as without Atlas"; saving is refused (SaveGate).
+                    sBigWorldRefused = true;
+                    AtlasNative.Say("atlas:oop world " + w + " x " + h + " m with Atlas stood down at D" + check + ": refused (saves refused, notice shown)");
+                    Show("Boundless Atlas is off this session: dependency check D" + check + " failed (" + CheckText(check) + "). This world (" + (int)w + " x " + (int)h + " m) was made with Atlas and cannot run without it. Saving is refused" + (sGateAdded && sGateWhy == null ? "" : " only where possible: do not save") + ". Quit without saving and fix the Atlas install. Details: atlas.log next to atlas.asi.");
+                }
+                else
+                    Show("Boundless Atlas is off this session: dependency check D" + check + " failed (" + CheckText(check) + "). This world is not larger than 4096 m and plays as without Atlas. Details: atlas.log next to atlas.asi.");
+            }
+            if (state == 4 && !sToldLost)
+            {
+                sToldLost = true;
+                Show("Boundless Atlas: the Apex restart host ended, region streaming stopped. Far lots stay as they are; Save As is refused. Save under the current name and restart the game.");
+            }
+        }
+
+        static string CheckText(int check)
+        {
+            switch (check)
+            {
+                case 1: return "Apex Radiance with the plugin host";
+                case 2: return "the Apex restart host";
+                case 3: return "atlas-oop.dll in Apex's plugin list";
+                case 4: return "matching atlas.asi and atlas-oop.dll";
+                case 5: return "sims3-modernization's ts3native";
+                case 6: return "Atlas's save bracket (SaveGame and SaveTravel swaps)";
+                case 7: return "the Apex helper channel";
+                case 8: return "no world in memory before the Atlas patches";
+                default: return "unknown";
+            }
+        }
+
+        static void Show(string text)
+        {
+            try { StyledNotification.Show(new StyledNotification.Format(text, StyledNotification.NotificationStyle.kSystemMessage)); }
+            catch (Exception) { }
+        }
+    }
+}

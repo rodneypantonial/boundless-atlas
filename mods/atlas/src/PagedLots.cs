@@ -33,7 +33,7 @@ using Sims3.SimIFace;
 namespace Atlas
 {
     // Registered by atlas.asi (mono_add_internal_call) once the script host exists, only with [PagedLots] Probe=1.
-    public static class Native
+    public static partial class Native
     {
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int Version();
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern void Log(string line);
@@ -87,10 +87,12 @@ namespace Atlas
         static Instantiator()
         {
             Freeze.Boot();  // [Regions] FreezeLeftBehind (Freeze.cs): swaps go in here, before the game compiles the methods
+            try { Oop.Report(false); } catch (Exception) { } // docs/025 D6 (Oop.cs): idle unless [PagedLots] Oop=1; script load reports a pass only
             World.OnStartupAppEventHandler += delegate { Freeze.BootLate(); };
+            World.OnWorldLoadStartedEventHandler += delegate { try { Oop.Report(true); } catch (Exception) { } }; // first: with Oop=1 the held boots run here
             World.OnWorldLoadStartedEventHandler += delegate { Freeze.BootLate(); };
-            World.OnWorldLoadFinishedEventHandler += delegate { try { PollTask.Start(); } catch (Exception) { } try { RingsTask.Start(); } catch (Exception) { } try { RebaseTask.Start(); } catch (Exception) { } };
-            World.OnWorldQuitEventHandler += delegate { try { PollTask.Halt(); } catch (Exception) { } try { PagedLots.WorldQuit(); } catch (Exception) { } try { RingsTask.Quit(); } catch (Exception) { } try { RebaseTask.Halt(); } catch (Exception) { } }; // each runs even if one throws
+            World.OnWorldLoadFinishedEventHandler += delegate { try { Oop.NoticeIfNeeded(); } catch (Exception) { } try { PollTask.Start(); } catch (Exception) { } try { RingsTask.Start(); } catch (Exception) { } try { RebaseTask.Start(); } catch (Exception) { } };
+            World.OnWorldQuitEventHandler += delegate { try { PollTask.Halt(); } catch (Exception) { } try { PagedLots.WorldQuit(); } catch (Exception) { } try { Oop.WorldQuit(); } catch (Exception) { } try { RingsTask.Quit(); } catch (Exception) { } try { RebaseTask.Halt(); } catch (Exception) { } }; // each runs even if one throws
         }
     }
 
@@ -124,6 +126,7 @@ namespace Atlas
                 try
                 {
                     PagedLots.RunQueued();
+                    if (n % 300 == 0) Oop.NoticeIfNeeded(); // a host loss in play
                     if (++n % 3 == 0)
                     {
                         int cmd = Native.Poll();
@@ -792,6 +795,14 @@ namespace Atlas
             string why = Refusal(lot, BuildScope());
             if (why != null) return "REFUSED lot 0x" + sLot.ToString("X16") + ": " + why + " (page stays on disk, lot untouched)";
             int page = Native.PageOk(sLot); // header, length, CRC and index of the page on disk, and that it is this lot's
+            // [PagedLots] Oop=1: 3 = the store's verify of the new page is still running; wait for it, bounded (docs/025 §4.3)
+            int tries = 0;
+            for (; page == 3 && tries < 60; tries++)
+            {
+                try { Simulator.Sleep(10); } catch (Exception) { break; } // not in a task (a console call): no wait
+                page = Native.PageOk(sLot);
+            }
+            if (tries > 0) Say("p1: drop waited " + tries + " tries for the store's verify, page check " + page);
             if (page != 0) return "REFUSED the page on disk is not good for this lot (" + page + ", lot untouched)";
             if (Native.Last(2) != (uint)sBefore.Count || Native.Last(3) != Hash(sBefore)) return "REFUSED page header does not match the census (lot untouched)";
             List<ulong> ids = new List<ulong>();
