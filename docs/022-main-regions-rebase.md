@@ -1451,7 +1451,8 @@ not shifted this run (`r7-no-owner`). Cleared at world load (P3 load hook) and w
 Log: `R-7 site 0x... on (...)` per site, `R-7 on: 7/7 key sites`, refusals `R-7 REFUSED r7-bytes-differ | r7-unreadable
 | r7-write-race | r7-protect | r7-memory` (nothing left written), run lines `R-7: terrain cells not shifted this run
 (r7-no-owner | r7-owner-shape | r7-cell-unreadable)`, `RESULT REFUSED r7-table-full`, `lists R-7: terrain cells n`,
-and `R-7 counters at world quit: key builds A..G, source keys used, stale, owners seen, cells shifted, side table, refused`.
+and `R-7 counters at run end | world quit: key builds A..G, source keys used, stale, owners seen, cells shifted, side
+table, refused`.
 
 Self-check: the seven sites' real bytes run on a fake cell (EA's code is the reference), then patched: registers and
 flags equal with no entry and with a shifted cell; side table, cell list, vtable refusal, Apply and back, a differing
