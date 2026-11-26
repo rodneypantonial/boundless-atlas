@@ -71,6 +71,9 @@ namespace Atlas
 
         static Instantiator()
         {
+            Freeze.Boot();  // [Regions] FreezeLeftBehind (Freeze.cs): swaps go in here, before the game compiles the methods
+            World.OnStartupAppEventHandler += delegate { Freeze.BootLate(); };
+            World.OnWorldLoadStartedEventHandler += delegate { Freeze.BootLate(); };
             World.OnWorldLoadFinishedEventHandler += delegate { PollTask.Start(); };
             World.OnWorldQuitEventHandler += delegate { PollTask.Halt(); PagedLots.WorldQuit(); };
         }

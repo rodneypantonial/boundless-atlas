@@ -1596,6 +1596,56 @@ Every hold is still released before each native save and applied again after it 
 the persistence of two struct records (H3), the ErrorTrap load check and the other StoryProgression managers,
 deeper callees of the H2 sites, and EA 1.69.
 
+### 11.4 FZ-1 build (2026-11-26, built and self-checked offline, no game run)
+
+Built in the Atlas script mod (`mods/atlas/src/Freeze.cs`, `FreezeCore.cs`, `FreezeSwap.cs`) and the asi
+(`native/atlas/freeze.cpp`), behind `atlas.ini [Regions] FreezeLeftBehind=0` (default off: the asi registers no call,
+the script half swaps no method and refuses every command). `Verbose=0` in the same section. The game test is s3
+queue `atlas-frozen-sim-1126` (branch `feature/atlas-frozen-sim-1126` there), not run.
+
+**Managed hooks.** The method swap of s3 ts3fixes (`Fixes.Patch` / `SwapMethod`), ported with its refusals (compiled
+method, signature, inlined shapes, body-less method, same hook twice). A method ts3fixes also swaps chains (ours on top
+or below, either order). Applied in `Atlas.Instantiator`'s static constructor at tuning time, so before the game
+compiles the methods; a refused swap is one `atlas:freeze hook-refused` line and that guard stays out.
+
+| Hold table row (§11.3) | Built as | Notes |
+|---|---|---|
+| `Autonomy.Update` head | swap: returns at once for a held Sim | both callers; the update task itself still runs (SimUpdate, look-ats) |
+| timers of rows 2-3 and H1 | global queue scan at the hold: every timer whose owner or callback target links to the Sim (Sim, description, or a helper object's Sim / description / relationship / occupation / occult / job-spec fields, depth 3) leaves the queue only | release: rule R by `FreezeCore.NewDeadline`; a timer EA cancelled meanwhile (cleared, or out of the handle map) is dropped |
+| H5 callbacks | closed list of 13 `Type.Method` names, R3 | a one-shot not on the list gets R2 and is counted (`one-shot R2`, the FZ-2 watch item) |
+| aging list | the aging state leaves the list directly; back at release, then EA's `CancelAgingAlarmsForSim` | re-applied 1 sim-minute after a load and by an hourly check (counts `aging re-added`) |
+| School lists | the Sim is dropped from the field-trip list and the graduation map | permanent (vanilla result) |
+| relationship decay | swap of `Relationship.DecayAll`: the held Sims' rows emptied (same slot) and their pairs out of the partners' rows for the pass, put back after | the pass's own drops stay dropped |
+| `GetActorsOfType` | swap: held Sims removed from the result | |
+| 21 description-list sites | 17 method swaps cover the 18 named sites: the method runs with held Sims out of their household's three lists, put back at their index | the 3 player-action sites are not named in §11.3: not covered |
+| listener dispatch | swap of `EventListener.DoesEventApply`: false for a listener whose delegate target (or the listener) links to a held Sim | integrity ids let through: object disposed, description disposed, Sim died, Sim instantiated, child taken by the social worker, wish subject destroyed, wish retest |
+| 99 stored times | 96 by list (`FreezeCore.kFields`, 7 of them whole days) + 14 pair fields | 3 not moved: `SkillManager.mLastInfluenceEffectTime` is a real-time stopwatch value, the two household field-trip dates are shared with members who were not held |
+| save | swaps of `LoadSaveManager.SaveGame` and `SaveTravel`: release every hold before, hold again after | the check context survives the bracket (segments) |
+| NRaas StoryProgression | any `NRaasStoryProgression*` assembly loaded: every hold refused | conservative: the scenario options are not read |
+
+**Change against §11.3 found while building.** A stamp is moved at release only when it still has its hold-time
+value. The update task keeps running for a held Sim object (only the pump is held), so `SimUpdate.mLastTime` and the
+look-at stamps stay current; moving them by H would put them H in the future. The release line counts these as
+"written while held". [verified in `SimUpdate.Simulate`'s use of its stamp; inferred that nothing else writes a listed
+stamp of a held Sim, which the check would show]
+
+**Debug command and check.** `Atlas.Freeze.Command("hold <auto|id|first name> <hours>")` holds, takes a snapshot
+(motives, buffs, age and aging counter, relationship values and STC, occupation primitives, the held timers, every
+listed stamp) and releases after that many sim-hours; the release compares the snapshot moved through every hold
+segment by the same rules with the Sim as it is: `atlas:freeze check PASS|FAIL`. `watch` is the control arm (snapshot
+without a hold, must differ). `release`, `status`; `Atlas.Freeze.State()` for the harness.
+
+**Self-check.** Offline `node tools/selftest/freeze/run.ts`: 425 checks (rules R1-R3, the shift and the pump's
+elapsed time under float rounding, the field list row by row against the local static-pass TSV, the P-d hide, the
+decay pull-out, the log limiter). In game at boot: list size, two rule vectors, the game's tick units, the integrity
+event names, the alarm manager layout.
+
+**Gaps.** The held Sim object is not hidden and its autonomy search and interaction queue still run (the park is not
+part of FZ-1; the test turns household autonomy off). A held Sim can still be the target of other Sims' socials and
+can be selected by the player. Struct records inside dictionaries are not written back (the two "unsure" records of
+H3). The 3 unnamed player-action description sites. Load re-apply covers an in-session reload only (the placement file
+that names the held Sims after a cold load is RG-3's). EA 1.69 not checked.
+
 ## 12. Open
 
 | # | Question | Who |
@@ -1688,6 +1738,8 @@ deeper callees of the H2 sites, and EA 1.69.
 | I-022-32 | With the dropped column unloaded first, the vacated-half test makes the object, physics and render passes idempotent | inferred, exact by §8.1 |
 | I-022-33 | Camera, lots, terrain cell table and paint tables (group L) are the only stores main-thread code compares between slices | inferred |
 | I-022-34 | No main-thread reader derives a pointer or index from a height or grid value | inferred; height readers on the main thread not enumerated |
+| I-022-35 | FZ-1 as built holds a household Sim with no saved change and gives back its state at release (motives, buffs, age, relationships, careers, alarms, stamps) | inferred; built and self-checked offline (§11.4), game proof = s3 queue atlas-frozen-sim-1126 |
+| I-022-36 | A listed stamp of a held Sim that changed while held was written by code that still runs (the update task) and must not be moved at release | inferred (§11.4); the check would show any other writer |
 | I-022-9 | EA tolerates saved lot state for lots the world file lacks (C1); has a fixup for a Sim outside the world (C2) | open, BK-0 |
 
 ## 14. Method
