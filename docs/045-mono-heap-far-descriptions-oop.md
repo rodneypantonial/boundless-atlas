@@ -302,7 +302,7 @@ answer for generated populations; this store is for EA-written and promoted ones
 
 Built without a game run (Rodney's call: D0 has not run, so every size in §0 and §4 stays an **estimate**).
 Default off: `[FarDesc] Enable=0` registers no internal call and swaps nothing. Code: `mods/atlas/src/FarDescCore.cs`
-(pure parts), `mods/atlas/src/FarDesc.cs` (game half), `native/atlas/fardesc.cpp` (store, internal-call group 8).
+(pure parts), `mods/atlas/src/FarDesc.cs` (game half), `native/atlas/fardesc.cpp` (store, internal-call group 11).
 
 | Id | State | Check |
 |---|---|---|
