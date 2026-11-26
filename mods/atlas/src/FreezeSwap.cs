@@ -7,6 +7,10 @@
 // Refused, as in ts3fixes: a method already compiled, a signature mismatch (void vs value, stack argument count), a body
 // the IL transform inlines at its call sites (docs/293 there: a swap would move saved task frames), a body-less method,
 // and the same hook twice. A refusal is logged by the caller and that guard stays out.
+//
+// Limit: a swap is safe only while no hooked method yields (a task frame saved inside a swapped body would resume in the
+// other body). Every Atlas hook so far is a non-yielding body; check that before adding one. Note for s3: its AutShadow
+// needs an allow-list entry for Autonomy.Update (swapped here) before AutShadow ships ON (docs/022 §11.4 to-do).
 using System;
 using System.Collections.Generic;
 using System.Reflection;

@@ -61,7 +61,10 @@ static DWORD WINAPI FzBoot(LPVOID) {
   const BYTE* nt = img + *(const LONG*)(img + 0x3C);
   DWORD stamp = *(const DWORD*)(nt + 8), size = *(const DWORD*)(nt + 0x50);
   if (stamp != kFzHostStamp || size != kFzHostSize) { FzLog("atlas:freeze SKIP not-steam-1.67 (link stamp 0x%08X, image size 0x%08X)", stamp, size); return 0; }
-  // the script half asks at tuning time: poll the script domain often so the calls exist before the tuning loader runs
+  // the script half asks at tuning time: poll the script domain often so the calls exist before the tuning loader runs.
+  // Fail-safe when this thread loses the race: the script half's first Switch call throws MissingMethodException, Boot()
+  // catches it and the feature stays off (the retry at app start may fail the same way, Mono can keep the failed lookup
+  // in the call's wrapper): nothing is swapped, no hold is possible, and the queue's required startup line fails the job.
   for (int i = 0; ; i++, Sleep(5)) {
     DWORD host = *(DWORD*)(DWORD_PTR)kFzScriptHostPP;
     if (host && FzReadable(host + 0xAC4, 4) && *(DWORD*)(DWORD_PTR)(host + 0xAC4)) break;

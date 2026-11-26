@@ -196,15 +196,67 @@ namespace Atlas
             return t;
         }
 
-        public static void Unhide(HideToken t)
+        // owns(list, item): the item's household still owns that list (the call moved it elsewhere: it is not put back)
+        public delegate bool Owns(System.Collections.IList list, object item);
+
+        // returns how many items were not put back because owns said no
+        public static int Unhide(HideToken t, Owns owns)
         {
-            if (t == null) return;
+            if (t == null) return 0;
+            int skipped = 0;
             for (int k = t.Lists.Count - 1; k >= 0; k--)
             {
                 System.Collections.IList l = t.Lists[k];
                 if (l.Contains(t.Item[k])) continue;
+                if (owns != null && !owns(l, t.Item[k])) { skipped++; continue; }
                 l.Insert(Math.Min(t.Index[k], l.Count), t.Item[k]);
             }
+            return skipped;
+        }
+
+        // Which held Sim owns an object (timer owner, callback target, listener)? Owner fields only: a field named like
+        // the object's own Sim (OwnerDescription, SimDescription, Actor, Owner, Sim, ...) or the closure's this, and
+        // container fields whose type the caller follows (occupation, occult). A second-party field (Boss, coworkers,
+        // SimDescriptionA/B, targets) never counts, so B's career with Boss = A stays live while A is held.
+        // ident(o, out id): true when o is a terminal (a Sim or description: id = its held id or 0; a world object: 0).
+        public delegate bool Ident(object o, out ulong id);
+        public delegate bool Follow(Type t);
+
+        static readonly string[] kOwnerNames = { "OwnerDescription", "mOwnerDescription", "SimDescription", "mSimDescription", "mSimDesc",
+            "Sim", "mSim", "Actor", "mActor", "Owner", "mOwner", "mOwningSim", "OwningSim", "AlarmOwner", "<>4__this" };
+
+        public static bool IsOwnerField(string name) { return Array.IndexOf(kOwnerNames, name) >= 0; }
+
+        public static ulong Owner(object o, Ident ident, Follow follow, Dictionary<Type, System.Reflection.FieldInfo[]> cache, int depth)
+        {
+            if (o == null || depth > 3) return 0;
+            ulong id;
+            if (ident(o, out id)) return id;
+            Type t = o.GetType();
+            if (t.IsPrimitive || o is string) return 0;
+            System.Reflection.FieldInfo[] fs;
+            if (!cache.TryGetValue(t, out fs))
+            {
+                List<System.Reflection.FieldInfo> l = new List<System.Reflection.FieldInfo>();
+                for (Type c = t; c != null && c != typeof(object); c = c.BaseType)
+                    foreach (System.Reflection.FieldInfo f in c.GetFields(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public
+                        | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.DeclaredOnly))
+                        if (!f.FieldType.IsValueType && f.FieldType != typeof(string) && (IsOwnerField(f.Name) || follow(f.FieldType)))
+                        {
+                            if (IsOwnerField(f.Name)) l.Insert(0, f); else l.Add(f);  // owner fields first
+                        }
+                cache[t] = fs = l.ToArray();
+            }
+            foreach (System.Reflection.FieldInfo f in fs)
+            {
+                object v;
+                try { v = f.GetValue(o); } catch (Exception) { continue; }
+                if (v == null) continue;
+                if (IsOwnerField(f.Name) && ident(v, out id)) return id;  // the object's own Sim decides, held or not
+                id = Owner(v, ident, follow, cache, depth + 1);
+                if (id != 0) return id;
+            }
+            return 0;
         }
 
         // Decay pass (row 8): held keys leave a symmetric pair table for one call. A held key's own row is swapped for an empty

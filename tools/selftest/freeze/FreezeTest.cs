@@ -19,6 +19,7 @@ static class FreezeTest
         Shifts();
         Table(args.Length > 0 ? args[0] : null);
         HideAndPull();
+        Owners();
         LimiterCheck();
         Console.WriteLine("freeze selftest: " + (sFails == 0 ? "PASS" : "FAIL") + " (" + sChecks + " checks, " + sFails + " failed)");
         return sFails == 0 ? 0 : 1;
@@ -141,6 +142,55 @@ static class FreezeTest
         Check(y == 99 && yp == 14, "TSV has 99 shift and 14 pair rows (" + y + ", " + yp + ")");
     }
 
+    // stand-ins for the game types the owner walk meets (names as in the game)
+    class Desc { public ulong Id; public Desc(ulong id) { Id = id; } }
+    class Career { public Desc OwnerDescription; public Desc mBoss; public List<Desc> mCoworkers = new List<Desc>(); }
+    class Rel { public Desc SimDescriptionA, SimDescriptionB; }
+    class Opp { public Desc Actor; public Desc mTargetSim; }
+    class Gig { public Career mCareer; public Desc mCustomer; }
+    class Aging { public Desc SimDescription; }
+    class Helper { public Desc mBoss; public Career mCareer; public Desc mOwner; }
+
+    static void Owners()
+    {
+        Desc a = new Desc(7), b = new Desc(9);  // A (id 7) held, B (id 9) not
+        FreezeCore.Ident ident = delegate(object o, out ulong id)
+        {
+            id = 0;
+            Desc d = o as Desc;
+            if (d == null) return o is Rel;  // a relationship is a terminal of its own: never an owner
+            if (d.Id == 7) id = 7;
+            return true;
+        };
+        FreezeCore.Follow follow = delegate(Type t) { return t == typeof(Career); };
+        Dictionary<Type, System.Reflection.FieldInfo[]> cache = new Dictionary<Type, System.Reflection.FieldInfo[]>();
+        Career ca = new Career(); ca.OwnerDescription = a;
+        Career cb = new Career(); cb.OwnerDescription = b; cb.mBoss = a; cb.mCoworkers.Add(a);
+        Check(FreezeCore.Owner(ca, ident, follow, cache, 0) == 7, "A's career belongs to A");
+        Check(FreezeCore.Owner(cb, ident, follow, cache, 0) == 0, "B's career with Boss = A and coworker A stays live");
+        Career cn = new Career(); cn.mBoss = a; cn.mCoworkers.Add(a);
+        Check(FreezeCore.Owner(cn, ident, follow, cache, 0) == 0, "a career with no owner but Boss = A does not link");
+        Rel r = new Rel(); r.SimDescriptionA = b; r.SimDescriptionB = a;
+        Check(FreezeCore.Owner(r, ident, follow, cache, 0) == 0, "a relationship never links (SimDescriptionB = A)");
+        Rel r2 = new Rel(); r2.SimDescriptionA = a; r2.SimDescriptionB = b;
+        Check(FreezeCore.Owner(r2, ident, follow, cache, 0) == 0, "a relationship never links (SimDescriptionA = A)");
+        Opp oa = new Opp(); oa.Actor = a; oa.mTargetSim = b;
+        Opp ob = new Opp(); ob.Actor = b; ob.mTargetSim = a;
+        Check(FreezeCore.Owner(oa, ident, follow, cache, 0) == 7, "A's opportunity (Actor = A) belongs to A");
+        Check(FreezeCore.Owner(ob, ident, follow, cache, 0) == 0, "B's opportunity targeting A stays live");
+        Gig ga = new Gig(); ga.mCareer = ca; ga.mCustomer = b;
+        Gig gb = new Gig(); gb.mCareer = cb; gb.mCustomer = a;
+        Check(FreezeCore.Owner(ga, ident, follow, cache, 0) == 7, "a gig of A's career belongs to A (owned container)");
+        Check(FreezeCore.Owner(gb, ident, follow, cache, 0) == 0, "a gig of B's career with customer A stays live");
+        Aging ag = new Aging(); ag.SimDescription = a;
+        Check(FreezeCore.Owner(ag, ident, follow, cache, 0) == 7, "A's aging state belongs to A");
+        Helper hb = new Helper(); hb.mOwner = b; hb.mCareer = ca; hb.mBoss = a;
+        Check(FreezeCore.Owner(hb, ident, follow, cache, 0) == 0, "the object's own Sim (mOwner = B) decides before any container");
+        Check(FreezeCore.Owner(a, ident, follow, cache, 0) == 7 && FreezeCore.Owner(b, ident, follow, cache, 0) == 0, "Sims by identity");
+        Check(!FreezeCore.IsOwnerField("mBoss") && !FreezeCore.IsOwnerField("SimDescriptionB") && !FreezeCore.IsOwnerField("mTargetSim")
+            && !FreezeCore.IsOwnerField("mCoworkers") && FreezeCore.IsOwnerField("OwnerDescription") && FreezeCore.IsOwnerField("<>4__this"), "owner field names");
+    }
+
     static void HideAndPull()
     {
         // P-d: a held item leaves every list it is in and comes back at its index; nested hide is a no-op; a list the call
@@ -150,18 +200,25 @@ static class FreezeTest
         Check(!all.Contains("B") && !humans.Contains("B") && t.Lists.Count == 2, "hidden from both lists");
         FreezeCore.HideToken t2 = FreezeCore.Hide(new IList[] { all, humans, pets }, new object[] { "B" });
         Check(t2.Lists.Count == 0, "nested hide finds nothing");
-        FreezeCore.Unhide(t2);
+        FreezeCore.Unhide(t2, null);
         all.Add("e");
-        FreezeCore.Unhide(t);
+        FreezeCore.Unhide(t, null);
         Check(all.IndexOf("B") == 1 && humans.IndexOf("B") == 0 && all.Count == 5 && humans.Count == 2, "back at the same index");
-        FreezeCore.Unhide(t);
+        FreezeCore.Unhide(t, null);
         Check(all.Count == 5, "a second unhide adds nothing");
         humans.Remove("c");
         FreezeCore.HideToken t3 = FreezeCore.Hide(new IList[] { humans }, new object[] { "B" });
         humans.Clear();
-        FreezeCore.Unhide(t3);
+        FreezeCore.Unhide(t3, null);
         Check(humans.Count == 1 && (string)humans[0] == "B", "index clamped when the call shrank the list");
-        FreezeCore.Unhide(null);
+        FreezeCore.Unhide(null, null);
+        // the call moved the item to another household: owns says no, it is not put back, and the skip is counted
+        ArrayList mine = new ArrayList(new object[] { "x", "B" });
+        FreezeCore.HideToken t4 = FreezeCore.Hide(new IList[] { mine }, new object[] { "B" });
+        int skipped = FreezeCore.Unhide(t4, delegate(IList l, object it) { return false; });
+        Check(skipped == 1 && !mine.Contains("B"), "unhide skips a list the household no longer owns");
+        FreezeCore.HideToken t5 = FreezeCore.Hide(new IList[] { mine }, new object[] { "x" });
+        Check(FreezeCore.Unhide(t5, delegate(IList l, object it) { return ReferenceEquals(l, mine); }) == 0 && mine.Contains("x"), "unhide puts back when still owned");
 
         // decay pull-out: held 2 out of a symmetric table of 1..4 (2 with 1, 3 and 4; 1 with 3); held 4 too in a second run
         foreach (bool both in new bool[] { false, true })

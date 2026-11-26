@@ -11,22 +11,27 @@
 //                   (FreezeCore.NewDeadline): whole periods, + H, or + H in whole days for the closed H5 callback list.
 //                   A timer EA cancelled while held is dropped.
 //   aging           the aging state leaves the aging manager's list (the saved flag is untouched); at release it goes
-//                   back and EA's cancel call clears the three transition alarms, which the next daily pass arms again.
+//                   back at its index, no cancel: its alarms are held timers like the rest and come back by rule R.
 //                   After a load (EA and NRaas Overwatch put it back) the hold is applied again 1 sim-minute after the
 //                   load finished, and an hourly check takes it off again if anything re-added it
 //   static lists    School field trip list and graduation map: the Sim is dropped (statics are not saved; vanilla result)
 //   decay           Relationship.DecayAll runs with the held Sims' pairs out of its tables; pair times move by H at release
 //   actors          Household.Members.GetActorsOfType leaves held Sims out (85 walk sites)
-//   descriptions    17 methods (18 sites of H2's 21; the 3 player-action sites are not named in §11.3) run with the held
-//                   Sims out of their household's description lists, put back at the same index after
+//   descriptions    16 read-only methods of H2's 21 sites (PostTravelingFixUp writes and disposes descriptions and is left out; the 3
+//                   player-action sites are not named in §11.3) run with the held Sims out of their household's description
+//                   lists, put back at the same index after unless the call moved the Sim to another household
 //   listeners       EventListener.DoesEventApply answers false for a listener whose delegate target, or the listener
 //                   itself, links to a held Sim, except the integrity events (FreezeCore.kIntegrityEvents)
 //   stored times    96 fields by list (FreezeCore.kFields) on the Sim's and description's object graph, + H or whole days
-//   saves           LoadSaveManager.SaveGame and SaveTravel: every hold is released before the native save and applied
-//                   again after it, so the save holds a plain Sim and nothing of the hold
+//   saves           the shared SaveBracket (order 20) around LoadSaveManager.SaveGame and SaveTravel, and a swap of
+//                   DownloadContent.ExportHousehold (X1): every hold is released before and applied again after, so a
+//                   save or export holds a plain Sim and nothing of the hold
+//   selected Sim    checked live: the pump runs for the selected Sim, and selecting a held Sim (kEventSimSelected, and
+//                   the hourly check) releases it
 //
 // Household rule: only a member of the active household that a caller holds on purpose; never the selected Sim; all
-// guards act on the held set only. NRaas StoryProgression loaded = stand down (every hold refused), §11.3 NRaas table.
+// guards act on the held set only. NRaas StoryProgression loaded = stand down (nothing swapped, every hold refused),
+// §11.3 NRaas table.
 //
 // Log (atlas.log, tag atlas:freeze): one startup line with version, switches and hooks; one line per refused hook, per
 // hold, per release (counts: alarms by rule, fields, pairs, guard hits), per save bracket, per refusal and per error with
@@ -60,7 +65,7 @@ namespace Atlas
 
     public static class Freeze
     {
-        public const string kVersion = "0.1.0-fz1";
+        public const string kVersion = "0.1.1-fz1";
         const BindingFlags kInst = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
         const BindingFlags kStat = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
 
@@ -69,13 +74,16 @@ namespace Atlas
         internal static int sHeldCount;   // the guards' fast path: 0 = nothing held, every hook passes straight through
         static readonly Dictionary<ulong, Held> sHeld = new Dictionary<ulong, Held>();
         static readonly List<ulong> sReholdAfterLoad = new List<ulong>();
+        static string sReholdKey;  // save file + world of sReholdAfterLoad; a load of another save or world clears the list
         static readonly FreezeCore.Limiter sLines = new FreezeCore.Limiter(5);
         static bool sInSave;
         static string sResult, sCommand;
 
         // counters (Status, and the release line's guard hits)
         internal static int cPump, cActors, cDesc, cListener, cDecay, cHolds, cReleases, cRefused, cErrors, cSaveRelease,
-            cSaveRehold, cAgingReadd, cLoadRehold, cAlarmDropped, cOneShotR2, cChecksPass, cChecksFail;
+            cSaveRehold, cAgingReadd, cLoadRehold, cAlarmDropped, cOneShotR2, cChecksPass, cChecksFail, cUnhideSkip, cHookErrors,
+            cReleaseFail, cSelectedRelease, cLoadCleared;
+        static string sBracket = "not registered";
 
         class Seg { public long H, Now; }
         class HeldTimer { public object T; public long Deadline, Period; public int Rule; public string Name; }
@@ -87,6 +95,7 @@ namespace Atlas
             public Dictionary<string, Item> Pre, Stamps; public List<Seg> Segs = new List<Seg>();
             public long AutoReleaseAt;  // 0 = none
             public int Pump0, Actors0, Desc0, Listener0, Decay0;
+            public long RelNow, RelH; public string Why; public bool AgingDone, FieldsDone;  // release steps (ReleaseSteps)
         }
 
         // ---- boot ----
@@ -101,13 +110,19 @@ namespace Atlas
             if (on != 1) return;
             sVerbose = verbose == 1;
             int checks = SelfCheck();
-            sOn = checks > 0;
-            if (sOn) ApplyHooks();
+            bool nraas = NraasSp();
+            sOn = checks > 0 && !nraas;  // NRaas StoryProgression loaded: stand down, nothing is swapped
+            if (sOn)
+            {
+                ApplyHooks();
+                sBracket = SaveBracket.Register("freeze", 20, delegate(string kind, bool travelling) { return Freeze.SaveBeginBoxed(kind); },
+                    delegate(object t, string kind, uint r) { Freeze.SaveEndBoxed(t, kind, r); }) ?? "ok";
+            }
             World.OnWorldLoadFinishedEventHandler += delegate { OnLoadFinished(); };
             World.OnWorldQuitEventHandler += delegate { OnQuit(); };
-            Say("atlas:freeze on " + kVersion + " (FreezeLeftBehind=1, Verbose=" + verbose + "), hooks " + sHooksOk + "/" + sHooksAll
+            Say("atlas:freeze on " + kVersion + " (FreezeLeftBehind=1, Verbose=" + verbose + "), hooks " + sHooksOk + "/" + sHooksAll + ", save bracket " + sBracket
                 + ", self-check " + (checks > 0 ? "PASS (" + checks + " checks)" : "FAIL") + ", fields " + Rows().Count + ", pair fields " + FreezeCore.kPairFields.Length
-                + ", hour-of-day callbacks " + FreezeCore.kHourOfDayCallbacks.Length + ", nraas storyprogression " + (NraasSp() ? "loaded (stand down)" : "absent"));
+                + ", hour-of-day callbacks " + FreezeCore.kHourOfDayCallbacks.Length + ", nraas storyprogression " + (nraas ? "loaded (stand down, no swaps)" : "absent"));
         }
 
         // late registration of the native calls: the tuning loader may run before atlas.asi registered them
@@ -139,10 +154,11 @@ namespace Atlas
             Hook(typeof(Relationship), "DecayAll", Type.EmptyTypes, typeof(FzStaticHooks), "DecayHook", "DecayOrig");
             Hook(typeof(Household.Members), "GetActorsOfType", new Type[] { typeof(CASAGSAvailabilityFlags) }, typeof(FzMembersHook), "ActorsHook", "ActorsOrig");
             Hook(typeof(EventListener), "DoesEventApply", new Type[] { typeof(Event) }, typeof(FzListenerHook), "ApplyHook", "ApplyOrig");
-            Hook(typeof(LoadSaveManager), "SaveGame", new Type[] { typeof(LoadSaveFileInfo), typeof(bool) }, typeof(FzStaticHooks), "SaveHook", "SaveOrig");
-            Hook(typeof(LoadSaveManager), "SaveTravel", Type.EmptyTypes, typeof(FzStaticHooks), "TravelHook", "TravelOrig");
-            // H2 description-list sites (P-d): the method runs with held Sims out of their household's lists
-            Hook(G("Sims3.Gameplay.GameStates"), "PostTravelingFixUp", Type.EmptyTypes, typeof(FzStaticHooks), "PostTravelHook", "PostTravelOrig");
+            // saves go through the shared SaveBracket (Boot); a household export (Bin, edit town; X1) is bracketed the same way here
+            Hook(typeof(Sims3.SimIFace.CustomContent.DownloadContent), "ExportHousehold", new Type[] { typeof(string), typeof(Sims3.SimIFace.CustomContent.IMetaTagExporter) }, typeof(FzStaticHooks), "ExportHook", "ExportOrig");
+            // H2 description-list sites (P-d), read-only ones only (none of them changes household membership; PostTravelingFixUp
+            // does and is left out: a travel goes through the save and export brackets instead): the method runs with held
+            // Sims out of their household's lists
             Hook(G("Sims3.Gameplay.ActorSystems.AlienUtils"), "AlienVisitationCallBack", Type.EmptyTypes, typeof(FzStaticHooks), "AlienHook", "AlienOrig");
             Hook(typeof(Household.ReportCardHelper), "ReportCardArrives", Type.EmptyTypes, typeof(FzInstanceHooks), "VoidHook0", "VoidOrig0");
             Hook(typeof(Household), "OneDayPassedUniversityUpdates", Type.EmptyTypes, typeof(FzInstanceHooks), "VoidHook1", "VoidOrig1");
@@ -186,63 +202,58 @@ namespace Atlas
             return t;
         }
 
-        internal static void Unhide(FreezeCore.HideToken t) { FreezeCore.Unhide(t); }
+        static bool StillOwns(IList l, object item)
+        {
+            SimDescription d = item as SimDescription;
+            Household hh = d != null ? d.Household : null;
+            if (hh == null || hh.CurrentMembers == null) return false;
+            return ReferenceEquals(l, hh.CurrentMembers.AllSimDescriptionList) || ReferenceEquals(l, hh.CurrentMembers.SimDescriptionList) || ReferenceEquals(l, hh.CurrentMembers.PetSimDescriptionList);
+        }
+        static readonly FreezeCore.Owns sStillOwns = StillOwns;
 
-        // Does this object belong to a held Sim? Sim and description by identity; world objects, households and lots never
-        // (their own state is not the Sim's); helper objects (occults, occupations, gigs, wish nodes, controllers, closures)
-        // by their fields of type Sim / SimDescription, through link objects (relationship, occupation, occult, job spec)
-        // up to depth 3. Field lists cached per type.
+        internal static void Unhide(FreezeCore.HideToken t)
+        {
+            int skipped = FreezeCore.Unhide(t, sStillOwns);
+            if (skipped == 0) return;
+            cUnhideSkip += skipped;
+            if (sLines.Allow("unhide-skip")) Say("atlas:freeze unhide-skip " + skipped + ": the call moved a held Sim out of its household, not put back");
+        }
+
+        // Does this object belong to a held Sim? Owner only (FreezeCore.Owner): Sim and description by identity; world
+        // objects, households, lots and relationships never; helper objects by their owner fields (Occupation.OwnerDescription,
+        // AgingState.SimDescription, Opportunity.Actor, a closure's this, ...) and owned containers (occupation, occult) up to
+        // depth 3. A second-party field (Boss, coworkers, SimDescriptionB, a target) never links. Field lists cached per type.
         static readonly Dictionary<Type, FieldInfo[]> sLinkFields = new Dictionary<Type, FieldInfo[]>();
         static readonly Dictionary<object, ulong> sLinkCache = new Dictionary<object, ulong>(new RefEq());
+        const int kLinkCacheMax = 4096;  // the cache is dropped whole past this (and at every hold and release)
         class RefEq : IEqualityComparer<object>
         {
             public new bool Equals(object a, object b) { return ReferenceEquals(a, b); }
             public int GetHashCode(object o) { return RuntimeHelpers.GetHashCode(o); }
         }
 
-        internal static ulong LinkedHeld(object o) { return LinkedHeld(o, 0); }
+        static bool Terminal(object o, out ulong id)
+        {
+            id = 0;
+            Sim s = o as Sim;
+            if (s != null) { if (IsHeldSim(s)) id = s.SimDescription.SimDescriptionId; return true; }
+            SimDescription d = o as SimDescription;
+            if (d != null) { if (IsHeld(d)) id = d.SimDescriptionId; return true; }
+            return o is GameObject || o is Household || o is Lot || o is Relationship;
+        }
+        static bool FollowType(Type t) { return typeof(Occupation).IsAssignableFrom(t) || typeof(OccultBaseClass).IsAssignableFrom(t); }
+        static readonly FreezeCore.Ident sTerminal = Terminal;
+        static readonly FreezeCore.Follow sFollow = FollowType;
 
-        static ulong LinkedHeld(object o, int depth)
+        internal static ulong LinkedHeld(object o)
         {
             if (o == null || sHeldCount == 0) return 0;
-            Sim s = o as Sim;
-            if (s != null) return IsHeldSim(s) ? s.SimDescription.SimDescriptionId : 0;
-            SimDescription d = o as SimDescription;
-            if (d != null) return IsHeld(d) ? d.SimDescriptionId : 0;
-            if (o is GameObject || o is Household || o is Lot || o is string || o.GetType().IsPrimitive) return 0;
-            if (depth > 3) return 0;
             ulong id;
-            if (depth == 0 && sLinkCache.TryGetValue(o, out id)) return id;
-            id = 0;
-            foreach (FieldInfo f in LinkFields(o.GetType()))
-            {
-                object v;
-                try { v = f.GetValue(o); } catch (Exception) { continue; }
-                if (v == null) continue;
-                id = LinkedHeld(v, depth + 1);
-                if (id != 0) break;
-            }
-            if (depth == 0) sLinkCache[o] = id;
+            if (sLinkCache.TryGetValue(o, out id)) return id;
+            id = FreezeCore.Owner(o, sTerminal, sFollow, sLinkFields, 0);
+            if (sLinkCache.Count >= kLinkCacheMax) sLinkCache.Clear();
+            sLinkCache[o] = id;
             return id;
-        }
-
-        static bool IsLinkType(Type t)
-        {
-            return typeof(Sim).IsAssignableFrom(t) || typeof(SimDescription).IsAssignableFrom(t) || typeof(Relationship).IsAssignableFrom(t)
-                || typeof(Occupation).IsAssignableFrom(t) || typeof(OccultBaseClass).IsAssignableFrom(t)
-                || t.Name.EndsWith("CreationSpec") || t.Name == "Gig" || t.Name.EndsWith("Job") || t == typeof(object);
-        }
-
-        static FieldInfo[] LinkFields(Type t)
-        {
-            FieldInfo[] r;
-            if (sLinkFields.TryGetValue(t, out r)) return r;
-            List<FieldInfo> l = new List<FieldInfo>();
-            for (Type c = t; c != null && c != typeof(object); c = c.BaseType)
-                foreach (FieldInfo f in c.GetFields(kInst | BindingFlags.DeclaredOnly))
-                    if (!f.FieldType.IsValueType && f.FieldType != typeof(string) && IsLinkType(f.FieldType) && !(f.FieldType == typeof(object) && f.Name == "_target")) l.Add(f);
-            sLinkFields[t] = r = l.ToArray();
-            return r;
         }
 
         static Dictionary<EventTypeId, bool> sIntegrity;
@@ -331,10 +342,9 @@ namespace Atlas
         // ---- aging (§11.2 row 5) ----
 
         static FieldInfo fAgingStates;
-        static MethodInfo mCancelAging;
         static IList AgingList()
         {
-            if (fAgingStates == null) { fAgingStates = typeof(AgingManager).GetField("AgingStates", kInst); mCancelAging = typeof(AgingManager).GetMethod("CancelAgingAlarmsForSim", kInst); }
+            if (fAgingStates == null) fAgingStates = typeof(AgingManager).GetField("AgingStates", kInst);
             return AgingManager.Singleton != null && fAgingStates != null ? fAgingStates.GetValue(AgingManager.Singleton) as IList : null;
         }
 
@@ -353,14 +363,15 @@ namespace Atlas
         {
             IList l = AgingList();
             if (l == null || h.Aging == null) return;
-            if (!l.Contains(h.Aging)) l.Insert(Math.Min(h.AgingIndex, l.Count), h.Aging);
-            if (mCancelAging != null) mCancelAging.Invoke(AgingManager.Singleton, new object[] { h.Aging });  // EA re-arms at its next daily pass
+            if (!l.Contains(h.Aging)) l.Insert(Math.Min(h.AgingIndex, l.Count), h.Aging);  // no cancel: its alarms came back by rule R
             h.Aging = null; h.AgingIndex = -1;
         }
 
         // hourly: anything that put a held Sim back on the aging list (EA's load re-add, NRaas CleanupAging) is undone
         static void HourlyCheck()
         {
+            try { ReleaseSelected(); } catch (Exception e) { Error("hourly selected", 0, e); }
+            try { if (sRelPending.Count > 0) RetryPending(); } catch (Exception e) { Error("hourly retry", 0, e); }
             IList l = AgingList();
             if (l == null) return;
             foreach (Held h in sHeld.Values)
@@ -639,15 +650,13 @@ namespace Atlas
             }
             if (d.Occupation != null) { Val(s, "job", d.Occupation.Guid + " level " + d.Occupation.Level); Prims(s, "job/", d.Occupation); }
             foreach (KeyValuePair<string, Item> kv in Stamps(h)) s[kv.Key] = kv.Value;
-            // alarms: by callback name and rank of deadline; the aging state's alarms are re-armed by EA's daily pass after a
-            // release, so they are listed apart and not compared
+            // alarms, the aging state's included (they come back by rule R like the rest): by callback name and rank of deadline
             List<HeldTimer> ts = new List<HeldTimer>();
             foreach (object t in timers) ts.Add(Describe(t));
             ts.Sort(delegate(HeldTimer a, HeldTimer b) { int c = string.CompareOrdinal(a.Name, b.Name); return c != 0 ? c : a.Deadline.CompareTo(b.Deadline); });
             Dictionary<string, int> ord = new Dictionary<string, int>();
             foreach (HeldTimer t in ts)
             {
-                if (t.Name.StartsWith("AgingState.")) continue;
                 int n; ord.TryGetValue(t.Name, out n); ord[t.Name] = n + 1;
                 Item it = new Item(); it.Kind = 'A'; it.L = t.Deadline; it.Rule = t.Rule; it.Period = t.Period;
                 s["alarm/" + t.Name + "#" + n] = it;
@@ -739,6 +748,7 @@ namespace Atlas
             if (d == null) return Refuse(d, "no-sim");
             if (sInSave && pre == null) return Refuse(d, "in-save");
             if (sHeld.ContainsKey(d.SimDescriptionId)) return Refuse(d, "already-held");
+            if (sRelPending.ContainsKey(d.SimDescriptionId)) return Refuse(d, "release-pending");
             if (d.Household == null || d.Household != Household.ActiveHousehold) return Refuse(d, "not-active-household");
             if (d.CreatedSim == null) return Refuse(d, "no-sim-object");
             if (d.CreatedSim == Sim.ActiveActor) return Refuse(d, "selected");
@@ -787,35 +797,78 @@ namespace Atlas
             return ReleaseCore(h, why);
         }
 
+        // Release: every timer and every step has its own try. A Sim whose timers or aging state did not all go back stays
+        // in sRelPending (a new hold of it is refused) and the hourly check retries the rest; the release line says FAIL
+        // with the count, so a failure is never silent. Field errors are counted but not retried (a retry would move the
+        // fields that did move twice).
+        static readonly Dictionary<ulong, Held> sRelPending = new Dictionary<ulong, Held>();
+
         static string ReleaseCore(Held h, string why)
         {
             sHeld.Remove(h.Id); sHeldCount = sHeld.Count; sLinkCache.Clear();
-            long now = SimClock.CurrentTicks, H = h.Start > 0 ? now - h.Start : 0;
-            int back = 0, dropped = 0, r1 = 0, r2 = 0, r3 = 0, fields = 0, days = 0, written = 0;
-            string step = "alarms";
-            try
-            {
-                object q = fQueue.GetValue(AlarmManager.Global);
-                foreach (HeldTimer t in h.Timers)
-                {
-                    if (!StillRegistered(t.T)) { dropped++; cAlarmDropped++; Verbose("alarm-drop", "sim " + h.Id + " " + t.Name + " cancelled while held"); continue; }
-                    long nd = FreezeCore.NewDeadline(t.Rule, t.Deadline, t.Period, now, H);
-                    SetDeadline(t.T, nd);
-                    mQueueAdd.Invoke(q, new object[] { nd, t.T });
-                    back++;
-                    if (t.Rule == FreezeCore.kR1) r1++; else if (t.Rule == FreezeCore.kR3) r3++; else r2++;
-                }
-                step = "aging"; AgingBack(h);
-                step = "fields"; if (H > 0) fields = ShiftFields(h, H, ref days, ref written);
-            }
-            catch (Exception e) { Error("release " + step, h.Id, e); }
+            h.RelNow = SimClock.CurrentTicks; h.RelH = h.Start > 0 ? h.RelNow - h.Start : 0; h.Why = why;
+            h.AgingDone = false; h.FieldsDone = false;
             cReleases++;
-            Seg sg = new Seg(); sg.H = H; sg.Now = now; h.Segs.Add(sg);
-            string line = "atlas:freeze RESULT PASS release sim " + h.Id + " (" + why + "): H " + H + " ticks (" + (H / (double)FreezeCore.kTicksPerHour).ToString("0.00")
+            Seg sg = new Seg(); sg.H = h.RelH; sg.Now = h.RelNow; h.Segs.Add(sg);
+            return ReleaseSteps(h);
+        }
+
+        static string ReleaseSteps(Held h)
+        {
+            long now = h.RelNow, H = h.RelH;
+            int back = 0, dropped = 0, r1 = 0, r2 = 0, r3 = 0, fields = 0, days = 0, written = 0, fails = 0;
+            object q = null;
+            try { q = fQueue.GetValue(AlarmManager.Global); }
+            catch (Exception e) { fails++; Error("release alarm-queue", h.Id, e); }
+            if (q != null)
+                foreach (HeldTimer t in new List<HeldTimer>(h.Timers))
+                {
+                    try
+                    {
+                        if (!StillRegistered(t.T)) { dropped++; cAlarmDropped++; Verbose("alarm-drop", "sim " + h.Id + " " + t.Name + " cancelled while held"); }
+                        else
+                        {
+                            long nd = FreezeCore.NewDeadline(t.Rule, t.Deadline, t.Period, now, H);
+                            SetDeadline(t.T, nd);
+                            mQueueAdd.Invoke(q, new object[] { nd, t.T });
+                            back++;
+                            if (t.Rule == FreezeCore.kR1) r1++; else if (t.Rule == FreezeCore.kR3) r3++; else r2++;
+                        }
+                        h.Timers.Remove(t);
+                    }
+                    catch (Exception e) { fails++; Error("release alarm " + t.Name, h.Id, e); }
+                }
+            if (!h.AgingDone)
+            {
+                try { AgingBack(h); h.AgingDone = true; }
+                catch (Exception e) { fails++; Error("release aging", h.Id, e); }
+            }
+            if (!h.FieldsDone)
+            {
+                int e0 = cErrors;
+                try { if (H > 0) fields = ShiftFields(h, H, ref days, ref written); }
+                catch (Exception e) { Error("release fields", h.Id, e); }
+                h.FieldsDone = true;
+                fails += cErrors - e0;
+            }
+            bool pending = h.Timers.Count > 0 || !h.AgingDone;
+            if (pending) sRelPending[h.Id] = h; else sRelPending.Remove(h.Id);
+            if (fails > 0) cReleaseFail++;
+            string line = "atlas:freeze RESULT " + (fails == 0 ? "PASS" : "FAIL") + " release sim " + h.Id + " (" + h.Why + "): H " + H + " ticks (" + (H / (double)FreezeCore.kTicksPerHour).ToString("0.00")
                 + " h), alarms back " + back + " (R1 " + r1 + " R2 " + r2 + " R3 " + r3 + ", dropped " + dropped + "), stamps moved " + fields + " (whole days " + days + ", written while held " + written + ")"
-                + ", guard hits pump " + (cPump - h.Pump0) + " actors " + (cActors - h.Actors0) + " descriptions " + (cDesc - h.Desc0) + " listeners " + (cListener - h.Listener0) + " decay " + (cDecay - h.Decay0);
-            if (why != "save" || sLines.Allow("save-release")) Say(line);
+                + ", guard hits pump " + (cPump - h.Pump0) + " actors " + (cActors - h.Actors0) + " descriptions " + (cDesc - h.Desc0) + " listeners " + (cListener - h.Listener0) + " decay " + (cDecay - h.Decay0)
+                + (fails > 0 ? ", failed steps " + fails + (pending ? " (pending: " + h.Timers.Count + " timers" + (h.AgingDone ? "" : ", aging") + ", retried hourly)" : "") : "");
+            if (h.Why != "save" || fails > 0 || sLines.Allow("save-release")) Say(line);
             return line;
+        }
+
+        static void RetryPending()
+        {
+            foreach (Held h in new List<Held>(sRelPending.Values))
+            {
+                string r = ReleaseSteps(h);
+                Say("atlas:freeze release-retry sim " + h.Id + ": " + (sRelPending.ContainsKey(h.Id) ? "still pending" : "done") + " (" + r + ")");
+            }
         }
 
         // the check at a final release: pre snapshot through the segments against now
@@ -841,15 +894,28 @@ namespace Atlas
 
         // ---- save bracket (§11.2 "release before every native save, hold again after") ----
 
-        internal static object SaveBeginBoxed(string kind) { return SaveBegin(kind); }
-        internal static void SaveEndBoxed(object l, string kind, uint result) { SaveEnd(l as List<Held>, kind, result); }
+        // never throws: a failure is logged and the save goes on (with what was released so far)
+        internal static object SaveBeginBoxed(string kind)
+        {
+            try { return SaveBegin(kind); }
+            catch (Exception e) { Error("save-begin " + kind, 0, e); return null; }
+        }
+        internal static void SaveEndBoxed(object l, string kind, uint result)
+        {
+            try { SaveEnd(l as List<Held>, kind, result); }
+            catch (Exception e) { sInSave = false; Error("save-end " + kind, 0, e); }
+        }
 
         static List<Held> SaveBegin(string kind)
         {
             if (sHeldCount == 0) return null;
             sInSave = true;
             List<Held> l = new List<Held>(sHeld.Values);
-            foreach (Held h in l) { ReleaseCore(h, "save"); cSaveRelease++; }
+            foreach (Held h in l)
+            {
+                try { ReleaseCore(h, "save"); cSaveRelease++; }
+                catch (Exception e) { Error("save-release", h.Id, e); }
+            }
             Say("atlas:freeze " + kind + " released " + l.Count + " before the native save");
             return l;
         }
@@ -873,6 +939,15 @@ namespace Atlas
         {
             sLines.Reset();
             AlarmManager.Global.AddAlarmRepeating(1f, TimeUnit.Hours, HourlyCheck, 1f, TimeUnit.Hours, "Atlas freeze hourly check", AlarmType.NeverPersisted, null);
+            EventTracker.AddListener(EventTypeId.kEventSimSelected, OnSimSelected);  // static handler: no target, never held
+            string key = SaveKey();
+            if (sReholdAfterLoad.Count > 0 && key != sReholdKey)
+            {
+                cLoadCleared++;
+                Say("atlas:freeze load-rehold cleared " + sReholdAfterLoad.Count + ": another save or world loaded");
+                sReholdAfterLoad.Clear();
+            }
+            sReholdKey = key;
             if (sReholdAfterLoad.Count == 0) return;
             // after EA's and NRaas Overwatch's load-up (both put the Sim back on the aging list), 1 sim-minute later
             AlarmManager.Global.AddAlarm(1f, TimeUnit.Minutes, ReholdAfterLoad, "Atlas freeze re-hold after load", AlarmType.NeverPersisted, null);
@@ -891,15 +966,42 @@ namespace Atlas
             }
         }
 
+        static string SaveKey()
+        {
+            string save = "", world = "";
+            try { save = Sims3.Gameplay.GameStates.LoadFileName ?? ""; } catch (Exception) { }
+            try { world = World.GetWorldFileName() ?? ""; } catch (Exception) { }
+            return save + "|" + world;
+        }
+
+        // the selected Sim is never held (checked live): selecting a held Sim releases it
+        static ListenerAction OnSimSelected(Event e)
+        {
+            try { ReleaseSelected(); } catch (Exception ex) { Error("selected", 0, ex); }
+            return ListenerAction.Keep;
+        }
+
+        static void ReleaseSelected()
+        {
+            Sim a = Sim.ActiveActor;
+            if (a == null || a.SimDescription == null || !IsHeld(a.SimDescription)) return;
+            ulong id = a.SimDescription.SimDescriptionId;
+            cSelectedRelease++;
+            Say("atlas:freeze selected sim " + id + ": held Sim selected, released");
+            sResult = FinalRelease(id, "selected"); sCommand = "release";
+        }
+
         static void OnQuit()
         {
             // a quit without a save: nothing of the hold is in any file; the ids are kept for an in-session reload
+            if (sHeldCount > 0) sReholdKey = SaveKey();
             foreach (ulong id in sHeld.Keys) if (!sReholdAfterLoad.Contains(id)) sReholdAfterLoad.Add(id);
-            if (sHeldCount > 0) Say("atlas:freeze quit with " + sHeldCount + " held: dropped, held again after the next load of this session");
-            sHeld.Clear(); sHeldCount = 0; sLinkCache.Clear();
+            if (sHeldCount > 0) Say("atlas:freeze quit with " + sHeldCount + " held: dropped, held again after the next load of the same save and world");
+            sHeld.Clear(); sHeldCount = 0; sLinkCache.Clear(); sRelPending.Clear();
         }
 
         // Callers outside this file (the region switch, RG-3) name the Sims to hold after a load.
+        // The list is kept for the next load of the same save and world only (sReholdKey).
         public static void HoldAfterLoad(ulong id) { if (!sReholdAfterLoad.Contains(id)) sReholdAfterLoad.Add(id); }
 
         // ---- commands (debug and test: hold / release / watch for N sim-hours) ----
@@ -1029,6 +1131,8 @@ namespace Atlas
             double hours = 0;
             foreach (Held h in sHeld.Values) hours = Math.Max(hours, (SimClock.CurrentTicks - h.Start) / (double)FreezeCore.kTicksPerHour);
             r["on"] = sOn; r["held"] = sHeldCount; r["heldHours"] = hours; r["watching"] = sWatch != null;
+            r["watchHours"] = sWatch != null ? (SimClock.CurrentTicks - sWatch.Start) / (double)FreezeCore.kTicksPerHour : 0.0;
+            r["pending"] = sRelPending.Count;
             r["command"] = sCommand ?? ""; r["result"] = sResult ?? "";
             r["pass"] = sResult != null && sResult.StartsWith("atlas:freeze RESULT PASS");
             r["failed"] = sResult != null && !sResult.StartsWith("atlas:freeze RESULT PASS");
@@ -1038,10 +1142,12 @@ namespace Atlas
 
         public static string Status()
         {
-            string s = "atlas:freeze status: on " + sOn + ", hooks " + sHooksOk + "/" + sHooksAll + ", held " + sHeldCount + ", holds " + cHolds + ", releases " + cReleases
+            string s = "atlas:freeze status: on " + sOn + ", hooks " + sHooksOk + "/" + sHooksAll + ", save bracket " + sBracket + ", held " + sHeldCount + ", release pending " + sRelPending.Count
+                + ", holds " + cHolds + ", releases " + cReleases + " (failed " + cReleaseFail + ", selected " + cSelectedRelease + ")"
                 + ", refused " + cRefused + ", errors " + cErrors + ", guard hits pump " + cPump + " actors " + cActors + " descriptions " + cDesc + " listeners " + cListener + " decay " + cDecay
                 + ", save release " + cSaveRelease + " re-hold " + cSaveRehold + ", load re-hold " + cLoadRehold + ", aging re-added " + cAgingReadd + ", alarms dropped " + cAlarmDropped + ", one-shot R2 " + cOneShotR2
-                + ", checks pass " + cChecksPass + " fail " + cChecksFail + ", suppressed lines: " + sLines.Summary();
+                + ", checks pass " + cChecksPass + " fail " + cChecksFail + ", unhide skipped " + cUnhideSkip + ", hook errors " + cHookErrors
+                + ", load re-hold cleared " + cLoadCleared + ", link cache " + sLinkCache.Count + "/" + kLinkCacheMax + ", suppressed lines: " + sLines.Summary();
             Say(s);
             return s;
         }
@@ -1090,7 +1196,17 @@ namespace Atlas
     {
         public void UpdateHook()
         {
-            if (Freeze.sHeldCount != 0 && Freeze.IsHeldSim(((Autonomy)(object)this).Actor)) { Freeze.cPump++; return; }
+            if (Freeze.sHeldCount != 0)
+            {
+                bool held = false;
+                try
+                {
+                    Sim a = ((Autonomy)(object)this).Actor;
+                    held = a != Sim.ActiveActor && Freeze.IsHeldSim(a);  // the selected Sim always runs (checked live)
+                }
+                catch (Exception) { Freeze.cHookErrors++; }
+                if (held) { Freeze.cPump++; return; }
+            }
             UpdateOrig();
         }
         public void UpdateOrig() { }
@@ -1101,7 +1217,11 @@ namespace Atlas
         public List<Sim> ActorsHook(CASAGSAvailabilityFlags type)
         {
             List<Sim> r = ActorsOrig(type);
-            if (Freeze.sHeldCount != 0 && r != null && r.RemoveAll(Freeze.IsHeldSim) > 0) Freeze.cActors++;
+            if (Freeze.sHeldCount != 0 && r != null)
+            {
+                try { if (r.RemoveAll(Freeze.IsHeldSim) > 0) Freeze.cActors++; }
+                catch (Exception) { Freeze.cHookErrors++; }
+            }
             return r;
         }
         public List<Sim> ActorsOrig(CASAGSAvailabilityFlags type) { return null; }
@@ -1111,7 +1231,13 @@ namespace Atlas
     {
         public bool ApplyHook(Event e)
         {
-            if (Freeze.sHeldCount != 0 && Freeze.ListenerHeld((EventListener)(object)this, e)) return false;
+            if (Freeze.sHeldCount != 0)
+            {
+                bool held = false;
+                try { held = Freeze.ListenerHeld((EventListener)(object)this, e); }
+                catch (Exception) { Freeze.cHookErrors++; }
+                if (held) return false;
+            }
             return ApplyOrig(e);
         }
         public bool ApplyOrig(Event e) { return false; }
@@ -1146,36 +1272,30 @@ namespace Atlas
         {
             if (Freeze.sHeldCount == 0) { DecayOrig(); return; }
             // the held Sims' pairs leave the decay tables for this pass (the way the loop skips a boarding-school pupil)
+            // Slot order: a held Sim's own row is swapped in place (same key), but its pair leaves each partner's row and goes
+            // back at the end of that row, so the partner's enumeration order changes after a pass (the values do not).
             Dictionary<SimDescription, Dictionary<SimDescription, Relationship>> all = Relationship.sAllRelationships;
-            FreezeCore.PullToken<SimDescription, Relationship> t = FreezeCore.PullOut(all, Freeze.IsHeld);
-            if (t.RowKey.Count > 0) Freeze.cDecay++;
-            try { DecayOrig(); }
-            finally { FreezeCore.PutBack(all, t); }
+            FreezeCore.PullToken<SimDescription, Relationship> t = null;
+            try
+            {
+                t = FreezeCore.PullOut(all, Freeze.IsHeld);
+                if (t.RowKey.Count > 0) Freeze.cDecay++;
+                DecayOrig();
+            }
+            finally { if (t != null) FreezeCore.PutBack(all, t); }
         }
         public static void DecayOrig() { }
 
-        public static uint SaveHook(LoadSaveFileInfo info, bool travelling)
+        // household export (X1): released before, held again after, like a save
+        public static bool ExportHook(string name, Sims3.SimIFace.CustomContent.IMetaTagExporter tags)
         {
-            object l = Freeze.SaveBeginBoxed("save");
-            uint r = 0;
-            try { r = SaveOrig(info, travelling); }
-            finally { Freeze.SaveEndBoxed(l, "save", r); }
+            object l = Freeze.SaveBeginBoxed("export");
+            bool r = false;
+            try { r = ExportOrig(name, tags); }
+            finally { Freeze.SaveEndBoxed(l, "export", r ? 0u : 1u); }
             return r;
         }
-        public static uint SaveOrig(LoadSaveFileInfo info, bool travelling) { return 14; }
-
-        public static uint TravelHook()
-        {
-            object l = Freeze.SaveBeginBoxed("travel-save");
-            uint r = 0;
-            try { r = TravelOrig(); }
-            finally { Freeze.SaveEndBoxed(l, "travel-save", r); }
-            return r;
-        }
-        public static uint TravelOrig() { return 14; }
-
-        public static List<SimDescription> PostTravelHook() { FreezeCore.HideToken t = Freeze.Hide(); try { return PostTravelOrig(); } finally { Freeze.Unhide(t); } }
-        public static List<SimDescription> PostTravelOrig() { return null; }
+        public static bool ExportOrig(string name, Sims3.SimIFace.CustomContent.IMetaTagExporter tags) { return false; }
         public static void AlienHook() { FreezeCore.HideToken t = Freeze.Hide(); try { AlienOrig(); } finally { Freeze.Unhide(t); } }
         public static void AlienOrig() { }
         public static void PassportDiedHook(SimDescription d) { FreezeCore.HideToken t = Freeze.Hide(); try { PassportDiedOrig(d); } finally { Freeze.Unhide(t); } }
