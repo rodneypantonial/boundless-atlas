@@ -650,3 +650,22 @@ timeout only in a world, TickCount wrap). All other self-checks as §16.1, PASS.
 tell this build by sha256. Staged: s3 `game-copy/atlas-main10/` (`atlas.asi` `f7bc229d...`, `atlas-oop.dll`
 `db70f9aa...` = atlas-main8) and `game-copy/mod-sets/atlas-main10/` (`atlas.package` `64629489...`). Not proven in the
 game: an Oop=1 job should show `atlas:ready freeze waiting` at tuning time and `decided ... registered` at world load.
+
+### 16.3 Terrain tile, paint and height pagers on main (0.3.14)
+
+Merged `feature/terrain-tile-pager-1126` (e23bae3, docs/044 TP-1..TP-6, TP-5 heights with the `HeightShapeGuard` EA
+fix; region store protocol 4, plugin version 3) on 02a535f as 0af2099, no conflicts (the branch was already on 953ffc8
+and called itself 0.3.14). No internal-call group: the pagers install through the patch registry, so with `Oop=1` they
+run at the release, which the Ready bit 1 now reports. Start line `atlas 0.3.14 p1=2 loadA=4 w8192=1 rings=2 fz=3
+rebase=2 oop=3 seed=1 born=2 tiles=1 paint=1 heights=1`.
+
+Self-checks of the merged build: everything of §16.2 PASS (rundll32 P1 30, physics 14, loader A 20, born 22, reader 13,
+rings 41, rebase 195, W8192 212, ready 12; readable 9; freeze 444, park 64, savebracket 18, seedsims 53333, ready 62;
+stream reader 76, ctor census 11; world and CAW tools), plus `atlas-oop.dll` built (x64, `/W4 /WX`), store unit 99/99,
+`test-tiles` 24/24, `test-paint` 24/24, `test-heights` 96/96, terrainopt oracle 108/108 bit-identical, paint oracle
+800/800, heights oracle 1000/1000 (EA bytes in Unicorn on the game copy). Not run: the Apex-host round trip (`run.ps1`
+needs an Apex PR #158 checkout; none on this machine). Staged: s3 `game-copy/atlas-main11/` (`atlas.asi` `225ae6f1...`,
+`atlas-oop.dll` `d33367ec...`, protocol 4) and `game-copy/mod-sets/atlas-main11/` (`atlas.package` `64629489...` =
+atlas-main10). s3 queue `atlas-tile-pager-1126` (branch `feature/atlas-tile-pager-queue-1126` 7c617b6d5) repinned to
+it: pins of asi, mod set and plugin, logRequire `atlas:icalls ready 3`, and repro `atlas-tp-strip-8192` waits for `log`,
+`oop` and ready >= 1 at the menu and for ready 3 and waiting 0 after the world load. Dry-run 7/7.
