@@ -1,4 +1,4 @@
-# 028. CAW harness: road step, routing step, B7 patch DLL, MR-2 job (2026-11-26)
+# 032. CAW harness: road step, routing step, B7 patch DLL, MR-2 job (2026-11-26)
 
 Build only. **No CAW run**: a game chain was running, and the runner refuses to start CAW beside TS3W (docs/009
 §10.2). Everything below is built, self-checked offline and dry-run; the jobs of §5 wait for a quiet machine.
@@ -61,11 +61,30 @@ lies within the snap range of a road end placed at its centre, junction rotation
 
 ## 3. B7: CAW-side patches (`native/caw-b7`)
 
-One DLL, two ways in: dropped next to a player's `CAW.exe` as `winmm.dll` (the engine imports it by name, docs/009
-§7), or loaded by full path by the harness host after the engine DLL (`ATLAS_CAW_B7_DLL`), so the harness tests the
-same file and `caw-copy/` stays stock. All winmm exports (193 on this machine) are forwarded to the system copy by
-generated stubs (`node tools/caw/caw-b7.ts build` writes `out/winmm-forwards.h` from `SysWOW64\winmm.dll`, then
-`build.cmd`, MSVC x86, `/W4 /WX`). Switches in `atlascaw.ini [CawB7]`, all default 0. Guards: link stamp and image
+One DLL, two ways in, and they are not the same test:
+
+- **Player path**: dropped next to a player's `CAW.exe` as `winmm.dll`. The loader maps it as a dependency of the
+  engine DLL (the engine imports `winmm.dll` by name, docs/009 §7; winmm is not a KnownDLL), before the engine
+  DLL's own init. Job `player-path-b7.json` (key `playerPath`) runs this on a scratch copy of CAW.
+- **Harness path**: the host loads it by full path after the engine DLL is up (`ATLAS_CAW_B7_DLL`) and calls its
+  export `AtlasCawInit`; `caw-copy/` stays stock. Other time, other caller, and `SizeList` finds no `CAW.exe`
+  image there (I-032-3). That the harness path shows what a player gets is **[inferred]** only (I-032-4); the
+  player-path job is the check.
+
+`DllMain` only sets up the log lock (loader lock: no ini, log, load or thread there). The rest runs once in a
+deferred init, from whichever comes first: the first call through any winmm stub (player path) or `AtlasCawInit`
+(harness path); the start line names it (`init from first winmm call (<export>)` / `init from AtlasCawInit`). If
+`Sims3Common.dll` is not mapped then, the install waits for its load (`LdrRegisterDllNotification`, unregistered
+at unload) and logs `path: load notification`; otherwise `path: direct`. That the physics root is not read before
+the first winmm call is [inferred] (I-032-5); the paint and size-list sites run only at load, save and the New World
+dialog.
+
+All winmm exports (193 on this machine) go to the system copy through generated stubs (`node tools/caw/caw-b7.ts
+build` writes `out/winmm-forwards.h` from `SysWOW64\winmm.dll`, then `build.cmd`, MSVC x86, `/W4 /WX`). Each stub
+jumps through its slot; an empty slot is filled on first use (`GetProcAddress` on `<system dir>\winmm.dll`). An
+export the system copy lacks logs `winmm forward <name>: FAILED` and raises exception `0xE0CA7B01`; a stub never
+jumps through NULL. Log: `atlascaw.log` beside the DLL, or `ATLAS_CAW_B7_LOG`; when that folder is not writable
+(CAW under Program Files), `Documents\Electronic Arts\The Sims 3\ts3native\atlas\atlascaw.log`. Switches in `atlascaw.ini [CawB7]`, all default 0. Guards: link stamp and image
 size of this CAW build, then the bytes of every site; all-or-nothing per switch; write under `VirtualProtect`,
 read back.
 
@@ -83,10 +102,12 @@ slot in each reader traced from the header-check call (`+0x2C` / `+0x20` at the 
 to it in either function. Both savers' map is the object at `[owner + 0xC]` that the loader passes to reader 1
 [verified]; that it is the same class with the tile count at `+0x18` is [inferred] from the reader's compare.
 
-Self-check (`node tools/caw/caw-b7.ts check`): rundll32 maps the CAW copy's `Sims3Common.dll` (no imports, no
-DllMain) and `CAW.exe` as images and runs all three patches on them: **PASS** (SizeList installed, PhysicsRoot
-installed, w8192 self-check 212 checks, PaintIndex 7 of 7 sites installed, second install sees its own bytes,
-winmm forwards 193 of 193).
+Self-check (`node tools/caw/caw-b7.ts check`, refused while TS3W / TS3 runs): rundll32 maps the CAW copy's
+`Sims3Common.dll` (no imports, no DllMain) and `CAW.exe` as images. **PASS, 6 of 6 cases**: log fallback to the
+Documents folder; lazy forward (`timeGetTime` through an emptied slot); missing export (exception `0xE0CA7B01`, slot
+stays empty); load notification (engine not mapped, registration, probed with a system DLL the process had not
+loaded, since a mapping without DllMain sends no notification); install of all three switches (SizeList, PhysicsRoot,
+w8192 self-check 212 checks, PaintIndex 7 of 7 sites); second install sees its own bytes. winmm forwards 193 of 193.
 
 Not proven until a CAW run: that the player-mode proxy loads (I-009-1), that the engine's save writes version 4 at
 8192 m through the stubs, that CAW's own reader reopens it, that the size list in a live `CAW.exe` is the copy the
@@ -96,13 +117,15 @@ dialog reads, and CAW's routing writer at 8192 m (14-bit field, docs/008 §2.5, 
 
 | Line | Where |
 |---|---|
-| Start: version, process, ini, switch values read back, winmm forwards resolved | `caw-b7 0.1.0-caw-b7 start: ...` |
+| Start: version, init path, process, ini, log place, switch values read back, winmm forwards found | `caw-b7 0.2.0-caw-b7 start: init from <first winmm call (export) / AtlasCawInit (harness path)>, ..., log <beside the DLL or ATLAS_CAW_B7_LOG / fallback (DLL folder not writable)>, switches read back ...` |
+| Install path | `caw-b7 install: Sims3Common.dll already mapped at 0x... (path: direct)` / `not mapped yet, waiting for its load (path: load notification)` then `loaded at 0x..., installing now (path: load notification)`; `FAILED` when the registration fails |
+| Forward faults | `caw-b7 winmm forward <name> (ordinal N): FAILED, the system winmm has no such export; raising 0xE0CA7B01` |
 | One line per patch applied or refused, with the byte check | `caw SizeList: installed ... (expected 256..2048 matched ...)` / `SKIP bytes differ (found ...)`; `caw PhysicsRoot: ...`; `w8192 caw PaintIndex <site> 0x...: installed (N bytes, expected bytes matched, read back ok)` / `skipped (bytes differ; found ...)`; group line `7 of 7 sites installed`; summary `caw-b7 summary: N of M switches installed` |
 | Counters, no per-tile lines | `w8192 counters: ... tags written v3 N v4 N, wide tiles written N ...` every 15 s when moved |
 | Repeats | identical consecutive lines: first 3, then `(previous line repeated N more times)` |
 | Detail behind a switch | `Verbose=1`: where `CAW.exe` was found, how many image mappings were searched |
-| Host | `b7 load path= ms=` / `b7 fail ... error=`; every step `step begin` / `step end n op ok ms detail` (road: pieces, joined, snapped, roads; routing: dirtyAfter; open / save: size, lots, roads, save log), failures with their reason in `detail`; exceptions, crashes, hangs with the step number (docs/009) |
-| Verdict | the runner judges each run's `runN-caw-b7.log` with `b7Judge`: start line present, switches read back as the job set them, every switch on has its installed line, no FAILED / PARTIAL / self-check FAIL; plus step `expect` keys |
+| Host | `b7 load path= ms= error=0 init=1` / `b7 fail ... error= init=` (the runner judges a `b7 fail` run VOID: nothing about CAW was tested); every step `step begin` / `step end n op ok ms detail` (road: pieces, joined, snapped, roads; routing: dirtyAfter; open / save: size, lots, roads, save log), failures with their reason in `detail`; exceptions, crashes, hangs with the step number (docs/009) |
+| Verdict | the runner judges each run's `runN-caw-b7.log` with `b7Judge`: start line present, switches read back as the job set them, every switch on has its installed line, no FAILED / PARTIAL / self-check FAIL; with `playerPath` also `init from first winmm call`; plus step `expect` keys |
 
 ## 5. Jobs (all dry-run ok; none run)
 
@@ -111,8 +134,9 @@ dialog reads, and CAW's routing writer at 8192 m (14-bit field, docs/008 §2.5, 
 | `strip-road-4096.json` | flat 4096 m, the strip template's 4 lots, road 217 pieces crossing z 2048, routing, save, reopen, `roads=217` read back | quiet, ~5 min |
 | `stitched-4096-lots.json` (docs/017, unchanged) | runnable as is | quiet, ~5 min |
 | `stitched-4096-gates.json` | stitched terrain, 4 lots, gate junction on seam z 2048 at x 3100, two roads snapped to it, routing, save, reopen, sea 29, save | quiet, ~6 min |
-| `world-8192-b7.json` | `b7` all on; flat 8192 m, lots at (500, 500) and (6000, 6000), road 341 pieces across 4096, save (v4 paint), reopen with the DLL | quiet, 30-60 min; memory risk (address space limit 3,900 MB in the job) |
-| `mr2-regions.json` | `--var regions=<root>\InstalledWorlds --var set=<Set>`: per region open, `routing`, save as `routed-<name>.world` | quiet, ~5 min per region |
+| `world-8192-b7.json` | `b7` all on; flat 8192 m, lots at (500, 500) and (6000, 6000), road 341 pieces across 4096, save (v4 paint), reopen with the DLL | quiet, 30-60 min, `timeoutMin` 150 per run; memory risk (address space limit 3,900 MB in the job) |
+| `player-path-b7.json` | `b7` all on, `playerPath`: CAW copied to `<out>\caw-player` (never into `caw-copy/`), DLL beside `CAW.exe` as `winmm.dll`, ini beside it, no env; flat 2048 m, lot, save, reopen. Judged: start line `init from first winmm call`, all switches installed | quiet, ~10 min plus a 294 MB copy |
+| `mr2-regions.json` | `--var regions=<root>\InstalledWorlds --var set=<Set>`: per region open, `routing`, save as `routed-<name>.world` | quiet, ~5 min per region, `timeoutMin` 100 per run (one run per region) |
 
 For MR-2 a split output exists in the scratch folder of this session (`AtlasFlatRt`, four 2048 m regions from
 `AtlasCawFlat_4096.world`, made with the region-files branch tools); any other split works the same.
@@ -121,10 +145,12 @@ For MR-2 a split output exists in the scratch folder of this session (`AtlasFlat
 
 | ID | Claim | Evidence | Verdict |
 |---|---|---|---|
-| V-028-1 | CAW's road tool lays roads through `CmdCreateRoadSpline` / `CmdConnectRoadPorts` / `CmdCreateRoadIntersection` on the undo stack; knots at 0 / 40 / 60 / 100 % | decompile of `NewRoadTool`, the commands, `WorldTerrain` | verified |
-| V-028-2 | CAW's `Sims3Common.dll` has the game's paint sites with the same bytes and stack layout at 7 sites (addresses §3) | capstone, byte checks; self-check install on the real image | verified |
-| V-028-3 | Physics root `0x10ABF334` has one reader, `fld` at `0x10477547` | full-image scan for the address | verified |
-| V-028-4 | The size list at RVA `0x17E70` is 256..2048 in the copy's `CAW.exe` | self-check on the mapped image | verified |
-| I-028-1 | Snapping a road's first piece (port 0) to a junction works like the tool's last-piece snap | symmetry of the API; not run | inferred |
-| I-028-2 | Saver map class = reader map class (tile count at `+0x18`) | same owner field `[+0xC]`, reader compare | inferred |
-| I-028-3 | The harness host maps `CAW.exe` as an image (SizeList there) | not checked; the log line says | inferred |
+| V-032-1 | CAW's road tool lays roads through `CmdCreateRoadSpline` / `CmdConnectRoadPorts` / `CmdCreateRoadIntersection` on the undo stack; knots at 0 / 40 / 60 / 100 % | decompile of `NewRoadTool`, the commands, `WorldTerrain` | verified |
+| V-032-2 | CAW's `Sims3Common.dll` has the game's paint sites with the same bytes and stack layout at 7 sites (addresses §3) | capstone, byte checks; self-check install on the real image | verified |
+| V-032-3 | Physics root `0x10ABF334` has one reader, `fld` at `0x10477547` | full-image scan for the address | verified |
+| V-032-4 | The size list at RVA `0x17E70` is 256..2048 in the copy's `CAW.exe` | self-check on the mapped image | verified |
+| I-032-1 | Snapping a road's first piece (port 0) to a junction works like the tool's last-piece snap | symmetry of the API; not run | inferred |
+| I-032-2 | Saver map class = reader map class (tile count at `+0x18`) | same owner field `[+0xC]`, reader compare | inferred |
+| I-032-3 | The harness host maps `CAW.exe` as an image (SizeList there) | not checked; the log line says | inferred |
+| I-032-4 | The harness path (DLL loaded after the engine's init, `AtlasCawInit`) shows what a player gets (DLL loaded by the loader before the engine's init, first winmm call) | different time and caller; the player path still runs the host, not a plain `CAW.exe` process; `player-path-b7.json` checks the loader-time install | inferred |
+| I-032-5 | No engine code reads the physics root before the first winmm call | the root is read when the physics world is built; not traced | inferred |

@@ -764,8 +764,8 @@ void World8192Install(const char* ini, DWORD stamp) {
   if (done) { HANDLE t = CreateThread(NULL, 0, Counters, NULL, 0, NULL); if (t) CloseHandle(t); }
 }
 
-// ---- CAW (docs/008 B7, docs/028): the same paint stubs in CAW's engine ----
-// Sims3Common.dll of CAW 1.0.5004.18610 has the game's paint code with the same stack layout at every site (docs/028 §3:
+// ---- CAW (docs/008 B7, docs/032): the same paint stubs in CAW's engine ----
+// Sims3Common.dll of CAW 1.0.5004.18610 has the game's paint code with the same stack layout at every site (docs/032 §3:
 // reader 1 0x101F3190, reader 2 0x101F3560, header check 0x101EFB50, header writers 0x101F10E0 / 0x101F12A0, per-layer
 // writer 0x101F0DE0), so PaintStub1/2, TagStub1/2 and SaveFlagWrap are reused as they are; only the addresses differ.
 // Addresses are RVAs from the module base (preferred 0x10000000). Called from the CAW patch DLL (native/caw-b7).

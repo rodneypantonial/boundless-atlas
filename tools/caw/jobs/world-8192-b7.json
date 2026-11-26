@@ -1,8 +1,8 @@
 {
   "id": "world-8192-b7",
-  "note": "docs/028 §3: first CAW 8192 m try, with the B7 patch DLL (SizeList, PaintIndex, PhysicsRoot on; the host's new step skips the size dialog, so SizeList only proves its log line). Flat 8192 m world, a layer, a lot below and one above 4096 m, a road from (540, 500) north to z 5960 and east to x 5960 (171 + 170 pieces), saved: the paint map has 262,144 tiles, so the save must write version 4 (the w8192 counters line in run1-caw-b7.log says v4 1 or more). Reopened with the DLL and read back. Routing: the save rebuilds it; CAW's routing writer at 8192 m is unread (docs/008 §2.5, 14-bit chunk field), the reopen is the first look. Memory: 8193 x 8193 heights in a 4 GB process (docs/008 §2.5): watch peak address space. Needs a quiet machine, 30-60 min.",
+  "note": "docs/032 §3: first CAW 8192 m try, with the B7 patch DLL (SizeList, PaintIndex, PhysicsRoot on; the host's new step skips the size dialog, so SizeList only proves its log line). Flat 8192 m world, a layer, a lot below and one above 4096 m, a road from (540, 500) north to z 5960 and east to x 5960 (171 + 170 pieces), saved: the paint map has 262,144 tiles, so the save must write version 4 (the w8192 counters line in run1-caw-b7.log says v4 1 or more). Reopened with the DLL and read back. Routing: the save rebuilds it; CAW's routing writer at 8192 m is unread (docs/008 §2.5, 14-bit chunk field), the reopen is the first look. Memory: 8193 x 8193 heights in a 4 GB process (docs/008 §2.5): watch peak address space. Needs a quiet machine, 30-60 min (timeoutMin 150 is per run).",
   "readyTimeoutS": 300,
-  "timeoutMin": 90,
+  "timeoutMin": 150,
   "b7": { "SizeList": 1, "PaintIndex": 1, "PhysicsRoot": 1, "Verbose": 0 },
   "heightmaps": [{ "file": "flat-8192.png", "size": 8192 }],
   "runs": [

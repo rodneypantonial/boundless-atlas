@@ -388,7 +388,7 @@ static class AtlasCawHost
         return true;
     }
 
-    // docs/028: the CAW patch DLL (native/caw-b7, built as winmm.dll) loaded by full path once the engine DLL is in, so its
+    // docs/032: the CAW patch DLL (native/caw-b7, built as winmm.dll) loaded by full path once the engine DLL is in, so its
     // DllMain patches this process as the proxy does in a player's CAW folder. caw-copy stays stock. Its own log names each patch.
     static void LoadB7()
     {
@@ -396,8 +396,13 @@ static class AtlasCawHost
         if (string.IsNullOrEmpty(p)) return;
         DateTime t = DateTime.Now;
         IntPtr h = LoadLibrary(p);
-        Log("b7", h == IntPtr.Zero ? "fail" : "load", "path", p, "ms", (long)(DateTime.Now - t).TotalMilliseconds, "error", h == IntPtr.Zero ? Marshal.GetLastWin32Error() : 0);
+        int err = h == IntPtr.Zero ? Marshal.GetLastWin32Error() : 0;
+        // the DLL's DllMain does nothing; AtlasCawInit reads its ini, logs its start line and installs (harness path, docs/032)
+        IntPtr init = h == IntPtr.Zero ? IntPtr.Zero : GetProcAddress(h, "AtlasCawInit");
+        if (init != IntPtr.Zero) ((B7Init)Marshal.GetDelegateForFunctionPointer(init, typeof(B7Init)))();
+        Log("b7", h == IntPtr.Zero || init == IntPtr.Zero ? "fail" : "load", "path", p, "ms", (long)(DateTime.Now - t).TotalMilliseconds, "error", err, "init", init == IntPtr.Zero ? 0 : 1);
     }
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate void B7Init();
 
     // Road splines and junctions in the world, summed over the road texture sets (what the road panel lists).
     static string RoadCounts(object world)
@@ -987,6 +992,7 @@ static class AtlasCawHost
     [DllImport("advapi32.dll", CharSet = CharSet.Unicode)] static extern int RegQueryValueExW(IntPtr key, string name, IntPtr reserved, IntPtr type, IntPtr data, IntPtr size);
     [DllImport("advapi32.dll", CharSet = CharSet.Unicode)] static extern int RegQueryValueExW(IntPtr key, string name, IntPtr reserved, out int type, IntPtr data, ref int size);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr LoadLibrary(string path);
+    [DllImport("kernel32.dll", CharSet = CharSet.Ansi)] static extern IntPtr GetProcAddress(IntPtr module, string name);
     [DllImport("kernel32.dll")] static extern bool VirtualProtect(IntPtr addr, UIntPtr size, uint prot, out uint old);
 
     // ---- close hang: the engine's pipe listener ----

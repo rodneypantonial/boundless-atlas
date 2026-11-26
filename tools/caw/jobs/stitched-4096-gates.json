@@ -1,6 +1,6 @@
 {
   "id": "stitched-4096-gates",
-  "note": "docs/028 §2 and docs/022 §3.3: a gate on the seam z 2048 between Great Sunset Valley and Champs Les Sims (the dry seam: 3.5% of the line under water at sea 29, docs/009 §10.4). The stitched 4096 m terrain with the four lots of stitched-4096-lots; road A from beside the q2 lot (3196, 1224) north to a junction at (3100, 2048) on the seam; road B from that junction north to beside the q4 lot (2990, 2997), its start snapped to a free port of the same junction. Routing rebuilt, saved; reopened, sea 29, saved again. Then, offline: world-pack, world-stitch.ts split (it refuses a piece crossing a seam; the junction on the seam is the gate). The q1 and q3 seams lie under water at sea 29, so no gate there. Needs a quiet machine.",
+  "note": "docs/032 §2 and docs/022 §3.3: a gate on the seam z 2048 between Great Sunset Valley and Champs Les Sims (the dry seam: 3.5% of the line under water at sea 29, docs/009 §10.4). The stitched 4096 m terrain with the four lots of stitched-4096-lots; road A from beside the q2 lot (3196, 1224) north to a junction at (3100, 2048) on the seam; road B from that junction north to beside the q4 lot (2990, 2997), its start snapped to a free port of the same junction. Routing rebuilt, saved; reopened, sea 29, saved again. Then, offline: world-pack, world-stitch.ts split (it refuses a piece crossing a seam; the junction on the seam is the gate). The q1 and q3 seams lie under water at sea 29, so no gate there. Needs a quiet machine.",
   "readyTimeoutS": 300,
   "timeoutMin": 60,
   "runs": [

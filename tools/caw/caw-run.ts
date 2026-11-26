@@ -8,8 +8,14 @@
 //     heightmaps?: [{ file, size, level?: 10652 }]     flat 16-bit grayscale PNGs written to the job folder before the first start
 //     copyWorlds?: ["Sunset Valley_Lite"]              worlds copied from the CAW copy's UserToolData/Worlds into the job folder
 //     copyFiles?: ["${regions}/Set.world"]             files or folders (variables expanded) copied into the job folder by name
-//     b7?: { SizeList?, PaintIndex?, PhysicsRoot?, Verbose?: 0|1 }   load the CAW patch DLL (docs/028, node tools/caw/caw-b7.ts build)
-//                                                      in every run with these switches; its log (runN-caw-b7.log) is judged too
+//     b7?: { SizeList?, PaintIndex?, PhysicsRoot?, Verbose?: 0|1 }   load the CAW patch DLL (docs/032, node tools/caw/caw-b7.ts build)
+//                                                      in every run with these switches; its log (runN-caw-b7.log) is judged too.
+//                                                      The host loads it after the engine DLL and calls AtlasCawInit (harness path)
+//     playerPath?: true                                with b7: the player path instead. The runner copies the CAW copy to
+//                                                      <out>\caw-player (never into caw-copy), puts the DLL there as winmm.dll
+//                                                      with atlascaw.ini beside it and runs from there: the loader maps it as the
+//                                                      engine DLL's winmm before the engine's init, as for a player. Its log
+//                                                      (atlascaw.log beside it) must say "init from first winmm call". Quiet machine
 //     runs: [{ steps: [{ op, ...args, timeoutS?, expect?: { key: value } }] }]   one CAW start per run; a `close` step is added when missing
 //     expect?: { files?: [{ path, minBytes? }], maxPeakVirtMB?: n } }
 //   Steps (AtlasCawHost.cs): new {image, heightScale?} | open {path} | save {path?} | info | layer (add a layer and make it active; lots need one) | lot {x, z, w?, h?, rot?, type?}
@@ -24,7 +30,7 @@
 // Fail fast: an unexpected dialog, a step timeout or a failed step stops the run; whatever was started is killed with its tree.
 // One CAW at a time: CAW itself holds a single-instance mutex, and the runner refuses to start beside a running one.
 import { execFileSync, spawn } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
 import { crc32, deflateSync, inflateSync } from 'node:zlib';
@@ -34,7 +40,7 @@ import { B7_DLL, B7_SWITCHES, b7Ini, b7Judge } from './caw-b7.ts';
 type Step = { op: string; timeoutS?: number; expect?: Record<string, string | number>; [k: string]: unknown };
 type Job = {
   id: string; note?: string; readyTimeoutS?: number; timeoutMin?: number; dismiss?: string; cawArgs?: string[]; closeTimeoutS?: number;
-  heightmaps?: { file: string; size: number; level?: number }[]; copyWorlds?: string[]; copyFiles?: string[]; b7?: Record<string, number>;
+  heightmaps?: { file: string; size: number; level?: number }[]; copyWorlds?: string[]; copyFiles?: string[]; b7?: Record<string, number>; playerPath?: boolean;
   runs: { steps: Step[] }[]; expect?: { files?: { path: string; minBytes?: number }[]; maxPeakVirtMB?: number };
 };
 type Line = { at: string; kind: string; what: string; kv: Record<string, string> };
@@ -134,6 +140,7 @@ export function validateJob(j: Job): string[] {
   });
   for (const h of j.heightmaps ?? []) if (!h.file || !(h.size > 0) || h.size % 256) e.push(`heightmap ${h.file}: size must be a multiple of 256`);
   if (j.dismiss) try { new RegExp(j.dismiss); } catch { e.push('dismiss: not a regex'); }
+  if (j.playerPath !== undefined && (j.playerPath !== true || !j.b7)) e.push('playerPath: true, and only with b7');
   for (const [k, v] of Object.entries(j.b7 ?? {})) if (!(B7_SWITCHES as readonly string[]).includes(k) || (v !== 0 && v !== 1)) e.push(`b7: ${k}=${v} (switches ${B7_SWITCHES.join(', ')}, 0 or 1)`);
   j.runs.forEach((run, ri) => run.steps.forEach((s, si) => {
     if (s.op === 'road' && !/^-?[\d.]+,-?[\d.]+(;-?[\d.]+,-?[\d.]+)+$/.test(String(s.path))) e.push(`run ${ri + 1} step ${si + 1} (road): path "x,z;x,z;..." with two points at least`);
@@ -159,10 +166,13 @@ export function sameShots(hashes: Record<string, string>): string[] {
   return Object.values(by).filter(g => g.length > 1).map(g => `${g.length} screenshots are identical (${g.map(x => x.split(/[\\/]/).pop()).join(', ')}): not pictures of the steps`);
 }
 
-export function judge(job: Job, runs: (RunLog & { stopped: string; processExit: number | null; b7Log?: string })[], files: { path: string; bytes: number | null; minBytes?: number }[]): { verdict: 'PASS' | 'FAIL' | 'VOID'; why: string[] } {
+export function judge(job: Job, runs: (RunLog & { stopped: string; processExit: number | null; b7Log?: string; b7Fail?: string })[], files: { path: string; bytes: number | null; minBytes?: number }[]): { verdict: 'PASS' | 'FAIL' | 'VOID'; why: string[] } {
   const why: string[] = [];
   if (runs.some(r => !r.started)) return { verdict: 'VOID', why: ['the host never started (no "host start" line): harness or .NET problem, not a CAW result'] };
   for (const r of runs) for (const d of r.dialogs) if (d.action === 'none' && knownDialog(d.title, d.text)?.verdict === 'VOID') { const k = knownDialog(d.title, d.text)!; return { verdict: 'VOID', why: [`dialog [${k.id}] "${d.text.slice(0, 200)}": ${k.hint}`] }; }
+  // the host could not load the patch DLL or find AtlasCawInit: nothing about CAW was tested
+  const b7f = job.b7 && runs.find(r => r.b7Fail);
+  if (b7f) return { verdict: 'VOID', why: [`the host could not load the patch DLL (${b7f.b7Fail!.slice(0, 300)}): harness or build problem, not a CAW result`] };
   runs.forEach((r, ri) => {
     const tag = `run ${ri + 1}`, want = job.runs[ri].steps;
     if (r.stopped) why.push(`${tag}: ${r.stopped}`);
@@ -182,6 +192,7 @@ export function judge(job: Job, runs: (RunLog & { stopped: string; processExit: 
     });
     if (job.expect?.maxPeakVirtMB && r.peak.virtMB > job.expect.maxPeakVirtMB) why.push(`${tag}: peak address space ${r.peak.virtMB} MB over ${job.expect.maxPeakVirtMB} MB`);
     if (job.b7 && r.started) for (const w of b7Judge(r.b7Log ?? '', job.b7)) why.push(`${tag}: ${w}`);
+    if (job.playerPath && r.started && !/caw-b7 \S+ start: init from first winmm call/.test(r.b7Log ?? '')) why.push(`${tag}: patch DLL: not on the player path (no "init from first winmm call" start line)`);
   });
   for (const f of files) {
     const min = f.minBytes ?? 1;
@@ -255,13 +266,15 @@ export const localeArg = (registryLocale: string | null, cawArgs: string[]) =>
   registryLocale && registryLocale.includes('_') && !cawArgs.some(a => a.toLowerCase().startsWith('-l:')) ? [`-l:${registryLocale.replace('_', '-')}`] : [];
 
 async function runOnce(job: Job, ri: number, out: string, vars: Record<string, string>, gameDir: string, extraArgs: string[]) {
-  const script = join(out, `run${ri + 1}-steps.tsv`), log = join(out, `run${ri + 1}-host.log`), b7Log = join(out, `run${ri + 1}-caw-b7.log`);
+  const script = join(out, `run${ri + 1}-steps.tsv`), log = join(out, `run${ri + 1}-host.log`);
+  const cawDir = job.playerPath ? join(out, 'caw-player') : COPY, b7Log = job.playerPath ? join(cawDir, 'atlascaw.log') : join(out, `run${ri + 1}-caw-b7.log`);
+  if (job.playerPath) rmSync(b7Log, { force: true });
   writeFileSync(script, stepsTsv(job.runs[ri].steps, vars));
   // host options go through the environment: the engine reads the command line itself (AtlasCawHost.cs Main)
   const env = { ...process.env, ATLAS_CAW_CLOSE_TIMEOUT_S: String(job.closeTimeoutS ?? 60), ATLAS_CAW_SCRIPT: script, ATLAS_CAW_LOG: log, ATLAS_CAW_DISMISS: job.dismiss ?? '', ATLAS_CAW_GAME_DIR: gameDir,
-    ...(job.b7 ? { ATLAS_CAW_B7_DLL: B7_DLL, ATLAS_CAW_B7_INI: join(out, 'atlascaw.ini'), ATLAS_CAW_B7_LOG: b7Log } : {}) };
+    ...(job.b7 && !job.playerPath ? { ATLAS_CAW_B7_DLL: B7_DLL, ATLAS_CAW_B7_INI: join(out, 'atlascaw.ini'), ATLAS_CAW_B7_LOG: b7Log } : {}) };
   const t0 = Date.now();
-  const child = spawn(join(COPY, HOST_EXE), [...(job.cawArgs ?? []), ...extraArgs], { cwd: COPY, stdio: 'ignore', env });
+  const child = spawn(join(cawDir, HOST_EXE), [...(job.cawArgs ?? []), ...extraArgs], { cwd: cawDir, stdio: 'ignore', env });
   let processExit: number | null = null, alive = true, stopped = '', shown = 0, gameSeen = gameRunning(), tick = 0;
   child.on('exit', code => { alive = false; processExit = code; });
   child.on('error', e => { alive = false; stopped = `could not start the host: ${e.message}`; });
@@ -281,7 +294,10 @@ async function runOnce(job: Job, ri: number, out: string, vars: Record<string, s
   }
   await sleep(500);
   r = read();
-  return { ...r, b7Log: existsSync(b7Log) ? readFileSync(b7Log, 'utf8') : '', stopped: stopped || stopReason(r, { alive: false, ageS: 0, readyTimeoutS: 0, timeoutS: 0 }), processExit, gameSeen, seconds: Math.round((Date.now() - t0) / 1000), log, dumps: newDumps(out, t0) };
+  const b7Text = existsSync(b7Log) ? readFileSync(b7Log, 'utf8') : '';
+  if (job.playerPath) writeFileSync(join(out, `run${ri + 1}-caw-b7.log`), b7Text);
+  const b7Fail = /^.* b7 fail .*$/m.exec(existsSync(log) ? readFileSync(log, 'utf8') : '')?.[0];
+  return { ...r, b7Log: b7Text, b7Fail, stopped: stopped || stopReason(r, { alive: false, ageS: 0, readyTimeoutS: 0, timeoutS: 0 }), processExit, gameSeen, seconds: Math.round((Date.now() - t0) / 1000), log, dumps: newDumps(out, t0) };
 }
 
 async function main(): Promise<void> {
@@ -300,7 +316,7 @@ async function main(): Promise<void> {
   if (argv.includes('--dry-run')) {
     job.runs.forEach((run, i) => console.log(`run ${i + 1}:\n${stepsTsv(run.steps, vars).replace(/\t/g, '  ')}`));
     const missing = (job.copyFiles ?? []).map(f => expand(f, vars)).filter(f => !existsSync(f));
-    console.log(`dry run: job ok, copy: ${copyProblem() || 'ok'}${job.b7 ? `, b7 ${JSON.stringify(job.b7)}: DLL ${existsSync(B7_DLL) ? 'built' : 'NOT BUILT (node tools/caw/caw-b7.ts build)'}` : ''}${job.copyFiles ? `, copyFiles: ${missing.length ? `MISSING ${missing.join(', ')}` : 'all present'}` : ''}`);
+    console.log(`dry run: job ok, copy: ${copyProblem() || 'ok'}${job.b7 ? `, b7 ${JSON.stringify(job.b7)}${job.playerPath ? ' on the player path (copy to <out>\\caw-player, DLL beside CAW.exe as winmm.dll)' : ''}: DLL ${existsSync(B7_DLL) ? 'built' : 'NOT BUILT (node tools/caw/caw-b7.ts build)'}` : ''}${job.copyFiles ? `, copyFiles: ${missing.length ? `MISSING ${missing.join(', ')}` : 'all present'}` : ''}`);
     return;
   }
   const bad = copyProblem();
@@ -318,6 +334,14 @@ async function main(): Promise<void> {
   mkdirSync(out, { recursive: true });
   for (const h of job.heightmaps ?? []) writeFileSync(join(out, h.file), flatPng16(h.size, h.level));
   if (job.b7) writeFileSync(join(out, 'atlascaw.ini'), b7Ini(job.b7));
+  if (job.playerPath) {
+    // a player's folder: the whole CAW copy (with the host built above), the DLL beside CAW.exe as winmm.dll, its ini beside it
+    const t = Date.now(), pd = join(out, 'caw-player');
+    cpSync(COPY, pd, { recursive: true });
+    cpSync(B7_DLL, join(pd, 'winmm.dll'));
+    writeFileSync(join(pd, 'atlascaw.ini'), b7Ini(job.b7!));
+    console.log(`  player path: CAW copied to ${pd} with winmm.dll beside CAW.exe (${Date.now() - t} ms)`);
+  }
   for (const f of job.copyFiles ?? []) {
     const src = expand(f, vars);
     if (!existsSync(src)) voided(`copyFiles: ${src} not found`);
@@ -439,7 +463,12 @@ function selfCheck(): void {
   t('validate no runs', validateJob({ id: 'a', runs: [] }).length === 1);
   t('validate road and b7', validateJob({ id: 'a', runs: [{ steps: [{ op: 'road', path: '10,20;30.5,40' }, { op: 'routing' }] }], b7: { PaintIndex: 1, SizeList: 0 } }).length === 0
     && validateJob({ id: 'a', runs: [{ steps: [{ op: 'road', path: '10,20' }, { op: 'road', path: '1,2;3,4', junction: 'middle' }] }], b7: { Paint: 1, SizeList: 2 } }).length === 4);
-  const b7good = '2026-11-26T10:00:00.000 caw-b7 0.1.0-caw-b7 start: process AtlasCawHost.exe, ini x, switches read back SizeList=0 PaintIndex=1 PhysicsRoot=0 Verbose=0, winmm forwards 193 of 193\n2026-11-26T10:00:00.010 w8192 caw PaintIndex: 7 of 7 sites installed';
+  const b7good = '2026-11-26T10:00:00.000 caw-b7 0.2.0-caw-b7 start: init from AtlasCawInit (harness path), process AtlasCawHost.exe, ini x, switches read back SizeList=0 PaintIndex=1 PhysicsRoot=0 Verbose=0, winmm forwards 193 of 193\n2026-11-26T10:00:00.010 w8192 caw PaintIndex: 7 of 7 sites installed';
+  t('b7 host load failure is VOID', judge({ ...job, b7: { PaintIndex: 1 } }, [{ ...good, stopped: '', processExit: 0, b7Log: '', b7Fail: '2026-11-26T10:00:00.000 b7 fail path=x ms=1 error=126 init=0' }], []).verdict === 'VOID');
+  t('validate playerPath', validateJob({ id: 'a', runs: [{ steps: [{ op: 'routing' }] }], b7: { PaintIndex: 1 }, playerPath: true }).length === 0
+    && validateJob({ id: 'a', runs: [{ steps: [{ op: 'routing' }] }], playerPath: true }).length === 1);
+  t('playerPath needs the first-winmm-call start line', judge({ ...job, b7: { PaintIndex: 1 }, playerPath: true }, [{ ...good, stopped: '', processExit: 0, b7Log: b7good }], []).why.some(w => w.includes('not on the player path'))
+    && judge({ ...job, b7: { PaintIndex: 1 }, playerPath: true }, [{ ...good, stopped: '', processExit: 0, b7Log: b7good.replace('start: init from AtlasCawInit (harness path)', 'start: init from first winmm call (timeGetTime)') }], []).verdict === 'PASS');
   t('b7 judged per run', judge({ ...job, b7: { PaintIndex: 1 } }, [{ ...good, stopped: '', processExit: 0, b7Log: b7good }], []).verdict === 'PASS'
     && judge({ ...job, b7: { PaintIndex: 1 } }, [{ ...good, stopped: '', processExit: 0, b7Log: '' }], []).why[0] === 'run 1: patch DLL: no start line in its log (not loaded?)'
     && judge({ ...job, b7: { PaintIndex: 1, PhysicsRoot: 1 } }, [{ ...good, stopped: '', processExit: 0, b7Log: b7good }], []).why[0].includes('PhysicsRoot read back 0, job set 1'));
