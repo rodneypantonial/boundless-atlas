@@ -1148,17 +1148,17 @@ the handle and owner maps) and put back with a new deadline; **P** = pause (a gu
 | 1 | Motives, buff and moodlet timeouts, mood, skill tick (decay included), career tick, short-term context, opportunity timeout test, wish refresh, heartbeat | the pump (M5) | **P**: the pump does not run for a held Sim. Both callers are covered by one guard at its head; the park's stopped task alone misses the low-detail caller | **S** on the pump stamp (M6), new stamp for the update task | none if the stamp is moved before every save (below) | [verified] mechanics; exact to the resolution of EA's float stamp |
 | 2 | Alarms owned by the Sim object: sickness, trait idles, celebrity, occult, lottery check, wake-up, hourly pregnancy | global alarm manager | **Q** by the owner map | rule R | none if released before the save | [verified] index; per-alarm reading not done (rule R instead) |
 | 3 | Alarms owned by the description: the aging alarms (M7), work-day alarms, go-to-work push, demotion warning, pension, tour return, job spawn of active careers | global alarm manager (`Career.cs` 4206, 4322-4369; `Occupation.cs` 1293, 3364, 3413, 3871; `School.cs` 1361; `CareerManager.cs` 1102; `SimDescription.cs` 5316) | **Q** by the owner map | rule R | same | [verified] sites |
-| 4 | Per-Sim alarms with no owner or a helper-object owner: graduation and field trip (`School.cs` 1397, 2034, 2451), performance and singer careers, gigs, bartending, the mermaid dry-out alarm (`OccultMermaid.cs` 2049), anniversaries | global alarm manager | **Q**, found by the callback's target object and a per-class link from it to the description | rule R | same | **hole H1**: about 25 sites in 11 classes [measured by class name, not read one by one] |
+| 4 | Per-Sim alarms with no owner or a helper-object owner: graduation and field trip (`School.cs` 1397, 2034, 2451), performance and singer careers, gigs, bartending, the mermaid dry-out alarm (`OccultMermaid.cs` 2049), anniversaries | global alarm manager | **Q**, found by the callback's target object and a per-class link from it to the description | rule R | same | H1 closed in §11.3: 13 per-Sim timers in 6 classes, 2 static lists, the rest are global passes (H2) [verified sites] |
 | 5 | Aging | the daily pass over the list (M7) | **L**: the aging state leaves the list directly. EA's remove call is not used, it cancels three alarms; the four alarms are held by row 3 | back on the list; the three transition alarms are cancelled with EA's call and the next daily pass arms them again at its own hours (EA does the same when the time left is outside 0-24 h, `AgingManager.cs` 1722-1727) | none (F0 row 7) | [verified]; an elder's death hour is drawn again |
 | 6 | Pregnancy | hourly alarm on the Sim object (`Pregnancy.cs` 1776-1840) | none needed on the home copy: a pregnant Sim is refused at boarding (F0 row 9), and a pregnancy begun in R reaches the home copy only through EA's merge at the return | - | - | [verified] gate; a pregnancy in R is R's state |
 | 7 | Job and school attendance | work-day alarms of row 3 (weekly, not persisted), the career tick of row 1 | rows 1 and 3. No alarm runs, so no day is marked as skipped (`Career.cs` 2910-2934). EA's paid days off are not used: they are saved | rule R moves the weekly alarms by whole weeks | none | [verified] sites; [inferred] nothing else counts an absence |
 | 8 | Relationship decay | **not `Relationship.UpdateRelationship` (no such method).** One daily pass, `Relationship.DecayAll` (`Relationship.cs` 1142-1182), from a global alarm with no owner (`SocialComponent.cs` 2381). The same loop draws "learn about each other" for household pairs and decays romance visibility | **P**: the pass skips a pair with a held member, the way it skips a boarding-school pupil in the same loop (1170) | **S** on the pair's stored times (state started, last talked, ...) | none | [verified] loop; the patch [inferred] |
-| 9 | Daily and timed passes over the active household's members | 160 sites in 76 files walk the active household's Sims or descriptions [measured]. Read so far: reputation tracking (`RomanceVisibilityState.cs` 1223), snub (`SnubManager.cs` 128), police curfew (`Police.cs` 215), zombie pick (`LunarCycleManager.cs` 131) | **P** per clock-driven site, or the home copy leaves the member lists while held | - | none with **P** | **hole H2**: 4 of 160 read; which are clock-driven is not sorted |
-| 10 | Stored times (M8) | nothing moves them, but H later looks like elapsed time: hair grows back (`SimUpdate.cs` 209-222), opportunities time out, cooldowns end, "days in this job" grow | - | **S**: every stored time on the description, the Sim object and their managers moves by H; pair objects by the rule of row 8 | none if moved before every save | **hole H3**: about 75 fields on B's own classes [measured]; no closed list, and float "minutes since start" stamps are not in the count |
+| 9 | Daily and timed passes over the active household's members | 160 sites in 76 files walk the active household's Sims or descriptions [measured]. Read so far: reputation tracking (`RomanceVisibilityState.cs` 1223), snub (`SnubManager.cs` 128), police curfew (`Police.cs` 215), zombie pick (`LunarCycleManager.cs` 131) | **P** per clock-driven site, or the home copy leaves the member lists while held | - | none with **P** | H2 closed in §11.3: 170 sites read, one guard in the member-list builder covers 85 of the 106 that need a skip |
+| 10 | Stored times (M8) | nothing moves them, but H later looks like elapsed time: hair grows back (`SimUpdate.cs` 209-222), opportunities time out, cooldowns end, "days in this job" grow | - | **S**: every stored time on the description, the Sim object and their managers moves by H; pair objects by the rule of row 8 | none if moved before every save | H3 closed in §11.3: 141 fields and stamps (99 shift, 14 pair, 28 no shift); a per-field list, not a blanket pass |
 | 11 | Bills, family funds | weekly alarm on the mailbox (`Mailbox.cs` 2380, 2570) | **none, as designed.** The bill is a share of the household's object worth plus unpaid bills and vacation homes; **no member count**. Members are walked only for the "no bills" trait, where B counts like any member at home. B's own income (wages, pension, royalties) stops with rows 1 and 3 | - | - | [verified] |
-| 12 | Event listeners | passive: a listener runs only when an event is sent (`EventTracker.cs` 17, 59-100). Keyed by event and actor object; 320 add sites. Listeners keyed on B run only for events with B as actor, and with rows 1-5 held nothing sends one | none | - | - | [verified] dispatch. **Hole H4**: listeners with no actor key that belong to B's wish, opportunity and lifetime-wish objects still hear the other Sims' events (funds reached, a birth, a death). Not clock-driven; counted in FZ-2 (`frozenListenerRan`) |
+| 12 | Event listeners | passive: a listener runs only when an event is sent (`EventTracker.cs` 17, 59-100). Keyed by event and actor object; 320 add sites. Listeners keyed on B run only for events with B as actor, and with rows 1-5 held nothing sends one | none | - | - | [verified] dispatch. **Hole H4**: listeners with no actor key that belong to B's wish, opportunity and lifetime-wish objects still hear the other Sims' events (funds reached, a birth, a death). Not clock-driven; counted in FZ-2 (`frozenListenerRan`). H4 closed in §11.3: 6 listener kinds can change B; one dispatch guard |
 | 13 | Story progression | EA: `StoryProgressionService` (`OnTimer`, `DoOneDayOfActions`) works on NPC households only (s3 docs/324 §4). Its after-travel catch-up and the batch aging of other worlds' mini records run only for vacation and university worlds (`InWorldState.cs` 247-254; `MiniSimDescription.cs` 731; `AgingManager.cs` 1670-1706), so neither touches B or a region | none | - | - | [verified] |
-| 14 | NRaas (names only, not read for this) | StoryProgression managers `ManagerSim`, `ManagerCareer`, `ManagerPregnancy`, `ManagerRomance`, `ManagerSkill`, `ManagerMoney`, `ManagerHousehold`, `ManagerSituation`, `ManagerDeath`, `ManagerLot`; Overwatch `StuckCheck`, `ResetCheck`, `RecoverMissingSims`, `CleanupAging` (at load); ErrorTrap's load check | the far-Sim guard rules of s3 docs/324 §4; the aging hold is applied again after every load | - | - | [inferred], compat item of FZ-2 |
+| 14 | NRaas (read in §11.3, names and behaviour only) | StoryProgression managers `ManagerSim`, `ManagerCareer`, `ManagerPregnancy`, `ManagerRomance`, `ManagerSkill`, `ManagerMoney`, `ManagerHousehold`, `ManagerSituation`, `ManagerDeath`, `ManagerLot`; Overwatch `StuckCheck`, `ResetCheck`, `RecoverMissingSims`, `CleanupAging` (at load); ErrorTrap's load check | the far-Sim guard rules of s3 docs/324 §4; the aging hold is applied again after every load | - | - | [inferred], compat item of FZ-2 |
 
 **Rule R (release of a held alarm; deadlines are 64-bit ticks, written directly, M4).**
 
@@ -1167,7 +1167,8 @@ the handle and owner maps) and put back with a new deadline; **P** = pause (a gu
 2. Other repeating alarms and one-shot alarms: deadline + H. Keeps the remaining time.
 3. One-shot alarms set to an hour of day: + H rounded up to whole days. They cannot be told from rule 2 by the
    timer record. **Hole H5**: 20 calls of the non-repeating day alarm [measured] plus the sites that compute an
-   hour themselves (opportunity call `Sim.cs` 58428, the aging messages of row 5) need a list.
+   hour themselves (opportunity call `Sim.cs` 58428, the aging messages of row 5) need a list. Closed in §11.3:
+   told apart by the callback method from a closed list of 13 sites.
 
 **Does the hold survive a save and a load?**
 
@@ -1203,6 +1204,184 @@ need none. The design line "alarms shifted at release" is not enough by itself: 
 times (H3) and the passes over the household (H2) advance the home copy without any alarm of its own. Open
 lists before FZ-1 is built: H1 (about 25 sites), H2 (160 sites to sort), H3 (about 75 fields), H5 (20 calls and the hand-computed
 sites); each is one static pass of about 1 h. H4 and row 14 are measured in FZ-2. No kill criterion is met.
+**Update (§11.3):** all five lists are closed statically; FZ-1 can be built from the hold table there.
+
+### 11.3 F0b holes closed (2026-11-26, static, Steam 1.67 script decompile; EA 1.69 not read)
+
+Line numbers are of the local decompile. Each site was read in its body (about 6-20 lines); callees deeper than
+one level were not followed. Two of the five lists were sorted by helper agents and spot-checked by hand
+(`Household.cs` 103-118, `BuffInstance.cs` 61/138, `SimUpdate.cs` 56). Grep counts are single-line matches.
+
+**Hold methods used below.** **Q-o** = timers found in the owner map under an owner of B's set; **Q-h** =
+timers found by a handle field on B's objects; **Q-t** = timers found by the callback's target object (no
+handle kept anywhere); **L-s** = B dropped from a static list (statics are never saved, so a vanilla
+traveller's home copy loses the entry at the save and load: dropping it is the vanilla result); **P-a** = one
+guard in the member-list builder; **P-d** = a guard at one site; **P-l** = the listener dispatch guard;
+**S** = a stored time moved at release; R1-R3 = rule R items.
+
+**B's owner set for Q-o [verified owner classes, `IAlarmOwner` implementers]:** the Sim, the description, its
+occupation when that is a `PerformanceCareer` (`PerformanceCareer.cs` 37), the occupation's `Gig` and
+`GhostHunterJob` objects (`Gig.cs` 15, `GhostHunter.cs` 34), and the `AttractionNPCBehaviorController` of each
+of B's relationships (`Relationship.cs` 2111). The other 15 owner classes are lot, venue, situation, service or
+object owners.
+
+#### H1: per-Sim alarms with no owner or a helper owner
+
+297 alarm calls end in a `null` or `this` owner [measured]. Read one by one in the Sim-side folders (careers,
+active careers, skills, actor systems, CAS, socializing, child and teen, pets, rewards, services); the rest are
+world, lot, venue and situation alarms.
+
+| Site | What | Hold | Release | Tag |
+|---|---|---|---|---|
+| `School.cs` 1397 | field trip, static callback over a static list of descriptions (filled 1593-1599), delete-on-reset | **L-s** | - | [verified] site; vanilla match [inferred] |
+| `School.cs` 2034, 2451 | graduation message and forced graduation, static callbacks over the static map of graduating Sims (2427-2470) | **L-s** | - | same |
+| `School.cs` 2264 | university enrolment tutorial, only when selectable | none (no Sim state) | - | [verified] |
+| `OccultMermaid.cs` 2049 | dry-out buff alarm, handle on B's mermaid object (1115) | **Q-h** | R2 | [verified] |
+| `PerformanceCareer.cs` 1968, 1969, 1971, 1972, 1973 | gig notice, reminder, late notice, push to gig, force start; owner = the career; one-shot day alarms | **Q-o** | R3, the gig's start date with them | [verified] |
+| `PerformanceCareer.cs` 3123 | steady-gig notice, no owner, handle on the notifier helper | **Q-h** | R3 | [verified] |
+| `Gig.cs` 81 | audience pull, owner = the gig, hours computed from the gig's start date | **Q-o** | with the gig's start date (R3) | [verified] |
+| `SingerCareer.cs` 137 | singagram spawn, no owner, no handle; the spawner picks a singer from the active household (`SingerCareer.cs` 113, `SingagramSpawner.cs` 29) | **Q-t** (spawner whose spec names B's occupation) and **P-a** at the pick | R3 | [verified] |
+| `Astronomer.cs` 339 | Simulon V cooldown, no owner, handle on B's career, instance callback (331) | **Q-h** | R2 | [verified] |
+| `GhostHunter.cs` 927 | consistency check of a running job, owner = the job | none on the home copy (no job runs while held); **Q-o** if one is present | R2 | [inferred] |
+| `AttractionNPCBehaviorController.cs` 128, 179, 217 | an attracted NPC's date, gift and love letter for B; owner = the controller on the pair | **Q-o** through B's relationships | R3 | [verified] |
+| `Household.cs` 3566 | parents' free vacation trigger, household-owned; picks parents | **P-a**/**P-d** at the pick (H2) | - | [inferred] |
+| `Household.cs` 3950, 4001, 4014-4107 | vacation and university household alarms (trip days, report card) | none in the main world | - | [verified] |
+| `PhoneService.cs` 256 | phone call timeout record | none: a hidden B's phone takes no call | - | [inferred] |
+| `DaycareWorkdaySituation.cs` 299, `DaycareTransportSituation.cs` 194/337, `AcademicSituationBase.cs` 119/199, `TutorSkillInteraction.cs` 154, `AgingManager.cs` 1875 | situation or interaction scoped, or mini records only | none | - | [verified] |
+| Global passes: `WeddingAnniversary.cs` 39, `Anniversary.cs` 37, `Autonomy.cs` 677/716, `SocialComponent.cs` 2381, `RomanceVisibilityState.cs` 1211, `SnubManager.cs` 119, `PlayDateManager.cs` 110-129, `CarpoolManager.cs` 525/583, `RoommateManager.cs` 503, `LunarCycleManager.cs` 91-138, `Sim.cs` 53188-53200 (curfews), `SimUpdate.cs` 187 | not per-Sim timers; what they do to members is H2 | **P-a**/**P-d** (H2) | - | [verified] sites |
+
+Sim-owned and description-owned timers that compute an hour themselves (`LawEnforcement.cs` 595 beeper,
+`Sim.cs` 58428 opportunity call) stay with rows 2-3 (Q by owner) and take R3. Per-Sim total: **13 timers in 6
+classes** need Q-h, Q-o or Q-t beyond rows 2-3.
+
+#### H2: walks over the active household's members
+
+170 sites: 148 `foreach` walks over `Sims`, `AllActors`, `SimDescriptions`, `AllSimDescriptions` in 80 files,
+plus 22 uses that pick or act on a member [measured; the 160/76 of M-022-1 was a narrower expression]. By
+trigger: 27 alarm, 13 event, 18 interaction, 35 UI, 13 load or travel, 64 other (queries, situation steps,
+schedulers). Verdict per site: **82 need a skip, 24 need a skip on a player action, 6 already exclude B, 58
+need none** (read-only, UI, or need a live Sim on a lot; map tags counted as cosmetic).
+
+- **One guard covers most of them [verified]:** `Household.Members.GetActorsOfType` (`Household.cs` 108-118)
+  builds every `Sims`, `AllActors` and `Pets` list and keeps only members with a Sim object. EA's own away
+  states (boarding school, SimPort tour) leave the list this way already. A "not held" test there covers **85
+  of the 106** sites that need a skip. It also hides B from interaction pickers, which is what "away" means.
+- **21 description-list sites need their own guard (P-d)**, because `SimDescriptions` and
+  `AllSimDescriptions` return the raw lists (`Household.cs` 925-927): `GameStates.cs` 2465, `AlienUtils.cs`
+  1207 (daily), `Household.cs` 336 and 3993 (daily), `MaintenanceComponent.cs` 225, `Passport.cs` 1063,
+  `LifeEventRewards.cs` 49, `ImprovedProtestSituation.cs` 1263/1273/1294/1304, `NpcParty.cs` 1208/1506,
+  `PromSituation.cs` 701/1182, `RomanceVisibilityState.cs` 1234 (daily), `FutureDescendantService.cs` 1292, and
+  three player-action sites. `Household.cs` 336 and `PromSituation.cs` 1182 test for a Sim object, which does
+  not exclude a hidden B.
+- **Clock-driven sites that need a skip (24):** `SingagramSpawner.cs` 29, `Stylist.cs` 2086, `AlienUtils.cs`
+  1207, `Household.cs` 336/3993, `PlayDateManager.cs` 156, `SnubManager.cs` 135, `ResortManager.cs` 2545,
+  `Lot.cs` 193/218/244, `LotManager.cs` 707, `Mailbox.cs` 2556/2581/2680/2705, `SeasonalLotMarker.cs` 1118,
+  `HolidayManager.cs` 363, `SeasonsManager.cs` 2988, `AlienAbductionSituation.cs` 69, `PromSituation.cs` 701,
+  `RomanceVisibilityState.cs` 1234, `MeteorShower.cs` 684, `NpcParty.cs` 2259. Seven of them pick one member at
+  random or first, so a held B also shifts the draw.
+- **Already excluded (6):** the traveller-id test (`GameStates.cs` 2494) and the passport tests
+  (`Passport.cs` 960/1018/1029/1042, `PassportModel.cs` 97).
+- Note: `ImprovedProtestSituation.cs` 1263/1294/1304 read the Sim object with no null test; a hold that
+  destroyed B's Sim object instead of hiding it would throw there.
+
+#### H3: stored times on B's objects
+
+141 fields and stamps in scope (the Sim, the description, autonomy, the update task, buffs, motives,
+occupations, skills, opportunities, wishes, traits, pregnancy, occults, aging, celebrity, relationships):
+**99 need +H at release (S), 14 sit on pair objects (row 8 rule), 28 need nothing** [verified per field by
+use: `ElapsedTime` against it, now minus it, or a deadline compared with now].
+
+- **Float and tick stamps (14, all S):** the update task's stamp (`SimUpdate.cs` 56, **not saved**: unshifted,
+  the whole of H reaches B as one update step), the pump stamp (`Autonomy.cs` 39), each buff's start tick read
+  through its hours-active (`BuffInstance.cs` 61, 138; the home copy has no buffs, V-631-8), room and
+  inside/outside arrival and last player-command times on the Sim, two look-at stamps, the trait display stamp,
+  homework cheat check, skill influence stamp, the wish manager's last update, the university UI stamp, and two
+  tick deadlines (social networking post wait, gasping-for-air idle).
+- **A blanket reflection pass over saved `DateAndTime` fields is not exact:** it misses the unsaved stamps and
+  shifts four fields that must stay: the midlife-crisis day-of-week gate (`MidlifeCrisisManager.cs` 64; a shift
+  skips or repeats a daily step), the passport return date and an opportunity's display date (shown only), and
+  the history node time (export only). So **S is a per-field list** (the TSV of this pass, kept local).
+- **Whole days only:** the level-start time of the occupation and the private-eye job day also test the same
+  day or hour; they are exact only when moved by whole days, so they move with R3, not R2.
+- **Tied to the world:** opportunity start and timeout and a job spec's start time are dates of world events;
+  they move together with their R3 alarms.
+- **Not settled:** whether two struct records (celebrity reaction record, punishment deviant-behaviour
+  instance) are saved; about 60 fields inside interactions, tones and situations are out of scope on the
+  assumption that B's queue is empty after the home copy's reset (V-631-8).
+
+#### H4: listeners with no actor key
+
+Events are looked up first under their actor key, then under key 0 (`EventTracker.cs` 77-100); the two-argument
+add puts a listener under key 0 (176-178). 153 two-argument add sites [measured] plus object-listener adds.
+Read the ones whose handler belongs to B's objects:
+
+| Listener | Changes a held B? | Hold | Tag |
+|---|---|---|---|
+| Third-party wishes: `ActiveDreamNode.cs` 738-740 registers with no actor when the wish can be satisfied by another Sim | **yes**: the wish is fulfilled for B (points, mood) | **P-l** | [verified] |
+| Werewolf moon rise (`OccultWerewolf.cs` 1207, handler 1337) | **yes**: arms a full-moon alarm on B | **P-l** | [verified] |
+| Fairy moon rise (`OccultFairy.cs` 2260, 2379), permanent-zombie moon rise (`BuffPermaZombie.cs` 52, 65) | **yes**: removes a buff from B on a new moon | **P-l** | [verified] |
+| Robot conversation end (`OccultRobot.cs` 201/271, handler 641) | **yes**: any Sim leaving a conversation cancels B's chat timeout alarm (no actor test) | **P-l** | [verified] |
+| Missed job (`PerformanceCareer.cs` 2027, handler 3128) | **yes**: any missed job counts against B's steady gig (no actor test) | **P-l** | [verified] |
+| Opportunity target died or disposed, Sim instantiated (`Opportunity.cs` 1627-1636, 1715); wish subject destroyed, child taken by the social worker (`DreamsAndPromisesManager.cs` 717-719, 3112-3114) | yes, as integrity: a dead or deleted target ends B's opportunity or wish | **let run**: skipping leaves a reference to a dead object | [verified] handlers; the choice [inferred] |
+| Wish retest (`DreamsAndPromisesManager.cs` 720) | sets a flag the pump reads; the pump is held | none | [verified] |
+| Occupation task (`Occupation.cs` 1613), health inside/outside (`HealthManager.cs` 286), missed work and school (`Punishment.cs` 1177, `SleepDreamManager.cs` 223), mean social and nemesis/romance (`InnerBeauty.cs` 78, `BuffImminentNemesis.cs` 41) | no: the handler acts on the event's actor or tests B as actor | none | [verified] |
+| Sim selected (UI models), rewards, life-event rewards, scavenger and deep-snow age-up | no B state | none | [verified] |
+
+**P-l** is one guard in the dispatch loop (`EventTracker.cs` 93): skip a listener whose delegate target is one of
+B's objects (occult, occupation, buff, a wish node owned by B), except the integrity event ids of the table. The
+per-class link from delegate target to description is the same as H1's Q-t. Completeness of the class list
+[inferred]; FZ-2 keeps `frozenListenerRan`.
+
+#### H5: one-shot hour-of-day alarms
+
+The timer record keeps deadline, callback, repeat bit, repeat length, unit, handle, type and owner, and **no
+name** (`AlarmManager.cs` 20-60, 140-157). A one-shot from the plain add and one from the non-repeating day
+add are the same record (repeat off, length 0, unit seconds); a day add over several weekdays puts several
+timers under one handle (422-446), a single day one. **So the timer cannot tell; the callback method can** [verified]:
+the hold looks up `CallBack.Method` (declaring type and name) in a closed list.
+
+- The 20 non-repeating day calls: **10 concern B** (`PerformanceCareer.cs` 1968, 1969, 1971, 1972, 1973, 3123;
+  `SingerCareer.cs` 137; `AttractionNPCBehaviorController.cs` 128, 179, 217); 10 are world-level and not held
+  (`ResortManager.cs` 2595, `Lot.cs` 185, `OrientationSituation.cs` 291, `PromSituation.cs` 721-725 (4),
+  `KissingBooth.cs` 476, `CityHall.cs` 1280/1282).
+- Hand-computed hours on B: `LawEnforcement.cs` 595, `Sim.cs` 58428, `Gig.cs` 81. The graduation alarms are
+  L-s; the aging alarms are cancelled and re-armed by row 5; `BoardingSchool.cs` 396, the university annex and
+  vacation household alarms do not run on a home copy in the main world.
+- **Re-add rule R3 [inferred]:** deadline + H rounded up to whole days; every stored date tied to the alarm (a
+  gig's start, an opportunity's start and timeout, a job spec's start) moves by the same whole days, so the pair
+  stays consistent. A new site added by a later patch is not caught by the list; FZ-2 logs any held one-shot
+  timer whose callback is not on it (rule R2 is then used).
+
+#### NRaas (source read for behaviour; names only)
+
+| Mod part | What it would do to a held B | Our side | Tag |
+|---|---|---|---|
+| StoryProgression `ManagerSim`, `ManagerCareer`, `ManagerPregnancy`, `ManagerRomance`, `ManagerSkill`, `ManagerMoney` | Scenarios go through the base manager's allow test, which refuses a selectable active-household Sim (with the "progress active NPCs" option, only selectable ones). A held B stays a selectable member, so it is refused. Exceptions: scenarios that allow active Sims (active-career push, job-performance change), pair scenarios with an active target (romance, pregnancy partner, prank target option); `ManagerMoney` acts on household funds only | keep B selectable while held (never mark it away or unselectable); the P-a guard hides B from the actor lists the push walks; pair targets drawn from descriptions are not covered: **stand down** (no leave-behind offered) while StoryProgression's active-target scenarios are on, until FZ-2 shows none reaches a held B | [inferred] from source |
+| Overwatch `StuckCheck` | walks instantiated Sims in the world with a proxy and **not selectable**; resets on route failure (post-plan callback) or a day without moving | none needed: B is selectable and does not route | [inferred] from source |
+| Overwatch `ResetCheck` | its aging test returns early for the active household | none | [inferred] from source |
+| Overwatch `CleanupAging` (load) | takes every description off the aging list and puts back those with aging on; drops dangling age-up timers | undoes the row 5 hold at load; our re-apply after load runs after Overwatch's load-up (same as EA's own re-add, `Sim.cs` 52186) | [inferred] from source |
+| ErrorTrap load check, `RecoverMissingSims`, other StoryProgression managers | not read | FZ-2 compat item | open |
+
+#### Hold table (FZ-1 build list)
+
+| Site (group) | Method | Tag |
+|---|---|---|
+| `Autonomy.Update` head (row 1) | P, S on the pump stamp, new update-task stamp | [verified] mechanics |
+| Sim- and description-owned timers (rows 2-3) | Q by owner map, R1/R2/R3 by callback list | [verified] index |
+| 13 per-Sim timers of H1 | Q-o / Q-h / Q-t as in the H1 table | [verified] sites |
+| School field trip and graduation lists | L-s | [verified] sites, vanilla match [inferred] |
+| Aging list (row 5) | L, re-applied after load (EA and Overwatch re-add) | [verified] / [inferred] |
+| Relationship decay pass (row 8) | P, S on pair times | [verified] loop |
+| `Household.Members.GetActorsOfType` | P-a (85 sites) | [verified] predicate |
+| 21 description-list sites of H2 | P-d each | [verified] sites |
+| 99 stored times and stamps of H3 (14 of them float or tick stamps); 14 pair fields | S by list (whole days where H3 says so); pair by row 8 | [verified] uses |
+| Listener dispatch (`EventTracker.cs` 93) | P-l with integrity ids let through | [verified] sites; class list [inferred] |
+| One-shot hour-of-day callbacks (13) | R3 with their tied dates | list [verified]; rule [inferred] |
+| NRaas StoryProgression active-target scenarios | stand down | [inferred] |
+
+Every hold is still released before each native save and applied again after it (§11.2). **Still unknown:**
+the persistence of two struct records (H3), the ErrorTrap load check and the other StoryProgression managers,
+deeper callees of the H2 sites, and EA 1.69.
 
 ## 12. Open
 
@@ -1243,10 +1422,20 @@ sites); each is one static pass of about 1 h. H4 and row 14 are measured in FZ-2
 | V-022-25 | EA's after-travel catch-up and the batch aging of mini records run only for vacation and university worlds (§11.2 row 13) | verified |
 | V-022-26 | At a world load every member of a household other than the previous-traveler one is kept and its mini record marked instantiated; only descriptions in no household are disposed (§11.2) | verified (script side) |
 | M-022-1 | 1,360 alarm-creating calls (159 with no owner, 138 with a helper owner); 386 `DateAndTime` fields in 220 files; 160 walks over the active household's members in 76 files; 320 listener add sites | measured (grep, one-line matches) |
-| I-022-20 | Release rule R (whole periods for day and week alarms, + H for the rest, whole days for one-shot hour-of-day alarms) gives back what a vanilla traveller's home copy has | inferred, FZ-2; lists H1 and H5 open |
+| I-022-20 | Release rule R (whole periods for day and week alarms, + H for the rest, whole days for one-shot hour-of-day alarms) gives back what a vanilla traveller's home copy has | inferred, FZ-2; lists H1 and H5 closed (§11.3) |
 | I-022-21 | Releasing every hold before the native save and applying it again after gives a save with no trace of the hold and needs no stored hold time | inferred, FZ-2 |
 | I-022-22 | The fetch is EA's travel import with one managed branch at the arrival loop (twin dropped, R's Sim moved in with the silent add, no merge) | inferred, RG-3 |
-| I-022-23 | Stored times on the held Sim (about 75 fields on its own classes) and the passes over the active household (160 sites) can each be closed as a list | open: H2, H3 |
+| I-022-23 | Stored times on the held Sim (about 75 fields on its own classes) and the passes over the active household (160 sites) can each be closed as a list | **closed statically (§11.3):** 141 fields and stamps (99 shift, 14 pair, 28 none), 170 walk sites (106 skip, 85 of them by one guard); game proof FZ-2 |
+| V-022-47 | `Household.Members.GetActorsOfType` builds every `Sims`/`AllActors`/`Pets` list and keeps only members with a Sim object; `SimDescriptions` lists are raw (§11.3 H2) | verified |
+| V-022-48 | The alarm timer record stores no name; a one-shot from the plain add and from the non-repeating day add are the same record (§11.3 H5) | verified |
+| V-022-49 | Key-0 listeners hear every Sim's events; werewolf, fairy and permanent-zombie moon-rise, robot conversation-end, missed-job and third-party wish listeners change their owner Sim without an actor test (§11.3 H4) | verified |
+| V-022-50 | Field trip and graduation keep their Sims in static lists (not saved); their alarms are static callbacks with no owner (§11.3 H1) | verified |
+| V-022-51 | The update task's time stamp (`SimUpdate.cs` 56) is not saved, and four saved time fields (midlife day gate, passport return, opportunity display date, history node) must not be shifted (§11.3 H3) | verified |
+| M-022-2 | 297 alarm calls with a `null`/`this` owner; 170 active-household walk sites in 80+ files; 153 two-argument listener adds; 141 time fields and stamps on B's object graph | measured |
+| I-022-28 | A "not held" test in `GetActorsOfType` plus 21 per-site guards removes a held Sim from every household walk the way EA's away states do | inferred, FZ-2 |
+| I-022-29 | One guard in the listener dispatch, skipping delegates owned by a held Sim except integrity events, closes H4 | inferred, FZ-2 (`frozenListenerRan`) |
+| I-022-30 | One-shot hour-of-day timers are found by their callback method from a closed list of 13 sites and move by whole days with their tied dates | inferred, FZ-2 |
+| I-022-31 | NRaas StoryProgression refuses a held Sim through its active-household allow test except in active-target scenarios; Overwatch leaves a selectable, non-routing Sim alone; `CleanupAging` undoes the aging hold at load | inferred from source; FZ-2 compat |
 | I-022-4 | In-game edits cannot change a seam (no terrain in saves, lot edges follow the world terrain) | inferred from [verified 018] + community |
 | I-022-5 | A world switch cannot lose its loading screen by threading: teardown, script world and lot loads are sim-thread work | inferred; thread map not traced |
 | I-022-6 | Every position holder is reachable by permute or shift at a 2048 m step | inferred; holders located in RB-0 to RB-2 (§8.7, §8.7.7, §8.7.8); road spline slots and the particle layout have EA rebuilds as fallback; proof = RB-2 game scan |
@@ -1316,6 +1505,11 @@ F0b pass (§11.2): s3 docs/361 §6.5 and docs/324 §5.2 read first. Decompiled r
 the arrival loop of `GameStates`. Counts are regular-expression matches on single lines (scratch script outside
 the repo). Alarm sites were sorted by file and owner argument, not read one by one. NRaas: file names only.
 Nothing was built or run.
+
+F0b holes pass (§11.3): the H1, H4, H5 and NRaas sites read by hand with `grep` and `sed` on the local decompile
+and the read-only NRaas clone (behaviour described, no code copied). H2 (170 sites) and H3 (141 fields) were
+sorted by two helper agents into local tables (not committed) and spot-checked by hand at `Household.cs`
+103-118, `BuffInstance.cs` 61/138, `SimUpdate.cs` 56 and `MidlifeCrisisManager.cs` 64. Nothing was built or run.
 
 RB-2 static pass (§8.7.8): capstone on `0x6646F0`, `0x80E0E0`, `0x80E570`, `0x80E5B0`, `0x80B060`, `0x80EC30`,
 `0x61EE20`, `0x82AAE0` and the footprint class vtables; Ghidra decompiles of `0x664650`, `0x6646F0`, `0x66A040`,
