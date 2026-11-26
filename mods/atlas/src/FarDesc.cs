@@ -13,9 +13,9 @@
 //
 // Moves (MH-4): a far group (households with no edge to R; FarDescCore.Graph) is exported with EA's own household
 // export (DownloadContent.ExportManagedContent over Household.ExportContent, plus the pairs between its households),
-// checked by a dry import into a detached copy (census of members, ages, traits, careers, skills, funds, pairs must
-// match; the copy is disposed), written to the store and read back byte for byte, and only then removed as EA's
-// emigration removes a household (Remove, Dispose; no event, no mini added; existing minis stay so
+// with a fidelity census stored in the record (compared after the import at materialise: mhFidelityFail, an ERROR line),
+// written to the store and read back byte for byte, and only then removed as EA's
+// emigration removes a household (Remove, Dispose with EA's own events; no mini added; existing minis stay so
 // MiniSimDescription.Find answers as before). Any failed step before the removal leaves the game untouched
 // (rollback = drop the record); a fault during the removal marks the store damaged and it stands down.
 // Materialise: the record is read back, CRC checked, imported with EA's travel-import id rule (ids kept), household
@@ -161,10 +161,14 @@ namespace Atlas
             Say("atlas:fd on " + kVersion + " (Enable=" + sEnable + " " + Mode() + ", Verbose=" + sVerbose + ", MaxGroupSims=" + sMaxGroup + ", MovesPerTick=" + sPerTick
                 + "), native " + SafeSwitch("Version") + ", self-check " + (sSelfCheck > 0 ? "PASS (" + sSelfCheck + " checks)" : "FAIL") + ", hooks " + sHooksOk + "/" + sHooksAll
                 + ", pick sites " + (kPickSites.Length - Unhooked()) + "/" + kPickSites.Length + " hooked, save bracket " + sBracket
-                + ", nraas storyprogression " + (nraas ? "loaded" : "absent") + (sStandDown != null ? ", STOOD DOWN: " + sStandDown : ""));
+                + ", nraas storyprogression " + (nraas ? "loaded" : "absent") + ", boot " + sBootAt + (sStandDown != null ? ", STOOD DOWN: " + sStandDown : ""));
         }
 
-        public static void BootLate() { if (!sBooted) Boot(); }
+        // Boot from the Instantiator static constructor (tuning load, before EA compiles Find): the swaps go in. Boot from
+        // BootLate (app start or world load: atlas.asi registered group 11 after the script loaded): Find may be compiled
+        // already, FreezeSwap then refuses, hooks n/m shows it and the store stands down (load-back only, nothing moves).
+        public static void BootLate() { if (!sBooted) { sBootAt = "late"; Boot(); } }
+        static string sBootAt = "static-ctor";
 
         static string Mode() { return sEnable == 1 ? "on" : sEnable == 2 ? "shadow" : sEnable == 3 ? "TEST moves" : "off"; }
         static int SafeSwitch(string n) { try { return FarDescNative.Switch(n); } catch (Exception) { return -1; } }
@@ -215,6 +219,8 @@ namespace Atlas
                 FarDescCore.Graph gr = new FarDescCore.Graph(); gr.AddSim(1, 10, FarDescCore.kSimHousehold); gr.AddSim(2, 20, 0); gr.AddSim(3, 30, 0); gr.AddEdge(1, 2, 1);
                 int[] reason = new int[3], group = new int[3];
                 if (gr.Compute(64, reason, group) != 1 || reason[1] != FarDescCore.kRRelated || reason[2] != FarDescCore.kOk) return 0; n++;
+                if (!Holders.Holds(typeof(List<SimDescription>)) || !Holders.Holds(typeof(Dictionary<ulong, SimDescription>)) || !Holders.Holds(typeof(SimDescription[]))
+                    || Holders.Holds(typeof(List<ulong>)) || Holders.Holds(typeof(Household))) return 0; n++;
             }
             catch (Exception) { return 0; }
             return n;
@@ -449,6 +455,11 @@ namespace Atlas
                 SimDescription dd = u.DeadSimsDescription;
                 if (dd != null && dd.Household == null) p.G.AddSim(dd.SimDescriptionId, 0, FarDescCore.kSimPinned);  // a physical object holds it
             }
+            // every other holder (situations, opportunities, memories, rosters, objects, other mods): pinned, never moved
+            string why = Holders.Scan(p.Desc.Values, delegate(SimDescription held) {
+                if (held.Household != null) p.G.AddSim(held.SimDescriptionId, held.Household.HouseholdId, FarDescCore.kSimPinned);
+            });
+            if (why != null) { Refuse("pass", FarDescCore.kRUnknown, "holder scan: " + why + " (all resident this pass)"); return null; }
             p.Reason = new int[p.G.Count]; p.Group = new int[p.G.Count];
             p.Groups = p.G.Compute(sMaxGroup, p.Reason, p.Group);
             return p;
@@ -494,7 +505,6 @@ namespace Atlas
         sealed class GroupContent : IExportableContent
         {
             public List<Household> Hh = new List<Household>();
-            public bool Detached;  // import: households not added to the list (the dry import of the fidelity check)
             public bool ExportContent(ResKeyTable rk, ObjectIdTable oid, IPropertyStreamWriter w)
             {
                 w.WriteInt32(kChildCount, Hh.Count);
@@ -601,10 +611,9 @@ namespace Atlas
             return string.Join(";", rows.ToArray()) + "|p" + pairs + "l" + liking;
         }
 
-        // listed: live households leaving (the mini's instantiated bit cleared as EA's emigration does); not listed: the
-        // detached dry-import copy, whose Sims carry the ids of live resident Sims, so their minis are left alone.
-        // EA's SimDescription.Dispose sends its destroyed events either way [verified, static]: for the copy that is an
-        // event about an id that stays live (open, docs/045 §8; the fidelity check is the only caller).
+        // listed: live households leaving (the mini's instantiated bit cleared as EA's emigration does); not listed: a
+        // materialise that failed half way (its Sims were not live before, so no mini flag to clear).
+        // EA's SimDescription.Dispose sends its disposed event either way [verified, static].
         static void Dispose(List<Household> hh, bool listed)
         {
             foreach (Household h in hh)
@@ -618,6 +627,45 @@ namespace Atlas
                 }
                 if (listed) QuietList(Household.sHouseholdList, h, false);  // now, not at the deferred dispose (docs/361 C6: a save in between)
                 else { try { h.Destroy(); } catch (Exception) { } }
+            }
+        }
+
+        // Snapshot of Dictionary<K,V>.generation (Mono mscorlib) of Relationship.sAllRelationships and of every inner
+        // dictionary, put back after a move: EA code that is enumerating one of them (suspended in another task, or
+        // the caller of a Find that loads a group) does not throw on its next MoveNext. Such a walk may see an added
+        // pair or miss a removed one [inferred from the enumerator: slot index, stamp]. New inner dictionaries made by
+        // the move have no enumerator yet.
+        sealed class RelGuard
+        {
+            static FieldInfo fOuter, fInner;
+            Dictionary<SimDescription, Dictionary<SimDescription, Relationship>> mOuter;
+            uint mOuterGen;
+            readonly List<KeyValuePair<Dictionary<SimDescription, Relationship>, uint>> mInner = new List<KeyValuePair<Dictionary<SimDescription, Relationship>, uint>>();
+
+            internal static RelGuard Take()
+            {
+                RelGuard g = new RelGuard();
+                try
+                {
+                    if (fOuter == null) { fOuter = typeof(Dictionary<SimDescription, Dictionary<SimDescription, Relationship>>).GetField("generation", kInst); fInner = typeof(Dictionary<SimDescription, Relationship>).GetField("generation", kInst); }
+                    if (fOuter == null || fInner == null) return g;
+                    g.mOuter = Relationship.sAllRelationships;
+                    g.mOuterGen = (uint)fOuter.GetValue(g.mOuter);
+                    foreach (Dictionary<SimDescription, Relationship> d in g.mOuter.Values) g.mInner.Add(new KeyValuePair<Dictionary<SimDescription, Relationship>, uint>(d, (uint)fInner.GetValue(d)));
+                }
+                catch (Exception) { g.mOuter = null; }
+                return g;
+            }
+
+            internal void Restore()
+            {
+                if (mOuter == null) return;
+                try
+                {
+                    fOuter.SetValue(mOuter, mOuterGen);
+                    foreach (KeyValuePair<Dictionary<SimDescription, Relationship>, uint> kv in mInner) fInner.SetValue(kv.Key, kv.Value);
+                }
+                catch (Exception) { }
             }
         }
 
@@ -694,27 +742,24 @@ namespace Atlas
                 }
             }
             bool wasInMove = sInMove;
+            RelGuard guard = RelGuard.Take();  // EA walks over the relationship dictionaries do not throw after our changes
             sInMove = true;
             try
             {
                 byte[] keys, script; ulong[] ids;
                 if (!Export(gc, out keys, out ids, out script)) return FarDescCore.kMExport;
-                // fidelity: a dry import into detached households must give the same census
+                // fidelity census (members, ages, traits, skills and levels, careers, funds, pairs and liking) goes into
+                // the record and is compared after the import at materialise. No dry import here: a copy imported into the
+                // live game resolves partner, genealogy and career links to the live Sims by id, and EA's Dispose of that
+                // copy would clear them (ClearPartner, LeaveAllJobs) and send disposed events [verified, static].
                 string before = GroupCensus(gc.Hh);
-                GroupContent copy = new GroupContent(); copy.Detached = true;
-                bool imported = false;
-                try { imported = Import(copy, keys, ids, script); }
-                catch (Exception e) { Error("fidelity-import", e); }
-                string after = imported ? GroupCensus(copy.Hh) : "import failed";
-                foreach (Household h in copy.Hh) QuietList(Household.sHouseholdList, h, false);  // Create(false) does not list it; to be sure
-                Dispose(copy.Hh, false);
-                if (before != after) { Verbose("fidelity", "group " + gid.ToString("x16") + " before " + before + " after " + after); return FarDescCore.kMFidelity; }
                 FarDescCore.Record rec = new FarDescCore.Record(); rec.GroupId = gid; rec.Stamp = SimClock.CurrentTicks;
                 rec.WorldKey = FarDescCore.Key32(GameUtils.GetCurrentWorld().ToString());
                 rec.Add(FarDescCore.kSecSims, FarDescCore.U64s(simIds));
                 rec.Add(FarDescCore.kSecFacets, FarDescCore.U64s(facets));
                 rec.Add(FarDescCore.kSecHousehold, FarDescCore.HouseholdSection(gid, keys, ids, script));
                 rec.Add(FarDescCore.kSecUpkeep, FarDescCore.U64s(hhIds));
+                rec.Add(FarDescCore.kSecCensus, System.Text.Encoding.UTF8.GetBytes(before));
                 byte[] bytes = FarDescCore.Encode(rec);
                 if (bytes == null) return FarDescCore.kMFrame;
                 int rc = FarDescNative.Put(sKey, gid, bytes, bytes.Length);
@@ -735,7 +780,7 @@ namespace Atlas
                 return sDamaged ? FarDescCore.kMRemove : FarDescCore.kOk;
             }
             catch (Exception e) { Error("evict", e); if (removing) { sDamaged = true; StandDown("damaged: evict threw after the removal began (record kept)"); return FarDescCore.kMRemove; } FarDescNative.Drop(sKey, gid); return FarDescCore.kMRollback; }
-            finally { sInMove = wasInMove; }
+            finally { sInMove = wasInMove; guard.Restore(); }
         }
 
         // Records of materialised groups stay in work\ until the next load (a save that fails after the store commit
@@ -803,6 +848,7 @@ namespace Atlas
             int gate = Gate(true);
             if (gate != FarDescCore.kOk) return gate;
             bool wasInMove = sInMove;
+            RelGuard guard = RelGuard.Take();  // EA walks over the relationship dictionaries do not throw after our changes
             sInMove = true;
             GroupContent gc = new GroupContent();
             try
@@ -825,6 +871,14 @@ namespace Atlas
                 {
                     fHhId.SetValue(gc.Hh[i], hhIds[i]);
                     if (fHhCounter != null && Convert.ToUInt64(fHhCounter.GetValue(null)) <= hhIds[i]) fHhCounter.SetValue(null, Convert.ChangeType(hhIds[i] + 1, fHhCounter.FieldType));
+                }
+                byte[] cb = rec.First(FarDescCore.kSecCensus);  // fidelity: the census at evict against the imported group
+                string want = cb != null ? System.Text.Encoding.UTF8.GetString(cb) : null, got = GroupCensus(gc.Hh);
+                if (want != null && want != got)
+                {
+                    Inc("mhFidelityFail");  // no way back to the evicted state: the imported group stays, the difference is logged
+                    Say("atlas:fd ERROR step fidelity: group " + gid.ToString("x16") + " census differs after import (" + want.Length + " / " + got.Length + " chars)");
+                    Verbose("fidelity", "group " + gid.ToString("x16") + " evict " + want + " import " + got);
                 }
                 Upkeep(gc.Hh, rec.Stamp);
                 foreach (Household h in gc.Hh) QuietList(Household.sHouseholdList, h, true);  // one step, no yield since the import
@@ -849,7 +903,7 @@ namespace Atlas
                 try { Dispose(gc.Hh, false); } catch (Exception e2) { sDamaged = true; Error("materialise-rollback", e2); StandDown("damaged: materialise rollback threw"); }
                 return FarDescCore.kMImport;
             }
-            finally { sInMove = wasInMove; }
+            finally { sInMove = wasInMove; guard.Restore(); }
         }
 
         // ---- MH-7: closed forms applied at materialisation ----
@@ -880,6 +934,34 @@ namespace Atlas
                     else if (fAgingYears != null) fAgingYears.SetValue(st, (float)fAgingYears.GetValue(st) + perDay * days);
                 }
             DecayPairs(hh, days);
+            CareerCatchUp(hh, stamp, now);
+        }
+
+        // Careers of Sims without a Sim object, k work days away. Pay: none, as EA's FinishWorking pays only from the
+        // start-of-work stamp the work interaction sets [verified, static]. Bills: none, far households have no home lot
+        // (pinned resident) and EA's bills come through a lot's mailbox [inferred]. Performance: unchanged without the
+        // work interaction [inferred]. Demotion: EA's day-end DemotionChecker would have started its demotion path on the
+        // first work day crossed; it runs once now (EA's own method: demotes at <= -100, else adds the warning alarm when
+        // under kDemotionThreshold) [inferred: the today-checks of the day-end handler make a plain replay wrong].
+        static MethodInfo mDemotion;
+        static void CareerCatchUp(List<Household> hh, long stamp, long now)
+        {
+            foreach (Household h in hh)
+                foreach (SimDescription d in h.AllSimDescriptions)
+                {
+                    Career c = d.Occupation as Career;
+                    if (c == null || d.CreatedSim != null) continue;
+                    try
+                    {
+                        int work = FarDescCore.WorkDays(stamp, now, (int)c.DaysOfWeekToWork, (long)(c.FinishTime * FarDescCore.kTicksPerHour));
+                        if (work <= 0) continue;  // DemotionChecker tests its own (private, tuned) threshold
+                        if (mDemotion == null) mDemotion = typeof(Career).GetMethod("DemotionChecker", kInst);
+                        if (mDemotion == null) continue;
+                        mDemotion.Invoke(c, null);
+                        Inc("mhUpkeepCareer");
+                    }
+                    catch (Exception e) { Error("career", e); }
+                }
         }
 
         static FieldInfo fGenie;
@@ -1089,7 +1171,7 @@ namespace Atlas
         static void OnQuit()
         {
             if (sTask != null) { sTask.Running = false; sTask = null; }
-            IndexReset(); sKey = null; sLastPass = "none"; sLines.Reset(); sRestore = false;
+            IndexReset(); sKey = null; sLastPass = "none"; sLines.Reset(); sRestore = false; Holders.Reset();
             Inc("mhQuitReset");
         }
 

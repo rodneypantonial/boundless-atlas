@@ -344,7 +344,7 @@ namespace Atlas
         // relationship export of the pairs between the group's households), kSecUpkeep (closed-form inputs).
         public const uint kMagic = 0x31524446;  // "FDR1"
         public const int kRecordVersion = 1, kMaxRecordBytes = 8 << 20, kMaxSections = 4096;
-        public const int kSecSims = 1, kSecFacets = 2, kSecHousehold = 3, kSecPairs = 4, kSecUpkeep = 5;
+        public const int kSecSims = 1, kSecFacets = 2, kSecHousehold = 3, kSecPairs = 4, kSecUpkeep = 5, kSecCensus = 6;
 
         public sealed class Record
         {
@@ -503,7 +503,7 @@ namespace Atlas
             "mhEvict", "mhEvictSims", "mhEvictRefused", "mhEvictLeft", "mhMaterialise", "mhMaterialiseSims", "mhMaterialiseFail",
             "mhRollback", "mhStorePut", "mhStoreGet", "mhStoreFail", "mhStoreBytes", "mhStoreRecords", "mhFindMiss", "mhFindLoad",
             "mhFindGated", "mhMiniFind", "mhPick", "mhPickFar", "mhPickFarRejected", "mhPickFallback", "mhUnhookedPick",
-            "mhUpkeepDays", "mhUpkeepPairs", "mhSaveWrites", "mhSaveFail", "mhMinis", "mhErrors", "mhHookRefused", "mhLeakDropped",
+            "mhUpkeepDays", "mhUpkeepPairs", "mhUpkeepCareer", "mhSaveWrites", "mhSaveFail", "mhMinis", "mhErrors", "mhFidelityFail", "mhHookRefused", "mhLeakDropped",
             "mhQuitReset" };
     }
 }
