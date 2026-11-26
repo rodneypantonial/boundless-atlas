@@ -774,10 +774,96 @@ probe's `p1 time in:` line (`file` = W1 on the worker).
    W1 buffer to the call (memory stream) is not built.
 4. Save: two nets release everything before or inside a save (rule review fixes above); no save is held back. A
    save that walks the pending list before its first object group, started outside `OptionsModel` and inside the
-   one tick before our check, would still meet state 4. The host's save walk over the list is not read. The queue
+   one tick before our check, would still meet state 4. Answered in §9.9.1: the save never walks the list, but travel
+   saves and a task-order race write parked objects without their init; the fix is a prefix on the save forwarders. The queue
    saves once mid-release (dense lot, harness pace 1 node every 10 ticks) and reloads that save.
 5. One lot at a time (the probe has one page); "between lots" is a design rule here, not exercised.
 6. No guard detour on `0xC70320` (§9.4 second bullet): build A never leaves a lot half-created across ticks, only
    parked inits, so nothing of ours is in flight inside EA's function.
 7. `BudgetMs` governs the release batch only; the budget does not cover the call.
 8. The batch time is the whole tick minus the 20-tick base: other work in the tick counts as init cost.
+
+#### 9.9.1 Gap 4 answered: saves with parked nodes (static, 2026-11-26)
+
+Static only, Steam 1.67 `game-copy/bin/TS3W.exe` (capstone), the local script decompile and the NRaas source clone
+(read, not copied). No game run.
+
+**Which saves set `OptionsModel.SaveGameInProgress` before writing.** The flag is set on the first line of
+`OptionsModel.SaveGame(bool, bool, bool)` (OptionsModel.cs:513), before the async branch queues `SaveGameTask` and
+before `SaveGameSynchronous` (:944) reaches the static forwarder (:1109). So the menu save, Save As, the quit and
+Edit Town prompts, the world move, Passport, EA's `AutoSave`, NRaas Saver and Traveler's prompt save (s3 docs/353
+§1.3 S1-S10) all set it first [verified]. **Not set:** the travel saves, which call the static
+`LoadSaveManager.SaveTravel()` directly: `GameStates.SwitchWorlds` (GameStates.cs:1643, :1678; vacation, university and
+future travel, out and back), `EditOtherTownSwitchWorlds` (:1785) and NRaas Traveler's copy of both
+(`GameStatesEx.cs:1599`, :1716) [verified]. `SaveWorld` (Edit in Game, OptionsModel.cs:961) and the Bin exports do
+not reach the save body `0xAB1030` (s3 docs/353 §1.3) [cited].
+
+**Native order of one save** (sim thread, all inside the one script call `LoadSaveManager_SaveGame_Impl 0x742A50`,
+call `0x742A95` -> `0xAB1030`; no simulate pass runs inside it) [verified unless marked]:
+
+| # | Step | Address | Script objects |
+|---|---|---|---|
+| 1 | save info and paths, legacy rename | `0xAAE950` (`0xAB10DB`, `0xAB10F6`), `0xAACE80` | no |
+| 2 | package write `0xAAC110` (`0xAB12AF`): "S3" header resource | `0xAAC140..0xAAC2A0` | no |
+| 3 | routing world save, when a routing world exists | `0x834FC0`, `0x8293D0`, `0x829C40` (`0xAAC2B3..0xAAC2C6`) | no |
+| 4 | save listeners: slot `+0xC` of each entry of the list at `this+0x20` | `0xAABB80` (`0xAAC2F3`) | listeners not read [open] |
+| 5 | `World_Save 0xC6D460` (`0xAAC320`): world resources, three `Package_CopyResources`, `0xC6BCC0`, lot index `0xC61DC0`, then `World_SaveLots 0xC62860` | | |
+| 5a | save context `0x936EB0` (`0xC628A1`); `0x936DB0` (`0xC628F1`) calls slot `+0x14` of each script-state manager; the script component manager (vtable `0x1043F8C`) `+0x14` = `0x94F140` -> `0x94ED90` -> host interface `+0xFC` = `0x769CB0` = managed `BeginSaveObjects` (with `world+0x45` clear the begin comes at the world lot through `+0x18` `0x94F180`) | | writer created, nothing written |
+| 5b | per lot in `world+0x9C`, lot slot `+0x1C` (`Lot_Save 0xACB8A0`): header, imposter, routing `0xAB1E60`, layers, then `Lot_SaveObjectGroup 0xC6F520` | | |
+| 5c | in `0xC6F520`: native object list walk `0xC6F5F0..0xC6F683`, per-lot manager setup `0x936E80` / `0x936D40` / `0x936E40`, then, **if `lot+0x75`** (written 1 at `0xC6E46D`, 0 at `0xC71B58`), managed `SaveObjectGroup` (name at `0xC6F868`, call `0xC6F87A`): **`ObjectGroupSaving`**, then the group's `PreSave` (`SaveObjectStack` for objects with a stack, ScriptObjectGroup.cs:38) | | first `ObjectGroupSaving` = first lot with a group |
+| 5d | per object `Object_SaveRecord 0x939220` (`0xC6F9B4`) -> `0x935B50` (`0x939410`) -> component slot `+0xC`; script component (vtable `0x1043F0C`) `+0xC` = `0x94F280` -> `0x94EEA0` -> host `+0x100` `0xD744E0` = managed `SaveObject` (`GetProxy`, `AddObject`; `PersistPreSave` for the two `IPersistPreSave` classes, PersistWriter.cs:484) and host `+0x104` `0xD74540` = `SaveObjectStack` | | indexed, no field written |
+| 5e | the world lot `world+0xB0`, same steps (LotManager's handler acts on the global group only, LotManager.cs:967) | | |
+| 5f | script-state sections `0x937100` (`0xC629F5`) -> manager end `0x94F600` / `0x94F640` -> `0x94F3D0` -> host `+0x108` `0x769F80` = managed `EndSaveObjects`: `PersistWriter.End` serializes every indexed object | | **all field writes** |
+| 6 | post-save listeners `+0x14` (`0xAABBC0`, `0xAAC34A`), then commit and copies (s3 docs/15 steps 6-11) | | no |
+
+- **The save never reads the pending list.** None of the save-side callees above (`0x769CB0`, `0x769D40`, `0x769E60`,
+  `0x769F80`, `0x94ED90`, `0x94F3D0`, `0x94F600`, `0x94F640`, `0x937100`) touches `H+0xBD8`, `+0xBDC` or `+0xBE4`
+  [verified bodies]; the readers of those words (§9.8.2, §9.9 hook table) are bind, init, destroy queue, find-by-id and
+  teardown, none on this path [verified for the save wrappers; not a whole-program proof]. State 4 or 0 at save time
+  writes the same bytes.
+- **A parked object is saved anyway.** It is in the lot's native object list (5c, 5d), and `SaveObject`'s `GetProxy`
+  finds its proxy through the pending index in any state (`0xD74390`, §9.8.2). Its `Target` was set at bind, but
+  `ScriptProxy.PostLoad` (ScriptProxy.cs:261, the target's `Init` with post-load set), which `0xD7FE80` runs, has not
+  run. The object is written **without its init** [verified path].
+- Before the first `ObjectGroupSaving`: steps 1-4, `BeginSaveObjects`, and index-only `SaveObject` calls for lots
+  earlier in `world+0x9C` that have no script group. No script field is written before 5f [verified order]. A lot with
+  script objects and `lot+0x75` clear is not expected [inferred from the two writers, which sit in the group create
+  and destroy paths].
+
+**The window: yes, two.**
+
+1. **Travel saves** never set the flag; only the `ObjectGroupSaving` net fires, inside `0xAB1030`, where no simulate
+   pass can run. Releasing there turns 4 into 0 but runs no init, so the parked objects are written un-init
+   [verified path].
+2. **Flagged saves:** the release happens in our tick. Whether a host pass (`0xD80BC0`, `0xD7FE80`, called from host
+   simulate `0xD81840` at `0xD818FF`, `0xD81CF5` / `0xD81D14`, `0xD81EFD`) runs between that release and the save
+   task's resume after its one `Simulator.Sleep(0)` (OptionsModel.cs:1053) depends on the task order within a pass
+   [inferred, not traced]. If none runs, same as 1.
+
+Releasing to 0 is **not enough**: the file is the same either way. An un-init object probably round-trips (its fields
+are the ones just read; `ExecutePostLoads` already ran inside the call), but it is not EA-equal: EA never saves a
+loaded object before its init, an object with a saved stack gets a task entry for a proxy that never ran, and a
+persisted field that `Init` sets is missing until the next load [inferred]. Init must run before 5f.
+
+**Fix (earliest safe hook):** a prefix on the static forwarders `Sims3.SimIFace.LoadSaveManager.SaveGame`
+(LoadSaveManager.cs:175) and `SaveTravel` (:184). Every S and T path, NRaas Traveler included, calls them, and they
+run before `0x742A50`, so before any write (the s3 docs/353 H2 site; ErrorTrap's replacement instance sits below
+them) [verified callers]. In the prefix, when loader A has parked nodes, or released ones still at state 0 or 1:
+latch "saving" (no new park until the postfix), release all, then `Simulator.Sleep(0)` until none of the page's nodes
+is at 0 or 1, at most 10 passes. EA's own pass runs the inits. The forwarder runs in the save task, which EA itself
+yields one step earlier in both `SaveGameSynchronous` and `SwitchWorlds` (GameStates.cs:1642, :1677) [verified]. Cap
+hit: log `release-all .. save-uninit N` and count it. Keep the `ObjectGroupSaving` net as the last line; a parked
+node found there means the prefix was bypassed. Order: this prefix runs before s3 docs/353 H2, which must not yield.
+
+Forcing the pass synchronously (no yield) is possible but not proposed: with `ecx = H`, call `0xD80620`,
+`0xD80BC0(0)` and `0xD7FE80` (plus `0xD74800`, `0xD7F8B0` when the word at interface `+0xA2C` is <= 0), as
+`0xD81CED..0xD81D14` does. That runs EA's pending work for every node early and nests `Init` calls inside the save
+task's managed frame; the argument of `0xD80BC0` (0 at both sites, from the register flow) and the job of `0xD80620`
+are not read [open].
+
+Claims: V-023-17 `OptionsModel.SaveGame` sets the flag at :513 before either branch; the travel saves call
+`SaveTravel` directly and never set it. V-023-18 native save order 1-6 above: first `ObjectGroupSaving` at 5c, all
+field writes at 5f. V-023-19 no save-side callee reads the pending list or node state. V-023-20 a parked object is
+indexed and serialized through `GetProxy` without its `PostLoad`. I-023-12 a host init pass between our tick release
+and a flagged save's write depends on task order. I-023-13 `lot+0x75` means the lot has a script group. Proposed for
+s3 docs/51, not entered by this package.
