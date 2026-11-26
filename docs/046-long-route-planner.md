@@ -8,7 +8,7 @@ committed; methods are named and paraphrased, no code is quoted). EA 1.69 not ch
 
 Tags: **[verified]** = read in the disassembly or the decompile in this pass; **[verified NN]** = verified in that
 doc, not re-read; **[inferred]** = reasoned from verified facts, with the test that settles it; **[community]** =
-player or modder report. Claims are numbered V-046-n / I-046-n (§8); gaps are G-493..G-503 (§9, docs/030).
+player or modder report. Claims are numbered V-046-n / I-046-n (§8); gaps are G-493..G-505 (§9, docs/030).
 
 ## 0. Verdict
 
@@ -27,9 +27,10 @@ player or modder report. Claims are numbered V-046-n / I-046-n (§8); gaps are G
   (about 100-200 m from the goal) gives planner code 5, script `FailedBecauseNoPathToDestination`, then EA's
   route-fail behaviour (balloon, retries, `PlanToLot` fallback). Inside the band the planner snaps to the window
   edge and appends a straight last segment into unloaded land [inferred]: that case must be intercepted.
-- **Packages** (§6): 9 packages, **38-60 h** of Claude-with-agents time plus 7-9 game jobs, up from 32-51 h: the
-  extra is the closed-list and chunk-cache re-init (H-1, §4.3), the s3 clone invalidation and the script-side leg
-  driver being larger than docs/022 §8.9.3 assumed (§2).
+- **Packages** (§6): 10 packages, **41-65 h** of Claude-with-agents time plus 7-9 game jobs and 1-2 CAW jobs, up
+  from 32-51 h: the extra is the closed-list and chunk-cache re-init (H-1, §4.3), the s3 clone invalidation, the
+  script-side leg driver being larger than docs/022 §8.9.3 assumed (§2), and the tile cut from per-region CAW
+  graphs, shared with docs/047 CW-4 (§4.5: region seams carry no links, so a pure chunk re-map walls every seam).
 
 ## 1. EA's planner when the goal is not in the graph
 
@@ -260,6 +261,49 @@ only (docs/022 §8.9.1). Everything below holds an absolute c or a per-chunk der
 Leave is the same in reverse: compact into the tile (docs/022 §8.9.1), stash cross-seam refs, counts to 0, then
 steps 5-7.
 
+### 4.5 Where tiles come from: per-region CAW graphs (with docs/047 CW-4)
+
+docs/047 §1.4 (branch `research/caw-8192-path-1126`) found that CAW's routing build packs the same 14-bit portal
+chunk field as the game, so CAW must never build routing for an 8192 m world. Regions (2048 m, 4,096 chunks) and
+4096 m worlds (16,384 chunks) are exact in CAW. Its CW-4 "block routing join" (option R-a, docs/047 §3.5) and this
+doc's tile store need the same thing: one region graph turned into pieces that join at seams. Plan: **one cut
+module, two outputs.**
+
+- **Input:** each region's own graph from CAW `RebuildRoutingData` (docs/047 §3.3 table: per-region routing, job
+  `mr2-regions` written, not run).
+- **Cut** (offline, in `tools/`, beside `world-stitch.ts`): region graph (64 x 64 chunks) -> 16 tiles of 16 x 16
+  chunks with the docs/022 §8.9.1 format. Records copy byte for byte: neighbour references are relative (dx, dz in
+  -3..3), so a reference inside the tile needs no change [verified s3 99 §1.3]. This answers docs/047 §3.5's open
+  question for links *inside* a region: they are relative and survive a chunk re-map. A reference that crosses
+  a tile edge inside the region goes into the seam link table; it is real EA data, built by CAW with both sides
+  present.
+- **Region seams have no links.** A region built alone has no waypoints past its edge, so its graph holds no
+  reference across the edge (EA's decode has no bounds check, and stock worlds hold no such reference, s3 99
+  §1.3) [verified for Sunset Valley; inferred for CAW regions, LR-9 check]. A pure chunk re-map (R-a as written)
+  therefore gives a block graph with **every region seam walled**: a Sim cannot cross. That is the ~40 % risk
+  docs/047 put on R-a, made concrete.
+- **Seam bands from CAW pair builds** (proposal): for each region seam, open a 4096 x 2048 m pair (or the 4096 m
+  2 x 2 block at a corner) in CAW (fits the CAW caps, docs/047 §2) with routing rebuilt, and take from it only
+  the seam band: the records of the 3 chunks on each side of the seam, plus every reference that crosses it. These
+  replace the band in both regions' tiles. EA's builder then made every seam edge with its own rules; nothing is
+  synthesised by our tool. Whether the waypoints the pair build places in the band equal the single-region ones
+  (they need not: the band is replaced whole) and whether the builder is local (a waypoint's edges depend only on
+  geometry within a few chunks) is [inferred], LR-9 compares the interior of a pair build with the two single
+  builds.
+- **Output A, block (<= 8192 m, docs/047 CW-4):** re-key every tile into the 256 x 256 graph at
+  (rx x 64 + cx, rz x 64 + cz) and restore all seam links: the same re-key as the in-game enter (§4.4 steps 1-2),
+  run offline, so the block join and the live enter share one code path and one selftest. Portal fields keep the
+  low 14 bits; the game's `[World8192] Routing` hooks rebuild the chunk from the portal position (docs/010).
+- **Output B, unbounded:** the tiles go to the host store as they are; the entrance and distance tables
+  (§3.1) are computed from the same tiles at cut time.
+- **Not from the tool:** colours (EA's flood after load or enter), the A* closed-list table (H-1), G and the water
+  grid (built by the game at load [verified s3 100] or moved per tile, §4.2). Option R-c of docs/047 (the game
+  rebuilding the graph) exists as code: `0x8349C0` calls the builder `0x810720` and the water build `0x6734A0`
+  [verified, this pass] from three sites (`0x835A27`, `0xC6BE53`, `0xC6CD02`); what source data it builds from in a
+  shipped world is unread (s3 99 §1.9), so R-c stays a fallback.
+- **Ids:** region graphs at 4,096 chunks and tiles at 256 chunks sit far below the 14-bit portal field and the
+  16-bit chunk id; the wrap only matters in a joined block at 8192 m, where the docs/010 reader hooks handle it.
+
 ## 5. Hard stops
 
 | Candidate | Result | Tag |
@@ -288,9 +332,12 @@ no realistic big-world judgments yet).
 | LR-6 | script leg driver for walking (decision, leg loop, failure pass-through, household test) | 7-11 | 2 (T-L4, T-L5) |
 | LR-7 | car and service-vehicle legs, off-screen exits handed to far-sim | 7-11 | 2 (T-L6) |
 | LR-8 | far-Sim arrival times from the tile graph into the far-sim state machine | 3-5 | 1 |
-| **total** | | **38-60** (was 32-51) | **7** (+2 reruns) |
+| LR-9 | cut module (region graph -> tiles, seam links), seam bands from CAW pair builds, block output shared with docs/047 CW-4 (CW-4's join becomes this module's output A) | 3-5 | 0 (+1-2 CAW jobs) |
+| **total** | | **41-65** (was 32-51) | **7** (+2 reruns; +1-2 CAW jobs) |
 
-Order: LR-0 and LR-1 first (static, no build), then LR-2/3 with LR-4 in parallel, then LR-5/6, then LR-7/8.
+Order: LR-0 and LR-1 first (static, no build), then LR-9 (it feeds LR-2/3/4 and docs/047 CW-4), then LR-2/3 with
+LR-4 in parallel, then LR-5/6, then LR-7/8. CW-4 should not build its own join: one module, so the offline block
+join and the live tile enter are proven by the same selftest.
 LR-3 depends on the rebase P3 code (seam stash) running in game first.
 
 ## 7. Tests
@@ -320,6 +367,8 @@ LR-3 depends on the rebase P3 code (seam stash) running in game first.
 | I-046-3 | a re-keyed slot with a larger count aliases closed bits and can write past the bitset | §4.3 | inferred, T-L2 |
 | I-046-4 | stale `W+0xC0` rings change closest-waypoint answers in a reused slot | §4.3 | inferred, T-L3 |
 | I-046-5 | `[RouteSnap]` replay does not see our R writes and keeps a stale clone | §4.2 | inferred, LR-3 |
+| I-046-6 | a region graph built alone in CAW holds no reference across its edge, so a chunk re-map join walls every region seam | §4.5 | inferred, LR-9 |
+| I-046-7 | CAW's builder is local: a pair build's waypoints and edges away from the seam band equal the single-region build | §4.5 | inferred, LR-9 |
 
 ## 9. Gaps (registered in docs/030)
 
@@ -327,5 +376,6 @@ G-493 band width of the closest-waypoint gather per try (LR-0); G-494 straight g
 (T-L1); G-495 closed-list table re-init contract and cost (LR-1, T-L2); G-496 `W+0xC0` clear without a full W
 reset (LR-1); G-497 `[RouteSnap]` / routehost discard on re-key (LR-3); G-498 world-lot tree keys (LR-1, was
 `kUnmapped`); G-499 how often a household Sim's cross-window route pins the window (H-2, gameplay census);
-G-500 NPC hand-off at EA's off-screen exits (LR-7); G-501 native walk / car choice (LR-1); G-502 save during a
+G-504 region seams walled by a re-map-only join (LR-9); G-505 seam bands from CAW pair builds: builder locality
+and band width (LR-9); G-500 NPC hand-off at EA's off-screen exits (LR-7); G-501 native walk / car choice (LR-1); G-502 save during a
 cross-window trip (LR-6); G-503 bike and horse choice (LR-7).
