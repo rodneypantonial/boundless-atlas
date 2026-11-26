@@ -23,6 +23,10 @@
 //   PhysicsRoot=1  CAW's physics loose quadtree root 4096.0f at Sims3Common.dll RVA 0xABF334 (one reader, fld at RVA
 //                  0x477547) becomes 8192.0f, as atlas.asi does in the game at 0xFEFBCC.
 //   PaintIndex=1   paint format version 4 in CAW's engine: world8192.cpp World8192InstallCaw (docs/026 §3.1 format).
+//   UndoLimit=N    terrain undo cap (docs/047 §1.2, H-1): each kept sculpt stroke holds two full heightmap copies, CAW keeps
+//                  10. With N > 0, WorldTerrainWrap_SetUndoStackLimit (Sims3Common.dll RVA 0x995460) passes at most N on a
+//                  world larger than UndoAboveM metres (default 2048: a region keeps the stock limit), or of unreadable size.
+//   UndoAboveM=M   see UndoLimit; 1 m per height sample (2049 samples = 2048 m, docs/005).
 //   Verbose=1      detail lines (module search); off = one line per patch.
 // Every patch: expected bytes compared first (with the link stamp and image size of this CAW build), written under
 // VirtualProtect, read back; one line "installed" or "SKIP <reason>" each. Log: atlascaw.log next to the DLL, or
@@ -38,7 +42,7 @@
 #include <string.h>
 #include <psapi.h>
 
-#define CAWB7_VERSION "0.2.0-caw-b7"
+#define CAWB7_VERSION "0.3.0-caw-b7"
 static const DWORD kFwdMissing = 0xE0CA7B01;  // raised by a stub whose export the system winmm lacks
 
 static FARPROC __stdcall FwdSlow(DWORD i);
@@ -175,6 +179,65 @@ static bool PhysicsRoot(BYTE* s3c) {
   return true;
 }
 
+// ---- terrain undo limit in Sims3Common.dll (docs/047 §1.2) ----
+// WorldTerrainWrap_SetUndoStackLimit, RVA 0x995460, cdecl (terrain wrap*, int limit), plain ret [verified 047]: writes the
+// limit to the heightmap [[[obj+0x64]+8]+0x3C] and to the paint undo [[[obj+0x64]+0xC]+0x70]. CAW calls it from scene init
+// (10 in player CAW, 3 otherwise). Its first 6 bytes (mov eax,[esp+4]; test eax,eax: no relative operand) move to a
+// trampoline and the entry jumps to UndoHook. RemoveUndoStackLimit (RVA 0x995490) is not hooked: CAW's managed code never
+// calls it [verified, decompile search 2026-11-26]. Heightmap size: [map+0x14] and [map+0x18] = samples per side (0x10069BC0).
+static const DWORD kUndoRva = 0x995460;
+static const BYTE kUndoEntry[8] = { 0x8B, 0x44, 0x24, 0x04, 0x85, 0xC0, 0x74, 0x23 };
+static int g_undoLimit, g_undoAboveM = 2048;
+typedef void (__cdecl* SetUndoFn)(void*, int);
+static SetUndoFn g_undoOrig;
+
+// pure: the limit passed on. cap <= 0 = off; a known size at most aboveM metres keeps the limit; negative = unlimited.
+static int UndoClamp(int limit, int w, int h, int cap, int aboveM) {
+  if (cap <= 0) return limit;
+  if (w > 0 && h > 0 && (w > h ? w : h) - 1 <= aboveM) return limit;
+  return limit < 0 || limit > cap ? cap : limit;
+}
+static void* Ptr(const void* p) { return Readable(p, 4) ? *(void* const*)p : NULL; }
+static void UndoSize(void* obj, int* w, int* h) {
+  *w = *h = 0;
+  BYTE* t = obj ? (BYTE*)Ptr((BYTE*)obj + 0x64) : NULL; BYTE* map = t ? (BYTE*)Ptr(t + 8) : NULL;
+  if (map && Readable(map + 0x14, 8)) { *w = *(int*)(map + 0x14); *h = *(int*)(map + 0x18); }
+}
+static void __cdecl UndoHook(void* obj, int limit) {
+  int w, h; UndoSize(obj, &w, &h);
+  const int to = UndoClamp(limit, w, h, g_undoLimit, g_undoAboveM);
+  Log("caw UndoLimit: SetUndoStackLimit(%d) on a %dx%d-sample world -> %d (%s)", limit, w, h, to,
+      to != limit ? "clamped" : w > 0 && h > 0 && (w > h ? w : h) - 1 <= g_undoAboveM ? "region size, stock limit" : "under the cap");
+  g_undoOrig(obj, to);
+}
+static const char* PutCode(BYTE* at, const BYTE* bytes, SIZE_T n) {
+  DWORD old = 0;
+  if (!VirtualProtect(at, n, PAGE_EXECUTE_READWRITE, &old)) return "VirtualProtect failed";
+  memcpy(at, bytes, n);
+  VirtualProtect(at, n, old, &old);
+  FlushInstructionCache(GetCurrentProcess(), at, n);
+  return memcmp(at, bytes, n) ? "read-back differs" : NULL;
+}
+static bool UndoLimitInstall(BYTE* s3c) {
+  DWORD stamp = 0, size = 0;
+  if (!Image(s3c, &stamp, &size)) { Log("caw UndoLimit: SKIP Sims3Common.dll not loaded"); return false; }
+  if (stamp != kS3cStamp || size != kS3cSize) { Log("caw UndoLimit: SKIP not CAW 1.0.5004 Sims3Common.dll (link stamp 0x%08lX, image size 0x%08lX)", stamp, size); return false; }
+  BYTE* at = s3c + kUndoRva;
+  if (!Readable(at, 8)) { Log("caw UndoLimit: SKIP RVA 0x%06lX not mapped", kUndoRva); return false; }
+  if (at[0] == 0xE9 && at + 5 + *(LONG*)(at + 1) == (BYTE*)UndoHook) { Log("caw UndoLimit: already in place (cap %d above %d m)", g_undoLimit, g_undoAboveM); return true; }
+  if (memcmp(at, kUndoEntry, 8)) { Log("caw UndoLimit: SKIP bytes differ at RVA 0x%06lX (%02X %02X %02X %02X %02X %02X)", kUndoRva, at[0], at[1], at[2], at[3], at[4], at[5]); return false; }
+  BYTE* tr = (BYTE*)VirtualAlloc(NULL, 16, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+  if (!tr) { Log("caw UndoLimit: FAILED (no trampoline memory)"); return false; }
+  memcpy(tr, at, 6); tr[6] = 0xE9; *(LONG*)(tr + 7) = (LONG)((at + 6) - (tr + 11));
+  FlushInstructionCache(GetCurrentProcess(), tr, 11);
+  g_undoOrig = (SetUndoFn)tr;
+  BYTE j[6] = { 0xE9, 0, 0, 0, 0, 0x90 }; *(LONG*)(j + 1) = (LONG)((BYTE*)UndoHook - (at + 5));
+  const char* why = PutCode(at, j, 6);
+  if (why) { Log("caw UndoLimit: FAILED (%s)", why); return false; }
+  Log("caw UndoLimit: installed at RVA 0x%06lX (entry bytes matched; cap %d strokes on worlds above %d m; read back ok)", kUndoRva, g_undoLimit, g_undoAboveM);
+  return true;
+}
+
 // ---- log and ini paths ----
 // The log goes next to the DLL (or ATLAS_CAW_B7_LOG); when that file cannot be opened for append (a CAW folder under
 // Program Files), Documents\Electronic Arts\The Sims 3\ts3native\atlas\atlascaw.log. Returns true when it fell back.
@@ -204,6 +267,7 @@ static bool Install(BYTE* s3c) {  // true when every switch that is on installed
   int on = 0, ok = 0;
   if (g_sizeList) { on++; ok += SizeList(g_testExe ? g_testExe : FindCawExe()); } else Log("caw SizeList: off (SizeList=0)");
   if (g_root) { on++; ok += PhysicsRoot(s3c); } else Log("caw PhysicsRoot: off (PhysicsRoot=0)");
+  if (g_undoLimit > 0) { on++; ok += UndoLimitInstall(s3c); } else Log("caw UndoLimit: off (UndoLimit=0)");
   if (g_paint) { on++; ok += World8192InstallCaw(g_iniPath, s3c) == 7; } else World8192InstallCaw(g_iniPath, s3c);  // logs "off"
   Log("caw-b7 summary: %d of %d switches installed", ok, on);
   return ok == on;
@@ -251,11 +315,12 @@ static void Begin(const char* how, const char* iniOverride) {
   if (iniOverride) strcpy(g_iniPath, iniOverride);
   g_sizeList = GetPrivateProfileIntA("CawB7", "SizeList", 0, g_iniPath); g_root = GetPrivateProfileIntA("CawB7", "PhysicsRoot", 0, g_iniPath);
   g_paint = GetPrivateProfileIntA("CawB7", "PaintIndex", 0, g_iniPath);
+  g_undoLimit = GetPrivateProfileIntA("CawB7", "UndoLimit", 0, g_iniPath); g_undoAboveM = GetPrivateProfileIntA("CawB7", "UndoAboveM", 2048, g_iniPath);
   g_verbose = GetPrivateProfileIntA("CawB7", "Verbose", 0, g_iniPath) != 0;
   char exe[MAX_PATH] = ""; GetModuleFileNameA(NULL, exe, MAX_PATH);
-  Log("caw-b7 %s start: init from %s, process %s, ini %s, log %s, switches read back SizeList=%d PaintIndex=%d PhysicsRoot=%d Verbose=%d, winmm forwards %d of %d",
+  Log("caw-b7 %s start: init from %s, process %s, ini %s, log %s, switches read back SizeList=%d PaintIndex=%d PhysicsRoot=%d UndoLimit=%d UndoAboveM=%d Verbose=%d, winmm forwards %d of %d",
       CAWB7_VERSION, how, strrchr(exe, '\\') ? strrchr(exe, '\\') + 1 : exe, g_iniPath, fellBack ? "fallback (DLL folder not writable)" : "beside the DLL or ATLAS_CAW_B7_LOG",
-      g_sizeList, g_paint, g_root, g_verbose, FwdFound(), kFwdCount);
+      g_sizeList, g_paint, g_root, g_undoLimit, g_undoAboveM, g_verbose, FwdFound(), kFwdCount);
   if (!g_testExe) InstallOrWait();
 }
 static void DeferredInit(const char* how) { if (!g_begun) Begin(how, NULL); }
@@ -280,7 +345,7 @@ extern "C" void CALLBACK AtlasCawSelfCheck(HWND, HINSTANCE, LPSTR cmd, int) {
   char p[MAX_PATH], tmpIni[MAX_PATH], tmpDir[MAX_PATH];
   GetTempPathA(MAX_PATH, tmpDir); _snprintf(tmpIni, MAX_PATH - 1, "%satlascaw-selfcheck.ini", tmpDir);
   WritePrivateProfileStringA("CawB7", "SizeList", "1", tmpIni); WritePrivateProfileStringA("CawB7", "PhysicsRoot", "1", tmpIni);
-  WritePrivateProfileStringA("CawB7", "PaintIndex", "1", tmpIni);
+  WritePrivateProfileStringA("CawB7", "PaintIndex", "1", tmpIni); WritePrivateProfileStringA("CawB7", "UndoLimit", "3", tmpIni);
   int ok = 0, cases = 0;
 
   // 1. log fallback: an unwritable log path lands under Documents\...\ts3native\atlas\.
@@ -327,8 +392,27 @@ extern "C" void CALLBACK AtlasCawSelfCheck(HWND, HINSTANCE, LPSTR cmd, int) {
     const bool good = s3c && Install(s3c);
     cases++; ok += good; Log("caw-b7 self-check case install: %s", good ? "ok" : "FAIL");
     // 6. a second install must see its own bytes, not the originals
-    const bool again = SizeList(g_testExe) && PhysicsRoot(s3c);
-    cases++; ok += again; Log("caw-b7 self-check case second install: %s", again ? "ok" : "FAIL"); }
+    const bool again = SizeList(g_testExe) && PhysicsRoot(s3c) && UndoLimitInstall(s3c);
+    cases++; ok += again; Log("caw-b7 self-check case second install: %s", again ? "ok" : "FAIL");
+    // 7. the patched SetUndoStackLimit, called in the mapped image on fake objects: jump, hook, clamp, trampoline, original
+    //    stores. obj+0x64 -> terrain; terrain+8 -> heightmap (+0x14/+0x18 samples, +0x3C limit); terrain+0xC -> paint (+0x70).
+    { bool pass = s3c && g_undoOrig;
+      if (pass) {
+        static BYTE map[0x40], paint[0x74], terr[0x10], obj[0x68];
+        *(void**)(obj + 0x64) = terr; *(void**)(terr + 8) = map; *(void**)(terr + 0xC) = paint;
+        const SetUndoFn set = (SetUndoFn)(s3c + kUndoRva);
+        struct { int w, limit, want; bool noMap; } t[] = { { 4097, 10, 3 }, { 2049, 10, 10 }, { 4097, -1, 3 }, { 8193, 2, 2 }, { 2049, -1, -1 }, { 0, 10, 3, true } };
+        for (auto& c : t) {
+          *(int*)(map + 0x14) = *(int*)(map + 0x18) = c.w; *(int*)(map + 0x3C) = *(int*)(paint + 0x70) = 99;
+          *(void**)(terr + 8) = c.noMap ? NULL : map;
+          set(obj, c.limit);
+          const bool hit = *(int*)(paint + 0x70) == c.want && (c.noMap ? *(int*)(map + 0x3C) == 99 : *(int*)(map + 0x3C) == c.want);
+          if (!hit) Log("caw-b7 self-check undo case %d samples limit %d: got map %d paint %d, want %d", c.w, c.limit, *(int*)(map + 0x3C), *(int*)(paint + 0x70), c.want);
+          pass = pass && hit;
+        }
+        pass = pass && UndoClamp(10, 4097, 4097, 0, 2048) == 10 && UndoClamp(5, 4097, 4097, 3, 4096) == 5 && UndoClamp(5, 4098, 4097, 3, 4096) == 3;
+      }
+      cases++; ok += pass; Log("caw-b7 self-check case undo limit (patched SetUndoStackLimit on fake objects): %s", pass ? "ok" : "FAIL"); } }
   Unwatch();
   DeleteFileA(tmpIni);
   Log("caw-b7 self-check: %s (%d of %d cases; winmm forwards %d of %d)", ok == cases && FwdFound() == kFwdCount ? "PASS" : "FAIL", ok, cases, FwdFound(), kFwdCount);

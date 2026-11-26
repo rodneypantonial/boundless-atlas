@@ -217,6 +217,7 @@ static class AtlasCawHost
                     + " targetX=" + ((float)v3.GetField("x").GetValue(got[1])).ToString("0.0") + " targetY=" + ((float)v3.GetField("y").GetValue(got[1])).ToString("0.0") + " targetZ=" + ((float)v3.GetField("z").GetValue(got[1])).ToString("0.0");
                 return Math.Abs(gx - Num(a, "x", 0f)) < 5 && Math.Abs(gz - Num(a, "z", 0f)) < 5;
             }
+            case "undo": return Undo(world, a, out detail);
             case "quadrants": detail = Quadrants(world, (int)Num(a, "step", 32f)); return true;
             case "seam": detail = Seam(world, a); return true;
             case "wait":
@@ -585,6 +586,38 @@ static class AtlasCawHost
         return "sizeX=" + (cx * 2) + " sizeZ=" + (cz * 2) + " seaLevel=" + SeaLevel(world) + " centerH=" + Call(world, "GetTerrainHeight", cx, cz)
             + " lots=" + ((ICollection)Call(sForm, "GetAllLots")).Count + " " + RoadCounts(world) + " modified=" + Call(world, "IsModified")
             + " file=" + Call(world, "GetSaveFilePath");
+    }
+
+    // Terrain undo memory (docs/047 §1.2, CW-1): undoLimit=n calls the terrain's SetUndoStackLimit as CAW's scene init does
+    // (with the B7 UndoLimit switch on, the patched native function clamps it); strokes=n runs n sculpt-stroke backups (the
+    // two calls CAW's brush command makes around a stroke: each copies the whole heightmap). The detail reads the limit the
+    // native heightmap holds back ([[[native+0x64]+8]+0x3C], -999 when a pointer is null) and private memory around the strokes.
+    static bool Undo(object world, Dictionary<string, string> a, out string detail)
+    {
+        if (world == null) { detail = "no world"; return false; }
+        object terrain = Call(world, "GetTerrain");
+        if (terrain == null) { detail = "no terrain"; return false; }
+        if (a.ContainsKey("undoLimit")) Call(terrain, "SetUndoStackLimit", a["undoLimit"]);
+        int strokes = a.ContainsKey("strokes") ? int.Parse(a["strokes"]) : 0;
+        Process me = Process.GetCurrentProcess();
+        long before = me.PrivateMemorySize64 >> 20;
+        for (int i = 0; i < strokes; i++) { Call(terrain, "BackupCurrentHeightData"); Call(terrain, "BackupUpdatedHeightData"); }
+        me.Refresh();
+        long after = me.PrivateMemorySize64 >> 20;
+        int w, h, lim = NativeUndo(terrain, out w, out h);
+        detail = "limitNative=" + lim + " samples=" + w + "x" + h + " strokes=" + strokes + " privBeforeMB=" + before + " privAfterMB=" + after
+            + " deltaMB=" + (after - before) + " virtMB=" + (me.VirtualMemorySize64 >> 20) + " peakVirtMB=" + (me.PeakVirtualMemorySize64 >> 20);
+        return lim != -999;
+    }
+    static int NativeUndo(object terrain, out int w, out int h)
+    {
+        w = h = 0;
+        IntPtr obj = (IntPtr)GetF(GetF(terrain, "mTerrainWrap"), "mNativeObj");
+        IntPtr t = obj == IntPtr.Zero ? IntPtr.Zero : Marshal.ReadIntPtr(obj, 0x64);
+        IntPtr map = t == IntPtr.Zero ? IntPtr.Zero : Marshal.ReadIntPtr(t, 8);
+        if (map == IntPtr.Zero) return -999;
+        w = Marshal.ReadInt32(map, 0x14); h = Marshal.ReadInt32(map, 0x18);
+        return Marshal.ReadInt32(map, 0x3C);
     }
 
     // ---- reflection helpers ----
