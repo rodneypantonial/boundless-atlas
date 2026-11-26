@@ -37,6 +37,12 @@ estimate until the timers of §6 have run.
   few objects: sim-thread share 15-57 ms per ordinary lot instead of 20-80 (about 30% less), largest piece one
   object instead of one stream. Native object construction stays in the attach step: detaching it buys 3-9 ms
   for an audit of 15 component classes.
+- **Static checks of §9.7 done (§9.8, 2026-11-26).** EA's reader is not a field copier: its record path runs
+  every object's constructor, formatter code, delegate lookups and 25 stream calls that share one unlocked
+  handle cache with the sim thread. Build B stays possible, but only with a lock on the stream calls, a class
+  allow-list per page and the delegate records moved to the attach step, or with a reader of our own. Proxies
+  park with a state value in the host's own pending node, no hook. `PostLoad` does not run in `0xD80BC0`
+  (correction to step 8).
 - **Next: the probe timers of §6**, on three lots (small, median, dense), two cycles each. They replace every
   estimate of §4.
 
@@ -57,7 +63,7 @@ Order as the game runs them when the probe calls lot vtable `+0x24` and then the
 | 6a | Bind `0xD7EC50`: new `ScriptProxy` object and constructor, `Simulator.RefObj`, `LoadSaveManager.BindLoadedObject` (takes the record by index, `ScriptProxy.Load` only stores the target), `ScriptProxy.get_Target`; then the proxy is queued in the host (`0xD736F0` on `host+0xBDC`). Four managed invokes per object, **no init** | host method table `+0x1624` `BindLoadedObject`, `+0x162C` `LoadObjectStack`, `+0x1638` `RefObj`, `+0x163C` `DerefObj`, `+0x1640` `get_Target`, `+0x1644` `Load`, `+0x1648` `PostLoad`, `+0x164C` `CreateLogic` (lookups at `0xD7E7A7..0xD7E8A3`) | [verified] |
 | 6b | `EndLoadObjects`: `ExecutePostLoads` walks every record once (`IPersistPostLoad`, `IRenamePostLoad`), disposes the reader, clears the statics (LoadSaveManager.cs:377-392, PersistReader.cs:109-140) | script | [verified] |
 | 7 | Per created object lot vtable `+0x30` `0xACDFC0`: lot slot `+0x74`, `0xACD140` (object id into the lot's cell lists per level, `0xACCD00`, and `0xC89730`), `0xAB4630` (world call `0xC8ADD0`, lot flags `+0x425` and `+0x334`, object event 9). Objects flagged `0x400000` are destroyed instead | `0xC70320` tail | [verified calls; what the two flags trigger later is not read] |
-| 8 | **Script init, on the next script tick.** `ScriptHost_ScriptTick 0xD80BC0` (two call sites, both in `MonoScriptHost_Simulate 0xD81840`: `0xD818FF`, `0xD81CF5`) walks the host's pending list `host+0xBD8` and the pre-init map `host+0x1684` and invokes `ScriptProxy.PostLoad` (`+0x1648`) for every entry that is a `ScriptProxy`. **One loop over all entries, no budget.** `PostLoad` is `Init(postLoad: true)`: for a game object `OnLoad`, `LotManager.PlaceObjectOnLot`, `OnStartup`, then `OnLoad` and `OnStartup` of every component (ScriptProxy.cs:261-273, GameObject.cs:6157-6182) | `0xD80BC0` | [verified loop and method; that a bound object is reached through the map and not the list is inferred] |
+| 8 | **Script init, in the next simulate pass.** Bind left a node in the host's pending list (`host+0xBD8`, state 0). `ScriptHost_ScriptTick 0xD80BC0` only moves it: state 0 becomes 1 and (id, node) goes into the init map `host+0x1708` (`0xD80C60..0xD80C75`). `0xD7FE80` (two call sites in `MonoScriptHost_Simulate 0xD81840`: `0xD81D14`, `0xD81EFD`) walks that map, makes a task state for `ScriptProxy.PostLoad` (`CreateLogic` when the node carries a class name) and runs it through `ScriptHost_RunTask 0xD7F000`. **One loop over all entries, no budget** (it runs while `host+0xC10` is 1). `PostLoad` is `Init(postLoad: true)`: for a game object `OnLoad`, `LotManager.PlaceObjectOnLot`, `OnStartup`, then `OnLoad` and `OnStartup` of every component (ScriptProxy.cs:261-273, GameObject.cs:6157-6182) | `0xD80BC0`, `0xD7FE80` | [verified §9.8.2, corrected 2026-11-26: the first version of this row had `PostLoad` inside `0xD80BC0`, from reading `+0x1648` against the wrong base] |
 | 9 | Object names `0xC71740` | probe, as `Lot_LoadObjectLayer` | [verified 020] |
 | 10 | **Scene add** `0xAC1130`: script message scope, `Lot_UpdateObjectSceneNode 0xABFAC0` per object: a deferred LOD record (`0xABEFE0`) or the lot renderer call `0xAB1730`. Model and texture requests start here | s3 docs/28 §5 | [verified 28; decompile re-read here] |
 
@@ -65,8 +71,8 @@ Two facts change docs/016 §4 and docs/019 §T.2:
 
 - **The managed cost is split over three places**, not one "bind, post-load": the stream read in step 4 (before
   any native object exists), bind and persist post-loads in step 6, and the gameplay init (`OnLoad`,
-  `OnStartup`) in step 8, one script tick later. The other caller of `PostLoad`, host slot `+0x19C` `0xD77920`,
-  is the single-object create and is not on this path [verified].
+  `OnStartup`) in step 8, in the next simulate pass. Host slot `+0x19C` `0xD77920` (single-object register)
+  calls `RefObj` and `get_Target`, not `PostLoad` [verified §9.8.2; corrected].
 - **EA times the script part itself.** `0x94FF00` and `0x94EF80` start and stop a stopwatch in the script
   context (`ctx+0x48` start, `ctx+0x50` 64-bit sum, `ctx+0x58` = 1 for `rdtsc`, else the performance counter;
   `0x408700`, `0x4F3220`) [verified for the drain; the begin calls the same two functions, its `this` not read].
@@ -90,8 +96,8 @@ Two facts change docs/016 §4 and docs/019 §T.2:
 
 **Main / render thread:** no step needs it. A page-in is not `Lot_Load` (that one posts the renderer create to
 the main thread and waits, s3 docs/38 step 3); the lot shell and its renderer are resident. The render thread
-keeps drawing during a sim-thread stall. Not read: whether the main thread ever takes `lot+0xD0` while scoring
-lots; if it does, it would wait for the length of one slice [open].
+keeps drawing during a sim-thread stall. The main thread does take `lot+0xD0`, for one read each time
+(§9.8.4): it waits for the length of one slice when the pager holds the lock [verified call chain].
 
 ### 2.1 What can be done ahead, off the thread
 
@@ -302,7 +308,7 @@ replace §4; the verdict of §0 is redone from them. The timers cost seven count
 | V-023-1 | `0x94FF00` reads the whole script stream into a heap buffer and `0x769B80` invokes `BeginLoadObjects` on it; `PersistReader.Load` reads every record in that call | [verified] |
 | V-023-2 | Host method table: `+0x1624` `BindLoadedObject`, `+0x162C` `LoadObjectStack`, `+0x1638` `RefObj`, `+0x163C` `DerefObj`, `+0x1640` `get_Target`, `+0x1644` `Load`, `+0x1648` `PostLoad`, `+0x164C` `CreateLogic` | [verified] capstone, `0xD7E7F4..0xD7E8A3` |
 | V-023-3 | Bind `0xD7EC50` creates the proxy and binds the record; it does not run `PostLoad` | [verified] |
-| V-023-4 | `PostLoad` is invoked from `0xD80BC0` (script tick, callers `0xD818FF`, `0xD81CF5`) and from `0xD77920` (host slot `+0x19C`) only; the tick loop has no budget | [verified] byte scan for `+0x1648` and decompile |
+| V-023-4 | **Corrected 2026-11-26 (§9.8.2).** `PostLoad` (`+0x1648` from the host interface base, which is the host object `+8`) has one reader: `0xD7FE80` at `0xD80060`, as `+0x1650` from the object base. `0xD80BC0` and `0xD77920` read `+0x1648` from the object base, which is `get_Target`. The `0xD7FE80` loop has no budget | [verified] capstone, bases from `0xD7EC61` (`lea ecx,[esi-8]`) and `0xD818F2` |
 | V-023-5 | The script context has its own stopwatch at `+0x48..+0x58`, used by the drain | [verified]; begin [inferred] |
 | V-023-6 | The create loop of `0xC70320` holds no state between objects except the stream position and a local list | [verified] |
 | V-023-7 | Lot vtable `+0x30` is `0xACDFC0` (`0xACD140`, `0xAB4630`, event 9) | [verified] |
@@ -310,7 +316,7 @@ replace §4; the verdict of §0 is redone from them. The timers cost seven count
 | I-023-1 | ms per lot of §4 | [inferred], §6 timers |
 | I-023-2 | Off-thread share 5-15% | [inferred], §6 `file` against the sum |
 | I-023-3 | Our own loop over `0x939B60` across frames (L1) leaves the world consistent | [inferred], probe after the timers |
-| I-023-4 | Bound objects reach `PostLoad` through the pre-init map on the next script tick | [inferred], §6 `tickInit` |
+| I-023-4 | Bound objects reach `PostLoad` through the pending list and the init map `host+0x1708`, in `0xD7FE80` of the next simulate pass | [verified path §9.8.2]; timing by §6 `tickInit` |
 | I-023-5 | Chunked pages (L2) can carry references between chunks | [inferred], P2 |
 | I-023-6 | Nothing but the page-in reads a lot kept under the four rules of §3.3 | [inferred] |
 | I-023-7 | 128 m near cells cut one viewer's content to 137-308 MB | [inferred] from the docs/019 rates |
@@ -321,10 +327,11 @@ V-023-3 and V-023-4 answer s3 docs/50 "the consumer that drains the list is not 
 ## 8. Open
 
 1. The §6 timers (first).
-2. Whether the main thread takes `lot+0xD0` (§2).
+2. ~~Whether the main thread takes `lot+0xD0`~~ answered in §9.8.4: yes, briefly.
 3. What lot flags `+0x425` and `+0x334` start, and what `0xC89730` marks (step 7).
 4. Record compression in a page written by EA's writer.
-5. Which of the two script-tick call sites runs after the probe's task in the same simulate pass.
+5. Which of the two `0xD7FE80` call sites (`0xD81D14`, `0xD81EFD`) runs after the probe's task in the same
+   simulate pass, and what sets a pending node to state 2.
 6. EA 1.69 addresses: none mapped.
 
 ## 9. Our own loader for region lots (Rodney 2026-11-26)
@@ -364,7 +371,8 @@ our own size.** The second half is level L1 of §3 with the bind sliced as well;
 | A4 init | sim, N per script tick | hand N parked proxies back to the host's pending structures; EA's script tick runs `PostLoad` on them. Then lot slot `+0x30` per object, names | objects live, lot not in the scene |
 | A5 publish | sim, one slice | clear the "in flight" mark of the lot, let `Lot_SetActive` through; the scene add is EA's own when the camera asks | lot is D2 |
 
-EA's order (all binds, then all post-loads, then all inits) is kept: nothing is initialised before the last
+Parking and release are a state value in the host's own pending node (§9.8.2), not a move between
+structures. EA's order (all binds, then all post-loads, then all inits) is kept: nothing is initialised before the last
 post-load of the lot. Until A5 the lot follows the four rules of §3.3 (imposter up, no Sim, activation waits,
 save finishes it).
 
@@ -376,13 +384,13 @@ save finishes it).
 | Script heap | allocation lock compiled out by EA; safe only under s3's P3 lock (17 detours) | W2 allocates under P3; requires `[MonoThread] Enabled=1`, else W2 runs on the sim thread | [verified s3 120] |
 | Reflection hash `0x11F46F0`, type lookups, loader lock `0x11F43A8` | no lock on the hash | **defer**: all lookups in S0 on the sim thread; W2 only sets fields through handles resolved there. Whether `FieldInfo.SetValue` (PersistReader.cs:460, 474) touches the hash again is the first static check (§9.7) | [verified 120 for the hash; inferred for the setter] |
 | First-time transform, class init, static constructors | shared interpreter tables | warm in S0; a cold hit on the worker **aborts the page** to EA's path (s3 docs/214 has the detector flags) | [verified 214 for the mechanism] |
-| EA internal calls from managed code | 1,775 guarded names in `[AutShadow]`'s thunk table | allow only the stream reads the reader needs (the reader is given a managed byte array, so ideally none); anything else aborts | [inferred] |
-| Custom formatters, EA marshalers (`SharedObjectMarshaler`), classes with group affinity | gameplay code | a page whose class table names one is not staged: EA's path. The class list per page is known at page-out and goes into the header | [inferred] |
+| EA internal calls from managed code | 1,775 guarded names in `[AutShadow]`'s thunk table | **corrected §9.8.1:** a managed byte array does not remove them. Every read is a `StreamHost` call on a handle (`FastStreamReader(byte[])` only wraps the array in a native stream), plus two `Serializer` calls per object and array. They share an unlocked one-entry handle cache with the sim thread: lock in both guard thunks, or our own reader | [verified] |
+| Custom formatters, EA marshalers (`SharedObjectMarshaler`), classes with group affinity | gameplay code | **corrected §9.8.1:** strings, `List`, `Dictionary`, `ArrayList`, `Hashtable`, `Queue`, `Stack` and delegates are all formatters, so every page names some. Allow the collection and string formatters; delegate formatters, `IPersistable` classes, the gameplay formatters and marshalers send the record (or the page) to the attach step | [verified] |
 | Id generator `0x7CFC00` | not read for thread safety | **not called**: a page restores saved ids (`ReserveId 0x9399F0`), in A1 | [verified 016] |
 | Object service map and id lookups | no lock (s3 docs/45) | attach only (A1) | [verified 45] |
 | Resource manager | synchronous get holds `g_ResourceLock` and `g_PackedFileLock` for read and decode; any thread may call it, and it then blocks every other load | **replace with requests**: `AsyncLoader` from the sim thread in S0; the gets in A1 are then cache hits | [verified 39] |
 | Scene graph, lot renderer | main thread and remote-call pump | not touched: no scene add in this loader | [verified §1 step 10] |
-| Routing world (lock `+0x918`), footprints, portals | sim, under the lock | attach only: they happen inside component finish (A1) and `OnStartup` (A4) | [inferred where exactly] |
+| Routing world (lock `+0x918`), footprints, portals | sim, under the lock | attach only. Not in the component load of A1: script portals in `OnStartup` (A4), object footprints on a later flush, wall portals not in a page-in at all (§9.8.3) | [verified §9.8.3] |
 | Event tracker, alarms, broadcasters, `LotManager.PlaceObjectOnLot` | script statics | attach only (A3, A4) | [verified §1 step 8 for the last] |
 | Lot cell lists `0xACD140`, lot object vector, lot flags | lot critical section `+0xD0` | attach only (A4), lock held per slice, not across frames | [verified call] |
 | Lot hash grid, lot manager | shell is resident, not changed by a page-in | nothing to do | [verified 012 §4] |
@@ -437,7 +445,7 @@ Detaching the native create as well (§9.1 row 5) would take another 3-9 ms per 
 | Risk | Answer |
 |---|---|
 | Objects visible half-built | A1-A4 objects sit on an inactive lot under the rules of §3.3. The detached graph has no proxy at all; a parked proxy is in none of the host's structures. Native id lookups find A1 objects; nothing holds their ids except the page [inferred] |
-| Script code that assumes the sim thread | none runs on the worker: W2 is field copies only. Post-loads, `OnLoad`, `OnStartup` and every marshaler run in attach |
+| Script code that assumes the sim thread | **corrected §9.8.1:** W2 is not field copies only; EA's reader runs each object's constructor, formatter code and delegate lookups. Staged pages are limited to allow-listed classes. Post-loads, `OnLoad`, `OnStartup` and every marshaler run in attach |
 | Parked proxies | EA never keeps a bound proxy uninitialised across ticks. What reads the host's pending structures between bind and tick is the second static check |
 | Worker graph and the collector | the graph is reachable only from our static; s3's P2 pushes the worker's stack at every collection (s3 docs/120). A collection during W2 stops the worker like any thread |
 | Order change against EA | none in the visible order (bind, post-loads, init). Differences: time passes between them, and the class table is resolved earlier |
@@ -471,7 +479,7 @@ Kill criteria:
    small; fall back to L2.
 6. Any household-visible difference in the compare mode.
 
-First static checks, in this order:
+First static checks, in this order (all three done 2026-11-26, results in §9.8):
 
 1. **`PersistReader`'s record path against the M5 rules**: every call `LoadObject(PersistedTypeCode, ...)` makes
    (PersistReader.cs:312-754) and the two field setters, down to the internal calls behind `FieldInfo.SetValue`
@@ -488,3 +496,131 @@ Added claims: I-023-8 the staged order of §9.2 gives the same objects as `0xC70
 I-023-9 `ReadObjects` of a private reader instance runs on the second script thread under the M5 rules
 [inferred, check 1]; I-023-10 a bound proxy can be parked across ticks [inferred, check 2]; V-023-9 entry bytes
 of `0xC70320` and its three vtable references [verified].
+
+### 9.8 Results of the three static checks (2026-11-26)
+
+Static only: capstone on `game-copy/bin/TS3W.exe` 1.67 (call closures to depth 3 and 6, the corlib internal-call
+table `0x10B5838` with its name table `0x10B4EA0`), four Ghidra headless decompile runs (read-only), the local
+script decompile, and the sims3-modernization call index (`game-copy/analysis/callgraph`) and IC census
+(`docs/data/ic-safety.csv`). No game run. Rules checked against: s3 docs/120 §3.3 and docs/30 §5.
+
+#### 9.8.1 Check 1: `PersistReader`'s record path on the M5 worker
+
+**Verdict for build B: not as it is. Conditional go in a reduced form.** The reader's own loop is safe, but it
+is not "field copies only" (§9.6 said so; that row is wrong). What it calls:
+
+| Call | How often | What it touches | On the worker |
+|---|---|---|---|
+| EA's native begin `0x94FF00`, host `+0xE8` `0x769B80` | step 3 | package open through vtable `+0x34` (under `g_PackedFileLock`, s3 docs/39), buffer `0x405410`, `EA_AllocTagged 0x4E3F90`, then the managed `BeginLoadObjects`, which sets `sNativeReader`, `mObjectGroupReader`, `sTaskStates` (LoadSaveManager.cs:236-249) | **not called.** W1 supplies the bytes and W2 uses a private `PersistReader`, so none of the five statics is written [verified] |
+| `FastStreamReader(byte[])` -> `StreamHost_CreateFromBuffer 0x775830` | once per page | `EA_AllocTagged`, a copy of the array, a new script handle under `g_ScriptHandleLock 0x10076DC` (`0x76AA60`) | safe as is: main heap and handle table are locked [verified] |
+| **Every stream read**: `StreamHost_ReadInt 0x7752C0`, `ReadInt64 0x775350`, `ReadFloat 0x7753E0`, `ReadDouble 0x775470`, `ReadDecimal 0x775510`, `ReadCharUTF8 0x7755C0`, `ReadStringUTF8 0x776180`, `GetPosition 0x775990`, `SetPosition 0x775A00`, `Close 0x775910` (FastBaseStreamReader.cs) | several per field | each body first compares the handle with a **one-entry cache**, handle in `[0x11D6838]`, stream object in `[0x11D683C]`, and on a miss asks the host (`+0xCC` `0x76A520`, locked) and writes both words with two plain stores (`0x7752FD`, `0x775302`). 25 IC bodies and the helper `0x774DC0` use the pair; nothing else in the exe does | **needs a lock.** The pair is torn between two threads: the sim thread can match its own handle and then load the worker's stream object. Safe as is only while the sim thread runs no managed code. Fix: one small lock taken in both guard thunks (sim and worker) of the stream and `Serializer` calls; the sim thread pays it only in saves and loads [verified bodies; fix inferred] |
+| `ReadStringUTF8`, `ReadCharUTF8` | per string | a temporary buffer from the main heap (`EA_AllocTagged`, `EA_Free 0x4E3F70` -> `GeneralAllocator_Free 0x4E5920`, one critical section per call), conversion table `0x11CB920`, a new script string | safe: heap locked, script allocation under P3 [verified calls] |
+| `Serializer_ReadFastFields 0xD82C20`, `Serializer_ReadPrimitiveArray 0xD82F60` (PersistReader.cs:425, 536) | once per object, once per primitive array | `0x774DC0` (the cache pair again), then stream reads straight into the object's fields or the array. No allocation, no managed call | same lock as the stream reads [verified] |
+| `Reflection_GetTypeClassification 0xD82A20`, `Reflection_IsTypeAssignableFrom 0xD82B10` (PersistReader.cs:468-470, 548) | per reference field | `mono_class_from_mono_type 0xE70D50`, `mono_class_is_assignable_from 0xE6FD00`: reads of class data, no lock, no hash, no allocation | safe as is on warm classes [verified to depth 3]. The s3 census lists both as unsafe by rule (reflection), not by body |
+| `FieldInfo.SetValue` (PersistReader.cs:460, 474) -> `SetValueInternal 0xE7B320` (icall 340) | per reference field | managed: `Binder.DefaultBinder` (a lazy static) and `ChangeType`; native: for an instance field one copy through `mono_field_set_value 0xEA1290`. The class-init and vtable calls are behind the static-field test (`0xE7B3FE`) | **safe as is** after one warm call on the sim thread. No reflection hash, no loader lock: kill criterion 3 does not fire [verified native body; the managed `ChangeType` body not followed] |
+| `FieldInfo.GetValue` (PersistReader.cs:451) -> `GetValueInternal 0xE7B150` (icall 339) | per reference field | `mono_class_init 0xE6EE20` on the field's class, a box for value types (`mono_object_new 0xEA36F0`) | safe on warm classes; allocation under P3 [verified calls; the early return of `mono_class_init` on an initialised class not read] |
+| `ctor.Invoke(null)` (PersistReader.cs:410, PersistedClass.cs:718) -> `InternalInvoke 0xE7CDC0` (icalls 335, 357) | **once per object** | managed `GetParameters()` (`get_parameter_info 0xE7B040`, not followed), `mono_method_signature 0xE85040` (cached at `method+0xC`, loader lock only the first time), then the interpreter runs **the class's parameterless constructor and field initialisers: gameplay code** | **per-class allow-list.** Of 18,437 parameterless constructors in the three gameplay assemblies, 121 reach an EA internal call (58 of them the random generator; others world name, localisation, `Simulator_AddObjectImpl`, `RouteManager_AddPortal`) and 204 write a static (`Services.sAllServices`, `PhoneCall.sNextCallId`, lazy singletons); `GameObject`'s own reaches only `Object.GetType` [verified from the call index, direct and resolved virtual edges to depth 8; static reads not classified] |
+| `Array.CreateInstance` (PersistReader.cs:406, 517; `Persist.MakeArrayType`) -> `CreateInstanceImpl 0xE79E20` (icall 36) | per array and per value-type object | `mono_bounded_array_class_get 0xE706A0`, which calls `mono_loader_lock 0xE85020`; first use of an array class builds a vtable (`0xEA1E30` -> `0xEA0C90` -> `0xEAA6B0`, which uses the unlocked reflection hash `0x11F46F0`) | the loader lock is a real critical section, so safe on warm array classes; **warm every array type in S0** [verified calls; "every call takes the lock" not read] |
+| `Array.SetValue` / `GetValue` -> `SetValueImpl 0xE793D0` (45), `GetValueImpl 0xE79210` (43); `Enum.ToObject` -> `0xE81DB0` (601) | per element, per enum | type test and copy; a box | safe as is [verified] |
+| Custom formatters (PersistReader.cs:386-396): `StringFormatter`, `ListFormatter<T>`, `DictionaryFormatter<K,V>`, `ArrayListFormatter`, `HashtableFormatter`, `QueueFormatter`, `StackFormatter` | most objects have some | `new` of the collection, `AddRange` / `Add`. `Add` on a dictionary calls the key's `GetHashCode` and `Equals` | allow; a key class with its own `GetHashCode` goes on the class allow-list [verified code] |
+| `DelegateFormatter`, `MulticastDelegateFormatter`, type code `MethodInst` (PersistReader.cs:613-680) | every saved delegate (alarm and event callbacks) | `Type.GetMethod` / `GetMethods` (`GetMethodsByName 0xE7DBA0`, new `MethodInfo` objects), `MethodInfo.MakeGenericMethod` (`0xEACF10` -> `0xEAC710`, **reflection hash `0x11F46F0` at `0xEAC75B`, no lock**), `Delegate.CreateDelegate` (`0xE53370`) | **defer to the attach step** (or our own replacement): reflection lookups are outside the M5 rules [verified] |
+| `IPersistable.Read` (PersistedClass.cs:723-727), `mGroupMarshaler.Read` / `Register` (PersistReader.cs:486-489, 603), the gameplay formatters (`LotFormatter`, `TerrainFormatter`, `SocialRuleFormatter`, `SimulatorFormatter`, `ScriptObjectGroupFormatter`, `SACSFormatter`) | 30 `IPersistable` classes (handle wrappers, `AlarmManager`, CAS data, store objects); the marshaler is on `Sim` only | gameplay or host code | page not staged (EA's path), as §9.3 already says |
+| `LoadFieldAttribute.FindLoadMethod` (PersistReader.cs:439) | only for a saved field the class no longer has | static `Dictionary` cache without a lock, `GetMethods`, `GetCustomAttributes` | a class with an unmatched field (known after S0) is not staged [verified code] |
+| `ReadClassTable` (`PersistedClass.Read`) | once per page | `GetConstructor`, `GetFields`, `GetCustomAttributes`, `MakeGenericType`, formatter and marshaler constructors, `Serializer_LookupFieldOffsets 0xD82B80` | S0 on the sim thread, as designed |
+| Id generator `0x7CFC00` | - | not reached from any native call above; `ObjectGuid`'s constructor is a field store | not called [verified] |
+| Event and listener registration, `ObjectGuid` and `GameObject` constructors | - | the reader registers nothing itself; what a constructor registers is in the 204 static writers and 121 IC callers above | covered by the class allow-list |
+| Managed statics the reader touches | - | `FastStreamReader.sFastBaseStreamReaderCreator` (read), `LoadFieldAttribute.sLoadMethodCache` (above), `RenameAttribute.ShouldCallRenamePostLoad` (only in `ExecutePostLoads`, attach) | read-only or attach |
+| `FastStreamReader` finaliser (`FinalizerTask.DelayFinalization`) | when the reader is dropped | runs on the sim thread under M5 | dispose the reader explicitly at the end of W2 |
+
+What this changes in §9:
+
+- **Worker-safe as is:** the reader's loops and tables, both field accessors, array and enum helpers, the two
+  `Reflection_*` calls, string and collection formatters, allocation (P3) and the main heap.
+- **Needs a lock:** the 25 stream calls and the two `Serializer` calls (handle cache). Until that lock exists,
+  W2 may only run in the M5 window in which the sim thread is outside managed code (s3 docs/122 step 4).
+- **Needs deferral to attach:** delegate and `MethodInst` records, `IPersistable` classes, marshalers, classes
+  whose constructor is not on the allow-list. EA's reader cannot defer one record (a reference pulls its target
+  in by recursion, PersistReader.cs:366-381), so with EA's reader "defer" means "do not stage the page".
+- **Needs our own replacement** if the not-staged share is too large: a reader of the same format that leaves a
+  fix-up entry for a delegate or a not-allowed class and reads fields with our own cursor (no stream calls).
+  Whether that is needed is one count at page-out: pages with a delegate record or a class off the list. That
+  count replaces kill criterion 5; criterion 3 is closed for the native setter.
+- S0 grows: warm each class's constructor path, each array type and `Binder.DefaultBinder` once on the sim thread.
+
+#### 9.8.2 Check 2: parking bound proxies without a hook on `0xD80BC0`
+
+Bases first, because they caused the step 8 error: host interface methods (`0xD7EC50`, `0xD74390`, the method
+table of V-023-2) take the interface pointer; `0xD80BC0`, `0xD7FE80`, `0xD77920`, `0xD74B20`, `0xD758A0` take
+the host object, which is the interface pointer `-8` (`0xD7EC61`, `0xD818F2`, `0xD81CE8`). Offsets below are
+from the **host object**.
+
+| Structure | Layout and use | Tag |
+|---|---|---|
+| Pending list `+0xBD8` (next) / `+0xBDC` (prev) | doubly linked, node 0x30 bytes: `+0x08` class-name string, `+0x18` id (64-bit), **`+0x20` state**, `+0x24` proxy, `+0x28` second object, `+0x2C` "counted" byte, `+0x2D` task-object byte. Appended by `0xD78130` | [verified] |
+| Pending index `+0xBE4` | hash map id -> node, filled by `0xD736F0` (`0xD72B00`) right after the append | [verified] |
+| Init map `+0x1708` | id -> node payload; filled by `0xD80BC0` for state 0, walked by `0xD7FE80` | [verified] |
+| Pre-init map `+0x1680`, live map `+0x1660` | id -> proxy; `0xD80BC0` moves pre-init entries to the live map after a `get_Target` call | [verified] |
+
+- Bind `0xD7EC50` ends with: append a node with state 0 and the proxy, counted byte 1 (`0x769930`), then index
+  it (`0xD7EE2B..0xD7EE60`) [verified].
+- `0xD80BC0` on each node: state 0 -> state 1 and insert into the init map; states 1, 2, 3 have their own
+  branches (3 is `DerefObj` and erase); **any other value falls through to the next node** (the
+  `if state != 2 / if state == 3` tail in the decompile) [verified: compare chain at `0xD80C29`, `0xD80F3D`, `0xD810F1`, `0xD811EB`; the fall-through after the last compare from the decompile].
+- `0xD7FE80` runs `PostLoad` only for nodes in the init map [verified].
+- An id lookup (`0xD74390`: live map, pre-init map, then the pending index and `node+0x24`) finds a pending
+  node's proxy in any state, so lookups by id keep working for a parked proxy [verified].
+- Other readers of the list or the index (`0xD77BA0`, `0xD745A0`, `0xD74690`, `0xD7F6F0`) do not test the state
+  [verified decompile].
+
+**Park:** after host `+0xEC` returns non-zero for an object, the new node is the list tail (`[host+0xBDC]`, the
+same word the bind reads at `0xD7EE3E`); write a value outside 0..3 (say 4) to `node+0x20`. **Release:** write 0
+to N parked nodes; the next `0xD80BC0` queues them and `0xD7FE80` initialises them in that simulate pass. Sim
+thread only, no code patch, no detour: S3PP's entry detour on `0xD80BC0` and s3 `[HostMapIterFix]`'s call site
+`0xD814B6` are untouched. Open, for the compare mode: only the functions named here were read for uses of the
+state (`0xD7EED0` writes 2 on the direct path; what else writes 2 is not found), the host's teardown and save
+walks over the list were not read, and a save or quit with parked nodes must release or finish them first
+(§3.3 rule 4).
+
+#### 9.8.3 Check 3 (the part asked for): where footprints and portals register
+
+| What | Where | Stage | Tag |
+|---|---|---|---|
+| Object footprint (Footprint component, descriptor `0x117B90C`, vtable `0x10438E8`) | **not in the stream load.** Slot `+8` `0x947B20` and slots `+0x10`, `+0x14`, `+0x18` make no direct call into the routing world to depth 2. The routing write is a later flush of the component's dirty bit (`+0x40` bit 1): `0x946E90` -> `0x946160` -> `RoutingWorld_UpdateObjectLot 0x82D280` and `RoutingWorld_UpdateObjectFootprint 0x833680`, called from `RoutingWorld_BlockerCheck2d 0x82E340` and `0x807090`; also `0x947590` (17 callers, among them `IC_World_ObjectSetHiddenFlags`) and `0x9470B0` (from `0xD442B0`) | after A1, on the sim thread, whenever one of these runs | [verified direct calls; indirect calls in the slots not followed]; which flush comes first after a page-in is not read [open] |
+| Script portals (spiral stairs, ladders, elevators, subway and other object classes with an `AddPortals` method) | `PortalComponent.OnStartup` (PortalComponent.cs:266-272) -> the owner's callback -> `Route.AddPortal` (Route.cs:675-677) -> IC `RouteManager_AddPortal 0x757E10` | A4 (init) | [verified script]; the native caller of `PortalComponent.InvokeAddPortalsCallback` (PortalComponent.cs:275) is not traced |
+| Script footprint switches (`World.ObjectEnableFootprint` and the like) | interaction code, and `OnStartup` of single classes (`ImageObject`); IC `0x78D520` | A4 or later | [verified script grep] |
+| Wall doors, arches, lot floor and wall footprints | lot routing rebuild `RoutingSystem_RebuildLotRouting 0x835110` from `Lot_FinishLoad` and lot activation (s3 docs/60) | not part of a page-in: the lot shell stays resident | [cited from s3 60, not re-read] |
+
+So nothing found in A1 writes the routing world, and a detached native create would not have to replay a
+footprint event. It is still not worth a build (§9.1 row 5). The other 14 component classes were not audited.
+
+#### 9.8.4 Does the main thread take `lot+0xD0`?
+
+Yes, for one read each time. Three functions enter a critical section at `+0xD0` of a lot [verified: scan of all
+416 `EnterCriticalSection` call sites for a `+0xD0` operand in the 24 bytes before the call, then decompile]:
+
+| Function | Holds it for | Callers and thread |
+|---|---|---|
+| `Lot_FinishLoad 0xACF170` | the whole load | sim (s3 docs/38) |
+| `0xAB2910` (returns the "loaded" byte `lot+0xC0`) | one byte read | **main:** `0xD6E350` <- `WorldManager_Update 0xC6D570` <- `WorldService_Update 0xC7E3C0` (main thread, s3 docs/38); the lot stage functions `0xAEA440`, `0xAEA680` <- `0xAEB2E0` <- `0xC7CEA0` (world render manager, also under `WorldService_Update`) and the imposter build. **sim:** `IC_World_PickFloorAtWindowPoint 0x78C0F0`, design-mode and object-designer ICs |
+| `0xACB130` (render init of lot objects) | the same byte read | sim, from `Lot_Save 0xACB8A0` |
+
+So a slice that holds `lot+0xD0` can make the main thread wait for that slice. The rule of §9.3 stands (hold per
+slice, never across frames); with slices of one to a few objects the wait is under the frame budget. The other
+twelve hits of the scan are taken to be objects of other classes with a lock at the same offset
+(`0xCEF8D0..0xCF1550`, `0xD50150`, `RenderMessageBuffer_Post 0x593E60`) [inferred from the code ranges, not
+decompiled]. A lock taken through a register loaded further back than 24 bytes would be missed by the scan.
+
+#### 9.8.5 Claims and ledger
+
+Added: V-023-10 stream handle cache `[0x11D6838]` / `[0x11D683C]`, 25 IC bodies, two plain stores; V-023-11
+`SetValueInternal 0xE7B320` on an instance field takes no lock and touches no hash; V-023-12 `MakeGenericMethod`
+reaches the reflection hash at `0xEAC75B`; V-023-13 pending node layout and the state fall-through in
+`0xD80BC0`; V-023-14 `PostLoad` runs in `0xD7FE80` (replaces V-023-4); V-023-15 Footprint component load makes
+no direct routing call; V-023-16 `0xAB2910` on the main thread under `WorldService_Update`. I-023-9 is now: EA's
+reader runs on the worker only for allow-listed pages and with the stream lock [inferred, build B]. I-023-10:
+parking by state value [verified paths, inferred complete; compare mode]. I-023-11: of 18,437 parameterless
+gameplay constructors 121 reach an EA internal call and 204 write a static [verified from the call index; the
+index does not see reflection or delegate calls].
+
+Proposed for the sims3-modernization ledger (docs/51), not entered by this package: V-023-10, V-023-13,
+V-023-14 (the last one corrects the reading that `0xD80BC0` invokes `PostLoad`).
