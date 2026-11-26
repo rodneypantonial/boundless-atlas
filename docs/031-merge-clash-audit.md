@@ -708,3 +708,21 @@ with start line 0.3.15 rebase=6, `version 6, shape 92/92`, `atlas:icalls ready 3
 `G-519: SKIP` forbidden, and the repro Groups waits extended to ready 3 and waiting 0: `atlas-rebase-p3-1126` (branch
 `feature/atlas-rebase-p3-1126` 17d727629, dry run 4/4) and `atlas-rebase-r7-1126` (branch `feature/atlas-rebase-r7-1126`
 c2f2f678b, dry run 2/2).
+
+### 16.5 CAW 8192 m creator path tools (still 0.3.15)
+
+Merged `feature/caw-region-path-1126` (31ed9ec, docs/047 CW-1, CW-2, CW-6) as 357acb9: the B7 `UndoLimit` switch (off;
+the CAW patch DLL calls itself `0.3.0-caw-b7`) with the 4096 m undo memory jobs, `tools/caw/region-chain.ts`,
+`world-regions.ts` creator rules and the creator guide. It touches neither `native/atlas` nor `mods/atlas`, so no Atlas
+version change (no 0.3.16). Text conflicts only, both sides kept: `PLAN.md` (hand-merged: the CW item after main's
+items, plus one line for this merge window), docs/030 (G-510..G-518 beside G-493..G-506 and G-519; no number clash),
+`docs/index.md` (the 047 line).
+
+Self-checks of 357acb9: every check of §16.4 PASS with the same counts; region-chain OK; world-stitch split, repair and
+check OK; caw-run, caw-setup, caw-b7 OK; the caw-b7 DLL builds clean. Staged s3 `game-copy/atlas-main13/` (`atlas.asi`
+`1a849c26...`: same Atlas source as atlas-main12, only the build time differs; `atlas-oop.dll` `d33367ec...`) and
+`game-copy/mod-sets/atlas-main13/` (`atlas.package` `6c8dff14...` = atlas-main12). No s3 queue needs a repin for it: the
+P3 and R-7 queues stay on atlas-main12, the tile-pager queue on atlas-main11.
+
+Not merged in this window: `feature/far-desc-store-1126` and `feature/far-desc-host-1127` (still being built),
+`research/long-route-planner-1126` (docs/046 §4.7, the G-519 source).
