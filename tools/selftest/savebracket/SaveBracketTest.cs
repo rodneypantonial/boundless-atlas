@@ -1,4 +1,4 @@
-// Offline self-check of SaveBracket.cs (run.ts). Stubs stand in for the game types and for FreezeSwap / PagedLots;
+// Offline self-check of SaveBracket.cs (run.ts). Stubs stand in for the game types and for FreezeSwap / AtlasNative;
 // SaveOrig / TravelOrig are not swapped here, so their stub result 14 stands for "EA's body ran".
 using System;
 using System.Collections.Generic;
@@ -16,7 +16,7 @@ namespace Atlas
         public static int Patches;
         public static string Patch(Type t, string name, Type[] args, Type hook, string hookName, string origName) { Patches++; return null; }
     }
-    public static class PagedLots
+    public static class AtlasNative
     {
         public static readonly List<string> Lines = new List<string>();
         public static void Say(string s) { Lines.Add(s); }
@@ -26,7 +26,7 @@ namespace Atlas
     {
         static int sChecks, sFails;
         static void Chk(bool ok, string what) { sChecks++; if (!ok) { sFails++; Console.WriteLine("FAIL " + what); } }
-        static bool Logged(string part) { foreach (string l in PagedLots.Lines) if (l.Contains(part)) return true; return false; }
+        static bool Logged(string part) { foreach (string l in AtlasNative.Lines) if (l.Contains(part)) return true; return false; }
 
         static int Main()
         {

@@ -64,9 +64,9 @@ namespace Atlas
             {
                 sSaveGame = FreezeSwap.Patch(typeof(LoadSaveManager), "SaveGame", new Type[] { typeof(LoadSaveFileInfo), typeof(bool) }, typeof(SaveBracket), "SaveHook", "SaveOrig") ?? "ok";
                 sSaveTravel = FreezeSwap.Patch(typeof(LoadSaveManager), "SaveTravel", Type.EmptyTypes, typeof(SaveBracket), "TravelHook", "TravelOrig") ?? "ok";
-                PagedLots.Say("atlas:save bracket SaveGame " + sSaveGame + ", SaveTravel " + sSaveTravel);
+                AtlasNative.Say("atlas:save bracket SaveGame " + sSaveGame + ", SaveTravel " + sSaveTravel);
             }
-            PagedLots.Say("atlas:save bracket " + what + " " + n.Name + " order " + n.Order + (SwapError() == null ? "" : " (not active: " + SwapError() + ")"));
+            AtlasNative.Say("atlas:save bracket " + what + " " + n.Name + " order " + n.Order + (SwapError() == null ? "" : " (not active: " + SwapError() + ")"));
             return SwapError();
         }
 
@@ -93,11 +93,11 @@ namespace Atlas
             {
                 uint code;
                 try { code = e.Gate(kind, info, travelling); }
-                catch (Exception x) { sGateErrors++; PagedLots.Say("atlas:save bracket-error gate " + e.Name + " " + kind + ": " + x.GetType().Name + " (allowed)"); continue; }
+                catch (Exception x) { sGateErrors++; AtlasNative.Say("atlas:save bracket-error gate " + e.Name + " " + kind + ": " + x.GetType().Name + " (allowed)"); continue; }
                 if (code == 0) continue;
-                if (travel) { sTravelUnrefusable++; PagedLots.Say("atlas:save travel-unrefusable gate=" + e.Name + " code=" + code + ": saved anyway"); continue; }
+                if (travel) { sTravelUnrefusable++; AtlasNative.Say("atlas:save travel-unrefusable gate=" + e.Name + " code=" + code + ": saved anyway"); continue; }
                 sRefused++;
-                PagedLots.Say("atlas:save gate-refused gate=" + e.Name + " kind=" + kind + " code=" + code + " (no handler, no EA save; EA's save-failed dialog)");
+                AtlasNative.Say("atlas:save gate-refused gate=" + e.Name + " kind=" + kind + " code=" + code + " (no handler, no EA save; EA's save-failed dialog)");
                 return code;
             }
             return 0;
@@ -109,7 +109,7 @@ namespace Atlas
             for (int i = 0; i < sEntries.Count; i++)
             {
                 try { tokens[i] = sEntries[i].Pre != null ? sEntries[i].Pre(kind, travelling) : null; }
-                catch (Exception e) { tokens[i] = sSkip; PagedLots.Say("atlas:save bracket-error handler " + sEntries[i].Name + " pre " + kind + ": " + e.GetType().Name); }
+                catch (Exception e) { tokens[i] = sSkip; AtlasNative.Say("atlas:save bracket-error handler " + sEntries[i].Name + " pre " + kind + ": " + e.GetType().Name); }
             }
             return tokens;
         }
@@ -120,7 +120,7 @@ namespace Atlas
             {
                 if (tokens[i] == sSkip || sEntries[i].Post == null) continue;
                 try { sEntries[i].Post(tokens[i], kind, result); }
-                catch (Exception e) { PagedLots.Say("atlas:save bracket-error handler " + sEntries[i].Name + " post " + kind + ": " + e.GetType().Name); }
+                catch (Exception e) { AtlasNative.Say("atlas:save bracket-error handler " + sEntries[i].Name + " post " + kind + ": " + e.GetType().Name); }
             }
         }
 

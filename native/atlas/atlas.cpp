@@ -91,6 +91,53 @@ static DWORD WINAPI SceneQuadTree(LPVOID) {
   return 0;
 }
 
+// Always-on script log: Atlas.AtlasNative::Log (mods/atlas/src/AtlasNative.cs) is registered whenever atlas.asi loads on
+// Steam 1.67, whatever the switches say, so always-on script code (the save bracket) reaches atlas.log with every
+// feature off. Rate limit: the first kLogFirst lines per code (first two words), then one notice and a count at each
+// power of two. 5 ms poll like freeze.cpp: the calls must exist before the tuning loader runs.
+static const DWORD kLogHostStamp = 0x52DEC247, kLogHostSize = 0x00E5A000, kLogScriptHostPP = 0x011EE514, kLogAddIcall = 0x00E82550;
+static const LONG kLogFirst = 20;
+static struct { char key[48]; LONG n; } g_logKinds[32];
+static CRITICAL_SECTION g_logCs;
+
+static void __cdecl IcAtlasLog(const void* ms) {
+  char s[1024]; s[0] = 0;
+  MEMORY_BASIC_INFORMATION m;
+  int n = 0;
+  if (ms && VirtualQuery(ms, &m, sizeof m) && m.State == MEM_COMMIT && !(m.Protect & (PAGE_NOACCESS | PAGE_GUARD))
+      && (const BYTE*)ms + 8 <= (const BYTE*)m.BaseAddress + m.RegionSize) {
+    n = *(const int*)((const BYTE*)ms + 4);
+    if (n < 0 || n > 4096 || (const BYTE*)ms + 8 + (SIZE_T)n * 2 > (const BYTE*)m.BaseAddress + m.RegionSize) n = 0;
+  }
+  const wchar_t* w = (const wchar_t*)((const BYTE*)ms + 8);
+  int i = 0; for (; i < n && i < (int)sizeof s - 1; i++) s[i] = w[i] >= 0x20 && w[i] < 0x7F ? (char)w[i] : '_';
+  s[i] = 0;
+  char key[48]; int sp = 0, k = 0;
+  for (const char* c = s; *c && k < 47; c++) { if (*c == ' ' && ++sp == 2) break; key[k++] = *c; }
+  key[k] = 0;
+  EnterCriticalSection(&g_logCs);
+  int slot = 0; while (slot < 31 && g_logKinds[slot].key[0] && strcmp(g_logKinds[slot].key, key)) slot++; // slot 31 = shared overflow
+  if (!g_logKinds[slot].key[0]) strcpy(g_logKinds[slot].key, key);
+  LONG c = ++g_logKinds[slot].n;
+  LeaveCriticalSection(&g_logCs);
+  if (c <= kLogFirst) Log("%s", s);
+  else if (!(c & (c - 1))) Log("atlas:log '%s': %ld lines so far, only the first %ld are written", g_logKinds[slot].key, (long)c, (long)kLogFirst);
+}
+
+static DWORD WINAPI AtlasNativeBoot(LPVOID) {
+  const BYTE* img = (const BYTE*)GetModuleHandleA(NULL);
+  const BYTE* nt = img + *(const LONG*)(img + 0x3C);
+  if (*(const DWORD*)(nt + 8) != kLogHostStamp || *(const DWORD*)(nt + 0x50) != kLogHostSize) { Log("atlas:log SKIP not-steam-1.67, Atlas.AtlasNative::Log not registered"); return 0; }
+  for (int i = 0; ; i++, Sleep(5)) {
+    DWORD host = *(const DWORD*)(DWORD_PTR)kLogScriptHostPP;
+    if (host && Readable(host + 0xAC4, 4) && *(const DWORD*)(DWORD_PTR)(host + 0xAC4)) break;
+    if (i == 120000) { Log("atlas:log SKIP no-script-host (600 s)"); return 0; }
+  }
+  ((void(__cdecl*)(const char*, const void*))(DWORD_PTR)kLogAddIcall)("Atlas.AtlasNative::Log", (const void*)IcAtlasLog);
+  Log("atlas:log native on, 1 internal call registered (Atlas.AtlasNative::Log)");
+  return 0;
+}
+
 BOOL WINAPI DllMain(HINSTANCE self, DWORD why, LPVOID) {
   if (why != DLL_PROCESS_ATTACH) return TRUE;
   DisableThreadLibraryCalls(self);
@@ -111,6 +158,9 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD why, LPVOID) {
   if (g_log) { fclose(g_log); g_log = NULL; }
   strcpy(path + n - 3, "log"); strcpy(g_logPath, path);
   HANDLE t = CreateThread(NULL, 0, SceneQuadTree, NULL, 0, NULL); // runs once the loader lock is released; read only
+  if (t) CloseHandle(t);
+  InitializeCriticalSection(&g_logCs);
+  t = CreateThread(NULL, 0, AtlasNativeBoot, NULL, 0, NULL);
   if (t) CloseHandle(t);
   return TRUE;
 }
