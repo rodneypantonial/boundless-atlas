@@ -1,0 +1,204 @@
+# 020. Paged-lot probe: docs/007 P1 built, not run (2026-11-26)
+
+The probe half of docs/007 P1, after the static half (docs/016). Built and self-checked; **no game run yet** (the
+game was in use). Every call into `TS3W.exe` below runs for the first time in the first probe job.
+
+Tags: [verified] = read in the disassembly or the decompiled script code (local only); [inferred] = not read or not
+run. Addresses are Steam 1.67. Static reads for this doc: headless Ghidra and capstone on the local exe copy.
+
+## 0. What exists
+
+| Piece | Where | Check |
+|---|---|---|
+| Native half | `native/atlas/pagedlots.cpp`, compiled into `atlas.asi` (`build.cmd`) | builds with `/W4 /WX`; self-check 26 / 26 in a 32-bit host (`rundll32 atlas.asi,AtlasSelfCheck`); on another exe it logs `SKIP not TS3W.exe Steam 1.67` |
+| Script half | `mods/atlas/src/PagedLots.cs` -> `mods/atlas/out/atlas.package` (`node tools/build-mod.ts`) | compiles against the game's own assemblies with warnings as errors; not loaded in a game yet |
+| Switch | `atlas.ini` `[PagedLots] Probe=0` (default off), `FarM=150` | off: one log line (`paged lots: off`), no internal call registered, the script half stays idle |
+| Queue | sims3-modernization branch `feature/atlas-p1-probe-1126`: `tools/harness/queues/atlas-p1-probe-1126.json`, repro `atlas-p1-probe-sv` | dry-run passes against the `extraAsi` branch (§6) |
+
+The probe is a test tool. It is not a feature switch, it never runs by itself, and it works on one lot per command.
+
+## 1. Commands
+
+Two ways in, both end on the sim thread inside a script task (the context EA's own save and load script calls run in):
+
+- **Script call** `Atlas.PagedLots.Command("<text>")`. The harness sends it through the ts3agent command channel
+  (`reflect_call`, path `Atlas.PagedLots.Command`); the reply is the result line.
+- **File drop**: one line in `atlas-cmd.txt` next to `atlas.asi`. The script half asks the native half once a second;
+  the file is deleted before the command runs. No hotkey, no dependency on ts3agent.
+
+| Command | Does |
+|---|---|
+| `inspect` | docs/016 §8 read-backs (§5) and one line per lot: id, name, native object count, distance, `pageable` or the refusal |
+| `out <lot id or auto>` | checks the lot, takes the census, writes the page; `auto` = the pageable lot farthest from the camera |
+| `drop` | checks the lot again and the page header against the census, then destroys the lot's objects |
+| `in` | loads the last page back |
+| `verify` | census against the page header (count, ids, class per id), dangling walk; works after a reload and a restart |
+| `run <lot id or auto>` | `out`, `drop`, `in`, `verify`; stops at the first step that does not pass |
+| `status` | stage and lot of this session |
+
+Every command ends in one `atlas.log` line: `p1: RESULT PASS ...`, `p1: RESULT FAIL ...` or `p1: RESULT REFUSED ...`.
+A fault inside a native call is caught and logged with the step name (`native fault ... step '...'`).
+
+## 2. What each step calls
+
+New static reads for this build [verified unless marked]; they answer docs/016 §8 items 1-7 on paper.
+
+| docs/016 §8 item | Answer |
+|---|---|
+| 1. Stream context and package | The context is 0x18 bytes: package, open resource, stream, byte order (`+0x10`, EA's save passes 1), ok byte `+0x14`. `0x7D76F0(ctx, pkg, byteOrder)` `ret 8`. A new package file is what EA's own per-lot writer `0xACBF50` makes: `0x4E41F0(0x398, tag, 0,0,0,0)`, ctor `0x4A8F70(mem, path, 0)`, AddRef through the vtable at `pkg+4`, `vt+4()`, open `vt+0x18(2, 6, 0)`, later commit `vt+0x1C()`, close `vt+8()`, Release. Read-only: `0x4E4170(0x398)`, ctor with no path, `vt+0x2C(path)`, `vt+4()`, `vt+0x18(1, 6, 0)`. EA also registers a read package with the resource manager; a read through our own context should not need it [inferred]. No memory-backed package without more reading. |
+| 2. `a3` and `0x9375A0` | `a3` is a resource key table (0x84 bytes, ctor `0x7D69B0(T, 0)`, dtor `0x7D6660`). EA saves it after the object pass as resource (`0x05ED1226`, group `0xF0B54D`, lot id) with `0x7D6710` and loads it before the object pass with `0x7D71C0` (both `ret 0x14`). `0x9375A0(set, reader, writer)`: a save passes an EA `PersistWriter` (ctor `0x7D3F70`, init `0x7D4420`, dtor `0x7D3EC0`), a load a `PersistReader` (`0x7D3C30`, `0x7D3C60`). **The writer is mandatory for a per-lot save** (`0xC6F520` uses `set+0x14` without a test). `0x936EB0` does not clear `set+0x19`: zero the set first. |
+| 3. Script context in the set | Walk `set+8[0 .. set+4)` and take the context whose vtable is `0x1043F8C`. EA's own lookup needs the script component type id, not read. |
+| 4. `lot+0x75` | "The managed object group exists": set by `0xC6E3E0` after `StaticCreateObjectGroup`, cleared by `0xC71A90` after `DestroyObjectGroup` and by the constructor. On load `0xC70320` reads the saved group index and never uses it. |
+| 5. Host `+0x128` | `0x7693B0` forwards to `+0x12C` `0xD803B0` with (id, 1, 1, b): native upkeep of the host's id map, it drops the cached handle entry of each saved object. No managed method. Whether that is harmless for a live object is [inferred] from EA's own per-lot save doing it. |
+| 6. Id generator | `0x7CFC00`: time since 2006 in 10 ms steps, a same-tick counter and a per-machine salt [verified structure, inferred units]; `0x939680` retries against live ids. A paged-out id is not handed out again in practice [inferred]. |
+| 7. Thread and lock | Both lot entries run on the sim thread in EA's callers. `Lot_FinishLoad 0xACF170` holds the lot's critical section `+0xD0` around the load; the save path takes no lock in the functions read. |
+| 8. EA 1.69 | Not mapped. The probe stands down on anything but Steam 1.67 (link stamp `0x52DEC247`, image size `0xE5A000`). |
+
+Other reads: world manager `[0x11ECBC4]`, lots at `+0x9C..+0xA0`, world loaded `+0x41`, save being written `+0x45`;
+`WM+0xB0` is the world's global object layer, not a lot; lot id at `lot+0x48`, object pointers at `lot+0x14..+0x18`
+(object id at `obj+8`), object layer `lot+0x2D0`. `mono_add_internal_call` is `0xE82550`; EA's `MonoString` is
+{vtable, length, UTF-16 at +8}. Managed destroy ends in `0x939420` through `0xD70B80`.
+
+**Page-out** (`out`):
+
+1. Script half: refusal checks (§3), census of the native lot vector (id and script class per object).
+2. Native `OutBegin`: world loaded and no save being written; the lot is a plain lot with an object layer; new package
+   `<page>.temp`; stream context; zeroed I/O set, `0x936EB0`, writer, `0x9375A0(set, 0, writer)`, `0x936DB0(set, 0)`;
+   the script context must be per-lot (`+0x42` = 0) and idle; `0x94ED90`. A failure here leaves the lot untouched.
+3. Script half: boundary tokens seeded into EA's current writer (§4).
+4. Native `OutWrite`: `lot+0x75` cleared for the call (no group record in a page, docs/016 §6.4), lot vtable `+0x28`
+   (`0xC6F520`), table save, teardown, commit, close. Then the page is read back and must be a complete package
+   with an object list for the lot and a script stream; only then it is renamed to `.page` and the header is written.
+
+**Drop** (`drop`): refusal checks again, header against census, then `Destroy()` on each object's script object (the
+script path a deleted object takes). Objects that went with a parent are counted, not destroyed twice. Passes only
+when the native lot vector is empty afterwards.
+
+**Page-in** (`in`): header and package checked (§4); package opened read-only; zeroed set with a reader; table load;
+the lot's critical section; lot vtable `+0x24` (`0xC70320`), which begins and drains the script state by itself in
+per-lot mode; then the scene half of `Lot_LoadObjectLayer`: names `0xC71740`, scene add `0xAC1130(lot, 1, lot+0xC1 == 0)`.
+Passes when the load returns true and the lot vector grew by the page's object count, and no token stayed unresolved.
+
+**Verify** (`verify`): census equal to the header (count and hash; with the before-list still in memory, the lines
+that differ are logged); a walk over the instance fields of the lot's objects (depth 6, 300,000 nodes) that counts
+game objects which are destroyed or have no proxy.
+
+## 3. What is refused
+
+Decided in the script half, before `out` and again before `drop`; any exception counts as unknown scope and refuses.
+
+| Refused | Why |
+|---|---|
+| the world lot; the active lot and the pending active lot | never pageable |
+| active household unknown | unknown scope counts as household |
+| home lot of the active household, any lot it owns | household lots |
+| any lot a household lives on | the probe pages unoccupied and community lots only |
+| houseboat lots; lots with a rabbit hole or an urnstone | pinned (docs/013 §6) |
+| lots with an object whose class is not from the three EA gameplay assemblies | unknown scope |
+| a Sim on the lot; a lot nearer than `FarM` to a household Sim or the camera | not far |
+| any Sim: on the lot, home lot, **routing at all**, exit slot, posture container or queued interaction on the lot | docs/016 §5, stricter where that was cheaper |
+
+Native refusals: no world loaded, a save being written, lot not found as a plain lot in the world list, no object
+layer, a page-out already begun. `[Experimental] HouseholdToo` has no effect here.
+
+## 4. Page format (version 1)
+
+Folder: `<Documents>\Electronic Arts\The Sims 3\ts3native\lw\<key>\<world>\` (docs/007 §6.1), with `<key>` built as
+sims3-modernization's `PlayedKey` (save file name, `[A-Za-z0-9._-]`, at most 100, `unsaved_<world>` before the
+first save). Nothing is written under `Saves\`, and the probe never writes or changes a `.sims3`: the save and
+reload in the queue are EA's own.
+
+| File | Content |
+|---|---|
+| `<lotid16>-<gen8>.page` | An EA package (DBPF 2.0) written by EA's code: object list (`0x4D1A5589`, lot id), script stream (`0x06B981ED`, instance 1) with our token records, resource table (`0x05ED1226`, group `0xF0B54D`, lot id). Immutable; a new generation per page-out. |
+| `<lotid16>-<gen8>.page.hdr` | Our 64-byte header, written last (flushed, renamed into place). A page without a valid header does not exist. |
+| `lw\p1-last.txt` | Path of the last header, so `in` and `verify` find the page after a reload or a restart. Probe only. |
+
+Header, little endian: magic `ATLP`; u16 version 1; u16 size 64; u64 lot id; u32 generation; u32 world name hash;
+u64 game guid; u64 sim ticks at page-out; u32 exe link stamp; u32 package length; u32 package CRC-32; u32 object
+count; u32 census hash (FNV-1a over the sorted `id:class` lines); u32 CRC-32 of the 60 bytes before it.
+
+This replaces docs/007 §6.2 ("header, then two blocks in one file"): the blocks are resources of an EA package
+(docs/016 §6.1), so the header moved into its own file. A page is refused when the header length, magic, version,
+CRC or game build is wrong, when the package length or CRC differs, or when the package index lacks the object list
+for that lot or the script stream.
+
+Self-check (26 checks, at start with `Probe=1` and through the `AtlasSelfCheck` export): CRC-32 and FNV vectors,
+header seal and six refusals, a synthetic package in both index layouts with present, absent, truncated and wrong
+version cases, key sanitising (folders, spaces, leading dot, path escape), command parsing.
+
+**Tokens** (script half, docs/007 §3 and docs/016 §2): our class `Atlas.PageToken` has group affinity with a group
+that is never added and names `Atlas.PageMarshaler`, so EA writes it as a type 20 record and calls the marshaler at
+read. Seeding maps an outside object to its token's stream index in the writer's visited table (one private field,
+by reflection).
+
+| Kind | Covers | Resolved by |
+|---|---|---|
+| object | every game object not on the lot, **every Sim** (so EA's own Sim marshaler never sees one) | object id |
+| description, household | every `SimDescription` and `Household` of the household list | their ids |
+| static | live objects held in static fields of the docs/013 classes: nested `Tuning` and `Definition` types, `ReactionBroadcasterParams`, `Slot[]`, `SitDirection[]` | declaring type and field name |
+| static by key | `PlantDefinition` | plant name in its static dictionary |
+
+## 5. What the first job logs for docs/016 §8
+
+`inspect` writes: world manager, loaded and save flags, global layer, object service, script host, last id; the first
+five bytes of 17 entry points (a `jmp` = somebody's detour); lots in the world list, how many have a script object
+group, an object layer, a foreign load or save slot; a fresh I/O set's context count, the script context's index and
+its world-level, load-begun and save-begun bytes. `out` and `in` log the same set facts for the real sets, the
+return values, the stream context's ok byte, `lot+0x75`, whether EA's script save cycle ended, every resource in the
+page with its size, and the token counts per kind.
+
+## 6. Running it
+
+1. `native\atlas\build.cmd` and `node tools/build-mod.ts` here.
+2. Copy `native/atlas/out/atlas.asi` to sims3-modernization `game-copy/atlas-p1/atlas.asi`, and
+   `mods/atlas/out/atlas.package` to `game-copy/mod-sets/atlas-p1/` with a `set.json` naming it (file, bytes,
+   sha256). Put the asi's sha256 into the queue (`extraAsi.sha256`). Done on this machine for the build of
+   2026-11-26; `game-copy` is not in git.
+3. The queue needs the job key `extraAsi`, which lives on `feature/atlas-p0-load-1126`. After that branch is
+   merged: `node tools/harness/queue.ts tools/harness/queues/atlas-p1-probe-1126.json`. The script mod comes in
+   through the existing `modSet` key.
+
+Job: Sunset Valley (`Baseline-SV`), `inspect`, `out auto`, `drop`, 20 s, `in`, `verify`, 30 s, save as `AtlasP1-SV`,
+reload in the session, `verify`. Pass = each step's `RESULT PASS` line in `atlas.log` (two for `verify`) and no
+script error. docs/007 kill criterion 2 is decided on three lots: rerun with `out 0x<id>` for two more lots from the
+inspect list before calling it either way.
+
+## 7. Gaps
+
+1. **Nothing was run in the game.** The raw calls follow the disassembly, but a wrong assumption shows as a fault
+   in the first job; the step name is logged.
+2. **Whole lot only.** Every object in the lot's native vector is written and dropped, doors and other portals
+   included (docs/012 §4). Leaving resident classes out (docs/016 §6.5) is not built; routing over the empty lot
+   for the 20 s between drop and page-in is part of what the job shows.
+3. **Objects in inventories of lot objects.** If they are not in the lot's native vector they get an object token,
+   die with their container at drop and come back unresolved: `in` then fails with the count. docs/013 already
+   says they must travel with the page; this probe only measures it.
+4. **Token for every outside object.** Tens of thousands of small records per page. P2 makes seeding lazy or
+   prunes unreferenced tokens.
+5. **Static tokens at depth 1 only.** The five `ReactionBroadcasterParams` inside static tuning objects (docs/016
+   §2) are copied, not tokenised. Fishing collections are copied by design.
+6. **Scene add on a lot that still has objects** may add residents twice (not read). The probe only reaches
+   page-in with an empty lot unless `drop` failed.
+7. Not mirrored from `Lot_LoadObjectLayer`: the script message scope `0x7D2DB0` / `0x7D2DF0` around the load and
+   the per-lot manager call `0xB22B00(lot+0x2B4, 0)`; `0xAB5130` is not needed for current record versions.
+8. The internal calls are registered from a helper thread once the script host's domain exists; that
+   `mono_add_internal_call` is safe off the sim thread is [inferred] (it only takes the loader lock).
+9. `atlas.asi` shares no hook site with ts3native (it installs no hook at all), so load order does not matter.
+10. The save `AtlasP1-SV` and the page folder are left behind by the job.
+11. After a native fault or `script cycle STILL OPEN` the session must not be saved; the log says so.
+
+## 8. Claims
+
+| ID | Claim | Tag |
+|---|---|---|
+| V-020-1 | Stream context layout and `0x7D76F0`; package create, open, commit and close sequence of `0xACBF50` | [verified] static |
+| V-020-2 | `a3` is the resource key table, saved and loaded as (`0x05ED1226`, `0xF0B54D`, lot id) around the object pass | [verified] static |
+| V-020-3 | `0x9375A0(set, reader, writer)`; a per-lot save needs the writer; `0x936EB0` leaves `set+0x19` | [verified] static |
+| V-020-4 | `lot+0x75` writers; the saved group index is read and unused by `0xC70320` | [verified] static |
+| V-020-5 | `Lot_FinishLoad` holds `lot+0xD0`; the save path takes no lock in the functions read | [verified] static |
+| V-020-6 | `ret` forms of every function the probe calls (list in `pagedlots.cpp`) | [verified] capstone |
+| I-020-1 | The probe's page-out writes a complete page and leaves the lot as it was | [inferred], first job |
+| I-020-2 | The probe's page-in restores count, ids and classes with no dangling reference (docs/016 I-016-1) | [inferred], first job |
+| I-020-3 | A read through our own stream context needs no resource manager registration | [inferred], first job |
+| I-020-4 | Dropping the host's cached handle entries at page-out is harmless for the live objects | [inferred] |
