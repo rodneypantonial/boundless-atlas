@@ -203,10 +203,21 @@ namespace Atlas
                     // the native dry run first: its refusal names every unmapped holder; nothing is written
                     int c = RebaseNative.Slide(dx, dz, 1);
                     if (c != -11) return Refuse("native precheck (code " + c + ")");
-                    // Rd census without yields (the route worker is drained): unclassified, refuse-class, unread statics,
-                    // truncation or a shift position in the dropped column keep the slide refused
-                    RebaseWalk pre = Walk(dx, dz, 0, "precheck");
-                    string block = pre.Block();
+                    // Rd census in slices under the black layer: unclassified, refuse-class, unread statics, truncation or a
+                    // shift position in the dropped column keep the slide refused. The heap can change between slices, so the
+                    // recorded shift holders and the set of live objects are checked again in this tick, right before the
+                    // slide (no yield between here and the native call); a change restarts the census, three tries.
+                    RebaseWalk pre = null;
+                    string block = "heap-changed between the walk's slices (3 tries)";
+                    for (int tries = 1; tries <= 3; tries++)
+                    {
+                        long print = RootPrint();
+                        pre = Walk(dx, dz, 0, "precheck", true);
+                        string b = pre.Block();
+                        if (b != null) { block = b; break; }
+                        if (RootPrint() == print && pre.Validate()) { block = null; break; }
+                        Say("pass Rd precheck: the heap changed between slices (try " + tries + "), census again");
+                    }
                     if (block != null) return Refuse("one-way-unmapped-script: " + block);
                     // the drain and the walk took ticks: a household Sim may have walked into the dropped column meanwhile
                     string again = SlideRefusal(dx, dz);
@@ -215,9 +226,9 @@ namespace Atlas
                     // the shift rows move right after the native PASS, before this task yields
                     if (r == 1)
                     {
-                        RebaseWalk m = Walk(dx, dz, 1, "shift");
-                        tail = ", script half: " + m.Line() + ", " + PageInEntered(dx, dz);
-                        if (m.Skipped > 0 || m.Errors > 0) { r = 0; Say("MISMATCH script half after a one-way slide: skipped " + m.Skipped + ", errors " + m.Errors + " (native side already moved: session damaged)"); }
+                        int moved = pre.Apply();
+                        tail = ", script half: shifted " + moved + " of " + pre.Recorded + " recorded holders, " + PageInEntered(dx, dz);
+                        if (moved != pre.Recorded || pre.Errors > 0) { r = 0; Say("MISMATCH script half after a one-way slide: shifted " + moved + " of " + pre.Recorded + ", errors " + pre.Errors + " (native side already moved: session damaged)"); }
                     }
                 }
                 else
@@ -227,7 +238,8 @@ namespace Atlas
                     {
                         RebaseWalk m = Walk(dx, dz, dx != 0 || dz != 0 ? 2 : 0, "round trip");
                         tail = ", script half: " + m.Line();
-                        if (m.Mismatches > 0) r = 0;
+                        // a walk that did not finish under the fade checked only part of the heap
+                        if (m.Mismatches > 0 || m.Truncated) r = 0;
                     }
                 }
             }
@@ -344,6 +356,16 @@ namespace Atlas
             return l;
         }
 
+        // the live object set, for the check after a sliced census: count and the sum of the object ids
+        // shortcut: a holder created and dropped inside one census with the same object set is not seen; a per-object
+        // generation counter would catch it, once a census hit shows one
+        static long RootPrint()
+        {
+            long n = 0, sum = 0;
+            foreach (GameObject o in Sims3.Gameplay.Queries.GetObjects<GameObject>()) if (o != null) { n++; sum += (long)o.ObjectId.Value; }
+            return sum ^ (n << 48);
+        }
+
         static List<object> Roots()
         {
             List<object> l = new List<object>();
@@ -357,12 +379,16 @@ namespace Atlas
 
         // mode 0 count, 1 one-way shift rows, 2 round trip; only the "dry run" command yields (a precheck must not: the
         // world may change between the census and the slide)
-        static RebaseWalk Walk(int dx, int dz, int mode, string what)
+        // slices: 8 ms of walking per tick, at most 20 s in all (the black layer stays on for the round trip and the
+        // precheck); the dry run command walks the same way with the world running
+        const int kSliceMs = 8;
+        static RebaseWalk Walk(int dx, int dz, int mode, string what) { return Walk(dx, dz, mode, what, false); }
+        static RebaseWalk Walk(int dx, int dz, int mode, string what, bool record)
         {
             float[] b = Box();
             RebaseWalk w = new RebaseWalk();
             w.X0 = b[0]; w.X1 = b[1]; w.Z0 = b[2]; w.Z1 = b[3]; w.Dx = dx; w.Dz = dz; w.Mode = mode;
-            if (what == "dry run") w.Yield = delegate { Simulator.Sleep(0); };
+            w.Record = record; w.BudgetMs = kSliceMs; w.Yield = delegate { Simulator.Sleep(0); };
             w.Run(Roots(), RootScope, StaticTypes());
             Say("pass Rd " + what + " (script half): " + w.Line());
             int n = 0;

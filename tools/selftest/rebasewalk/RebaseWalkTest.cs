@@ -79,8 +79,25 @@ static class RebaseWalkTest
         t.Run(roots, null, statics);
         Chk(t.Mismatches == 0 && t.Moved > 8 && a.mPos.x == 100 && a.mPath[1].x == 301 && a.mMat.pos.x == 800 && a.mWrap.mAt.x == 500, "walk: round trip exact (" + t.Line() + ")");
 
-        // one-way: classify everything, then only shift rows move
-        Atlas.RebaseWalk s = New(1, 32);
+        // sliced: yield after every object; the result equals the one-slice walk (the queue is the resumable cursor)
+        int ticks = 0;
+        Atlas.RebaseWalk sl = New(0, 32); sl.BudgetMs = 0; sl.Yield = delegate { ticks++; };
+        sl.Run(roots, delegate(object r) { return r == a; }, statics);
+        bool same = sl.Rows.Count == R.Count && sl.Objects == w.Objects && sl.InWindow == w.InWindow;
+        foreach (KeyValuePair<string, Atlas.RebaseWalk.Row> e in R) same &= sl.Rows.ContainsKey(e.Key) && sl.Rows[e.Key].Hits == e.Value.Hits && sl.Rows[e.Key].Household == e.Value.Household;
+        Chk(same && ticks > 10 && sl.Slices == ticks + 1, "walk: resumed over " + ticks + " yields, same census as one slice (" + sl.Line() + ")");
+        // sliced round trip: each hit goes back before the next yield, so the heap is whole at every yield
+        bool whole = true; Atlas.RebaseWalk st = New(2, 32); st.BudgetMs = 0;
+        st.Yield = delegate { whole &= a.mPos.x == 100 && a.mPath[0].x == 300 && a.mMat.pos.x == 800 && a.mWrap.mAt.x == 500; };
+        st.Run(roots, null, statics);
+        Chk(whole && st.Mismatches == 0 && st.Moved == t.Moved && st.Slices > 10, "walk: sliced round trip whole at every yield, same moves (" + st.Line() + ")");
+        // the time cap: past MaxTotalMs the walk stops as truncated and blocks
+        Atlas.RebaseWalk cap = New(0, 32); cap.BudgetMs = 0; cap.MaxTotalMs = -1; cap.Yield = delegate { };
+        cap.Run(roots, null, statics);
+        Chk(cap.Truncated && cap.Slices == 2 && cap.Block().StartsWith("walk-truncated"), "walk: past the time cap the sliced walk truncates and blocks");
+
+        // one-way: classify everything, record the shift holders in a sliced census, validate, apply
+        Atlas.RebaseWalk s = New(0, 32); s.Record = true;
         foreach (string key in R.Keys) s.Table[key] = Atlas.RebaseWalk.Kind.Leave;
         s.Table["Fake.Holder.mPos"] = Atlas.RebaseWalk.Kind.Shift; s.Table["Fake.Holder.mPath[]"] = Atlas.RebaseWalk.Kind.Shift;
         s.Table["Fake.Holder.mMat"] = Atlas.RebaseWalk.Kind.Shift; s.Table["Fake.Wrap.mAt"] = Atlas.RebaseWalk.Kind.Shift;
@@ -93,7 +110,17 @@ static class RebaseWalkTest
         pre = New(0, 32); foreach (KeyValuePair<string, Atlas.RebaseWalk.Kind> e in s.Table) pre.Table[e.Key] = e.Value;
         pre.Run(roots, null, statics);
         Chk(pre.Block() == null, "walk: everything classified, nothing in the dropped column: no block (" + pre.Block() + ")");
+        // a holder changed between slices: Validate fails (the caller censuses again)
+        int k2 = 0; Atlas.RebaseWalk ch = New(0, 32); ch.Record = true; ch.BudgetMs = 0;
+        foreach (KeyValuePair<string, Atlas.RebaseWalk.Kind> e in s.Table) ch.Table[e.Key] = e.Value;
+        ch.Yield = delegate { if (++k2 == 3) a.mWrap.mAt.x = 501; };
+        ch.Run(roots, null, statics);
+        Chk(k2 >= 3 && ch.Recorded > 0 && !ch.Validate(), "walk: a holder changed after it was recorded fails Validate");
+        a.mWrap.mAt.x = 500;
+        s.BudgetMs = 0; s.Yield = delegate { };
         s.Run(roots, null, statics);
+        Chk(s.Validate() && s.Recorded == 7, "walk: the sliced census validates, 7 shift holders recorded (" + s.Line() + ")");
+        Chk(s.Apply() == 7 && s.Errors == 0, "walk: apply moves every recorded holder");
         Chk(a.mPos.x == 132 && b.mPos.x == 1032 && a.mPath[0].x == 332 && a.mMat.pos.x == 832 && a.mWrap.mAt.x == 532 && a.mBoxed is Sims3.SimIFace.Vector3 && ((Sims3.SimIFace.Vector3)a.mBoxed).x == 600,
             "walk: one-way moves shift rows only (" + s.Line() + ")");
 

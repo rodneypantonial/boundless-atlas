@@ -20,8 +20,15 @@
 // marks household (household, selected or unknown-scope Sim) and every static root count as household; a shift hit
 // whose value lies in the dropped column refuses the slide whatever its owner (it would leave the window).
 //
-// Modes: 0 count only (the dry run: nothing written), 1 one-way shift (shift rows only), 2 round trip (shift rows and
-// unclassified rows moved by the step and back, compared bit for bit, restored on a mismatch).
+// Modes: 0 count only (the dry run: nothing written; with Record the shift hits are kept for Validate / Apply, the
+// one-way path), 2 round trip (every non-leave, non-refuse hit moved by the step and back at once, compared bit for bit,
+// restored on a mismatch, so the world is whole at every yield).
+//
+// Slices: with BudgetMs >= 0 and a Yield callback the walk yields whenever a slice has run BudgetMs (Stopwatch); the
+// queue and the visited set are the resumable cursor. Past MaxTotalMs the walk stops as truncated (it must finish
+// under the gate's fade). The heap can change between slices: a one-way slide uses the recorded shift hits only after
+// Validate (every recorded holder still reads its recorded value) in the same tick as the slide, and the caller
+// restarts the census when Validate or its root check fails.
 using System;
 using System.Collections.Generic;
 using System.Reflection;
@@ -33,8 +40,10 @@ namespace Atlas
     {
         public enum Kind { Unclassified, Shift, Leave, Refuse }
         public delegate bool Scope(object root);   // true: household, selected or unknown scope
-        public delegate void Tick();               // count mode only: lets the caller yield
+        public delegate void Tick();               // a slice ended: lets the caller yield
         delegate void Setter(object value);
+        delegate object Getter();
+        sealed class Rec { public Getter Get; public Setter Set; public float X, Z; }
 
         public sealed class Row { public string Key; public Kind Kind; public int Hits, Dropped, Inexact, Household; public float X, Z; }
 
@@ -54,7 +63,9 @@ namespace Atlas
 
         // settings
         public float X0, X1, Z0, Z1;
-        public int Dx, Dz, Mode, MaxObjects = 2000000, YieldEvery = 20000, MaxDepth = int.MaxValue;
+        public int Dx, Dz, Mode, MaxObjects = 2000000, MaxDepth = int.MaxValue;
+        public int BudgetMs = -1, MaxTotalMs = 20000;   // BudgetMs < 0: one slice; 0: yield after every object (self-check)
+        public bool Record;                              // mode 0: keep the shift hits for Validate / Apply
         public Tick Yield;
         public readonly Dictionary<string, Kind> Table = new Dictionary<string, Kind>();
         // results
@@ -62,7 +73,10 @@ namespace Atlas
         int mDepth = -1;   // depth of the object being visited; roots and statics are pushed at depth 0
         public bool Truncated;
         public readonly Dictionary<string, Row> Rows = new Dictionary<string, Row>();
-        public int Ms;
+        public int Ms, Slices = 1, MaxSliceMs;
+        public int Recorded { get { return mRec.Count; } }
+        readonly List<Rec> mRec = new List<Rec>();
+        readonly System.Diagnostics.Stopwatch mSlice = new System.Diagnostics.Stopwatch(), mTotal = new System.Diagnostics.Stopwatch();
 
         static readonly Dictionary<Type, FieldInfo[]> sFields = new Dictionary<Type, FieldInfo[]>();
         public static void Forget() { sFields.Clear(); }
@@ -86,7 +100,7 @@ namespace Atlas
 
         public void Run(IEnumerable<object> roots, Scope scope, IEnumerable<Type> staticTypes)
         {
-            int t0 = Environment.TickCount;
+            mTotal.Reset(); mTotal.Start(); mSlice.Reset(); mSlice.Start();
             foreach (object r in roots)
             {
                 if (r == null) continue;
@@ -96,8 +110,9 @@ namespace Atlas
                 Push(r, null, hh, false);
             }
             Drain();
-            if (staticTypes != null) foreach (Type t in staticTypes) { Statics(t); Drain(); }
-            Ms = Environment.TickCount - t0;
+            if (staticTypes != null) foreach (Type t in staticTypes) { if (!Slice()) break; Statics(t); Drain(); }
+            int last = (int)mSlice.ElapsedMilliseconds; if (last > MaxSliceMs) MaxSliceMs = last;
+            Ms = (int)mTotal.ElapsedMilliseconds;
         }
 
         void Push(object o, string label, bool hh, bool keyed)
@@ -112,13 +127,26 @@ namespace Atlas
             mQ.Enqueue(w);
         }
 
+        // ends the slice when it has run its budget: yield, then false when the walk is past MaxTotalMs (truncated)
+        bool Slice()
+        {
+            if (Truncated && mTotal.ElapsedMilliseconds > MaxTotalMs) return false;
+            if (Yield == null || BudgetMs < 0 || mSlice.ElapsedMilliseconds < BudgetMs) return true;
+            int ms = (int)mSlice.ElapsedMilliseconds; if (ms > MaxSliceMs) MaxSliceMs = ms;
+            Slices++; Yield();
+            mSlice.Reset(); mSlice.Start();
+            if (mTotal.ElapsedMilliseconds <= MaxTotalMs) return true;
+            Truncated = true;
+            return false;
+        }
+
         void Drain()
         {
             while (mQ.Count > 0)
             {
                 Work w = mQ.Dequeue();
                 Objects++;
-                if (Mode == 0 && Yield != null && YieldEvery > 0 && Objects % YieldEvery == 0) Yield();
+                if (!Slice()) { mQ.Clear(); return; }
                 mDepth = w.Depth;
                 try { Visit(w); } catch (Exception) { Errors++; }
                 mDepth = -1;
@@ -167,7 +195,7 @@ namespace Atlas
                     object v = a.GetValue(lo + i);
                     if (v == null) continue;
                     int idx = lo + i;
-                    Value(v, delegate(object nv) { a.SetValue(nv, idx); }, lab, w.Hh, w.Keyed, 0);
+                    Value(v, delegate(object nv) { a.SetValue(nv, idx); }, delegate { return a.GetValue(idx); }, lab, w.Hh, w.Keyed, 0);
                 }
                 return;
             }
@@ -180,15 +208,16 @@ namespace Atlas
                 string key = inner ? (w.Label ?? t.FullName) + "[]" : f.DeclaringType.FullName + "." + f.Name;
                 bool keyed = w.Keyed || (inner && f.Name.ToLowerInvariant().Contains("key"));
                 FieldInfo ff = f;
-                Value(v, delegate(object nv) { ff.SetValue(o, nv); }, key, w.Hh, keyed, 0);
+                Value(v, delegate(object nv) { ff.SetValue(o, nv); }, delegate { return ff.GetValue(o); }, key, w.Hh, keyed, 0);
             }
         }
 
         // one value found in a field, an element or a static: a position, a struct to walk, or a reference to queue
-        void Value(object v, Setter set, string key, bool hh, bool keyed, int depth)
+        // get reads the current box from its container (a struct inside a struct is written back through it)
+        void Value(object v, Setter set, Getter get, string key, bool hh, bool keyed, int depth)
         {
             Type vt = v.GetType();
-            if (IsPos(vt)) { Hit(v, set, key, hh, keyed); return; }
+            if (IsPos(vt)) { Hit(v, set, get, key, hh, keyed); return; }
             if (!vt.IsValueType) { Push(v, key, hh, keyed); return; }
             if (vt.IsPrimitive || vt.IsEnum || depth >= 4) return;
             bool inner = Inner(vt);
@@ -196,10 +225,10 @@ namespace Atlas
             {
                 object gv = g.GetValue(v);
                 if (gv == null) continue;
-                FieldInfo gg = g; object box = v;
+                FieldInfo gg = g;
                 string k = inner ? key : g.DeclaringType.FullName + "." + g.Name;
                 bool kd = keyed || (inner && g.Name.ToLowerInvariant().Contains("key"));
-                Value(gv, delegate(object nv) { gg.SetValue(box, nv); set(box); }, k, hh, kd, depth + 1);
+                Value(gv, delegate(object nv) { object pb = get(); gg.SetValue(pb, nv); set(pb); }, delegate { return gg.GetValue(get()); }, k, hh, kd, depth + 1);
             }
         }
 
@@ -209,7 +238,7 @@ namespace Atlas
         static bool Exact(float v, float d) { if (d == 0f) return true; float a = (float)(v + d); float b = (float)(a - d); return b == v && (double)a == (double)v + (double)d; }
 
         // box: a boxed Vector3 or Matrix44; for a Matrix44 the pos row (a Vector4 box) carries x, z
-        void Hit(object box, Setter set, string key, bool hh, bool keyed)
+        void Hit(object box, Setter set, Getter get, string key, bool hh, bool keyed)
         {
             Type bt = box.GetType();
             bool mat = bt.FullName == "Sims3.SimIFace.Matrix44";
@@ -234,17 +263,52 @@ namespace Atlas
             bool exact = Exact(x, Dx) && Exact(z, Dz);
             if (!exact) row.Inexact++;
             if (!In((float)(x + Dx), (float)(z + Dz))) row.Dropped++;
-            if (Mode == 0 || row.Kind == Kind.Leave || row.Kind == Kind.Refuse) return;
-            if (Mode == 1 && row.Kind != Kind.Shift) return;
+            if (Mode == 0) { if (Record && row.Kind == Kind.Shift && exact) { Rec r = new Rec(); r.Get = get; r.Set = set; r.X = x; r.Z = z; mRec.Add(r); } return; }
+            if (row.Kind == Kind.Leave || row.Kind == Kind.Refuse) return;
             if (!exact) { Skipped++; return; }
             Write(box, posF, p, fx, fz, set, (float)(x + Dx), (float)(z + Dz));
-            if (Mode == 1) { Moved++; return; }
             // round trip: back by the step, then the bits must be the ones read
             Write(box, posF, p, fx, fz, set, (float)((float)(x + Dx) - Dx), (float)((float)(z + Dz) - Dz));
             if ((float)fx.GetValue(p) == x && (float)fz.GetValue(p) == z && Bits((float)fx.GetValue(p)) == Bits(x) && Bits((float)fz.GetValue(p)) == Bits(z)) Moved++;
             else { Mismatches++; Write(box, posF, p, fx, fz, set, x, z); }
         }
         static int Bits(float f) { return BitConverter.ToInt32(BitConverter.GetBytes(f), 0); }
+
+        // the position row of a recorded hit as it is now; false = gone or not a position
+        static bool Read(Rec r, out object box, out FieldInfo posF, out object p, out FieldInfo fx, out FieldInfo fz)
+        {
+            box = r.Get(); posF = null; p = null; fx = fz = null;
+            if (box == null || !IsPos(box.GetType())) return false;
+            if (box.GetType().FullName == "Sims3.SimIFace.Matrix44") { posF = F(box.GetType(), "pos"); p = posF.GetValue(box); } else p = box;
+            fx = F(p.GetType(), "x"); fz = F(p.GetType(), "z");
+            return fx != null && fz != null;
+        }
+
+        // every recorded shift holder still holds the value the census read, bit for bit; run in the slide's own tick
+        public bool Validate()
+        {
+            foreach (Rec r in mRec)
+            {
+                object box, p; FieldInfo posF, fx, fz;
+                try { if (!Read(r, out box, out posF, out p, out fx, out fz)) return false; if (Bits((float)fx.GetValue(p)) != Bits(r.X) || Bits((float)fz.GetValue(p)) != Bits(r.Z)) return false; }
+                catch (Exception) { return false; }
+            }
+            return true;
+        }
+
+        // one-way: the recorded shift holders move by the step (after the native PASS, before the task yields)
+        public int Apply()
+        {
+            int n = 0;
+            foreach (Rec r in mRec)
+            {
+                object box, p; FieldInfo posF, fx, fz;
+                try { if (!Read(r, out box, out posF, out p, out fx, out fz)) { Errors++; continue; } Write(box, posF, p, fx, fz, r.Set, (float)(r.X + Dx), (float)(r.Z + Dz)); n++; }
+                catch (Exception) { Errors++; }
+            }
+            Moved += n;
+            return n;
+        }
 
         static void Write(object box, FieldInfo posF, object p, FieldInfo fx, FieldInfo fz, Setter set, float x, float z)
         {
@@ -280,7 +344,7 @@ namespace Atlas
                 try { v = f.GetValue(null); } catch (Exception) { Errors++; continue; }
                 if (v == null) continue;
                 FieldInfo ff = f;
-                Value(v, delegate(object nv) { ff.SetValue(null, nv); }, key, true, false, 0);
+                Value(v, delegate(object nv) { ff.SetValue(null, nv); }, delegate { return ff.GetValue(null); }, key, true, false, 0);
             }
             if (any) StaticTypes++;
             if (unread) UnreadTypes++;
@@ -311,7 +375,8 @@ namespace Atlas
             return "objects " + Objects + " (roots " + Roots + ", statics read " + StaticFields + " in " + StaticTypes + " types, unread " + UnreadFields + " in " + UnreadTypes
                 + " types), fields " + Fields + ", in the window " + InWindow + " (shift " + Count(Kind.Shift) + ", leave " + Count(Kind.Leave) + ", refuse " + Count(Kind.Refuse)
                 + ", unclassified " + Count(Kind.Unclassified) + " in " + Keys(Kind.Unclassified) + " fields), moved " + Moved + ", skipped " + Skipped + ", mismatches " + Mismatches
-                + ", errors " + Errors + (DepthCut > 0 ? ", depth cut " + DepthCut : "") + (Truncated ? ", TRUNCATED" : "") + ", " + Ms + " ms";
+                + ", errors " + Errors + (DepthCut > 0 ? ", depth cut " + DepthCut : "") + (Truncated ? ", TRUNCATED" : "") + ", " + Ms + " ms in " + Slices + " slices (max " + MaxSliceMs + " ms)"
+                + (Record ? ", recorded shift holders " + mRec.Count : "");
         }
 
         // the census rows, most hits first
