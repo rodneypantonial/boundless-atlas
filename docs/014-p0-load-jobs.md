@@ -107,12 +107,14 @@ lessons are now in the repro: wait at the menu for the "Mod Scripts Found" dialo
 | V-014-2 | A bare `.world` in `Documents\...\InstalledWorlds` is found by the game's new-game path | every job: `load_world` accepted the file | measured |
 | V-014-3 | The detailed-lot and scene-ready waits resume only from a message handler | `0x78F1A0`, `0x792FB0`, `0xEC1C10` | verified |
 | V-014-4 | The 4096 / 8192 crash is a null terrain cell read in the blend-layer pass `0xC2C0D0` | fault record, `0xC2C180..0xC2C1B5` | verified |
-| I-014-1 | A world with no lots never gets the message that ends the load | V-014-3, runs 1, 2 (first job), 4 | inferred, check: §5 item 2 |
-| I-014-2 | The null cell comes from terrain data the generator leaves at 2048 m (paint maps) | V-014-4, generator scope | inferred, check: §5 item 1 |
+| I-014-1 | A world with no lots never gets the message that ends the load | V-014-3, runs 1, 2 (first job), 4 | **wrong as worded** (docs/017 §3): each waiter posts the message to itself; the stall itself stands, its cause is open (docs/017 I-017-3) |
+| I-014-2 | The null cell comes from terrain data the generator leaves at 2048 m (paint maps) | V-014-4, generator scope | **wrong** (docs/017 §2): the paint header 0x9063660D keeps the template's 64 cell records; the paint maps are not involved |
 | I-014-3 | `SceneQuadTree` is read from `[Config]` of Default.ini | key read by name only | inferred, check: first large world that loads |
 | I-008-1 | (docs/008) physics tree built before any world is loaded | not answered: no job reached the tree with a large world | still inferred |
 
 ## 5. Next
+
+Items 1 and 2 are answered in docs/017 (2026-11-26), which also moves the load test to worlds made by Create a World.
 
 1. **Static, about 1 h:** who sizes the cell table used at `0xC2C0D0` and from which resource (paint maps
    `0x3D8632D0` / `0x05DA8AF6`, WTXT, heightmap). Then grow that resource in the generator. One load job
