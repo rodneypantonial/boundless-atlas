@@ -167,7 +167,7 @@ namespace Atlas
             r["hash"] = SeedCore.Hex16(sHash); r["loads"] = cLoads; r["match"] = cMatch; r["mismatch"] = cMismatch; r["writes"] = cWrites;
             r["writeFail"] = cWriteFail; r["collide"] = cCollide; r["errors"] = cErrors;
             r["seed"] = sCur != null ? SeedCore.Hex16(sCur.Seed) : ""; r["reseed"] = cReseed; r["keyChanged"] = cKeyChanged; r["stale"] = cStale;
-            r["shadowSwitch"] = sShadow; r["saveSwitch"] = sSave; r["bakeSwitch"] = sBake; r["looks"] = SeedLooks.Status(); r["looksMiss"] = SeedLooks.OutfitMisses;
+            r["shadowSwitch"] = sShadow; r["saveSwitch"] = sSave; r["bakeSwitch"] = sBake; r["looks"] = SeedLooks.Status(); r["looksOk"] = SeedLooks.Ready; r["looksMiss"] = SeedLooks.OutfitMisses;
             r["shadow"] = cShadow; r["slots"] = sSlots.Count; r["born"] = sBorn.Count; r["findMiss"] = cFindMiss;
             SeedHouse.Fill(r);
             return r;
