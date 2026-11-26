@@ -22,7 +22,7 @@ a managed replacement that prior art shows works.
 | Rank | Hard-stop candidate | Goal it threatens | Chance it kills the goal | Verdict | Confidence |
 |---|---|---|---|---|---|
 | 1 | **Gate D8 always fails**: the routing world global `[0x011D9128]` is set when the routing service starts in app init, long before any world load, so `AtlasOopWaitVerdict` stands down at D8 on every run (§1.2) | OOP store and everything in the patch registry with `Oop=1` | ~95% for the current build; 0% after the fix | **bug, not a limit.** Drop the routing-world term from D8 (it is never 0 after app init); keep only a per-world signal | high [verified chain] |
-| 2 | **Physics root never applies with `Oop=1`**: the physics tree is built once per process in app init, before any gate can pass; `PhysicsRoot` then logs `SKIP tree already built` and shapes past 4096 m are not in the tree (§1.1) | worlds over 4096 m with the store on | ~100% with `Oop=1` as built | **design gap, fixable**: release the physics-root data write in `DllMain` outside the gate, or rebuild the tree at the gate (§1.3) | high [verified chain] |
+| 2 | **Physics root never applies with `Oop=1`**: the physics tree is built once per process in app init, before any gate can pass; `PhysicsRoot` then logs `SKIP tree already built` and shapes past 4096 m are not in the tree (§1.1) | worlds over 4096 m with the store on | ~100% with `Oop=1` as built | **design gap, fixable**: release the physics-root data write in `DllMain` outside the gate, or rebuild the tree at the gate (§1.3; feasible, design in §8) | high [verified chain] |
 | 3 | **Area floor of one EA world**: heights, water grid, routing graph, paint tables, every lot shell and lot script object are resident for the whole world whatever is paged; +233-607 MB at 8192 m against a +700 MB line (§2.2) | filled 8192 m in block mode; any single EA world past 8192 m | 8192 m filled: ~30-40% [inferred]; one EA world at 16 km: ~95% | **real ceiling.** Past 8192 m only window mode or switch mode can work, as docs/019 and 022 already say. At 8192 m the floor's high end leaves under 100 MB for content | medium (floor never measured) |
 | 4 | **Never-returned heaps plus state that grows with region count** (Boehm, EA main-heap cores, lot pool; MiniSims, relationships, descriptions of non-seed residents) in long window or switch sessions (§2.3) | unbounded sessions | ~15% [inferred] | not a fixed limit; a growth rate to measure. One measured travel round trip lost no largest-free-block | medium |
 | 5 | **EA travel limits**: five fixed destinations in a managed switch, vacation needs EP1, type semantics (trip length, forced return), one home world, no away-to-away leg, a travel save cannot be refused (§3) | switch mode | ~10% | **not a hard stop**: `WorldName` is a 32-bit hash, not a registry. NRaas Traveler sends households to any installed world by replacing the departure flow [community]. Risks: compat with Traveler, the away-to-away leg, native save limits (open) | medium-high |
@@ -93,7 +93,7 @@ Ways that remain:
 | Option | How | Cost | Verdict |
 |---|---|---|---|
 | A. Exempt the root from the gate | `DllMain` writes `0xFEFBCC` whenever `[WorldSize] PhysicsRootM` / `[World8192] PhysicsRoot` is set, with `Oop` either value | 15 min | **recommended.** It is a data write with one reader, no hook; a bigger root alone changes no result (8 m leaves instead of 4 m; a shape that fit still fits). It breaks the letter of "nothing before `Armed`" (docs/025 §6.1), so it needs Rodney's yes as the one listed exception. On a stand-down, a world over 4096 m is refused anyway (025 §9.4) |
-| B. Rebuild at the gate | on the sim thread at world load start: call `0x681A70` again on realm `+0x4` with the new root, re-insert every shape of the realm's global list (`+0x8..+0x10`) through `0x6819B0` | 2-4 h + a probe | possible; whether `0x681A70` frees the old nodes and how many shapes exist before a world loads are **[open]**. Also the path an unbounded or per-region root would need |
+| B. Rebuild at the gate | on the sim thread at the gate: truncate the tree's level vector, call `0x681A70` on realm `+0x4` with the new root, insert every shape of the realm's global vector (`+0x8..+0xC`) with `0x6818F0` | 1-2 h + 1 job | **feasible, design in §8** [verified mechanism]: `0x681A70` unlinks every shape and frees the nodes itself; nothing outside the tree holds node pointers; no EA rebuild path exists. Also the path an unbounded or per-region root would need |
 | C. Decide the gate before app init | D1-D5 could run in `DllMain`'s thread, but D6 needs the script host, which starts in the same `StartAll` as physics | - | **no** |
 | D. A hook at `0x682337` asking for the world size | no world exists at app init (§1.1) | - | **no** (as docs/008 §2.1 said) |
 
@@ -216,7 +216,7 @@ Left **[open]**:
 | T1 | §1.2 D8 | after the D8 fix, one `Oop=1` job to world load: `armed` line; before the fix, the same job must show the D8 stand-down naming the routing world (one run is enough either way) | 1 job (8-15 min) |
 | T2 | §1.2 world manager timing | `atlas.log` line of `[0x011ECBC4]` at `DllMain` and at the D6 report (main menu); or a static pass up from `0xEC73C0` | 15 min static or the T1 job |
 | T3 | §1.3 physics with `Oop=1` | option A built; job on the thin 8192 m world once it loads: `physics root: 4096 -> 8192` in `DllMain` with `Oop=1`, and a pick past 4096 m works | after docs/014's `0xC2C1B5` fix |
-| T4 | §1.3 option B | static read of `0x681A70` (frees old nodes?) and a count of the realm's shapes at world load start | 30 min static + 1 log line |
+| T4 | §1.3 option B, §8 | static part done (§8); game part: rebuild built behind `PhysicsRebuild=1`, one `Oop=1` job to live mode on a 2048 m world (log: shapes before/after, drops `+0x14` unchanged, root 8192) and one on the thin 8192 m world (a pick and a range query past 4096 m) | 2 jobs |
 | T5 | §2.2 floor | thin 8192 m load reaching live mode with the memory line (commit, largest free) next to the thin 2048 m control | after `0xC2C1B5`; 1 job |
 | T6 | §2.3 growth per switch | s3 repro `travel-3x-session` (planned in s3 docs/19): largest free block, commit and MiniSim count per leg, five legs | 1 job (about 6 min of legs) |
 | T7 | §3.2 items 1-2 | Traveler-style trip to three installed worlds, away-to-away leg, reload: `.nhd` list, load succeeds | 1-2 jobs, needs a Traveler-free design or Traveler installed in a test Bin |
@@ -239,6 +239,119 @@ Left **[open]**:
 
 ## 7. Open
 
-1. Rodney: is the physics-root data write allowed as the one exception to "nothing before `Armed`" (§1.3 option A)?
+1. Rodney chose to research the rebuild first (§8): it is feasible, so the `DllMain` exception (§1.3 option A) is only the fallback if T4 fails.
 2. The world manager's set time (T2) decides whether D8 can keep that term.
 3. Away-to-away travel and the native world count (T7) before switch mode is designed further.
+
+## 8. Physics tree rebuild at the gate (§1.3 option B, 2026-11-26)
+
+Question (Rodney, item 2): rebuild the physics tree at the gate instead of the `DllMain` exception. Static only,
+capstone on `game-copy/bin/TS3W.exe` (Steam 1.67) of s3, no Ghidra run, s3 docs/33 (physics map) as the base map.
+EA 1.69 not checked.
+
+### 8.1 What `0x681A70` does [verified]
+
+`0x681A70` (`thiscall` on the tree, one float argument, `ret 4`) is a full reset, not only a root write:
+
+1. walks the tree's entry list (head `tree+0x58`, entry `+0` next, `+4` prev, `+8` shape, `+0xC` node) and calls
+   `LooseQuadTree_Unlink 0x6813F0` for each shape (loop `0x681A80`-`0x681A91`). `0x6813F0` clears `shape+0x48`,
+   unlinks the entry, drops the node count `+0x18`, releases the shape (`0x682760`, refcount `+0x4C`), returns the
+   entry to the free list `[0x11587F8]`, then frees every node on the way up whose count is 0 and whose four children
+   (`+0x4..+0x10`) are null to `[0x1158808]`; the root (parent `+0` = 0) is never freed. So after the loop only the
+   root node is left [verified prune code; "only the root" inferred from insert always placing an entry at the end
+   of every path it creates, `0x6811D0`].
+2. writes the root `tree+0xC = R`, `tree+0x10 = R*R`, root node centre `[tree+8]+0x20` and `+0x24` = `R * 0.5`
+   (`[0xF9A5AC]` = 0.5).
+3. **appends** 11 floats `R * 1.5 / (2 << i)` (`[0xFEFB60]` = 1.5), i = 0..10, to the level vector `tree+0x18`
+   (begin `+0x18`, end `+0x1C`, cap `+0x20`, inline buffer `+0x2C`..`+0x58` = exactly 11 floats, set by the ctor
+   `0x681770`). It never clears the vector.
+
+Readers of the fields: insert `0x6818F0` reads `+0xC` (bounds) and `+0x10` (radius test); the recursive insert
+`0x6811D0` derives child centres from `+0xC` and the parent centre; range (`0x681CF0`, `0x681B40`) and ray
+(`0x6814B0`) read `levels[node depth]` from `[tree+0x18]` (node depth = word `+0x1C`) [verified field reads].
+The only reader of `0xFEFBCC` is `0x682337` [verified 006, rechecked].
+
+Consequence: calling `0x681A70` a second time as is leaves the old 11 levels at the front (the 12th push spills to
+the heap through `0x8AA9C0`), so queries would keep 4096-sized loose bounds. **Set `[tree+0x1C] = [tree+0x18]`
+first**; the 11 pushes then refill the inline buffer with no allocation.
+
+### 8.2 Who holds pointers into the tree [verified unless marked]
+
+| Holder | What | After a rebuild |
+|---|---|---|
+| Realm `+4` | the tree object (refcounted `+4`) | same object, unchanged |
+| Shape `+0x48` | its entry | cleared by `0x6813F0`, set again by the insert |
+| Entries | node `+0xC`, shape `+8` (one shape ref) | freed and recreated; ref released and taken again |
+| Node and entry free lists `[0x1158808]`, `[0x11587F8]` | only tree code uses them (refs at `0x6812FE`-`0x681A18` plus CRT setup `0xF91F90`-`0xF91FCA`) | same pools |
+| Realm global vector `+0x8..+0xC` | **every** shape ever added: `Realm_AddShape 0x6823E0` pushes (index `shape+0x38`) **before** the insert, so it also holds shapes the 4096 root dropped | untouched; the source for re-insert |
+| Bodies, world, routing service, lots, terrain | shape pointers through their own vectors and groups, never nodes or entries | untouched |
+| Apex (`apex-hooks.csv`, s3) | no row in `0x680000`-`0x687FFF`, none on `0x11CF490` or the free lists | no conflict |
+| s3 ts3native `rtsites` (s3 docs/15) | counting detours on readers `0x681820`, `0x681E00` and writers `0x6823E0`, `0x682080`, `0x6819B0` | none on `0x681A70` or `0x6818F0`; the rebuild calls them directly, so no count changes [inferred] |
+| Atlas `rebase.cpp` | reinsert `0x681E40` -> `0x6819B0` per shifted shape, drop count `+0x14` check | same tree; its pass compares `+0x14` within one pass, so a rebuild before it does not trip it [inferred] |
+
+Inserts into the tree come from two sites only: `0x682470` (AddShape) and `0x6819C1` (Reinsert); no address
+constant of `0x6818F0`, `0x6813F0`, `0x6819B0` or `0x681A70` exists (no vtable use). So tree entries are a subset
+of the realm vector, and walking the vector re-registers everything [verified call and constant scan].
+
+### 8.3 EA rebuild paths: none [verified]
+
+`0x681A70` has one caller (`0x682344` in `Realm_ctor 0x6822B0`), which has one caller (`0x686ACA` in
+`PhysicsWorld_InitRealm 0x686AA0`, which returns early if a realm exists), which has one caller (`0x687386` in the
+service Start `0x687310`, referenced only from the vtable `0xFEFE1C`). Start runs once per process (§1.1, V-039-2).
+World unload, travel and options never rebuild. A world load only adds and removes shapes one by one. So resizing an
+empty tree before the first world load is enough **if** it is empty then; but the gate runs at world load start,
+when it may not be, and the rebuild below covers both.
+
+### 8.4 In-place resize [verified mechanism]
+
+On an empty tree (`[tree+0x58] == tree+0x58`, root children null), writing `+0xC`, `+0x10`, the root centre and
+the 11 levels gives exactly the state of a tree built with root R: that is what `0x681A70` does after its unlink
+loop. On a non-empty tree it is **not** safe: child node centres were derived from the old root, so every existing
+child would sit at a wrong place. Calling `0x681A70` (with the truncation) does the in-place write and empties the
+tree in one EA call, so a separate in-place path adds nothing.
+
+### 8.5 Design for the gate (Atlas `atlas.cpp` `PhysicsRoot`, reached from `oop.cpp` `AtlasPatchesApply`)
+
+Replaces the `SKIP tree already built` branch when `Oop=1` (switch `[WorldSize] PhysicsRebuild=1`, default 0 until T4):
+
+1. Thread: `GetCurrentThreadId() == [0x11D8A8C]` (sim thread, `0x7D99F0`); else refuse. All tree writers marshal
+   to this thread (s3 docs/33 §4), so nothing writes the tree meanwhile.
+2. Pointers: `pw = [0x11CF490]`, `realm = [pw+8]`, `tree = [realm+4]`; refuse unless `[tree] == 0xFEFB8C`,
+   `[tree+0xC] == 4096.0`, `[tree+0x18] == tree+0x2C`, `[tree+0x1C] - [tree+0x18] == 0x2C`.
+3. Site bytes: `0x681A70` = `51 53 56 8B F1 8D 5E 58`, `0x6818F0` = `55 8B EC 83 E4 F0`; refuse on a mismatch
+   (another mod's detour).
+4. Log `n = ([realm+0xC]-[realm+8])/4`, the in-tree count (shapes with `+0x48` set) and drops `[tree+0x14]`.
+5. `[tree+0x1C] = [tree+0x18]`; `0x681A70(tree, R)`.
+6. For each shape `s` in the realm vector with `[s+0x48] == 0`: `0x6818F0(tree, s)`; count accepted and rejected.
+7. Write `0xFEFBCC = R` too (no reader left; keeps logs and the `DllMain` read-back consistent). Log root, accepted,
+   rejected, drops after; expected rejected = 0 for a world within R.
+
+Cost: one insert per shape, no allocation beyond the node pool [inferred: ms range for thousands of shapes].
+Order inside `AtlasPatchesApply`: before `rebase` (registration order already puts `physics-root` first).
+Depends on the D8 fix (§1.2, G-440): without it the gate never runs.
+
+### 8.6 Risks
+
+| Risk | Status |
+|---|---|
+| Unlocked readers during the rebuild: route worker ray `0x6583E0` -> `0x681820` (off the sim thread when routing is threaded), camera and UI picking (main thread) | [inferred] none run at world load start (no Sims routing, loading screen); same exposure as the `rebase` reinserts at the same gate with s3's Mono worker drained. A main-thread pick during the call would read freed nodes: [open], T4 watches for it |
+| Pending cross-thread add, remove and update messages (`0x5B57E39`, `0x5B57E61`, `0x5B575EF`) | hold shape refs, not entries; applied later through the normal paths into the new tree [verified s3 docs/33 §4] |
+| Level vector not truncated | wrong loose bounds on every query: step 5 is mandatory [verified] |
+| Memory | entries and nodes go back to their pools and are reused; an 8192 root keeps depth 11 (leaves 8 m): about the same node count [inferred] |
+| EA 1.69 | `sites-ea169.h` maps this block at +0x1450 (`0x6819B0` -> `0x682E00`), so `0x681A70` -> `0x682EC0` and `0x6818F0` -> `0x682D40` are [inferred, open] until the byte check runs on the 1.69 copy |
+
+### 8.7 Verdict
+
+**Rebuild feasible** at the gate, with EA's own reset `0x681A70` plus a truncated level vector and a re-insert
+from the realm vector (which also recovers shapes the 4096 root dropped before the gate). In-place resize is the
+same thing for an empty tree and unsafe for a non-empty one. The `DllMain` write (§1.3 A) stays the fallback if T4
+shows a reader race or a crash. Game test: T4 (§5).
+
+| # | Claim | Tag | Check |
+|---|---|---|---|
+| V-039-8 | `0x681A70` unlinks every shape (`0x6813F0`, frees entries and empty nodes), sets `+0xC`, `+0x10`, root centre, and appends 11 levels without clearing the vector | verified | capstone |
+| V-039-9 | `0x681A70` -> `0x6822B0` -> `0x686AA0` -> `0x687310` is the only chain; no EA rebuild on world load, travel or options | verified | call and constant scan |
+| V-039-10 | the realm vector holds every added shape, including ones the tree rejected; the tree is filled only by `0x682470` and `0x6819C1` | verified | capstone |
+| V-039-11 | queries read `levels[depth]` from `[tree+0x18]`; insert reads `+0xC`, `+0x10` | verified | field scan of `0x680F80`-`0x682120` |
+| I-039-4 | after the unlink loop only the root node is left | inferred (prune code) | T4 log: node pool use |
+| I-039-5 | no reader runs on another thread at the gate | inferred | T4 |
