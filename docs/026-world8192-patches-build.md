@@ -10,13 +10,16 @@ verified in that doc; **[inferred]**.
 
 ## 0. Result
 
-- `atlas.asi` 0.2.0-w8192 has a new section `[World8192]` with three switches, each **off by default**:
+- `atlas.asi` 0.2.1-w8192 (0.2.0 plus the rule-review fixes of §10) has a new section `[World8192]` with three switches, each **off by default**:
   `Routing`, `PaintIndex`, `PhysicsRoot`. Source: `native/atlas/world8192.cpp` (new), `atlas.cpp` (physics switch,
   shared log).
 - 14 code sites + 1 data address. All 14 sites compare equal to the exe file, with the bytes before each site
   [verified, §2]. On the retail 1.67 exe all 14 differ, so the byte check alone already refuses it.
-- Self-check: 163 checks, 0 failed, run by `rundll32 atlas.asi,AtlasSelfCheck8192` (§5). It runs every stub, not
-  only the math.
+- Self-check: 210 checks, 0 failed, run by `rundll32 atlas.asi,AtlasSelfCheck8192` (§5). It runs every stub, not
+  only the math, and checks that the routing stubs keep xmm0-7 and the x87 state.
+- Paint saves: the savers run only for `LoadSaveManager.SaveWorld`, which writes the world file in CAW's
+  edit-in-game mode, never the `.sims3` player save [verified, §3.3]. A guard keeps version 3 for a player save
+  anyway.
 - Conflicts: one, routing site R7 against the mod's `[EaCrashFixes] PortalFlagRefs` (on in the mod's current
   ini). Atlas stands down at R7 when that switch is on (§4).
 - Two corrections to earlier docs (§3.2): the paint index is built from two bytes at **two** places, not one, and
@@ -43,7 +46,8 @@ verified in that doc; **[inferred]**.
   off logs `w8192 <switch>: off (<switch>=0)`. Another exe: one `w8192: SKIP not TS3W.exe Steam 1.67 ...` line.
 - Counters, one line every 15 s when a value moved: `w8192 counters: routing graph W x H chunks, rebuilt N (above
   16383: M), fallback K; paint wide tiles read ..., read fails ..., tags written v3 .. v4 .., wide tiles written
-  ..`. The first 8 routing fallbacks each get a line with the portal's reference and position.
+  ..; wide maps kept at v3: small graph .., player save ..`. The first 8 routing fallbacks each get a line with the
+  portal's reference and position.
 - Household Sims: no exemption is needed. Nothing is capped, skipped, delayed or faked; the game reads the chunk
   and the tile the world file means. On worlds up to 4096 m every stub returns the vanilla value by construction.
 
@@ -69,10 +73,22 @@ retail 1.67).
 - Each site is one instruction; the patch is a 5-byte call (plus one no-op at the 6-byte sites). No branch can
   land inside it.
 - The flags the replaced mask set are dead at all seven sites (last column), so the stub does not rebuild them.
-- Stubs save and restore all registers and write the result into the saved copy of the result register, 16 bits
-  wide at the 16-bit sites (the upper half keeps what it had, as with the vanilla mask).
-- Inputs of the rebuild, read on every call: routing world = the pointer the game's own getter returns (`0x8292D0`
-  jumps to `0x836200`, which loads the global `0x11D9128` [verified]); graph width and height = routing world
+- Stubs keep the general registers with `pushad` / `popad` and write the result into the saved copy of the result
+  register, 16 bits wide at the 16-bit sites (the upper half keeps what it had, as with the vanilla mask). The C
+  code runs inside `RouteSafe`, which keeps the SSE and x87 state: `fxsave` into a 16-byte aligned 512-byte slot on
+  the calling thread's stack, `fninit` and the default MXCSR for the C code, `fxrstor` after. Needed: `xmm0` is live
+  across R2 (loaded at `0x654E32`, compared at `0x654F98` on the `je 0x654F93` path) and the function of R4-R6
+  mixes x87 and SSE code [verified]. 0.2.0 saved only the general registers (rule review, §10).
+- Graph of the site: a routing graph is `{ width, height, chunk table, base }` in chunks. R2 and R5 hold it in
+  `edx` (`[[esp+0x20]+0x10]`, loaded by the game just before the site), R4 in `edi - 0x14`, R6 at
+  `[[site esp+0x28]+0x10]` (two cdecl arguments of `0x6564D0` are still pushed there), R7 is the routing world's own
+  graph at `esi + 0x54` (it reads the table at `esi + 0x5C`). Width at `+0`, table at `+8` [verified: the search
+  at `0x654B0E` multiplies by `[graph]` and reads `[graph+8]`; R2 and R5 read table and base at `+8` / `+0xC`];
+  height at `+4` [inferred: the routing world's `+0x58` beside `+0x54`]. R1 and R3 have no graph pointer at hand and
+  use the routing world's.
+- Inputs of the rebuild, read on every call: routing world (R1, R3, or a NULL site graph) = the pointer the game's
+  own getter returns (`0x8292D0` jumps to `0x836200`, which loads the global `0x11D9128` [verified]); graph width
+  and height = routing world
   `+0x54`, `+0x58` [verified mod docs/91; consistent with R7, which reads the chunk table at `+0x5C`]; world
   origin = world manager (`0x11ECBC4`) `+0xB4`, `+0xB8` [verified mod docs/91]; portal position `+0x50`, `+0x54`
   [verified, read as floats at `0x655194`].
@@ -99,8 +115,12 @@ retail 1.67).
   reference near the slot read with its push depth].
 - Extra bytes are read with the game's own one-byte read `0x5FE380` (thiscall on the stream context, one
   argument, `ret 4` [verified]), which also records a failed read in the context as every other read does.
-- A short read returns index `0xFFFFFFFF`; the reader's own range check then drops the tile, as it does for any
-  index past the tile count.
+- A short read of the two extra bytes takes the reader's own read-fail exit, as EA's check right before the site
+  does for the three vanilla bytes: the stub tests the context's ok byte (`+0x58` / `+0x54` on the stack), drops its
+  return address and jumps to `0xC23C75` (reader 1) or `0xC23FD1` (reader 2), both reached by EA's `je` at the
+  site's stack depth; they free the buffer and return false [verified]. The site check includes that compare and
+  `je` (11 bytes before each reader site), so the offset and exit address are the file's. 0.2.0 returned index
+  `0xFFFFFFFF` and dropped only the tile (rule review, §10).
 - The saver's wide decision is made once, at the tag (tile count above 65,536), kept per thread and used by the
   per-tile writes of that save, so tag and records cannot disagree.
 
@@ -136,6 +156,39 @@ Unchanged code from P0 (docs/014: the write was seen in a game log there). Guard
 - The second reader is called from a function that looks its resource up by another type id than the world
   paint map; which resource that is was not traced [inferred: a per-save or per-lot paint map of the same class].
 
+### 3.3 Where a version-4 map is saved (rule review, 2026-11-26)
+
+Traced with capstone on our Steam 1.67 copy [verified, call and pointer scan of the whole image]:
+
+| Step | Address | What |
+|---|---|---|
+| savers | `0xC22A70`, `0xC22C30` | one caller each, `0xC2C7B2` / `0xC2C812`, both in `0xC2C740` |
+| `0xC2C740` | one caller `0xC6B1B6` | in `0xC6B090` (thiscall on the world manager; arguments: the destination package, a key) |
+| `0xC6B090` | one caller `0xC6CDD8` | first stores the package name at world manager `+0xF0` (`0xC6B0D1`), then saves the paint map (`0xC6B1B6`), the routing world (`0x8293D0`) and more into that package |
+| `0xC6CC40` | one caller `0x742E96` | opens a package (`World/WorldFile`) at the path it is given; refuses with "Can't save in build\buy without launching game via World Builder" in one mode |
+| `0x742E50` | one caller `0x743030` | path = world manager `+0xF0` (getter `0xC60CB0`): the world file the game was started on; result texts `World/LoadSave/SaveWorld*` |
+| `0x743020` | set at `0x7435D0` in `0x743470` | callback of the save-world process |
+| `0x743680` | native method table entry `0x11601F8` | `ScriptCore.LoadSaveManager::LoadSaveManager_SaveWorld` |
+
+- The script side calls `LoadSaveManager.SaveWorld` only from the options save when `World.IsEditInGameFromWBMode()`
+  is true (game started from CAW's "edit in game"); the normal save goes to `LoadSaveManager_SaveGame_Impl`
+  (`0x742A50`, the `.sims3` save), which does not reach `0xC6CC40` [verified: `0xC6CC40` and `0xC6B090` have one
+  call each and no pointer to them exists in the image].
+- **Destination: the world file (`.world`) in CAW's edit-in-game save, never the `.sims3` player save** on EA's
+  paths. A script mod that calls `LoadSaveManager.SaveWorld` in normal play would write the world file the game was
+  started on [inferred: world manager `+0xF0` in normal play not read].
+- Guard built (0.2.1): `SaveTag` writes version 3 when the name at world manager `+0xF0` (the destination package,
+  stored by `0xC6B0D1` just before the savers run) contains `.sims3` or ends in `.nhd`, or is missing or unreadable.
+  A second guard writes version 3 when the routing graph has 16,384 chunks or fewer. Both are counted (`wide maps
+  kept at v3`). Version 3 of a map past 65,536 tiles keeps only the low 16 index bits, exactly as vanilla does:
+  readable, lossy.
+- Decision options (Rodney): (a) keep v4 for world files only, as built: a CAW-made 8192 m world saved in
+  edit-in-game stays wide, a vanilla game refuses that world file at the header check (it cannot load such a world
+  anyway); (b) never write v4 from the game, only from the Atlas generator / CAW mirror: the saver hooks go away and
+  an edit-in-game save of a wide world truncates its paint indices; (c) write v4 into a sidecar next to the world
+  file and v3 into the world file: vanilla-readable everywhere, needs a reader for the sidecar (more work, docs/008
+  B7 territory). Recommendation: (a); the no-mod-data-in-saves rule is about player saves, which never get v4.
+
 ## 4. Conflicts
 
 Checked: `node tools/hook-sites.ts --check` in the mod (exit 0; 2,519 addresses in the mod's native source), mod
@@ -158,16 +211,17 @@ our 15 ranges with 32 bytes of margin on both sides.
 ## 5. Self-check
 
 `rundll32 atlas.asi,AtlasSelfCheck8192` (32-bit rundll32); also run in the game process before any site is
-written, and a failure installs nothing. 163 checks, 0 failed, on the built module.
+written, and a failure installs nothing. 210 checks, 0 failed, on the built module 0.2.1 (p1 self-check of the same
+binary: 29 of 29).
 
 | Part | What runs |
 |---|---|
 | Rebuild formula (docs/010 J1) | every chunk of a 256 x 256 graph with the portal in the same chunk and each of its 8 neighbours (about 587,000 cases, one check); the last 14-bit chunk, the first one past it, the last chunk of 8192 m; a waypoint 31 rows away; a non-zero origin; an 8192 x 4096 m graph; 4096 m and 2048 m graphs return the vanilla bits |
 | Fallbacks | position not set, portal left of and below the graph, rebuilt chunk negative, graph past 65,536 chunks, NaN |
 | Paint math | index from four bytes, version byte test (only 4 in the second byte is wide), tag by tile count (65,536 stays version 3), saver split against reader join over the index range |
-| Patch writer | on a buffer: match, write, pad, neighbours untouched, call target, no double install, a changed byte before the site refuses it, the header bound as a data write |
-| Routing stubs | all seven through a register harness with a stand-in routing world and world manager: result in the right register and width on an 8192 m graph, vanilla bits on a 4096 m graph, every other register kept, counters |
-| Paint stubs | both reader stubs on a stand-in stack frame and stream: version 3, version 4, short read; both tag stubs (pushed value, every register kept, stack balanced); the flag-byte wrapper (order of the bytes, wide only) |
+| Patch writer | on a buffer: match, write, pad, neighbours untouched, call target, no double install, a changed byte before the site refuses it, the header bound as a data write; a group of three sites whose third write fails is rolled back to the original bytes, and installs when no write fails |
+| Routing stubs | all seven through a register harness with a stand-in routing world, world manager and site graph: result in the right register and width on an 8192 m graph, vanilla bits on a 4096 m graph, the site graph used over the routing world's (R2, R4-R7) and the routing world's at R1 / R3, a NULL site graph, every other register kept, **xmm0-7, three x87 values, the x87 status word, a game-like control word (24-bit precision) and MXCSR (round down) kept**, counters. Control: a call that clobbers `xmm2` and one x87 value is caught. Mutation: without the `fxrstor` 21 of these checks fail |
+| Paint stubs | both reader stubs on a stand-in stack frame and stream: version 3, version 4, short read (lands on a stand-in for EA's read-fail exit at the site's stack depth); both tag stubs (pushed value, every register kept, stack balanced); the save guards (`.sims3` folder, `.nhd`, no name, a 4096 m graph, no routing world keep v3; a world file gets v4); the flag-byte wrapper (order of the bytes, wide only) |
 
 Limit: the harness proves the stubs against the register and stack layout **as read in the disassembly**. A
 misread layout passes the self-check and fails in the game; that is what job 1 of §6 is for.
@@ -177,7 +231,7 @@ misread layout passes the self-check and fails in the game; that is what job 1 o
 `tools/harness/queues/atlas-8192-patches-1126.json` on the mod branch `feature/atlas-8192-patches-1126` (based on
 master). **Depends on `feature/atlas-p0-load-1126`** (the queue key `extraAsi`, the repro `atlas-p0-load-2048`):
 merge that first. Dry-run passed on a throwaway merge of the two branches. The module is pinned by sha256
-(`game-copy/atlas-w8192/atlas.asi`, build of 18:55 PHT, sha256 `4a471120...`).
+(`game-copy/atlas-w8192/atlas.asi`): 0.2.1, build of 19:23 PHT, sha256 `b23b108c...` (§10); 0.2.0 was `4a471120...`.
 
 | Job | World | Proves | About |
 |---|---|---|---|
@@ -188,8 +242,9 @@ merge that first. Dry-run passed on a throwaway merge of the two branches. The m
 
 - Job 1 can run as soon as the P0 branch is merged. Jobs 2 and 3 wait for an 8192 m world that loads at all
   (docs/014: the thin 8192 m world without the uniform grid crashed in the blend-layer pass).
-- Read by hand: no `w8192 routing: fallback` line, no `FAILED`, no `PARTIAL` (the `extraAsi` rules can require
-  lines, not forbid them).
+- Forbidden in every job (`extraAsi.logForbid`, added to `queue.ts` on the P0 branch): `^w8192 routing: fallback`,
+  `FAILED`, `\(PARTIAL\)`, `self-check: FAIL`, `READ-BACK DIFFERS`, `^w8192: SKIP`, each with regex cases. Every job
+  also keeps the mod's `^OK   ea fix: PortalFlagRefs ` rule. Module 0.2.1 pinned by sha256 `b23b108c...` (§10).
 
 ## 7. Gaps and next steps
 
@@ -198,7 +253,7 @@ merge that first. Dry-run passed on a throwaway merge of the two branches. The m
 | 1 | No game run | hooks unproven in the process | queue job 1 | 1 job, 8 min |
 | 2 | ~~No world has a waypoint above chunk 16,383~~ **World built (§9.3), not loaded.** It has no road and no Sim, and its lots are in the origin 4096 m only | whether a portal reader runs at all in job 4 is open; no route across x = 4096 or z = 4096 | job 4; then a household in the lot at (500, 3500) and a route to (4000, 4000) (docs/010 J3); a world with a road and a lot in each 4096 m quarter needs CAW (§9.4) | 1 job, 15 min; J3 repro 30-45 min + 1-2 jobs |
 | 3 | ~~Nothing writes a version-4 paint map~~ **The generator writes it (§9.1), checked offline against the reader math.** Not read by the game yet | a wrong reader stub shows as a failed load of job 4 | job 4 (every tile of the map is a wide read); then a paint query at four points | 1 job |
-| 4 | Saver hooks unexercised; when the game saves a paint map is not traced (callers `0xC2C7B2`, `0xC2C812`) | a wrong saver hook would write a bad map | static read of the two callers (30 min), then a save / reload job on a wide map | 30 min + 1 job |
+| 4 | Saver hooks unexercised; save path traced (§3.3: edit-in-game world save only) | a wrong saver hook would write a bad world file | a save / reload job on a wide map in CAW's edit-in-game mode | 1 job |
 | 5 | Mod's R7 stub keeps 14 bits | wrong waypoint gets its blocked flag back, above chunk 16,383, with `PortalFlagRefs=1` | same rebuild in the mod's stub | 30 min, mod repo |
 | 6 | CAW side (paint writer / reader, physics root `0x10ABF334`, size list) | CAW cannot write version 4 or pick past 4096 m | CAW proxy, docs/008 B7 | 3-5 h |
 | 7 | Second reader's resource not identified (§3.2) | none for the patch; needed to say which data uses it | static, with gap 4 | with gap 4 |
@@ -225,13 +280,13 @@ line `SceneQuadTree=8192,512,8`, set by the queue), B6 (memory, docs/012), B7 (C
 | V-026-8 | Only R7 lies within 32 bytes of a site of the mod, S3SS, S3PP or Apex | §4 scan | verified |
 | I-026-1 | The routing world global and the world manager origin are the ones the seven readers work on | mod docs/91, docs/99; not traced per reader | inferred, check: job 2 (fallback 0, rebuilt above 0) |
 | I-026-2 | The saver's third byte is the flag byte the reader takes as its third read | same order, same count; block loader not read | inferred, check: gap 4 |
-| I-026-3 | Both savers work on the map class whose tile count is at `+0x18` | saver 1 reads other fields of that layout; saver 2 by symmetry | inferred, check: gap 4 |
-| I-026-4 | The mod's entry detours on `0x654CC0` and `0x65BC20` run the original body | mod docs/68 row only | inferred, check: job 2 counters with the mod on |
+| I-026-3 | Both savers work on the map class whose tile count is at `+0x18` | saver 1 reads other fields of that layout; saver 2 by symmetry; checked in the rule review 2026-11-26 | verified (rule review) |
+| I-026-4 | The mod's entry detours on `0x654CC0` and `0x65BC20` run the original body | mod docs/68 row; checked in the rule review 2026-11-26 | verified (rule review) |
 | I-026-5 | A thread-local variable works in a module the ASI loader loads late | Windows Vista and later | inferred, check: job 1 loads the module |
-| V-026-9 | The generator's version-4 map has the byte order of §3.1 and reads back tile for tile through a port of the reader math; a map of 65,536 tiles or fewer is written as version 3, byte for byte as before | §9.2 | verified (offline) |
-| V-026-10 | In `AtlasStrip_8192.world` two lots and 3,973 waypoints are above chunk 16,383, and the rebuild formula gives the true chunk for every waypoint within 100 m of each lot | §9.3 | verified (offline, file) |
-| I-026-6 | The game accepts the grown paint data: 768 added cell records with one layer and no block, and the base layer painted on every new tile | the shape CAW writes for a flat cell (docs/017 §2.3) | inferred, check: job 4 |
-| I-026-7 | A portal reader (R1-R7) runs in a world with lots but no Sim | not traced | inferred, check: job 4 counters |
+| V-026-9 | The paint savers run only under `LoadSaveManager_SaveWorld` (edit-in-game world file), not under the `.sims3` save | §3.3 call chain, one caller per step, no pointer | verified |
+| V-026-10 | `xmm0` is live across R2; the function of R4-R6 uses x87 and SSE | `0x654E32` / `0x654F98`; `0x65C75E`, `0x65C325` | verified |
+| V-026-11 | Site graphs: R2 / R5 `edx`, R4 `edi - 0x14`, R6 `[[esp+0x28]+0x10]`, R7 `esi + 0x54`; width at `+0`, table at `+8` | §2.1 | verified (height at `+4` inferred) |
+| V-026-12 | Read-fail exits `0xC23C75` / `0xC23FD1` are reached by the `je` right before each reader site, at the same stack depth | both functions | verified |
 
 ## 9. Generator: paint version 4, cell records, strip world (2026-11-26, later pass)
 
@@ -289,3 +344,20 @@ chunk from its low 14 bits.
   line with "rebuilt 0" in job 4 is "not reached"; the routing proof then needs a household and a route.
 - **Lots only in the origin 4096 m.** The generator keeps the template in the origin corner; it does not move
   lots. A lot in each quarter (docs/008 P3) needs a CAW-made 8192 m world (docs/017 §4.3) or four moved quarters.
+
+## 10. Rule-review fixes, 0.2.1-w8192 (2026-11-26)
+
+| Finding | Fix |
+|---|---|
+| MAJOR routing stubs saved only integer registers; `xmm0` live across R2, `RouteFull` clobbers `xmm0-2` on large graphs | `RouteSafe`: `fxsave` / `fninit` / default MXCSR / `fxrstor` around the C code, slot on the thread's stack; xmm and x87 checks in the harness (§5) |
+| MAJOR the queue's counters rule passed on an early `fallback 0` line | `queue.ts` `extraAsi.logForbid` (P0 branch, with self-check); every W8192 job forbids fallback, `FAILED`, `(PARTIAL)`, `self-check: FAIL`, `READ-BACK DIFFERS`, `w8192: SKIP` |
+| MAJOR v4 in saves | traced, §3.3: world file only; guard keeps v3 for a player save |
+| minor | second save guard (routing graph of 16,384 chunks or fewer keeps v3); rollback of written sites on the first failed write; short read takes EA's read-fail exit; width / height from the site's own graph (R2, R4-R6, and R7); `PortalFlagRefs` rule in every job; I-026-3 / I-026-4 verified |
+
+Built 2026-11-26 19:23 PHT from this commit's sources, 212,992 bytes, sha256
+`b23b108c571235f4edcd508df3c43524c863a28ea2c39232571e5ddb3241b650`, staged at the mod's
+`game-copy/atlas-w8192/atlas.asi`. Not run in the game.
+| V-026-9 | The generator's version-4 map has the byte order of §3.1 and reads back tile for tile through a port of the reader math; a map of 65,536 tiles or fewer is written as version 3, byte for byte as before | §9.2 | verified (offline) |
+| V-026-10 | In `AtlasStrip_8192.world` two lots and 3,973 waypoints are above chunk 16,383, and the rebuild formula gives the true chunk for every waypoint within 100 m of each lot | §9.3 | verified (offline, file) |
+| I-026-6 | The game accepts the grown paint data: 768 added cell records with one layer and no block, and the base layer painted on every new tile | the shape CAW writes for a flat cell (docs/017 §2.3) | inferred, check: job 4 |
+| I-026-7 | A portal reader (R1-R7) runs in a world with lots but no Sim | not traced | inferred, check: job 4 counters |

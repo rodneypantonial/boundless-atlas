@@ -6,17 +6,21 @@
 //   Routing=1     seven reader hooks for the lot portal's world-waypoint reference (portal +0x4C, chunk in 14 bits).
 //                 Each hook replaces the one instruction that masks the chunk to 14 bits with a call to a stub that
 //                 rebuilds the full chunk from the stored 14 bits and the portal's own world position (+0x50 / +0x54).
+//                 Width and height come from the site's own routing graph (R2, R4-R7) or the routing world's (R1, R3).
 //                 On a graph of 16,384 chunks or fewer (every EA world, everything up to 4096 m) the stub returns the
-//                 vanilla 14 bits, so it is inert there. Writers, flag bits and the saved field are not touched.
+//                 vanilla 14 bits, so it is inert there. Writers, flag bits and the saved field are not touched. The
+//                 stubs keep every register and the SSE / x87 state (fxsave around the C code).
 //   PaintIndex=1  wide terrain paint tile index: format version 4 = the vanilla record (index high byte, low byte, flag
 //                 byte) followed by two more index bytes (bits 16-23, then 24-31). Hooks: both readers' index build,
 //                 the header check's upper bound (3 -> 4), the two savers' tag and the saver's flag-byte write. A map of
-//                 65,536 tiles or fewer is read and written exactly as vanilla (version 3).
+//                 65,536 tiles or fewer is read and written exactly as vanilla (version 3), and so is any map when the
+//                 routing graph has 16,384 chunks or fewer or the destination is a player save. A short read of the two
+//                 extra bytes takes the reader's own read-fail exit.
 //   PhysicsRoot=1 lives in atlas.cpp (the data write at 0xFEFBCC, 8192 m).
 //
 // Every site: expected bytes (with the bytes before the site) compared first, written under VirtualProtect, read back,
 // one log line "installed" or "skipped (reason)". A switch is all-or-nothing: one site that differs leaves the whole
-// switch uninstalled, except routing site R7, which sims3-modernization's [EaCrashFixes] PortalFlagRefs owns when it
+// switch uninstalled, and a failed write rolls back the sites written before it; except routing site R7, which sims3-modernization's [EaCrashFixes] PortalFlagRefs owns when it
 // is on (its 11-byte jump at 0x82A1CF covers R7); Atlas then leaves R7 alone.
 //
 // Household Sims: no exemption needed. Both patches make the game read the value the world file means (the true
@@ -25,7 +29,8 @@
 //
 // Self-check (no game needed): rundll32 atlas.asi,AtlasSelfCheck8192, and at start before any site is written. It
 // runs the rebuild formula over every chunk of a 256 x 256 graph, the paint index and tag math, the patch writer on a
-// buffer, and every stub through a register harness with stand-ins for the game's globals and stream calls.
+// buffer with a rollback, and every stub through a register harness (general registers, xmm0-7, x87 stack, control
+// word, MXCSR) with stand-ins for the game's globals, graphs, stream calls and read-fail exits.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <stdio.h>
@@ -34,9 +39,11 @@
 #include <math.h>
 
 void AtlasLogV(const char* fmt, va_list a);  // atlas.cpp
-static void Log(const char* fmt, ...) { va_list a; va_start(a, fmt); AtlasLogV(fmt, a); va_end(a); }
+static bool g_quiet;  // the self-check's own install test: its FAILED / rolled back lines are not the game's
+static void Log(const char* fmt, ...) { if (g_quiet) return; va_list a; va_start(a, fmt); AtlasLogV(fmt, a); va_end(a); }
 
 static const DWORD kHostStamp = 0x52DEC247, kHostSize = 0x00E5A000;  // TS3W.exe Steam 1.67
+static bool Readable(DWORD_PTR addr, SIZE_T n);
 
 // ---- routing: rebuild on read (docs/010 §2.1) ----
 
@@ -58,17 +65,19 @@ static DWORD FullChunk(DWORD field, float x, float z, float ox, float oz, DWORD 
   return (DWORD)full;
 }
 
-// The routing world (getter 0x8292D0 -> 0x836200 reads this pointer; R = +0x54: width, height in chunks) and the world
-// manager (origin x / z at +0xB4 / +0xB8). Pointers to the pointers so that the self-check can stand in for them.
+// The routing world (getter 0x8292D0 -> 0x836200 reads this pointer) and the world manager (origin x / z at +0xB4 /
+// +0xB8). Pointers to the pointers so that the self-check can stand in for them. A routing graph is { width, height,
+// chunk table, base } in chunks: the routing world holds one at +0x54 (R7 reads its table at +0x5C), and the readers
+// at R2 and R4-R6 hold a pointer to theirs (table at +8, as the search at 0x654B0E reads it with width at +0).
 static BYTE** g_ppRouteWorld = (BYTE**)(DWORD_PTR)0x011D9128;
 static BYTE** g_ppWorldMgr = (BYTE**)(DWORD_PTR)0x011ECBC4;
 static volatile LONG g_rtRebuilt, g_rtHigh, g_rtFallback, g_rtW, g_rtH;
 
-static DWORD __stdcall RouteFull(const BYTE* portal) {
+// graph = the site's own routing graph, or NULL for the routing world's (R1, R3, and when the site's pointer is NULL).
+static DWORD __stdcall RouteFull(const BYTE* portal, const BYTE* graph) {
   const DWORD field = *(const DWORD*)(portal + 0x4C);
-  const BYTE* rw = *g_ppRouteWorld;
-  if (!rw) return field & 0x3FFF;
-  const DWORD w = *(const DWORD*)(rw + 0x54), h = *(const DWORD*)(rw + 0x58);
+  if (!graph) { const BYTE* rw = *g_ppRouteWorld; if (!rw) return field & 0x3FFF; graph = rw + 0x54; }
+  const DWORD w = *(const DWORD*)graph, h = *(const DWORD*)(graph + 4);
   if ((unsigned __int64)w * h <= 16384) return field & 0x3FFF;  // the common case: no counter, no float work
   const BYTE* wm = *g_ppWorldMgr;
   int how = 2; DWORD full = field & 0x3FFF;
@@ -82,59 +91,91 @@ static DWORD __stdcall RouteFull(const BYTE* portal) {
   return full;
 }
 
-// One stub per reader. pushad keeps every register; the result goes into the saved copy of the register the replaced
-// instruction masked (pushad layout: +20 edx, +24 ecx), 16 bits where the instruction was 16-bit.
-static __declspec(naked) void StubR1() { __asm {  // 0x63DC60 and cx: portal = list [ebx], index ebp
-  pushad
-  mov eax, [ebx]
-  mov eax, [eax + ebp * 4]
-  push eax
+// RouteFull(portal, graph) with the caller's SSE and x87 state kept: the readers hold live xmm values across the site
+// (R2: xmm0 from 0x654E32 is compared at 0x654F98) and the function of R4-R6 mixes x87 and SSE. fxsave into a 16-byte
+// aligned 512-byte slot on this thread's stack, an empty x87 stack and the default MXCSR for the C code, fxrstor after.
+// eax = result; ebx, esi, edi, ebp kept by the C code; ecx, edx are the stubs' (pushad). stdcall, ret 8.
+static __declspec(naked) void RouteSafe() { __asm {
+  push ebp
+  mov ebp, esp
+  sub esp, 528
+  and esp, 0FFFFFFF0h
+  fxsave [esp]
+  fninit
+  push 1F80h
+  ldmxcsr [esp]
+  add esp, 4
+  push dword ptr [ebp + 12]
+  push dword ptr [ebp + 8]
   call RouteFull
+  fxrstor [esp]
+  mov esp, ebp
+  pop ebp
+  ret 8 } }
+
+// One stub per reader. pushad keeps every register; the result goes into the saved copy of the register the replaced
+// instruction masked (pushad layout: +20 edx, +24 ecx), 16 bits where the instruction was 16-bit. In a stub, the
+// site's esp is esp + 0x24 (pushad, return address).
+static __declspec(naked) void StubR1() { __asm {  // 0x63DC60 and cx: portal = list [ebx], index ebp; graph: the routing world's
+  pushad
+  push 0
+  mov eax, [ebx]
+  push dword ptr [eax + ebp * 4]
+  call RouteSafe
   mov word ptr [esp + 24], ax
   popad
   ret } }
-static __declspec(naked) void StubR2() { __asm {  // 0x654E83 and ecx: portal = edi
+static __declspec(naked) void StubR2() { __asm {  // 0x654E83 and ecx: portal = edi; graph = edx ([[esp+0x20]+0x10], loaded at 0x654E78)
   pushad
+  push edx
   push edi
-  call RouteFull
+  call RouteSafe
   mov [esp + 24], eax
   popad
   ret } }
-static __declspec(naked) void StubR3() { __asm {  // 0x655514 and cx: portal = ebx
+static __declspec(naked) void StubR3() { __asm {  // 0x655514 and cx: portal = ebx; graph: the routing world's
   pushad
+  push 0
   push ebx
-  call RouteFull
+  call RouteSafe
   mov word ptr [esp + 24], ax
   popad
   ret } }
-static __declspec(naked) void StubR4() { __asm {  // 0x65C47C and cx: portal = [esi]
+static __declspec(naked) void StubR4() { __asm {  // 0x65C47C and cx: portal = [esi]; graph = edi - 0x14 (edi = [[esp+0x20]+0x10] + 0x14 at 0x65C46B)
   pushad
+  lea eax, [edi - 14h]
+  push eax
   mov eax, [esi]
   push eax
-  call RouteFull
+  call RouteSafe
   mov word ptr [esp + 24], ax
   popad
   ret } }
-static __declspec(naked) void StubR5() { __asm {  // 0x65C786 and cx: portal = [edi]
+static __declspec(naked) void StubR5() { __asm {  // 0x65C786 and cx: portal = [edi]; graph = edx ([[esp+0x20]+0x10], loaded at 0x65C77F)
   pushad
+  push edx
   mov eax, [edi]
   push eax
-  call RouteFull
+  call RouteSafe
   mov word ptr [esp + 24], ax
   popad
   ret } }
-static __declspec(naked) void StubR6() { __asm {  // 0x65CA9B and dx: portal = eax
+static __declspec(naked) void StubR6() { __asm {  // 0x65CA9B and dx: portal = eax; graph = [[site esp+0x28]+0x10] (two cdecl arguments of 0x6564D0 still pushed)
   pushad
+  mov ecx, [esp + 24h + 28h]
+  push dword ptr [ecx + 10h]
   push eax
-  call RouteFull
+  call RouteSafe
   mov word ptr [esp + 20], ax
   popad
   ret } }
-static __declspec(naked) void StubR7() { __asm {  // 0x82A1D4 and edx: portal = [edi]
+static __declspec(naked) void StubR7() { __asm {  // 0x82A1D4 and edx: portal = [edi]; graph = esi + 0x54 (the routing world R7 reads its table from)
   pushad
+  lea eax, [esi + 54h]
+  push eax
   mov eax, [edi]
   push eax
-  call RouteFull
+  call RouteSafe
   mov [esp + 20], eax
   popad
   ret } }
@@ -150,39 +191,72 @@ typedef void (__fastcall* ReadByteFn)(void* ctx, void* unused, BYTE* dst);  // 0
 typedef DWORD (__cdecl* WriteByteFn)(void* stream, DWORD value);            // 0x4DDA90: cdecl, writes the low byte, 1 = ok
 static ReadByteFn g_readByte = (ReadByteFn)(DWORD_PTR)0x005FE380;
 static WriteByteFn g_writeByte = (WriteByteFn)(DWORD_PTR)0x004DDA90;
-static volatile LONG g_ptWideRead, g_ptReadFail, g_ptMaxIdx, g_ptWideWritten, g_ptTagV3, g_ptTagV4;
+static volatile LONG g_ptWideRead, g_ptReadFail, g_ptMaxIdx, g_ptWideWritten, g_ptTagV3, g_ptTagV4, g_ptTagSmallGraph, g_ptTagPlayerSave;
 static __declspec(thread) DWORD t_saveWide;  // set by the saver's tag, read by its per-tile writes on the same thread
 
 // frame = the reader's stack at the site: index bytes at +0x12 / +0x13, the stream context at ctxOff (its "all reads
-// ok" byte at +0x14), the file tag at tagOff. Returns the tile index; 0xFFFFFFFF (always past the tile count, so the
-// reader's own range check drops the tile) when the two extra bytes cannot be read.
+// ok" byte at +0x14), the file tag at tagOff. Returns the tile index. When the two extra bytes cannot be read the
+// context's ok byte is 0 and the stub takes the reader's own read-fail exit, as EA's check right before the site does.
 static DWORD __stdcall PaintRead(BYTE* frame, DWORD ctxOff, DWORD tagOff) {
   if (!TagWide(*(const DWORD*)(frame + tagOff))) return PaintIdx(frame[0x12], frame[0x13], 0, 0);
   BYTE e[2] = { 0, 0 }; BYTE* ctx = frame + ctxOff;
   g_readByte(ctx, NULL, &e[0]); g_readByte(ctx, NULL, &e[1]);
-  if (!ctx[0x14]) { InterlockedIncrement(&g_ptReadFail); return 0xFFFFFFFF; }
+  if (!ctx[0x14]) { InterlockedIncrement(&g_ptReadFail); return 0; }
   const DWORD idx = PaintIdx(frame[0x12], frame[0x13], e[0], e[1]);
   InterlockedIncrement(&g_ptWideRead);
   if ((LONG)idx > g_ptMaxIdx) g_ptMaxIdx = (LONG)idx;  // a diagnostic, a lost race only shows a smaller number
   return idx;
 }
-static __declspec(naked) void PaintStub1() { __asm {  // 0xC23BD4 in loader 0xC238E0: tag +0x2C, context +0x44
+// EA's read-fail exits (both reached from the "je" right before the site, at the site's stack depth: they free the
+// buffer and return false). Pointers so that the self-check can stand in for them.
+static DWORD_PTR g_paintFail1 = 0x00C23C75, g_paintFail2 = 0x00C23FD1;
+static __declspec(naked) void PaintStub1() { __asm {  // 0xC23BD4 in loader 0xC238E0: tag +0x2C, context +0x44 (ok byte +0x58)
   lea eax, [esp + 4]
   push 0x2C
   push 0x44
   push eax
   call PaintRead
-  ret } }
-static __declspec(naked) void PaintStub2() { __asm {  // 0xC23F4A in reader 0xC23CB0: tag +0x20, context +0x40
+  cmp byte ptr [esp + 4 + 0x58], 0
+  je fail
+  ret
+fail:
+  add esp, 4
+  jmp dword ptr [g_paintFail1] } }
+static __declspec(naked) void PaintStub2() { __asm {  // 0xC23F4A in reader 0xC23CB0: tag +0x20, context +0x40 (ok byte +0x54)
   lea eax, [esp + 4]
   push 0x20
   push 0x40
   push eax
   call PaintRead
-  ret } }
+  cmp byte ptr [esp + 4 + 0x54], 0
+  je fail
+  ret
+fail:
+  add esp, 4
+  jmp dword ptr [g_paintFail2] } }
 
+// Where the save goes. The savers run only under 0xC6B090 (one caller, 0xC6CDD8 in 0xC6CC40), which first stores the
+// package name at world manager +0xF0 (0xC6B0D1): the world file of LoadSaveManager.SaveWorld, which the game calls
+// only in edit-in-game from CAW (docs/026 §3.3). A player save (.sims3 folder, .nhd) never reaches it from EA code; if
+// it ever does (a script mod calling SaveWorld), the map is written as version 3 so the save stays vanilla-readable.
+static bool PlayerSaveName(const wchar_t* p) {
+  if (!p) return true;  // unknown destination counts as a player save
+  size_t n = 0;
+  for (; n < 1024; n++) { if (!Readable((DWORD_PTR)(p + n), sizeof *p)) return true; if (!p[n]) break; }
+  if (n == 1024) return true;
+  for (size_t i = 0; i + 6 <= n; i++) if (!_wcsnicmp(p + i, L".sims3", 6)) return true;
+  return n >= 4 && !_wcsicmp(p + n - 4, L".nhd");
+}
+// shortcut: a 4096 m or smaller routing graph also forces version 3 (review rule), even with a paint map past 65,536
+// tiles; no such world exists, upgrade only if one is built.
 static DWORD __stdcall SaveTag(DWORD tiles) {
-  const DWORD tag = SaveTagFor(tiles);
+  DWORD tag = SaveTagFor(tiles);
+  if (tag == 0xA5FF0400) {
+    const BYTE* rw = *g_ppRouteWorld; const BYTE* wm = *g_ppWorldMgr;
+    const unsigned __int64 chunks = rw ? (unsigned __int64)*(const DWORD*)(rw + 0x54) * *(const DWORD*)(rw + 0x58) : 0;
+    if (chunks <= 16384) { tag = 0xA5FF0300; InterlockedIncrement(&g_ptTagSmallGraph); }
+    else if (!wm || PlayerSaveName(*(const wchar_t* const*)(wm + 0xF0))) { tag = 0xA5FF0300; InterlockedIncrement(&g_ptTagPlayerSave); }
+  }
   t_saveWide = tag == 0xA5FF0400;
   InterlockedIncrement(t_saveWide ? &g_ptTagV4 : &g_ptTagV3);
   return tag;
@@ -240,7 +314,7 @@ static __declspec(naked) void SaveFlagWrap() { __asm {
 
 struct Site {
   const char* name; DWORD addr; BYTE pre, len;  // want = `pre` bytes before the site, then the `len` bytes replaced
-  BYTE want[24]; void* stub; BYTE put[16]; bool raw;  // raw: write `put` as given; else call stub, padded with no-ops
+  BYTE want[32]; void* stub; BYTE put[16]; bool raw;  // raw: write `put` as given; else call stub, padded with no-ops
 };
 static Site g_route[7] = {
   { "R1", 0x0063DC60, 3, 5, { 0xC1, 0xEA, 0x0E, 0x66, 0x81, 0xE1, 0xFF, 0x3F }, StubR1 },
@@ -251,10 +325,12 @@ static Site g_route[7] = {
   { "R6", 0x0065CA9B, 3, 5, { 0x8B, 0x4D, 0x1C, 0x66, 0x81, 0xE2, 0xFF, 0x3F }, StubR6 },
   { "R7", 0x0082A1D4, 2, 6, { 0x8B, 0xD1, 0x81, 0xE2, 0xFF, 0x3F, 0x00, 0x00 }, StubR7 },
 };
+// The paint readers' site is checked with EA's ok-byte test and read-fail jump before it (cmp byte [esp+ok], 0; je exit),
+// so the stub's ok-byte offset and exit address are the ones in the file.
 #define IDX15 0x0F, 0xB6, 0x44, 0x24, 0x12, 0x0F, 0xB6, 0x4C, 0x24, 0x13, 0xC1, 0xE0, 0x08, 0x03, 0xC1
 static Site g_paint[7] = {
-  { "reader 1 index", 0x00C23BD4, 0, 15, { IDX15 }, PaintStub1 },
-  { "reader 2 index", 0x00C23F4A, 0, 15, { IDX15 }, PaintStub2 },
+  { "reader 1 index", 0x00C23BD4, 11, 15, { 0x80, 0x7C, 0x24, 0x58, 0x00, 0x0F, 0x84, 0xA1, 0x00, 0x00, 0x00, IDX15 }, PaintStub1 },  // je 0xC23C75
+  { "reader 2 index", 0x00C23F4A, 11, 15, { 0x80, 0x7C, 0x24, 0x54, 0x00, 0x0F, 0x84, 0x87, 0x00, 0x00, 0x00, IDX15 }, PaintStub2 },  // je 0xC23FD1
   { "header bound", 0x00C21A85, 0, 6, { 0x81, 0xFE, 0x00, 0x03, 0xFF, 0xA5 }, NULL, { 0x81, 0xFE, 0x00, 0x04, 0xFF, 0xA5 }, true },
   { "saver 1 tag", 0x00C22A9B, 1, 5, { 0x52, 0x68, 0x00, 0x03, 0xFF, 0xA5 }, TagStub1 },
   { "saver 2 tag", 0x00C22C54, 1, 5, { 0x50, 0x68, 0x00, 0x03, 0xFF, 0xA5 }, TagStub2 },
@@ -278,14 +354,18 @@ static const char* Match(const Site* s, const BYTE* at) {
   if (!Readable((DWORD_PTR)at - s->pre, (SIZE_T)s->pre + s->len)) return "address not mapped";
   return memcmp(at - s->pre, s->want, (size_t)s->pre + s->len) ? "bytes differ" : NULL;
 }
-static const char* Write(const Site* s, BYTE* at) {
+static BYTE* g_putFailAt;  // self-check only: a write here fails, to test the rollback
+static const char* Put(BYTE* at, const BYTE* bytes, SIZE_T n) {
   DWORD old = 0;
-  if (!VirtualProtect(at, s->len, PAGE_EXECUTE_READWRITE, &old)) return "VirtualProtect failed";
-  memcpy(at, s->put, s->len);
-  VirtualProtect(at, s->len, old, &old);
-  FlushInstructionCache(GetCurrentProcess(), at, s->len);
-  return memcmp(at, s->put, s->len) ? "read-back differs" : NULL;
+  if (at == g_putFailAt) return "test failure";
+  if (!VirtualProtect(at, n, PAGE_EXECUTE_READWRITE, &old)) return "VirtualProtect failed";
+  memcpy(at, bytes, n);
+  VirtualProtect(at, n, old, &old);
+  FlushInstructionCache(GetCurrentProcess(), at, n);
+  return memcmp(at, bytes, n) ? "read-back differs" : NULL;
 }
+static const char* Write(const Site* s, BYTE* at) { return Put(at, s->put, s->len); }
+static const char* Restore(const Site* s, BYTE* at) { return Put(at, s->want + s->pre, s->len); }  // the matched original bytes
 static void Hex(const BYTE* p, int n, char* out) { for (int i = 0; i < n; i++) out += sprintf(out, "%02X ", p[i]); if (n) out[-1] = 0; else *out = 0; }
 
 // All-or-nothing: every site that is not stood down must match before the first one is written.
@@ -305,8 +385,20 @@ static int InstallGroup(const char* group, Site* s, int n, const char* const* st
     if (standDown && standDown[i]) { Log("w8192 %s %s 0x%08lX: skipped (%s)", group, s[i].name, s[i].addr, standDown[i]); continue; }
     if (bad) { if (!differs[i]) Log("w8192 %s %s 0x%08lX: skipped (another %s site differs, the switch is all-or-nothing)", group, s[i].name, s[i].addr, group); continue; }
     const char* why = Write(&s[i], (BYTE*)(DWORD_PTR)s[i].addr);
-    if (why) Log("w8192 %s %s 0x%08lX: FAILED (%s)", group, s[i].name, s[i].addr, why);
-    else { done++; Log("w8192 %s %s 0x%08lX: installed (%d bytes, expected bytes matched, read back ok)", group, s[i].name, s[i].addr, s[i].len); }
+    if (!why) { done++; Log("w8192 %s %s 0x%08lX: installed (%d bytes, expected bytes matched, read back ok)", group, s[i].name, s[i].addr, s[i].len); continue; }
+    Log("w8192 %s %s 0x%08lX: FAILED (%s)", group, s[i].name, s[i].addr, why);
+    // all-or-nothing after the match phase too: the failed site and every site written before it get their bytes back
+    for (int k = i; k >= 0; k--) {
+      if (standDown && standDown[k]) continue;
+      BYTE* at = (BYTE*)(DWORD_PTR)s[k].addr;
+      if (k == i && !memcmp(at, s[k].want + s[k].pre, s[k].len)) { Log("w8192 %s %s 0x%08lX: not written, original bytes in place", group, s[k].name, s[k].addr); continue; }
+      const char* r = Restore(&s[k], at);
+      Log("w8192 %s %s 0x%08lX: %s", group, s[k].name, s[k].addr, r ? "rollback FAILED" : "rolled back (original bytes, read back ok)");
+      if (r) { Log("w8192 %s: rollback FAILED at %s (%s), the switch is PARTIAL", group, s[k].name, r); return 1; }  // hooks may be live: keep the counters
+      if (k < i) done--;
+    }
+    Log("w8192 %s: 0 of %d sites installed (not installed, rolled back after a failed write)", group, n);
+    return 0;
   }
   Log("w8192 %s: %d of %d sites installed%s", group, done, n, done == want && done ? "" : done ? " (PARTIAL)" : " (not installed)");
   return done;
@@ -317,11 +409,34 @@ static int InstallGroup(const char* group, Site* s, int n, const char* const* st
 static int g_checks, g_fails;
 static void Chk(bool ok, const char* what) { g_checks++; if (!ok) { g_fails++; Log("w8192 self-check: FAIL %s", what); } }
 
-// Register harness: loads eax, ecx, edx, ebx, ebp, esi, edi from s_in, calls s_fn, stores the same seven to s_out.
-static DWORD s_in[7], s_out[7], s_tag; static void* s_fn;
+// Register harness: loads eax, ecx, edx, ebx, ebp, esi, edi from s_in, calls s_fn, stores the same seven to s_out. Around
+// the call: xmm0-7 from s_xin, three x87 values from s_fin, a game-like x87 control word (24-bit precision, as D3D9
+// sets it) and MXCSR (round down), all read back after the call; s_site28 at [site esp + 0x28] (R6's frame slot).
+static DWORD s_in[7], s_out[7], s_tag, s_site28; static void* s_fn;
+static __declspec(align(16)) BYTE s_xin[128], s_xout[128];
+static double s_fin[3], s_fout[3]; static WORD s_fcwIn = 0x007F, s_fcwOut, s_fcwSave, s_fswIn, s_fswOut; static DWORD s_mxIn = 0x3F80, s_mxOut, s_mxSave;
 enum { EAX, ECX, EDX, EBX, EBP, ESI, EDI };
 static __declspec(naked) void Harness() { __asm {
   pushad
+  fnstcw word ptr [s_fcwSave]
+  stmxcsr dword ptr [s_mxSave]
+  fldcw word ptr [s_fcwIn]
+  ldmxcsr dword ptr [s_mxIn]
+  movups xmm0, xmmword ptr [s_xin]
+  movups xmm1, xmmword ptr [s_xin + 16]
+  movups xmm2, xmmword ptr [s_xin + 32]
+  movups xmm3, xmmword ptr [s_xin + 48]
+  movups xmm4, xmmword ptr [s_xin + 64]
+  movups xmm5, xmmword ptr [s_xin + 80]
+  movups xmm6, xmmword ptr [s_xin + 96]
+  movups xmm7, xmmword ptr [s_xin + 112]
+  fld qword ptr [s_fin]
+  fld qword ptr [s_fin + 8]
+  fld qword ptr [s_fin + 16]
+  fnstsw word ptr [s_fswIn]
+  sub esp, 40h
+  mov eax, dword ptr [s_site28]
+  mov [esp + 28h], eax
   mov eax, dword ptr [s_in]
   mov ecx, dword ptr [s_in + 4]
   mov edx, dword ptr [s_in + 8]
@@ -337,13 +452,42 @@ static __declspec(naked) void Harness() { __asm {
   mov dword ptr [s_out + 16], ebp
   mov dword ptr [s_out + 20], esi
   mov dword ptr [s_out + 24], edi
+  add esp, 40h
+  fnstsw word ptr [s_fswOut]
+  fstp qword ptr [s_fout + 16]
+  fstp qword ptr [s_fout + 8]
+  fstp qword ptr [s_fout]
+  movups xmmword ptr [s_xout], xmm0
+  movups xmmword ptr [s_xout + 16], xmm1
+  movups xmmword ptr [s_xout + 32], xmm2
+  movups xmmword ptr [s_xout + 48], xmm3
+  movups xmmword ptr [s_xout + 64], xmm4
+  movups xmmword ptr [s_xout + 80], xmm5
+  movups xmmword ptr [s_xout + 96], xmm6
+  movups xmmword ptr [s_xout + 112], xmm7
+  fnstcw word ptr [s_fcwOut]
+  stmxcsr dword ptr [s_mxOut]
+  fldcw word ptr [s_fcwSave]
+  ldmxcsr dword ptr [s_mxSave]
   popad
+  ret } }
+static bool FpKept() {  // xmm0-7, the three x87 values, the x87 status (stack top), control word and MXCSR came back as they went in
+  return !memcmp(s_xin, s_xout, sizeof s_xin) && !memcmp(s_fin, s_fout, sizeof s_fin) && s_fswIn == s_fswOut && s_fcwOut == s_fcwIn && s_mxOut == s_mxIn;
+}
+static __declspec(naked) void Clobber() { __asm {  // control for FpKept: what an unguarded C call may do
+  xorps xmm2, xmm2
+  fld1
+  fstp st(1)
   ret } }
 static bool Kept(unsigned changedMask) {  // every register not in the mask came back as it went in
   for (int i = 0; i < 7; i++) if (!(changedMask >> i & 1) && s_in[i] != s_out[i]) return false;
   return true;
 }
-static void Seed() { for (int i = 0; i < 7; i++) s_in[i] = 0x11110000u * (DWORD)(i + 1) + 0xA5A5; }
+static void Seed() {
+  for (int i = 0; i < 7; i++) s_in[i] = 0x11110000u * (DWORD)(i + 1) + 0xA5A5;
+  for (int i = 0; i < 128; i++) s_xin[i] = (BYTE)(0x3B + i * 7);
+  s_fin[0] = 1.25; s_fin[1] = -3.0e300; s_fin[2] = 1.0 / 3.0; s_site28 = 0;
+}
 
 static __declspec(naked) void TagThunk1() { __asm {
   call TagStub1
@@ -359,8 +503,20 @@ static __declspec(naked) void FlagThunk() { __asm {  // the caller's side of the
   call SaveFlagWrap
   add esp, 8
   ret } }
-// The readers' frame for the paint stubs: 0x70 bytes copied to the stack, the stub called on it, copied back.
-static BYTE s_frame[0x70];
+// The readers' frame for the paint stubs: 0x70 bytes copied to the stack, the stub called on it, copied back. FailLand
+// stands in for EA's read-fail exit: the stub drops its return address and jumps there at the site's stack depth.
+static BYTE s_frame[0x70]; static DWORD s_failHit;
+static __declspec(naked) void FrameAfter() { __asm {
+  mov esi, esp
+  mov edi, offset s_frame
+  mov ecx, 0x70
+  cld
+  rep movsb
+  add esp, 0x70
+  ret } }
+static __declspec(naked) void FailLand() { __asm {
+  mov dword ptr [s_failHit], 1
+  jmp FrameAfter } }
 static __declspec(naked) void FrameThunk() { __asm {
   sub esp, 0x70
   mov edi, esp
@@ -369,12 +525,7 @@ static __declspec(naked) void FrameThunk() { __asm {
   cld
   rep movsb
   call dword ptr [s_tag]
-  mov esi, esp
-  mov edi, offset s_frame
-  mov ecx, 0x70
-  rep movsb
-  add esp, 0x70
-  ret } }
+  jmp FrameAfter } }
 
 static BYTE s_stream[8]; static int s_streamAt, s_streamFailAt;
 static void __fastcall FakeRead(void* ctx, void*, BYTE* dst) {
@@ -433,60 +584,96 @@ static bool SelfCheck() {
   Chk(Match(&t, buf + 8) != NULL, "patch: a different byte before the site refuses it");
   Site r = g_paint[2]; memset(buf, 0xCC, sizeof buf); memcpy(buf + 8, r.want, r.len);
   Chk(!Match(&r, buf + 8) && !Write(&r, buf + 8) && buf[11] == 0x04 && buf[14] == 0xCC, "patch: header bound is a 6-byte data write, 3 -> 4");
-  for (int i = 0; i < 7; i++) Chk(g_route[i].pre + g_route[i].len <= 24 && g_route[i].len >= 5 && g_paint[i].len >= 5 && g_paint[i].len <= 16, "patch: site table sizes");
+  { // rollback: three sites on a buffer, the third write fails; the first two get their bytes back
+    static BYTE rb[96], orig[96]; static Site grp[3];
+    memset(rb, 0xCC, sizeof rb);
+    for (int k = 0; k < 3; k++) {
+      grp[k] = g_route[1]; grp[k].addr = (DWORD)(DWORD_PTR)(rb + 8 + k * 32);
+      memcpy(rb + 8 + k * 32 - grp[k].pre, grp[k].want, (size_t)grp[k].pre + grp[k].len);
+    }
+    memcpy(orig, rb, sizeof rb);
+    g_putFailAt = rb + 8 + 64; g_quiet = true;
+    const int got = InstallGroup("Test", grp, 3, NULL);
+    g_putFailAt = NULL; g_quiet = false;
+    Chk(got == 0 && !memcmp(rb, orig, sizeof rb), "install: a failed write rolls back every site written before it");
+    g_quiet = true; const int all = InstallGroup("Test", grp, 3, NULL); g_quiet = false;
+    Chk(all == 3 && rb[8] == 0xE8 && rb[8 + 64] == 0xE8, "install: the same group installs when no write fails");
+  }
+  for (int i = 0; i < 7; i++) Chk(g_route[i].pre + g_route[i].len <= (int)sizeof g_route[i].want && g_paint[i].pre + g_paint[i].len <= (int)sizeof g_paint[i].want && g_route[i].len >= 5 && g_paint[i].len >= 5 && g_paint[i].len <= 16, "patch: site table sizes");
 
-  // 4. routing stubs through the register harness, with a stand-in routing world and world manager
-  static BYTE rw[0x60], wm[0xC0], portal[0x80];
+  // 4. routing stubs through the register harness, with a stand-in routing world, world manager and site graph
+  static BYTE rw[0x60], wm[0x100], portal[0x80], graph[0x40], owner[0x20];
   BYTE* rwP = rw; BYTE* wmP = wm; BYTE** savedRw = g_ppRouteWorld; BYTE** savedWm = g_ppWorldMgr;
   g_ppRouteWorld = &rwP; g_ppWorldMgr = &wmP;
   const LONG c0[5] = { g_rtRebuilt, g_rtHigh, g_rtFallback, g_rtW, g_rtH };
-  *(DWORD*)(rw + 0x54) = 256; *(DWORD*)(rw + 0x58) = 256;
   const DWORD chunk = 200 * 256 + 77;  // 51,277: needs 16 bits
   *(DWORD*)(portal + 0x4C) = 0x1A000000u | (333u << 14) | (chunk & 0x3FFF);
   *(float*)(portal + 0x50) = 77 * 32.0f + 3.0f; *(float*)(portal + 0x54) = 200 * 32.0f + 30.0f;
   static BYTE* arr[3]; arr[2] = portal; static BYTE** base; base = arr; static BYTE* slot; slot = portal;
-  struct { void* fn; int reg; DWORD val; int out; bool wide; const char* what; } rs[7] = {
-    { StubR1, EBX, (DWORD)(DWORD_PTR)&base, ECX, false, "stub R1 (list ebx, index ebp)" }, { StubR2, EDI, (DWORD)(DWORD_PTR)portal, ECX, true, "stub R2 (edi)" },
-    { StubR3, EBX, (DWORD)(DWORD_PTR)portal, ECX, false, "stub R3 (ebx)" }, { StubR4, ESI, (DWORD)(DWORD_PTR)&slot, ECX, false, "stub R4 ([esi])" },
-    { StubR5, EDI, (DWORD)(DWORD_PTR)&slot, ECX, false, "stub R5 ([edi])" }, { StubR6, EAX, (DWORD)(DWORD_PTR)portal, EDX, false, "stub R6 (eax)" },
-    { StubR7, EDI, (DWORD)(DWORD_PTR)&slot, EDX, true, "stub R7 ([edi])" } };
-  for (int pass = 0; pass < 2; pass++) {  // pass 0: 8192 m graph, rebuilt; pass 1: 4096 m graph, the vanilla 14 bits
+  *(BYTE**)(owner + 0x10) = graph;  // R6: [site esp + 0x28] = the reader's object, its +0x10 = the graph
+  const DWORD G = (DWORD)(DWORD_PTR)graph;
+  // own: the stub reads the site's graph (R2, R4-R7); else the routing world's (R1, R3)
+  struct { void* fn; int reg; DWORD val; int reg2; DWORD val2; int out; bool wide, own; const char* what; } rs[7] = {
+    { StubR1, EBX, (DWORD)(DWORD_PTR)&base, EBP, 2, ECX, false, false, "stub R1 (list ebx, index ebp)" },
+    { StubR2, EDI, (DWORD)(DWORD_PTR)portal, EDX, G, ECX, true, true, "stub R2 (edi, graph edx)" },
+    { StubR3, EBX, (DWORD)(DWORD_PTR)portal, -1, 0, ECX, false, false, "stub R3 (ebx)" },
+    { StubR4, ESI, (DWORD)(DWORD_PTR)&slot, EDI, G + 0x14, ECX, false, true, "stub R4 ([esi], graph edi - 0x14)" },
+    { StubR5, EDI, (DWORD)(DWORD_PTR)&slot, EDX, G, ECX, false, true, "stub R5 ([edi], graph edx)" },
+    { StubR6, EAX, (DWORD)(DWORD_PTR)portal, -1, 0, EDX, false, true, "stub R6 (eax, graph [[esp+0x28]+0x10])" },
+    { StubR7, EDI, (DWORD)(DWORD_PTR)&slot, ESI, (DWORD)(DWORD_PTR)rw, EDX, true, true, "stub R7 ([edi], graph esi + 0x54)" } };
+  // pass 0: both graphs 8192 m (rebuilt); pass 1: both 4096 m (vanilla); pass 2: routing world 4096 m, site graph 8192 m
+  // (R7's site graph is the routing world itself, so it follows the routing world there)
+  LONG rebuilt = 0;
+  for (int pass = 0; pass < 3; pass++) {
     *(DWORD*)(rw + 0x54) = *(DWORD*)(rw + 0x58) = pass ? 128 : 256;
-    const DWORD expect = pass ? (chunk & 0x3FFF) : chunk;
+    *(DWORD*)graph = *(DWORD*)(graph + 4) = pass == 1 ? 128 : 256;
     for (int i = 0; i < 7; i++) {
-      Seed(); s_in[rs[i].reg] = rs[i].val; if (i == 0) s_in[EBP] = 2;
+      const bool big = pass == 0 || (pass == 2 && rs[i].own && i != 6);
+      const DWORD expect = big ? chunk : (chunk & 0x3FFF);
+      rebuilt += big;
+      Seed(); s_in[rs[i].reg] = rs[i].val; if (rs[i].reg2 >= 0) s_in[rs[i].reg2] = rs[i].val2;
+      if (i == 5) s_site28 = (DWORD)(DWORD_PTR)owner;
       s_fn = rs[i].fn; Harness();
       const DWORD got = s_out[rs[i].out], before = s_in[rs[i].out];
       Chk(rs[i].wide ? got == expect : got == ((before & 0xFFFF0000u) | expect), rs[i].what);
       Chk(Kept(1u << rs[i].out), "stub keeps every other register");
+      Chk(FpKept(), "stub keeps xmm0-7, the x87 stack, its control word and MXCSR");
     }
   }
-  Chk(g_rtRebuilt - c0[0] == 7 && g_rtHigh - c0[1] == 7 && g_rtFallback == c0[2], "routing counters: 7 rebuilt above 16383, none on the small graph");
-  rwP = NULL; Seed(); s_in[EDI] = (DWORD)(DWORD_PTR)portal; s_fn = StubR2; Harness();
-  Chk(s_out[ECX] == (chunk & 0x3FFF), "no routing world: vanilla 14 bits");
-  g_ppRouteWorld = savedRw; g_ppWorldMgr = savedWm;
+  Chk(g_rtRebuilt - c0[0] == rebuilt && g_rtHigh - c0[1] == rebuilt && g_rtFallback == c0[2], "routing counters: every 8192 m call rebuilt above 16383, none on the small graphs");
+  Seed(); s_fn = Clobber; Harness();
+  Chk(!FpKept(), "harness: a call that clobbers xmm2 and an x87 value is caught");
+  rwP = NULL; Seed(); s_in[EBX] = (DWORD)(DWORD_PTR)portal; s_fn = StubR3; Harness();
+  Chk((s_out[ECX] & 0xFFFF) == (chunk & 0x3FFF), "no routing world: vanilla 14 bits");
+  *(BYTE**)(owner + 0x10) = NULL; Seed(); s_in[EAX] = (DWORD)(DWORD_PTR)portal; s_site28 = (DWORD)(DWORD_PTR)owner; s_fn = StubR6; Harness();
+  Chk((s_out[EDX] & 0xFFFF) == (chunk & 0x3FFF) && FpKept(), "no site graph and no routing world: vanilla 14 bits");
   g_rtRebuilt = c0[0]; g_rtHigh = c0[1]; g_rtFallback = c0[2]; g_rtW = c0[3]; g_rtH = c0[4];
 
   // 5. paint stubs on a stand-in reader frame and stream
   const ReadByteFn savedRead = g_readByte; const WriteByteFn savedWrite = g_writeByte;
   g_readByte = FakeRead; g_writeByte = FakeWrite;
-  const LONG p0[6] = { g_ptWideRead, g_ptReadFail, g_ptMaxIdx, g_ptWideWritten, g_ptTagV3, g_ptTagV4 };
+  const LONG p0[8] = { g_ptWideRead, g_ptReadFail, g_ptMaxIdx, g_ptWideWritten, g_ptTagV3, g_ptTagV4, g_ptTagSmallGraph, g_ptTagPlayerSave };
+  const DWORD_PTR savedFail1 = g_paintFail1, savedFail2 = g_paintFail2;
+  g_paintFail1 = g_paintFail2 = (DWORD_PTR)FailLand;
   struct { void* stub; int tagOff, ctxOff; } ps[2] = { { PaintStub1, 0x2C, 0x44 }, { PaintStub2, 0x20, 0x40 } };
   for (int i = 0; i < 2; i++) {
     for (int mode = 0; mode < 3; mode++) {  // 0 = version 3, 1 = version 4, 2 = version 4 with a short read
       memset(s_frame, 0, sizeof s_frame); s_frame[0x12] = 0xAB; s_frame[0x13] = 0xCD; s_frame[ps[i].ctxOff + 0x14] = 1;
       *(DWORD*)(s_frame + ps[i].tagOff) = mode ? 0xA5FF0400 : 0xA5FF0300;
       s_stream[0] = 0x03; s_stream[1] = 0x00; s_streamAt = 0; s_streamFailAt = mode == 2 ? 1 : -1;
-      Seed(); s_fn = FrameThunk; s_tag = (DWORD)(DWORD_PTR)ps[i].stub; Harness();
-      const DWORD expect = mode == 0 ? 0xABCDu : mode == 1 ? 0x3ABCDu : 0xFFFFFFFFu;
-      Chk(s_out[EAX] == expect, mode == 0 ? "paint stub: version 3 reads two bytes" : mode == 1 ? "paint stub: version 4 reads four bytes" : "paint stub: short read drops the tile");
+      Seed(); s_failHit = 0; s_fn = FrameThunk; s_tag = (DWORD)(DWORD_PTR)ps[i].stub; Harness();
+      if (mode < 2) Chk(s_out[EAX] == (mode ? 0x3ABCDu : 0xABCDu) && !s_failHit, mode ? "paint stub: version 4 reads four bytes" : "paint stub: version 3 reads two bytes");
+      else Chk(s_failHit == 1, "paint stub: short read takes the reader's read-fail exit at the site's stack depth");
       Chk(s_streamAt == (mode == 0 ? 0 : mode == 1 ? 2 : 1), "paint stub: stream bytes taken");
       Chk(s_out[EBX] == s_in[EBX] && s_out[EBP] == s_in[EBP], "paint stub keeps ebx and ebp");
       Chk(s_frame[ps[i].ctxOff + 0x14] == (mode == 2 ? 0 : 1), "paint stub: the stream's ok byte is the stream's own");
     }
   }
+  g_paintFail1 = savedFail1; g_paintFail2 = savedFail2;
   struct { void* thunk; int reg; } ts[2] = { { TagThunk1, EDI }, { TagThunk2, ESI } };
   static DWORD map[8];
+  static const wchar_t worldFile[] = L"C:\\Users\\x\\Documents\\Electronic Arts\\The Sims 3\\Library\\Strip.world";
+  rwP = rw; *(DWORD*)(rw + 0x54) = *(DWORD*)(rw + 0x58) = 256; *(const wchar_t**)(wm + 0xF0) = worldFile;
   for (int i = 0; i < 2; i++) for (int wide = 0; wide < 2; wide++) {
     map[6] = wide ? 262144 : 65536;  // +0x18 = tile count
     Seed(); s_in[ts[i].reg] = (DWORD)(DWORD_PTR)map; s_tag = 0; s_fn = ts[i].thunk; Harness();
@@ -496,9 +683,22 @@ static bool SelfCheck() {
     if (wide) Chk(s_written[1] == 0x03 && s_written[2] == 0x00, "flag write: bits 16-23, then 24-31");
     Chk(s_out[EBX] == s_in[EBX] && s_out[EBP] == s_in[EBP] && s_out[ESI] == s_in[ESI] && s_out[EDI] == s_in[EDI], "flag write keeps ebx, ebp, esi, edi");
   }
+  // the two guards: a 4096 m routing graph and a player save keep version 3 on a wide map
+  static const wchar_t* const dest[] = { L"C:\\x\\Saves\\Town.sims3\\Strip_0x0859db43.nhd", L"C:\\x\\SAVES\\TOWN.SIMS3\\a.dat", L"C:\\x\\Strip.NHD", NULL, worldFile };
+  for (int d = 0; d < 5; d++) {
+    *(const wchar_t**)(wm + 0xF0) = dest[d]; map[6] = 262144;
+    Seed(); s_in[EDI] = (DWORD)(DWORD_PTR)map; s_fn = TagThunk1; Harness();
+    Chk(s_tag == (d == 4 ? 0xA5FF0400u : 0xA5FF0300u), d == 4 ? "save guard: a world file gets version 4" : "save guard: a player save (.sims3 folder, .nhd) or no name keeps version 3");
+  }
+  *(DWORD*)(rw + 0x54) = *(DWORD*)(rw + 0x58) = 128; Seed(); s_in[EDI] = (DWORD)(DWORD_PTR)map; s_fn = TagThunk1; Harness();
+  Chk(s_tag == 0xA5FF0300u, "save guard: a routing graph of 16,384 chunks or fewer keeps version 3");
+  rwP = NULL; Seed(); s_in[EDI] = (DWORD)(DWORD_PTR)map; s_fn = TagThunk1; Harness();
+  Chk(s_tag == 0xA5FF0300u, "save guard: no routing world keeps version 3");
+  Chk(g_ptTagSmallGraph - p0[6] == 2 && g_ptTagPlayerSave - p0[7] == 4, "save guard counters");
+  g_ppRouteWorld = savedRw; g_ppWorldMgr = savedWm;
   t_saveWide = 0;
   g_readByte = savedRead; g_writeByte = savedWrite;
-  g_ptWideRead = p0[0]; g_ptReadFail = p0[1]; g_ptMaxIdx = p0[2]; g_ptWideWritten = p0[3]; g_ptTagV3 = p0[4]; g_ptTagV4 = p0[5];
+  g_ptWideRead = p0[0]; g_ptReadFail = p0[1]; g_ptMaxIdx = p0[2]; g_ptWideWritten = p0[3]; g_ptTagV3 = p0[4]; g_ptTagV4 = p0[5]; g_ptTagSmallGraph = p0[6]; g_ptTagPlayerSave = p0[7];
 
   Log("w8192 self-check: %s (%d checks, %d failed)", g_fails ? "FAIL" : "PASS", g_checks, g_fails);
   return !g_fails;
@@ -514,11 +714,11 @@ static DWORD WINAPI Counters(LPVOID) {
   LONG last = 0;
   for (;;) {
     Sleep(15000);
-    const LONG sum = g_rtRebuilt + g_rtFallback + g_ptWideRead + g_ptReadFail + g_ptWideWritten + g_ptTagV3 + g_ptTagV4;
+    const LONG sum = g_rtRebuilt + g_rtFallback + g_ptWideRead + g_ptReadFail + g_ptWideWritten + g_ptTagV3 + g_ptTagV4 + g_ptTagSmallGraph + g_ptTagPlayerSave;
     if (sum == last) continue;
     last = sum;
-    Log("w8192 counters: routing graph %ld x %ld chunks, rebuilt %ld (above 16383: %ld), fallback %ld; paint wide tiles read %ld (largest index %ld), read fails %ld, tags written v3 %ld v4 %ld, wide tiles written %ld",
-        g_rtW, g_rtH, g_rtRebuilt, g_rtHigh, g_rtFallback, g_ptWideRead, g_ptMaxIdx, g_ptReadFail, g_ptTagV3, g_ptTagV4, g_ptWideWritten);
+    Log("w8192 counters: routing graph %ld x %ld chunks, rebuilt %ld (above 16383: %ld), fallback %ld; paint wide tiles read %ld (largest index %ld), read fails %ld, tags written v3 %ld v4 %ld, wide tiles written %ld; wide maps kept at v3: small graph %ld, player save %ld",
+        g_rtW, g_rtH, g_rtRebuilt, g_rtHigh, g_rtFallback, g_ptWideRead, g_ptMaxIdx, g_ptReadFail, g_ptTagV3, g_ptTagV4, g_ptWideWritten, g_ptTagSmallGraph, g_ptTagPlayerSave);
   }
 }
 
