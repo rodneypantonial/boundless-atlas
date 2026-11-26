@@ -669,3 +669,42 @@ needs an Apex PR #158 checkout; none on this machine). Staged: s3 `game-copy/atl
 atlas-main10). s3 queue `atlas-tile-pager-1126` (branch `feature/atlas-tile-pager-queue-1126` 7c617b6d5) repinned to
 it: pins of asi, mod set and plugin, logRequire `atlas:icalls ready 3`, and repro `atlas-tp-strip-8192` waits for `log`,
 `oop` and ready >= 1 at the menu and for ready 3 and waiting 0 after the world load. Dry-run 7/7.
+
+### 16.4 Rebase P2, P3, R-7, FindClosest reset and the G-519 fix on main (0.3.15)
+
+Merged `feature/rebase-r7-1126` (b3f498e, contains P3 2051e8e; docs/022 §8.8.11-§8.8.13) as bfdb738. Text conflict in
+`PLAN.md` only (the branch's next-task items renumbered 4g-4i after main's 4f). SaveBracket: the handler "rebase" (window
+sidecar after the save, Post only) is accepted at order 30. Final orders, now also in the SaveBracket.cs comment: gates
+park 5, rings 10, rebase 20, oop 30, born 35; handlers loader A 10, park 15, freeze 20, rebase 30, born 35, seed 40. The
+§16.2 `Decided` wait in `RebaseTask.Start` survived the merge unchanged.
+
+Then merged `feature/lr-fc-invalidate-1127` (cddec77, 40e5bd1) as 05a0e61. `rebase.cpp` conflicted with R-7, so cddec77
+was ported by hand onto the R-7 file: `FcInvalidate` / `FcAfterMove` on W = [routing world + 0x960] (W getter 0x829C00),
+switch `[Rebase] FindClosestReset=0`, result line. `tools/seam-band.ts` (ring rule, self-check 13) and docs/046 §4.6 came
+in clean; `docs/index.md` and `atlas.ini` conflicts kept both sides (`FindClosestReset` stays in `[Rebase]`, before
+`[Terrain]`). docs/046 §4.7 (the G-519 source) is on `research/long-route-planner-1126` and is not merged here.
+
+**G-519 fixed in the same merge (docs/030 row added).** The rebase Rt pass rotated R's chunk table without redoing what W
+derives from it. Now, after every move of R's table (pass Rt, also when the seam scan refuses, and the rollback's copy),
+inside the routing lock world+0x918 with the sim thread parked at the rebase gate, `RouteRedo` runs:
+1. EA's closed-list init `0x6735C0` (H-1): `add ecx, 4; jmp 0x673500`, `ret 8`, called as EA's W init does at 0x6540E9
+   (ecx = W+0x18; R = [W+0x10], G = [W+0x14]) [verified, capstone on Steam 1.67];
+2. the W+0xC0 footprint hash emptied as EA's W reset 0x657EA0 does it: swap with the empty bucket array 0x114C900 (count
+   1, size 0, load 1.0 from 0x107A538, growth 2.0 from 0xF98A58, next resize 0), then the old nodes freed by 0x657650
+   (thiscall, buckets, count; ret 8) and the old bucket array by 0x4E3F70 when count > 1 [verified].
+Nothing is done (logged, counted) when [W+0x10] is not this R. No switch: without it a one-way slide or LR-3 leaves stale
+per-index tables. 15 new shape sites (91 sites plus the chunk constant: 92 checks), `RB_VERSION` 6, Atlas 0.3.15. Result
+line `G-519: n closed-list rebuilds with footprint-hash clears, m skipped`. Left: in-game proof on a one-way slide (T-L2 /
+T-L3).
+
+Self-checks of 05a0e61: rundll32 P1 30, physics 14, loader A 20, born 22, reader 13, rings 41, **rebase 360** (P3/R-7's
+349 minus overlaps, plus FindClosest marks and open-list cap, redo once per move, other R refused, lock refused, W+0xC0
+swap values), W8192 212, ready 12; readable 9; freeze 444, park 64, savebracket 18, seedsims 53333, ready 62, rebasewalk
+27; stream reader 76, ctor census 11; world and CAW tools OK; seam-band 13; atlas-oop.dll, store unit 99/99, tiles 24,
+paint 24, heights 96, terrainopt oracle 108/108, paint oracle 800/800, heights oracle 1000/1000. Native `/W4 /WX` clean.
+Staged: s3 `game-copy/atlas-main12/` (`atlas.asi` `72344842...`, `atlas-oop.dll` `d33367ec...` = atlas-main11, no
+atlas-oop change) and `game-copy/mod-sets/atlas-main12/` (`atlas.package` `6c8dff14...`). s3 queues repinned to it, each
+with start line 0.3.15 rebase=6, `version 6, shape 92/92`, `atlas:icalls ready 3`, the G-519 Rt line on round-trip jobs,
+`G-519: SKIP` forbidden, and the repro Groups waits extended to ready 3 and waiting 0: `atlas-rebase-p3-1126` (branch
+`feature/atlas-rebase-p3-1126` 17d727629, dry run 4/4) and `atlas-rebase-r7-1126` (branch `feature/atlas-rebase-r7-1126`
+c2f2f678b, dry run 2/2).
