@@ -11,6 +11,8 @@
 //                         fields of unknown meaning hold positions in the window, or in Edit Town. After a PASS the
 //                         paged-out lot of the entered column is only logged (page-in deferred).
 //   "rebase walk dx dz"   P3 dry run of the heap walk (RebaseWalk.cs): the census of script-held positions, nothing written.
+//   "rebase slidecheck dx dz" R-8 dry run of a one-way slide: the hub rules (reported, not stopping) and the native
+//                         precheck (lists, R-8 terrain gate, unmapped list); nothing written, no black layer.
 //   "rebase hhwatch n dx dz" P3 T3: n ticks of household counts (Sims and household-held positions in the dropped column).
 // The native half (native/atlas/rebase.cpp) owns the gate and every native pass.
 //
@@ -180,6 +182,7 @@ namespace Atlas
             string[] w = text.Split(new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
             int ex, ez, en;
             if (w.Length == 4 && w[0] == "rebase" && w[1] == "walk" && int.TryParse(w[2], out ex) && int.TryParse(w[3], out ez)) return Said(WalkCommand(ex, ez));
+            if (w.Length == 4 && w[0] == "rebase" && w[1] == "slidecheck" && int.TryParse(w[2], out ex) && int.TryParse(w[3], out ez)) return Said(SlideCheck(ex, ez));
             if (w.Length == 5 && w[0] == "rebase" && w[1] == "hhwatch" && int.TryParse(w[2], out en) && int.TryParse(w[3], out ex) && int.TryParse(w[4], out ez)) return Said(HhWatch(Math.Max(1, Math.Min(en, 100000)), ex, ez));
             bool slide = w.Length == 4 && w[1] == "slide";
             int at = slide ? 2 : 1, dx, dz;
@@ -414,6 +417,23 @@ namespace Atlas
         }
 
         // "rebase walk dx dz": the census of the script-held positions for that step, nothing written
+        // "rebase slidecheck dx dz": the native dry run (code -11 = it would run) after the hub rules, which are only
+        // reported here; the route worker is drained for the native gate and released after it. Nothing is written.
+        static string SlideCheck(int dx, int dz)
+        {
+            if (RebaseNative.Damaged() != 0) return Refuse("damaged (an earlier fault; do not save)");
+            string hub = SlideRefusal(dx, dz);
+            int c = -1;
+            try
+            {
+                int d = Drain();
+                if (d != 0) return Refuse(d == 1 ? "route-worker-busy" : "drain " + d);
+                c = RebaseNative.Slide(dx, dz, 1);
+            }
+            finally { try { RebaseNative.Drain(0); } catch (Exception) { } }
+            return "RESULT CHECKED rebase slidecheck " + dx + " " + dz + ": native code " + c + (c == -11 ? " (would run)" : " (refused)") + ", hub " + (hub == null ? "ok" : "refuses: " + hub) + "; nothing written";
+        }
+
         static string WalkCommand(int dx, int dz)
         {
             RebaseWalk w = Walk(dx, dz, 0, "dry run");

@@ -38,7 +38,7 @@ static int g_cellKeys;                     // [Rebase] CellKeys
 static LONG g_r7On;                        // every site installed
 static volatile DWORD g_r7Owner;           // last cell owner seen at sites A / B
 static const DWORD kCellOwnerVt = 0x0107A664;
-static volatile LONG g_r7Calls[7], g_r7Src, g_r7Stale, g_r7OwnerSeen, g_r7Refused;   // g_r7Shifted: rebase.cpp  // counters (plain adds at the sites)
+static volatile LONG g_r7Calls[8], g_r7Src, g_r7Stale, g_r7OwnerSeen, g_r7Refused;   // g_r7Shifted: rebase.cpp  // counters (plain adds at the sites)
 
 enum { RI_EDI, RI_ESI, RI_EBP, RI_ESP, RI_EBX, RI_EDX, RI_ECX, RI_EAX, RI_NONE = 0xFF };
 struct R7SiteDef { DWORD a; BYTE len, n; BYTE b[16]; BYTE cell, owner, zr, xr, sum; const char* what; };
@@ -50,8 +50,12 @@ static const R7SiteDef kR7[] = {
   { 0x00C7F997, 6, 8, { 0x8B, 0x47, 0x08, 0x8B, 0x4F, 0x04, 0x6A, 0x01 }, RI_EDI, RI_NONE, RI_EAX, RI_ECX, 0, "E 0xB2D882 key in 0xC7F750" },
   { 0x00C8489D, 6, 8, { 0x8B, 0x46, 0x08, 0x8B, 0x4E, 0x04, 0x6A, 0x07 }, RI_ESI, RI_NONE, RI_EAX, RI_ECX, 0, "F 0xB2D882 key in 0xC845C0" },
   { 0x00C82762, 8, 8, { 0x8B, 0x54, 0x24, 0x38, 0x8B, 0x44, 0x24, 0x20 }, RI_ESI, RI_NONE, RI_EDX, RI_EAX, 0, "G 0xB2D882 key in 0xC825F0" },
+  // R-8 (rebase-tt.inl, only with TerrainSlide=1): the centre copies [esp+0x24] / [esp+0x2C] (taken at 0xC82645 /
+  // 0xC82649, not written again before the site, no branch into its bytes [verified]) minus the terrain shift
+  { 0x00C82E6B, 8, 8, { 0x8B, 0x4C, 0x24, 0x24, 0x8B, 0x54, 0x24, 0x2C }, RI_NONE, RI_NONE, RI_ECX, RI_EDX, 2, "H 0xB2D882 key from the cell centre in 0xC825F0 (R-8)" },
 };
-static const int kR7N = (int)(sizeof kR7 / sizeof kR7[0]);
+static const int kR7N = 7;                 // the R-7 sites A..G; kR7[7] is R-8's site H
+static int g_r7Sites = kR7N;               // sites installed: 8 with TerrainSlide=1
 
 // ---- side table ----
 
@@ -104,6 +108,12 @@ static void R7Src(DWORD cell, int* x, int* z) {
 static void __stdcall R7Site(DWORD* img, int site) {
   const R7SiteDef& s = kR7[site];
   g_r7Calls[site]++;
+  if (s.sum == 2) {   // H: the stack copies of the centre minus the terrain shift (esp of the site = pushad image + 4)
+    const DWORD sp = img[RI_ESP] + 4;
+    if (g_ttShift[0] || g_ttShift[1]) g_r7Src++;
+    img[RI_ECX] = RD(sp + 0x24) - (DWORD)g_ttShift[1]; img[RI_EDX] = RD(sp + 0x2C) - (DWORD)g_ttShift[0];
+    return;
+  }
   if (s.owner != RI_NONE && img[s.owner] != g_r7Owner) { g_r7Owner = img[s.owner]; g_r7OwnerSeen++; }
   int x, z; R7Src(img[s.cell], &x, &z);
   if (s.sum) {   // B: eax:edx += (u32)(z << 16); ebx = 0; ecx = x (0xC83D7F adds it)
@@ -182,7 +192,7 @@ static int R7HoldOnce(const DWORD* addr) {
       if (GetExitCodeThread(h, &code) && code != STILL_ACTIVE) continue;   // ended while we looked: nothing to run
       rc = -1; break;
     }
-    for (int i = 0; i < kR7N; i++) if (cx.Eip > addr[i] && cx.Eip < addr[i] + 8) { g_r7HitEip = cx.Eip; rc = 0; break; }
+    for (int i = 0; i < g_r7Sites; i++) if (cx.Eip > addr[i] && cx.Eip < addr[i] + 8) { g_r7HitEip = cx.Eip; rc = 0; break; }
   }
   CloseHandle(snap);
   if (rc != 1) R7Resume();
@@ -206,17 +216,17 @@ static int R7Hold(const DWORD* addr, int tries) {
 // 1 installed; 0 refused (*why names it, nothing left written)
 static int R7InstallAt(const R7SiteDef* def, const DWORD* addr, BYTE* stubs, const char** why, int* bad, bool log) {
   *why = ""; *bad = -1;
-  for (int i = 0; i < kR7N; i++) {
+  for (int i = 0; i < g_r7Sites; i++) {
     if (!Readable(addr[i], def[i].n)) { *why = "r7-unreadable"; *bad = i; return 0; }
     if (memcmp((const void*)(DWORD_PTR)addr[i], def[i].b, def[i].n)) { *why = "r7-bytes-differ"; *bad = i; return 0; }
   }
-  for (int i = 0; i < kR7N; i++) R7Stub(stubs + 32 * i, i, addr[i] + def[i].len);
-  FlushInstructionCache(GetCurrentProcess(), stubs, 32 * kR7N);
+  for (int i = 0; i < g_r7Sites; i++) R7Stub(stubs + 32 * i, i, addr[i] + def[i].len);
+  FlushInstructionCache(GetCurrentProcess(), stubs, 32 * g_r7Sites);
   const int held = R7Hold(addr, 500);
   if (held != 1) { *why = held == 0 ? "r7-thread-inside" : "r7-hold"; return 0; }
   LONGLONG orig[8];
-  int done = kR7N;
-  for (int i = 0; i < kR7N && done == kR7N; i++) {
+  int done = g_r7Sites;
+  for (int i = 0; i < g_r7Sites && done == g_r7Sites; i++) {
     int w = R7Write(addr[i], def[i].b, def[i].n, def[i].len, stubs + 32 * i, &orig[i]);
     if (w == 1) continue;
     *why = w == 0 ? "r7-write-race" : "r7-protect"; *bad = i; done = i;
@@ -226,16 +236,16 @@ static int R7InstallAt(const R7SiteDef* def, const DWORD* addr, BYTE* stubs, con
   if (log) {
     Log("R-7 safe point: %lu other threads held, none inside a site, after %lu tries (%lu with a thread inside, last EIP 0x%08lX)",
         g_r7HoldThreads, g_r7HoldTries, g_r7HoldHits, g_r7HitEip);
-    for (int i = 0; i < done; i++) Log(done == kR7N ? "R-7 site 0x%06X on (%s, %d bytes, resume 0x%06X)" : "R-7 site 0x%06X rolled back (%s)",
+    for (int i = 0; i < done; i++) Log(done == g_r7Sites ? "R-7 site 0x%06X on (%s, %d bytes, resume 0x%06X)" : "R-7 site 0x%06X rolled back (%s)",
                                          addr[i], def[i].what, def[i].len, addr[i] + def[i].len);
   }
-  return done == kR7N;
+  return done == g_r7Sites;
 }
 static void R7Install() {
   if (!g_cellKeys) { Log("R-7 off (CellKeys=0): terrain cells not shifted, key sites untouched"); return; }
   BYTE* stubs = (BYTE*)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
   if (!stubs) { g_r7Refused++; Log("R-7 REFUSED r7-memory: no stub page; nothing written"); return; }
-  DWORD addr[16]; for (int i = 0; i < kR7N; i++) addr[i] = kR7[i].a;
+  DWORD addr[16]; for (int i = 0; i < g_r7Sites; i++) addr[i] = kR7[i].a;
   const char* why; int bad;
   if (!R7InstallAt(kR7, addr, stubs, &why, &bad, true)) {
     g_r7Refused++; VirtualFree(stubs, 0, MEM_RELEASE);
@@ -245,7 +255,7 @@ static void R7Install() {
     return;
   }
   g_r7On = 1;
-  Log("R-7 on: %d/%d key sites, side table %d cells", kR7N, kR7N, kR7Cap * 3 / 4);
+  Log("R-7 on: %d/%d key sites, side table %d cells", g_r7Sites, g_r7Sites, kR7Cap * 3 / 4);
 }
 
 // ---- cells: the owner's cell vector +0xB0 / +0xB4 ----

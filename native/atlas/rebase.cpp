@@ -98,7 +98,7 @@
 #include "atlas_icall.h"
 #include <malloc.h>
 
-#define RB_VERSION 6
+#define RB_VERSION 7
 extern const int g_verRb = RB_VERSION;  // atlas.cpp start line
 typedef unsigned __int64 u64;
 typedef void* P;
@@ -145,6 +145,9 @@ static const char* const kHolder[H_N] = { "object", "physics shape", "lot", "cam
 // 0 rail, 1 stairs); ox / oz = a scene model's translation x, z read at the gate (its writer target, see Apply)
 struct Item { DWORD p, a; u64 id; BYTE holder; DWORD ox, oz; };
 struct SlotRef { DWORD addr; BYTE axis, isInt; WORD off; };  // axis 0 = x, 1 = z; off = field offset for the log
+static int g_ttActive;      // R-8 (rebase-tt.inl): terrain tables move this run (TerrainSlide=1, whole-cell step)
+static int g_ttShift[2];    // metres the terrain tables stand shifted (site H subtracts it); 0 at world load
+bool AtlasPaintPagerHolds(const void* blendMap);   // paintpager.cpp: the pager has entries of this map paged
 // slots of an item; [0] and [1] are its key point (x, z) for the window test
 static int Slots(const Item& it, SlotRef* s) {
   int n = 0;
@@ -177,7 +180,9 @@ static int Slots(const Item& it, SlotRef* s) {
       if (it.a == 0) { S(0x100, 0, 0); S(0x108, 1, 0); S(0x10C, 0, 0); }                 // rail: point (x, y, z, x copy)
       else { S(0xD0, 0, 0); S(0xD8, 1, 0); S(0xDC, 0, 0); S(0xF0, 0, 0); S(0xF8, 1, 0); S(0xFC, 0, 0); } // stairs A, B
       break;
-    case H_CELL: S(0x04, 0, 1); S(0x08, 1, 1); break;               // R-7: x, z in whole metres (also the resource key)
+    case H_CELL: S(0x04, 0, 1); S(0x08, 1, 1);                      // R-7: x, z in whole metres (also the resource key)
+      if (g_ttActive) { S(0x0C, 0, 1); S(0x10, 1, 1); S(0x40, 0, 1); S(0x44, 1, 1); S(0x48, 0, 1); S(0x4C, 1, 1); }  // R-8: centre, rect
+      break;
   }
 #undef S
   return n;
@@ -578,6 +583,7 @@ static int PassAt(int dir, int step) { return dir == 0 ? step : PS_N - 1 - step;
 
 #include "rebase-r7.inl"
 #include "rebase-p3.inl"
+#include "rebase-tt.inl"
 
 // 0 = the routing lock world+0x918 was not taken by its deadline: nothing rotated; 2 = one-way: the seam scan found
 // references the flood or A* would decode into an empty chunk (nothing flooded, the rollback restores); 3 = out of memory
@@ -604,6 +610,8 @@ static int RouteApply(RunState& r, float dx, float dz) {
       if (GridApply(r.G, r.rt.w, r.rt.h, dx, dz, &r.gridShore, &r.gridBlocked)) r.gridDone[r.dir] = 1; else rc = 3;
       if (r.rt.idxN == r.rt.w * r.rt.h) Rotate((DWORD*)(DWORD_PTR)RD(r.rt.R + 0x18), r.rt.tmp, r.rt.w, r.rt.h, dcx, dcz);
     } else if (rc == 1 && r.rt.idxN == r.rt.w * r.rt.h) Rotate((DWORD*)(DWORD_PTR)RD(r.rt.R + 0x18), r.rt.tmp, r.rt.w, r.rt.h, dcx, dcz);
+    // R-8: G's cells, layer grids and payload trees with the routing table, under the same lock
+    if (rc == 1 && moved && g_ttActive) { if (TtGrid(g_tt.G, r.rt.w, dx, dz)) g_tt.gridDone[r.dir] = 1; else rc = 3; }
     if (moved) RouteAfterMove(r.rt, "Rt");  // G-506, G-519: the table moved (also when the seam scan refuses: the rollback redoes it)
   } __finally { if (g_lockLeave) g_lockLeave(r.rt.lock); }
   return rc;
@@ -628,6 +636,8 @@ static int MarkLotsDirty(DWORD wm) {
   return 1;
 }
 
+// R-8: pass T runs in one slice when the terrain tables move with it (no frame sees the cells half moved)
+static bool Atomic(int p) { return kPass[p].atomic || (p == PS_T && g_ttActive); }
 // One slice from the cursor: returns 1 when the whole run is done. budget 0 = no limit. Every 256 items the clock is read.
 static int Slice(double budgetMs) {
   RunState& r = g_r;
@@ -643,9 +653,9 @@ static int Slice(double budgetMs) {
     } else {
       // an atomic group starts a fresh slice, except the mirror of the group that ran just before it (L out, L back),
       // which always follows in the same slice so no frame sees the camera between the two
-      bool mirror = kPass[p].atomic && r.lastAtomic == p;
+      bool mirror = Atomic(p) && r.lastAtomic == p;
       if (!mirror && worked && budgetMs > 0 && g_now() - t0 >= budgetMs) return 0;
-      if (kPass[p].atomic && worked && !mirror && budgetMs > 0) return 0;  // budget 0 = one stall, no slices
+      if (Atomic(p) && worked && !mirror && budgetMs > 0) return 0;  // budget 0 = one stall, no slices
       if (p == PS_L && r.dir == 0 && r.cursor == 0 && g_beforeL) g_beforeL();
       double ps = g_now();
       r.wrote = 1;
@@ -667,10 +677,16 @@ static int Slice(double budgetMs) {
           const Item& x = it[r.cursor];
           if (!(p == PS_L && x.holder == H_CAM && r.camSkip)) st.shifted += Apply(x, r.win[r.dir], dx, dz);
           st.items++; r.cursor++;
-          if (!kPass[p].atomic && budgetMs > 0 && (++k & 255) == 0 && g_now() - t0 >= budgetMs) break;
+          if (!Atomic(p) && budgetMs > 0 && (++k & 255) == 0 && g_now() - t0 >= budgetMs) break;
         }
         if (p == PS_L && r.cursor >= n && !MarkLotsDirty(r.wm)) { r.abortWhy = "lot-index-lock-timeout"; Log("ERROR lot index lock WM+0x228 not taken in 2 s after pass L dir %d", r.dir); return 0; }
         if (p == PS_L && r.cursor >= n && r.oneWay) CamVelZero(r);
+        if (p == PS_T && r.cursor >= n && g_ttActive) {
+          if (!TtTables(dx, dz)) { r.abortWhy = "r8-tables-memory"; Log("ERROR pass T dir %d: terrain tables not moved (out of memory)", r.dir); return 0; }
+          g_tt.tabDone[r.dir] = 1; g_ttApplied++;
+          Log("R-8 dir %d: terrain tables moved by (%g, %g): %d slots and descriptors, %d models, %d road records, type map %d blocks, %d blend layers; terrain shift (%d, %d)",
+              r.dir, dx, dz, g_tt.cols * g_tt.rows, g_tt.nModel, g_tt.nRecs, g_tt.tStride * g_tt.tRows, g_tt.nLay, g_ttShift[0], g_ttShift[1]);
+        }
         if (p == PS_T && r.cursor >= n) RoadsDirty(r.rn);
         // the way back runs T before O: a bridge recomputed there read its still-moved object, so all bridges are
         // recomputed once more after O of the last direction
@@ -681,7 +697,7 @@ static int Slice(double budgetMs) {
         }
       }
       st.ms += g_now() - ps; worked = 1;
-      if (kPass[p].atomic) r.lastAtomic = p;
+      if (Atomic(p)) r.lastAtomic = p;
       if (r.cursor < (p == PS_RT ? 1 : r.n[p])) return 0;
       Log("pass %s done dir %d: items %d, shifted %d, %.2f ms, slices %d", kPass[p].tag, r.dir, st.items, st.shifted, st.ms, st.slices);
       if (p == PS_L && r.dir == r.nDirs - 1 && g_afterL) g_afterL();
@@ -802,6 +818,7 @@ static int RollbackBody() {
   // scene models go back through EA's writer below (it skips a matrix equal to the one stored)
   for (int i = 0; i < g_nSnap; i++) if (g_snap[i].holder != H_MODEL && RD(g_snap[i].addr) != g_snap[i].old) { RD(g_snap[i].addr) = g_snap[i].old; wrote++; }
   for (int i = 0; i < r.n[PS_T]; i++) if (r.items[PS_T][i].holder == H_CELL) R7Moved(r.items[PS_T][i].p);   // R-7: the side table follows
+  if (g_ttActive) TtUndo(r.d);   // R-8: tables, models and the terrain shift back (cells came back with the snapshot)
   int ok = 1;
   if (r.rt.R && r.rt.tabCopy && RD(r.rt.R + 8)) {
     if (g_lockEnter && g_lockEnter(r.rt.lock) <= 0) ok = 0;
@@ -809,6 +826,7 @@ static int RollbackBody() {
       if (r.oneWay && r.cleared) ColumnRestore(r.rt, (int)(r.d[0][0] / 32.0f), (int)(r.d[0][1] / 32.0f));  // through the rotated table
       memcpy((void*)(DWORD_PTR)RD(r.rt.R + 8), r.rt.tabCopy, (size_t)r.rt.w * r.rt.h * 4);
       if (r.oneWay) { int u = SeamUndoRun(r.rt.R); if (u) Log("rollback: seam records written back %d", u); }
+      if (g_ttActive && !TtGridUndo(r.rt.w, r.d)) ok = 0;   // R-8 G before the P3 keys (the reverse of the run)
       for (int d = 1; d >= 0; d--) if (r.gridDone[d] && r.G) { int a, b; if (GridApply(r.G, r.rt.w, r.rt.h, -r.d[d][0], -r.d[d][1], &a, &b)) r.gridDone[d] = 0; else ok = 0; }
       if (r.oneWay && r.cleared) { if (g_flood) g_flood(r.rt.R); r.cleared = 0; }
       else if (r.rt.idxCopy && (int)((RD(r.rt.R + 0x1C) - RD(r.rt.R + 0x18)) / 4) == r.rt.idxN) memcpy((void*)(DWORD_PTR)RD(r.rt.R + 0x18), r.rt.idxCopy, (size_t)r.rt.idxN * 4);
@@ -854,7 +872,12 @@ static int CheckStep(int dx, int dz, const char** why, int oneWay = 0) {
 static int Unmapped(int otherBodies, int ponds, int stickers, char* out, size_t cap) {
   int n = 0; size_t o = 0; out[0] = 0;
 #define ADD(s) do { if (o < cap) o += _snprintf(out + o, cap - o, "%s%s", n ? "; " : "", s); n++; if (o >= cap) o = cap - 1; } while (0)
-  if (!g_stubsMapped) for (int i = 0; i < (int)(sizeof kUnmapped / sizeof kUnmapped[0]); i++) ADD(kUnmapped[i]);
+  // R-8: with the terrain tables moving, entries 0 (terrain) and 6 (G payload) are mapped; the entered strip is not
+  if (!g_stubsMapped) for (int i = 0; i < (int)(sizeof kUnmapped / sizeof kUnmapped[0]); i++) if (!g_ttActive || (i != 0 && i != 6)) ADD(kUnmapped[i]);
+  if (!g_stubsMapped && g_ttActive) {
+    ADD("terrain entered strip: the cells that leave wrap in with the meshes, kd-trees and resource keys of the place they left; EA has no empty cell and no strip loader (R-8 hard stop)");
+    if (!g_inferred) ADD("G footprint polygons +0x7D0 and the road key list +0xC0 [inferred] (InferredSlots=0)");
+  }
   char b[96];
   if (otherBodies) { _snprintf(b, sizeof b, "%d locomotion bodies of other kinds (paddle boat, simple body)", otherBodies); b[95] = 0; ADD(b); }
   if (ponds) { _snprintf(b, sizeof b, "%d ponds: lookup +0x8C..+0x9C / +0xB8 and the terrain registration", ponds); b[95] = 0; ADD(b); }
@@ -873,6 +896,7 @@ static int ParseRebase(const char* s, int* dx, int* dz) {
 
 static int g_checks, g_fails;
 static void Chk(bool ok, const char* what) { g_checks++; if (!ok) { g_fails++; Log("self-check: FAIL %s", what); } }
+#include "rebase-tt-check.inl"
 static double g_fakeT;
 static double FakeNow() { return g_fakeT += 0.01; }   // 0.01 ms per read
 static int g_fakeReinserts, g_fakeLotMoves, g_fakeLocks;
@@ -1149,6 +1173,7 @@ static bool SelfCheck() {
   { LONG c0 = g_seamTaken, c1 = g_seamRestored, c2 = g_seamDropped, c3 = g_seamUndone;
     SelfCheckP3();
     SelfCheckR7();
+    SelfCheckTt();
     g_seamTaken = c0; g_seamRestored = c1; g_seamDropped = c2; g_seamUndone = c3; }
 
   free(objItems); free(shItems); free(lItems); free(g_snap); g_snap = NULL; g_capSnap = 0;
@@ -1691,6 +1716,8 @@ static int DrainImpl(int op) {
         g_nSeam, g_seamTaken, g_seamRestored, g_seamDropped, g_seamUndone, g_shift[0], g_shift[1], g_epoch, g_r6Seen, g_loadResets);
     SeamFreeAll("world quit"); g_shift[0] = g_shift[1] = 0; g_epoch = 0; g_fpSet = 0;
     if (g_r7On) { R7Counters("world quit"); R7Reset("world quit"); }
+    TtCounters("world quit");
+    TtReset("world quit");
     return live;
   }
   if (!op) {
@@ -1765,7 +1792,7 @@ static int Session(int dx, int dz, int oneWay) {
   g_items[0] = (Item*)calloc(nO + 1, sizeof(Item)); g_items[1] = (Item*)calloc(nP + 1, sizeof(Item)); g_items[2] = (Item*)calloc(nL + nC + 1, sizeof(Item));
   g_items[3] = (Item*)calloc(nV + 1, sizeof(Item)); g_items[4] = (Item*)calloc(nTr + nRd + nPd + nCe + 1, sizeof(Item)); g_items[5] = (Item*)calloc(nM + 1, sizeof(Item));
   // slots per holder at most: object, shape, camera, model 2; track 3; lot 16; road 8; pond 10 (nodes 4); body 6
-  g_capSnap = 2 * (nO + nP + nC + nV + nCe) + 3 * nTr + 16 * nL + 8 * nRd + 10 * nPd + 6 * nM + 16; g_snap = (Snap*)calloc(g_capSnap, sizeof(Snap));
+  g_capSnap = 2 * (nO + nP + nC + nV) + 8 * nCe + 3 * nTr + 16 * nL + 8 * nRd + 10 * nPd + 6 * nM + 16; g_snap = (Snap*)calloc(g_capSnap, sizeof(Snap));
   r.rt.R = R; r.rt.lock = rw + 0x918; r.rt.w = w; r.rt.h = h; r.rt.W = RD(rw + 0x960);
   r.rt.tmp = (DWORD*)malloc((size_t)w * h * 4); r.rt.tabCopy = (DWORD*)malloc((size_t)w * h * 4);
   DWORD ib = RD(R + 0x18), ie = RD(R + 0x1C);
@@ -1793,6 +1820,8 @@ static int Session(int dx, int dz, int oneWay) {
     for (int i = 0; i < r.n[PS_T]; i++) if (r.items[PS_T][i].holder == H_CELL) { DWORD cp = r.items[PS_T][i].p; if (!R7Add(cp, (int)RD(cp + 4), (int)RD(cp + 8))) { g_r7Refused++; Log("RESULT REFUSED r7-table-full: %ld entries, cell %d of %d; nothing written", g_r7N, added, nCe); return -1; } added++; }
     Log("lists R-7: terrain cells %d (owner 0x%08lX), side table %ld entries", nCe, cellOwner, g_r7N);
   }
+  // R-8: the terrain tables join this run (whole-cell step, every shape as read), or the run is refused before any write
+  if (TtGate(nCe ? cellOwner : 0, wm, r.G, dx, dz, win, r.items[PS_P], r.n[PS_P], r.items[PS_V], r.n[PS_V]) < 0) return -1;
   memcpy(r.rt.tabCopy, (const void*)(DWORD_PTR)RD(R + 8), (size_t)w * h * 4);
   if (r.rt.idxN) memcpy(r.rt.idxCopy, (const void*)(DWORD_PTR)ib, (size_t)r.rt.idxN * 4);
   int full = 0;
@@ -1868,6 +1897,11 @@ static int Session(int dx, int dz, int oneWay) {
     Log("bytes: routing records %08lX -> %08lX, G %s %08lX -> %08lX (shoreline %d -> %d, blocked %d -> %d): %s", hR0, hR1, r.G ? "keys" : "off", hG0, hG1, g0s, g1s, g0b, g1b,
         hR0 == hR1 && hG0 == hG1 ? "equal" : "DIFFER");
     if (hR0 != hR1 || hG0 != hG1) mis++;
+    if (g_ttActive) {   // R-8: every terrain table, the cell models and G's payload as at the gate
+      const DWORD h1 = TtHash();
+      Log("terrain bytes: %08lX -> %08lX, shift (%d, %d): %s", g_tt.hash0, h1, g_ttShift[0], g_ttShift[1], h1 == g_tt.hash0 ? "equal" : "DIFFER");
+      if (h1 != g_tt.hash0) { mis++; g_ttDiffer++; }
+    }
   }
   LONG drops = (LONG)RD(tree + 0x14);
   if (drops != drops0) Log("ERROR physics tree drop count %ld -> %ld: %ld shapes left the tree", drops0, drops, drops - drops0);
@@ -1927,6 +1961,7 @@ static int RunImpl(int dx, int dz, int oneWay) {
     InterlockedExchange(&g_busy, 0);
   }
   if (g_r7On) R7Counters("run end");
+  TtCounters("run end");
   return r;
 }
 
@@ -2025,6 +2060,7 @@ static DWORD WINAPI Boot(LPVOID) {
   g_inferred = (int)GetPrivateProfileIntW(L"Rebase", L"InferredSlots", 0, ini) == 1;
   g_gridKeys = (int)GetPrivateProfileIntW(L"Rebase", L"GridKeys", 0, ini) == 1;
   g_cellKeys = (int)GetPrivateProfileIntW(L"Rebase", L"CellKeys", 0, ini) == 1;
+  g_terrainSlide = (int)GetPrivateProfileIntW(L"Rebase", L"TerrainSlide", 0, ini) == 1;
   if (g_sliceMs < 0) g_sliceMs = 0; if (g_sliceMs > 50) g_sliceMs = 50;
   if (g_fallbackMs < 50) g_fallbackMs = 50;
   if (en != 1) { Log("off (Enable=%d)", en); return 0; }
@@ -2055,6 +2091,9 @@ static DWORD WINAPI Boot(LPVOID) {
     Log("P3: load hook 0xC6CF80 %s; G map sites %d/%d (GridKeys=%d%s); R-7 key sites %d/%d match (CellKeys=%d); InferredSlots=%d",
         lh == 1 ? "on" : lh == 0 ? "SKIP shape" : "SKIP memory", gOk, (int)(sizeof kShapeGrid / sizeof kShapeGrid[0]), g_gridKeys,
         g_gridKeys && !g_gridShape ? ", off: shape" : "", r7, kR7N, g_cellKeys, g_inferred);
+    if (g_terrainSlide && (!g_cellKeys || !g_gridKeys || !g_gridShape)) { Log("R-8 off: TerrainSlide=1 needs CellKeys=1 and GridKeys=1 (G shape %s); terrain tables not moved", g_gridShape ? "ok" : "bad"); g_terrainSlide = 0; }
+    g_r7Sites = kR7N + (g_terrainSlide ? 1 : 0);   // R-8: site H joins the R-7 install (all eight or none)
+    Log("R-8: TerrainSlide=%d (terrain tables move on whole-cell steps; one-way slides stay refused: entered strip)", g_terrainSlide);
     R7Install();
   }
   static const AtlasIcall kIcs[] = {

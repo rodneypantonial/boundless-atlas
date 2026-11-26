@@ -1551,6 +1551,87 @@ Claims:
 - I-022-47 Apex's `LotPassSite` write at `0xC7F87D` ends before site D.
 - I-022-48 With the safe point, a thread created after the snapshot cannot reach a site before the writes end.
 
+#### 8.8.14 R-8 terrain tables in the slide (branch `feature/rebase-terrain-slide-1127`, 2026-11-27)
+
+Switch `[Rebase] TerrainSlide=0` (default off; needs `CellKeys=1` and `GridKeys=1`, logs `R-8 off` otherwise).
+Static census on game-copy copies of TS3W.exe (Steam 1.67, capstone), then the shift for every structure §8.8.13.1
+listed. Result: every table moves exactly on whole-cell steps (multiples of 256 m), round trips are bit-identical,
+and one-way slides **stay refused** with a narrower reason (hard stop below).
+
+Census (offsets from the holder; [v] = read in the disassembly, [i] = inferred):
+
+| Holder | Where | What moves on a step of (dx, dz) | Tag |
+|---|---|---|---|
+| Owner slot grid | WorldTerrain = WM+0x58 (vt `0x107A664`), +0xB0 vector of cell pointers, cols +0xC0, rows +0xC4, +0xC8 = 0x100 | rotated by d/256 (dense: null slots are illegal) | [v] |
+| Cell | 0x140 bytes; +4/+8 x z, +0xC/+0x10 centre, +0x40..+0x4C rect | + d on all eight ints (R-7 slots +4/+8, R-8 the rest) | [v] |
+| Cell scene model | cell+0x6C, Terrain SceneModel 0x2D0 (vt `0xFF97F8`), translation set at `0xC7FE8C..0xC7FED4` | translation + shift through the pass-V writer (`0x6F51C0`); the gate refuses if pass V also lists it | [v] |
+| Cell physics shape | cell+0x70, added via `0x686ED0` -> `0x6823E0` into the realm vector | moved by pass P (the gate refuses a shape not in P's list) | [v] |
+| Cell AABB, vertex/index buffers, kd-trees | cell+0x20/+0x30, +0x7C/+0x80, +0x84/+0x88 | nothing: cell-local | [v] |
+| Descriptor array | TerrainData (TD) = WM+0x54 (vt `0x1076B0C`), +0xAC/+0xB0 vector of 0x70-byte records; pointer grid +0xBC (cols +0xCC, rows +0xD0, index (z>>8)*cols + (x>>8), no origin term) | records rotated by d/256 with the slot grid (paired by index in `0xC80300`); +0/+4 ints, +0x10/+0x14 and +0x20/+0x28 floats + d; shape +0x38 (not in the physics world) its +0x10/+0x18 + d; kd-tree +0x30 cell-local | [v]; +0x34 local [i] |
+| Road records | rn = WM+0x5C, +0x1C/+0x20 16-byte records per descriptor index (`0xB775F0`) | rotated with the descriptors; RoadsDirty rebuilds them | [v] |
+| Road key list | rn+0xC0/+0xC4 u64, low half = descriptor index | low half remapped (only with `InferredSlots=1`) | [i] |
+| Type map | TD+0x64.. (stride +0x6C, uniform bytes +0x74, dword index +0x94; reader `0xC2A1F0`) | both grids rotated by d/4 | [v] |
+| Blend (paint) map | TD+0x0C (vt `0x1076334`), layer vectors +0x1C/+0x2C/+0x3C, one entry per 16 m tile (`0xC21AE0`) | every layer table rotated by d/16; refused while the paint pager holds the map (it keys entries by address and index) | [v] |
+| Dirty rect | owner +0x148..+0x154 {x0, z0, x1, z1} (merge `0x5240D0`) | + d when not empty | [v] |
+| Height map | TD+0x08 | null in live play (mode byte TD+0x1C = 1); the gate refuses `r8-heights-live` otherwise | [v] |
+| G cells and layers | routing world +0x8C: u16 grid +0x1C (W = (maxX-minX)/4 + 1 with one padding column), layer grids +0x7A0 | rotated by d/4 under the routing lock in pass Rt | [v] |
+| G payload trees | A +0x2C, B +0x48, C +0x64 (cell indices), body seeds +0x39C | cell indices + dC; tree B chunk key + chunk delta | [v] layout, value meaning [i] |
+| G footprint polygons | tree D +0x7D0, 16-byte points | + d (only with `InferredSlots=1`) | [i] |
+| LotCoverageMap | owner+0x178, lot id -> cell pointers | nothing: lots move by the same step | [i] |
+| Key site H | `0xC82E6B` `8B 4C 24 24 8B 54 24 2C` in `0xC825F0`, resume `0xC82E73` | ecx/edx from the stack copies of the centre (taken at `0xC82645`/`0xC82649`, not rewritten before, no branch into the site) minus the terrain shift; installed with the R-7 sites under the same safe point (all eight or none) | [v] |
+
+Run shape: the gate (`TtGate`, after the R-7 listing) checks every shape and refuses before any write
+(`r8-owner-shape`, `r8-slot-grid`, `r8-terraindata-shape`, `r8-heights-live`, `r8-descriptor-count`,
+`r8-grid-not-one-to-one`, `r8-cell-*`, `r8-descriptor-shape`, `r8-road-*`, `r8-type-map-shape`, `r8-blend-shape`,
+`r8-paint-paged`, `r8-blend-layer-size`, `r8-needs-gridkeys`, `r8-g-shape`, `r8-g-layer-shape`). A step that is not
+whole cells leaves the tables alone (R-7 only, logged). With R-8 on, pass T runs in one slice, the tables move at its
+end (before RoadsDirty), and G moves in pass Rt under the routing lock; rollback undoes both in reverse; the round trip
+checks a `terrain bytes:` hash over every table, the models and G (road records and keys are left out of the hash
+because RoadsDirty rebuilds them). The terrain shift resets at world load and quit. Logging: `lists R-8`, one
+`R-8 dir` line per direction, `terrain bytes`, `R-8 counters` at run end and world quit.
+
+Pager coordination (docs/044): the paint pager tracks entries by pointer and index, so R-8 refuses while it holds the
+map (`AtlasPaintPagerHolds`); the follow-up is a tile offset in the pager instead of a rotation. Heights and the tile
+pager are moot in live play (no height map); the gate refuses if one is live.
+
+**Hard stop (one-way):** the owner slot grid is dense and EA has no empty cell and no strip loader: every slot must
+hold a built cell (`EnumCells` and EA's lookups `0xC80150`/`0xC801B0`/`0xC7EC50` take the slot as a live cell). The
+cells that leave the window wrap into the entered strip and still carry the meshes, kd-trees and resource keys of the
+place they left. Nothing exact can fill that strip without a cell builder for it (`0xC815E0` runs only from the world
+load chain, V-022-67). The unmapped list now names `terrain entered strip` instead of the terrain tables and the G
+payload, so one-way slides stay refused (code -10). The offline self-check proves both halves: the slid world equals
+the world built at the shifted origin on every table and every kept cell, and the entered strip holds the wrapped cells.
+What would lift it: a strip builder (call the `0xC815E0` cell build for the entered keys, or stream the strip through
+the tile pager) — a separate design, not approximated here.
+
+Self-check (`rundll32 atlas.asi,AtlasRebaseSelfCheck`, fake terrain world): 24 R-8 checks (gate refusals, cell slots,
+three round trips, rollback, one-way vs shifted world on cells, descriptors, shapes, models, type map, blend layers,
+dirty rect, roads and G, unmapped list, site H); rebase total PASS 386/386. A mutation of the tree A index add fails 5.
+Paint pager self-check PASS 24/24.
+
+Dev command: `rebase slidecheck dx dz` (Rebase.cs) runs the hub rules (reported only) and the native dry run (code -11 =
+would run), drains and releases the route worker, writes nothing. s3 queue `atlas-rebase-terrain-slide-1127` (dry run).
+Household rule: nothing is written in the dry run; a real slide would move the household's terrain with everything
+else by the same exact step, and the one-way case stays refused.
+
+Claims:
+
+- V-022-71 Owner+0xB0 is a dense slot grid of cell pointers (cols +0xC0, rows +0xC4); TD+0xAC is the descriptor array
+  paired with it by index in `0xC80300`; TD+0xBC indexes descriptors from world 0 with no origin term.
+- V-022-72 Descriptor +0x38 shapes are not in the physics world; cell +0x70 shapes are (`0x686ED0` -> `0x6823E0`).
+- V-022-73 The cell scene model's translation is set once at creation (`0xC7FE8C..0xC7FED4`) and registered through the
+  renderer (`0x6E84B0` -> `0x6E6480`), not the scene object manager.
+- V-022-74 The height map is null in live play; type map and blend layers are origin-free grids (readers `0xC2A1F0`,
+  `0xC21AE0`).
+- V-022-75 Site H reads the centre copies at [esp+0x24]/[esp+0x2C], stored at `0xC82645`/`0xC82649` and not rewritten
+  before `0xC82E6B`; esi is rewritten at `0xC828A8`/`0xC82AA6`, so the patch uses a global shift.
+- I-022-49 The road key list low half is the descriptor index (used at `0xB7D7B0` via `0xC29EB0(lo)`).
+- I-022-50 G tree D points are world positions (x +0, z +8).
+- I-022-51 LotCoverageMap stays valid because lots move with the same step.
+- I-022-52 Descriptor +0x34 is a second cell-local kd-tree.
+- I-022-53 No EA path tolerates a null or placeholder terrain cell in the slot grid (the hard stop rests on this plus
+  the absence of any strip builder outside the load chain).
+
 ### 8.9 Routing tiles beyond the live window (design, Rodney 2026-11-26; not built)
 
 Framing: the 16-bit routing chunk id (shorelineMap key `chunk << 16 | wp`, §8.8.12; the lot portal's 14 stored bits,
