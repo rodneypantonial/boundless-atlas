@@ -1408,6 +1408,109 @@ and Swarm particles; scene maps; window restore at load (R-1 restore half); wate
 census (`rebase walk dx dz`) has not run yet. Next: s3 queue `atlas-rebase-p3-1126` (heap-walk dry run, T6 slide /
 save / reload, T5 east-then-west compare, T3 clean ticks).
 
+### 8.9 Routing tiles beyond the live window (design, Rodney 2026-11-26; not built)
+
+Framing: the 16-bit routing chunk id (shorelineMap key `chunk << 16 | wp`, §8.8.12; the lot portal's 14 stored bits,
+docs/026) limits only the **live window**: at most 65,536 chunks of 32 m, an 8192 m square. Routing outside the window
+lives in the out-of-process region store (docs/025, Apex's 64-bit restart host) as tiles with tile-local ids. A tile that
+enters the window is re-keyed into the live id space and stitched at its seams; a tile that leaves is compacted out and
+stashed. The seam half of both is the P3 R-3 code (compaction, stash, restore, bounds scan; §8.8.12).
+
+#### 8.9.1 Tile format in the store
+
+One tile = one 512 m region square (`[Rings] SquareM`), 16 x 16 chunks. Stored per tile:
+
+| Part | Content | Size (inferred, to measure) |
+|---|---|---|
+| header | tile id (world x, z in squares), format version, R layout hash (shape check of the build that cut it), epoch, chunk count 256 | 32 B |
+| chunk table | per local chunk (cx, cz in 0..15): offset into the tile's record area, u16 count; count 0 = EA's empty chunk | 256 x 6 B |
+| record area | EA's records byte for byte (+0 n, +1 flags, +2 surface, +3 bx, +4 bz, +5 u16 ref[n], u8 edge[n]); references are relative (wp, dx + 3, dz + 3), so a reference that stays inside the tile needs no change when the tile moves | k waypoints x (7 + 3n) B |
+| seam link table | every reference that leaves the tile: local chunk, local wp, slot in the record, target tile (dx, dz in -1..1), target local chunk, target wp, the original u16 and edge byte | 12 B per link |
+| connectivity | tile-local component id per waypoint (EA's colour flood is world-wide; the store keeps its own per tile for the planner) | 1-2 B per waypoint |
+| entrances | for §8.9.2: border waypoints grouped into entrances per side, with their component | ~32 per tile x 8 B |
+| distance table | for §8.9.2: shortest local cost between every pair of entrances of one component | 32 x 32 x 4 B = 4 KB |
+
+Memory per tile [inferred, waypoint counts not yet measured]: with 25 waypoints per chunk and 6 references each, about
+256 x (6 + 25 x 25) = 160 KB, plus seam links (3-chunk band, about 20% of waypoints with a link) about 20 KB, plus 4 KB
+planner data: **~185 KB per tile**, range ~60-300 KB for 10-40 waypoints per chunk. A 64 x 64 square world (32 km) is
+4,096 tiles, ~0.75 GB in the 64-bit host and nothing in TS3W.exe. Measure first: a census pass over R on Sunset Valley
+and an Atlas test world (waypoints per chunk, references per waypoint, links per seam) before the format is frozen.
+
+**Compact on leave** (tile in the dropped column of a slide): cut the tile's chunks out of R before Rt rotates: copy the
+records to the tile, write every reference that leaves the tile into the seam link table; then the P3 compaction drops
+the kept side's references into it (stash) and the column gets count 0. Sent to the host with the tile's epoch; the
+host answers with a hash before the slot counts as free (docs/025 verify-before-drop rule).
+
+**Re-key on enter** (tile in the entered column): live chunk = window slot origin + (cx, cz); the record bytes are
+copied into R's record area and the offset table entries for the slot are written; references inside the tile are
+already right (relative). Stitch: for every seam link whose target tile is live the reference is restored (the
+original u16 is valid again because both tiles keep their relative placement); a link to a tile not live stays out and
+goes to the stash, exactly as P3 restores and stashes. Then the bounds scan, then one colour flood.
+
+Open (static checks before any build): R's record area is one block sized by R+0x10, and entering tiles need room:
+(a) reserve slack once at window build through EA's reallocating rebuild `0x810720`, or (b) our own area with R+0xC /
+R+0x10 swapped under the routing lock (every reader of R+0xC checked for cached pointers). Waypoint world positions are
+derived from chunk and bx / bz [inferred]. The lot portal references (14 bits, [World8192] Routing) and the world-lot
+tree must be re-keyed with the tile (both in `kUnmapped` today).
+
+#### 8.9.2 Planner for routes longer than the live window
+
+Two levels (hierarchical A*, the HPA* pattern):
+
+- **Tile graph** (in the host: outside TS3W.exe's address space, off the sim thread): nodes = entrances (§8.9.1),
+  edges = the per-tile distance tables plus the seam links between neighbouring tiles' entrances. A query from
+  (tile, point) to (tile, point) returns a sequence of entrances. Built when a tile is stored; it changes only when a
+  tile's routing changes (no build happens on a far lot).
+- **Legs inside the window**: EA's own A* (`0x67659B` family) on live R, from the Sim to the next entrance at least
+  3 chunks inside the window edge (outside the seam band); the next leg after the window has slid. EA's code computes
+  every metre a Sim actually walks or drives.
+
+Who uses it:
+
+- **Household, selected and unknown-scope Sims**: a destination inside the window takes EA's path untouched; the
+  planner is not asked, so the result equals vanilla exactly (vanilla has no world larger than the window, so every
+  vanilla-reachable route is of this kind). A destination outside the window: leg by leg as above; the window follows
+  the selected Sim (a slide never drops a household Sim: the P2 refusal), so each leg is a vanilla A* call on the live
+  graph. Cars: the leg is EA's car route on the road network inside the window, to the road entrance nearest the next
+  tile entrance (road splines and intersections are store data of the same tile, re-keyed with it; §8.8.11 pass T).
+  Travel (taxi, carpool, bike) uses the same legs. EA's route fail at a leg end shows as EA shows it, never faked. The
+  total route can differ from one global A* (hierarchical paths are near-optimal, not optimal); this is allowed only
+  because no vanilla result exists for that case. `[Experimental] HouseholdToo` changes nothing here.
+- **Far Sims** (outside the window): no planner. They are the far-sim state machines (deterministic, arrival times
+  computed from the tile graph distance), instantiated only when they enter the window.
+- **Non-household Sims inside the window**: EA routing unchanged, plus the existing relaxed-routing rules of
+  sims3-modernization for unseen ones.
+
+#### 8.9.3 Effort and tests
+
+Effort (Claude with agents, wall clock; game runs listed separately):
+
+| Piece | Hours |
+|---|---|
+| census of R (waypoints, references, seam links per tile), frozen tile format | 2-3 |
+| static checks: record area growth (a) vs (b), waypoint position derivation, portal and world-lot tree keys | 3-5 |
+| compact-on-leave into a tile, store protocol messages, verify-before-drop | 4-6 |
+| re-key-on-enter with record area room, stitch through the P3 stash | 4-6 |
+| tile graph and distance tables in the host | 4-6 |
+| leg driver for household and selected Sims (walk), window follow | 6-10 |
+| car and travel legs on the road network | 6-10 |
+| far-Sim arrival times from the tile graph (into the far-sim state machine) | 3-5 |
+| **total** | **32-51 h** |
+
+Tests:
+
+- Offline (self-checks on fake memory): tile cut and re-insert byte-equal; leave, then enter in another slot gives the
+  same records and restored seam references; 100 random enter / leave cycles keep the bounds scan clean and the stash
+  empty once all tiles are live; planner on synthetic grids against a full A* (a path is found whenever one exists, cost
+  within the measured bound).
+- Host: store round trip of every tile of a test world, hash compare; a host restart mid-session refuses enter
+  (docs/025 §6.2).
+- Game, one job at a time on Atlas generated test worlds (no realistic big-world judgments yet): T-R1 in-window
+  household routes switch on vs off, same waypoints and times (vanilla equality); T-R2 a walk across 3 tiles with the
+  window following; T-R3 a car trip across 3 tiles; T-R4 east-then-west 10 slides, R and G hashes equal (T5); T-R5
+  household watch clean ticks during all of them (T3); host memory per tile measured against §8.9.1.
+- Game runs: 5 jobs of ~10-15 min each; no clean night needed.
+
 ## 9. Phases and effort
 
 Wall-clock for Claude with agents. CAW jobs run with no game; game jobs on Apex + bridge. No 4096 m game loads
