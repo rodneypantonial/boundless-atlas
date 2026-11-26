@@ -226,6 +226,17 @@ agent resumes from §5.
   `python oracle.py <TS3W.exe> out\driver.exe` (about 10 s). Chunk size the game passes: 256 at all four callers
   (`0xC242C5`, `0xC2431C`, `0xC2435E`, `0xC24F33`), caps 15000 / 35000 [verified] (G-488 closed). Not covered:
   sizes above 513 (same code path, levels only deeper) [inferred exact]. Next: TP-2.
+- 2026-11-26: **TP-2 built.** Protocol 3 (`atlas_oop.h`): ops 9-15 `TerBegin`, `TerPut`, `TerBuild`, `TerStatus`,
+  `TerTiles` (up to 16 tiles of 64 x 64 x 4 bytes per call, zeros past the grid edge), `TerThreshold`, `TerEnd`;
+  `native/atlas-oop/terrain.inl` (included by `plugin.cpp`): one copy at a time keyed by the game's generation,
+  build and threshold search on a terrain thread of the plugin (both take about 1 s at 8192 m, longer than the
+  client's 500 ms call timeout, so they are jobs the client polls), heights dropped after the build, Forget-all
+  (world quit) and `TerEnd` free everything. Checks in `native/atlas-oop/test/unit.cpp`: N 513 rows in, every tile
+  equal to `terrainopt.h`'s grid, threshold and every field equal, stale generation / missing rows / bad sizing /
+  bad chunk size refused, End and Forget-all free (`hostMb` 0): **87 / 87 checks pass** [verified, unit.exe only;
+  the Apex-host round trip of `run.ps1` needs an Apex checkout and was not run]. Host timing, synthetic rolling
+  terrain, Release x64, this machine with a game chain running: N 2049 build 52 ms + threshold 57 ms; **N 8193
+  build 879 ms + threshold 1,026 ms** [measured, noisy] (`driver.exe --bench <count>`). Next: TP-3 (game side).
 
 ## 6. Claims
 

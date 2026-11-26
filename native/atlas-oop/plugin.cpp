@@ -21,6 +21,7 @@
 #include <windows.h>
 #include "../atlas/pagecore.h"
 #include "../atlas/atlas_oop.h"
+#include "../atlas/terrainopt.h"
 #include "apex/oop_plugin.h"
 #include <stdio.h>
 #include <stdarg.h>
@@ -78,6 +79,8 @@ void Line(const char* key, const char* fmt, ...) {
 }
 
 double Us() { LARGE_INTEGER c, f; QueryPerformanceCounter(&c); QueryPerformanceFrequency(&f); return c.QuadPart * 1e6 / f.QuadPart; }
+
+#include "terrain.inl"
 
 // The final path of an open handle (GetFinalPathNameByHandleW, without the "\\?\" prefix). Empty: unknown.
 std::wstring FinalPath(HANDLE f) {
@@ -294,6 +297,7 @@ bool Handle(uint32_t op, uint32_t arg, uint8_t* io, uint32_t inLen, uint32_t* ou
     return true;
   }
   if (!g_hello) return false;  // every other op needs a matching Hello first
+  if (op >= kAoTerBegin && op <= kAoTerEnd) return TerHandle(op, io, inLen, outLen, cap);
   if (op == kAoPrepare) {
     AoPrepareIn h;
     if (inLen < sizeof h) return false;
@@ -371,7 +375,11 @@ bool Handle(uint32_t op, uint32_t arg, uint8_t* io, uint32_t inLen, uint32_t* ou
         ++it;
       } else it = g_cache.erase(it), g_ctr.erased++;
     }
-    if (op == kAoForget && !k.lotId) g_seen.clear();  // world quit: the next world gets its first lines again
+    if (op == kAoForget && !k.lotId) {  // world quit: the next world gets its first lines again, and no terrain copy stays
+      g_seen.clear();
+      g_ter.shape.gen = 0;
+      if (!g_ter.busy) TerFree(); else g_ter.state = kAoTerNone;
+    }
     g_ctr.cacheMb = (uint32_t)(g_cacheBytes >> 20), g_ctr.cachePages = (uint32_t)g_cache.size();
     return true;
   }
@@ -396,6 +404,9 @@ extern "C" __declspec(dllexport) uint32_t ApexOopPluginInit(const ApexOopHostApi
   if (!api || !info || api->abi >> 16 != kApexOopAbi >> 16 || api->payloadBytes < (64u << 10)) return 0;
   g_api = api;
   HANDLE t = CreateThread(nullptr, 0, Worker, nullptr, 0, nullptr);
+  if (!t) return 0;
+  CloseHandle(t);
+  t = CreateThread(nullptr, 0, TerWorker, nullptr, 0, nullptr);  // terrain copy builds and threshold searches (docs/044)
   if (!t) return 0;
   CloseHandle(t);
   {

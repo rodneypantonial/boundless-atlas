@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 static const uint32_t kAtlsTag = 0x534C5441;       // 'ATLS'
-static const uint32_t kAtlasOopProto = 2;          // bump on any change below (2: Hello carries the page root, Forget all, erased)
+static const uint32_t kAtlasOopProto = 3;          // bump on any change below (2: Hello carries the page root, Forget all, erased; 3: terrain store ops 9-14)
 static const uint32_t kAtlasOopPluginVersion = 1;
 
 enum AtlasOp : uint32_t {
@@ -18,6 +18,14 @@ enum AtlasOp : uint32_t {
   kAoForget = 6,   // AoKey with gen = 0: every generation of the lot; else that one; lotId 0: every entry (world quit)
   kAoLiveIds = 7,  // arg 0: replace, 1: append; uint64 ids[] (sorted or not) -> uint32 snapshot size
   kAoDrain = 8,    // nothing -> AoDrain + key log lines (NUL-terminated, back to back); also the client's liveness ping
+  // Terrain optimizer copy store (docs/044 TP-2): the host owns the N x N copy, the game fetches 64 x 64 tiles.
+  kAoTerBegin = 9,      // AoTerBegin -> nothing; drops the previous copy, sizes the height buffer
+  kAoTerPut = 10,       // AoTerPut + rows * count * 2 bytes of heights -> nothing
+  kAoTerBuild = 11,     // uint32 gen -> nothing; needs every row Put; builds on the host's terrain thread (poll TerStatus)
+  kAoTerStatus = 12,    // nothing -> AoTerStatus (build and threshold state, last threshold answer, counters)
+  kAoTerTiles = 13,     // AoTerTilesIn + uint32 keys[count] (tz << 16 | tx) -> count tiles of kAoTile bytes, back to back
+  kAoTerThreshold = 14, // AoTerThrIn -> nothing; runs on the terrain thread, answer in AoTerStatus.thr
+  kAoTerEnd = 15,       // uint32 gen -> nothing; frees the copy (unload, quit, stand-down)
 };
 
 // Why a page is bad (AoStatus.reason, AoStatus.verifyReason). Text: AoReasonText.
@@ -67,5 +75,20 @@ struct AoDrain {
   uint32_t erased, reserved;       // cache entries erased by Forget / Release since Hello
 };
 
+// Terrain store (docs/044). One copy at a time, keyed by the game's generation number.
+static const uint32_t kAoTileSide = 64, kAoTile = kAoTileSide * kAoTileSide * 4;
+enum AoTerState : uint32_t { kAoTerNone = 0, kAoTerLoading, kAoTerBuilding, kAoTerReady, kAoTerBad };
+struct AoTerBegin { uint32_t gen, k, n, count, flag, reserved; };
+struct AoTerPut { uint32_t gen, row0, rows, reserved; };
+struct AoTerTilesIn { uint32_t gen, count; };
+struct AoTerThrIn { uint32_t gen, seq, budget, cs, cap, reserved; };
+struct AoTerThr { uint32_t thr, levels, tris, splits, cs, chunk, x0, z0; };  // the optimizer fields 0xC88B30 leaves
+struct AoTerStatus {
+  uint32_t state, gen, buildMs, thrSeq;  // thrSeq: the seq of the last finished threshold (0: none yet)
+  AoTerThr thr;
+  uint32_t thrMs, tilesServed, hostMb, reserved;
+};
+
 static_assert(sizeof(AoKey) == 16 && sizeof(AoPage) == 16 + kAoPath * 2 && sizeof(AoFetchIn) == 24, "atlas oop: one layout for x86 and x64");
 static_assert(sizeof(AoVerifyIn) == sizeof(AoPage) + 24 && sizeof(AoStatus) == 40 && sizeof(AoDrain) == 80 && sizeof(AoHelloIn) == 24 + kAoPath * 2, "atlas oop: one layout for x86 and x64");
+static_assert(sizeof(AoTerBegin) == 24 && sizeof(AoTerPut) == 16 && sizeof(AoTerThrIn) == 24 && sizeof(AoTerThr) == 32 && sizeof(AoTerStatus) == 64, "atlas oop: one layout for x86 and x64");

@@ -9,6 +9,7 @@
 #include "../../atlas/atlas_oop.h"
 #include "../apex/oop_plugin.h"
 #include "testpages.h"
+#include "../../atlas/terrainopt.h"
 #include <stdio.h>
 #include <string>
 #include <vector>
@@ -230,6 +231,80 @@ int wmain(int argc, wchar_t** argv) {
   CHECK(Op(kAoForget, 0, &k, sizeof k));
   printf("plugin counters: calls %u, errors %u, jobs %u, bad %u, verified %u, read %llu bytes, worst call %u us, worst job %u us, suppressed %u, erased %u\n",
          d.calls, d.errors, d.jobs, d.bad, d.verified, (unsigned long long)d.bytesRead, d.worstCallUs, d.worstJobUs, d.suppressed, d.erased);
+  // terrain copy store (docs/044 TP-2): rows in, build on the host thread, tiles and threshold equal to terrainopt.h
+  {
+    const uint32_t count = 300, gen = 7;  // N 513: two chunks of 256 per side, partial edge tiles
+    uint32_t tk, tn;
+    topt::size_for(count - 1, tk, tn);
+    std::vector<uint16_t> hm((size_t)count * count);
+    uint32_t seed = 1126;
+    for (auto& hv : hm) { seed = seed * 1103515245u + 12345u; hv = (uint16_t)(20000 + ((seed >> 16) % 3000)); }
+    std::vector<uint32_t> ref((size_t)tn * tn);
+    topt::build(ref.data(), tk, tn, hm.data(), count * 2, count, true);
+    AoTerTilesIn early{gen, 1};
+    CHECK(!Op(kAoTerTiles, 0, &early, sizeof early));  // nothing begun
+    AoTerBegin b{gen, tk, tn, count, 1, 0};
+    AoTerBegin badShape = b; badShape.n = tn + 2;
+    CHECK(!Op(kAoTerBegin, 0, &badShape, sizeof badShape));  // sizing must match
+    CHECK(Op(kAoTerBegin, 0, &b, sizeof b));
+    CHECK(!Op(kAoTerBuild, 0, &gen, 4));  // rows missing
+    const uint32_t per = (kPayload - (uint32_t)sizeof(AoTerPut)) / (count * 2);
+    for (uint32_t r = 0; r < count; r += per) {
+      const uint32_t rows = std::min(per, count - r);
+      std::vector<BYTE> in(sizeof(AoTerPut) + (size_t)rows * count * 2);
+      AoTerPut p{gen, r, rows, 0};
+      memcpy(in.data(), &p, sizeof p);
+      memcpy(in.data() + sizeof p, hm.data() + (size_t)r * count, (size_t)rows * count * 2);
+      CHECK(Op(kAoTerPut, 0, in.data(), (uint32_t)in.size()));
+    }
+    CHECK(Op(kAoTerBuild, 0, &gen, 4));
+    AoTerStatus ts{};
+    std::vector<BYTE> tout;
+    for (int i = 0; i < 400 && ts.state != kAoTerReady; i++) { Op(kAoTerStatus, 0, nullptr, 0, &tout); memcpy(&ts, tout.data(), sizeof ts); if (ts.state != kAoTerReady) Sleep(5); }
+    CHECK(ts.state == kAoTerReady && ts.gen == gen);
+    // every tile equals the reference grid, zeros past the edge
+    const uint32_t tw = (tn + kAoTileSide - 1) / kAoTileSide;
+    uint32_t badTiles = 0;
+    for (uint32_t tz = 0; tz < tw; tz++)
+      for (uint32_t tx0 = 0; tx0 < tw; tx0 += 16) {
+        const uint32_t cnt = std::min(16u, tw - tx0);
+        std::vector<BYTE> in(sizeof(AoTerTilesIn) + cnt * 4);
+        AoTerTilesIn ti{gen, cnt};
+        memcpy(in.data(), &ti, sizeof ti);
+        for (uint32_t i = 0; i < cnt; i++) { uint32_t key = tz << 16 | (tx0 + i); memcpy(in.data() + sizeof ti + i * 4, &key, 4); }
+        if (!Op(kAoTerTiles, 0, in.data(), (uint32_t)in.size(), &tout) || tout.size() != cnt * kAoTile) { badTiles += cnt; continue; }
+        for (uint32_t i = 0; i < cnt; i++)
+          for (uint32_t r = 0; r < kAoTileSide; r++)
+            for (uint32_t c = 0; c < kAoTileSide; c++) {
+              const uint32_t z = tz * kAoTileSide + r, x = (tx0 + i) * kAoTileSide + c;
+              const uint32_t want = z < tn && x < tn ? ref[(size_t)z * tn + x] : 0, got = ((uint32_t*)tout.data())[i * kAoTileSide * kAoTileSide + r * kAoTileSide + c];
+              if (want != got) { badTiles++; r = c = kAoTileSide; }
+            }
+      }
+    CHECK(badTiles == 0);
+    AoTerTilesIn wrong{gen + 1, 0};
+    CHECK(!Op(kAoTerTiles, 0, &wrong, sizeof wrong));  // stale generation
+    // threshold: same answer and fields as terrainopt.h on the same grid
+    topt::Fields tf{};
+    tf.chunk = tf.x0 = tf.z0 = 0xFFFFFFFFu;
+    topt::threshold(ref.data(), tn, 3000, 256, 15000, tf);
+    AoTerThrIn th{gen, 1, 3000, 256, 15000, 0};
+    CHECK(Op(kAoTerThreshold, 0, &th, sizeof th));
+    for (int i = 0; i < 400 && ts.thrSeq != 1; i++) { Op(kAoTerStatus, 0, nullptr, 0, &tout); memcpy(&ts, tout.data(), sizeof ts); if (ts.thrSeq != 1) Sleep(5); }
+    CHECK(ts.thrSeq == 1 && ts.thr.thr == tf.thr && ts.thr.levels == tf.levels && ts.thr.tris == tf.tris && ts.thr.splits == tf.splits && ts.thr.chunk == tf.chunk && ts.thr.x0 == tf.x0 && ts.thr.z0 == tf.z0);
+    AoTerThrIn badCs{gen, 2, 3000, 100, 15000, 0};
+    CHECK(!Op(kAoTerThreshold, 0, &badCs, sizeof badCs));  // chunk size must be a power of two
+    // End frees; world quit (Forget all) frees too
+    CHECK(Op(kAoTerEnd, 0, &gen, 4));
+    Op(kAoTerStatus, 0, nullptr, 0, &tout); memcpy(&ts, tout.data(), sizeof ts);
+    CHECK(ts.state == kAoTerNone && ts.hostMb == 0);
+    CHECK(Op(kAoTerBegin, 0, &b, sizeof b));
+    k = {0, 0, 0};
+    CHECK(Op(kAoForget, 0, &k, sizeof k));
+    Op(kAoTerStatus, 0, nullptr, 0, &tout); memcpy(&ts, tout.data(), sizeof ts);
+    CHECK(ts.state == kAoTerNone && ts.hostMb == 0);
+    printf("terrain store: N %u built in %u ms, threshold %u in %u ms, %u tiles served\n", tn, ts.buildMs, tf.thr, ts.thrMs, ts.tilesServed);
+  }
   printf(g_fail ? "atlas-oop unit: FAIL (%d of %d checks)\n" : "atlas-oop unit: PASS (%d checks)\n", g_fail ? g_fail : g_checks, g_checks);
   return g_fail ? 1 : 0;
 }
