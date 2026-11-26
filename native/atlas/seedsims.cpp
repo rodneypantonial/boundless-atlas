@@ -19,6 +19,7 @@
 #include <stdlib.h>
 #include <stdarg.h>
 #include <wchar.h>
+#include "atlas_mem.h"
 #include "atlas_icall.h"
 
 #define SD_VERSION 1
@@ -38,11 +39,7 @@ static void SdLog(const char* fmt, ...) {
   fputc('\n', f); fclose(f);
 }
 
-static bool SdReadable(DWORD addr, SIZE_T n) {
-  MEMORY_BASIC_INFORMATION m;
-  return VirtualQuery((void*)(DWORD_PTR)addr, &m, sizeof m) && m.State == MEM_COMMIT && !(m.Protect & (PAGE_NOACCESS | PAGE_GUARD))
-      && (DWORD_PTR)addr + n <= (DWORD_PTR)m.BaseAddress + m.RegionSize;
-}
+static bool SdReadable(DWORD addr, SIZE_T n) { return AtlasReadable((DWORD_PTR)addr, n); }  // atlas_mem.h: every region the range spans
 
 // EA's MonoString is {vtable, length, UTF-16 at +8}; non-ASCII becomes '_'. Returns the length, -1 when it does not fit.
 static int SdStr(const void* ms, char* out, int cap) {

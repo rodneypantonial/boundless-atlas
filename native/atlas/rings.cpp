@@ -53,6 +53,7 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
+#include "atlas_mem.h"
 #include "atlas_icall.h"
 #include <math.h>
 
@@ -95,11 +96,7 @@ static const DWORD kHostStamp = 0x52DEC247, kHostSize = 0x00E5A000;
 static const DWORD kWorldMgrPP = 0x011ECBC4, kLotVtable = 0x01065268;
 static const DWORD aShow = 0x00AD9F80, aImpFree = 0x00AD9C00, aMarkDirty = 0x00AC3680, aSaveImpl = 0x007692B0, aSave = 0x00742A50;
 
-static bool Readable(DWORD addr, SIZE_T n) {
-  MEMORY_BASIC_INFORMATION m;
-  return addr && VirtualQuery((void*)(DWORD_PTR)addr, &m, sizeof m) && m.State == MEM_COMMIT && !(m.Protect & (PAGE_NOACCESS | PAGE_GUARD))
-      && (DWORD_PTR)addr + n <= (DWORD_PTR)m.BaseAddress + m.RegionSize;
-}
+static bool Readable(DWORD addr, SIZE_T n) { return AtlasReadable((DWORD_PTR)addr, n); }  // atlas_mem.h: every region the range spans
 
 // ---- fog ----
 // near pair at +0x840 and far pair at +0x850, each (start, end, start, start): 0xC128C0 builds them from FogDistances

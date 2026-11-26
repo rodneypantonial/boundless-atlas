@@ -35,6 +35,7 @@
 #include <stdio.h>
 #include <stdarg.h>
 #include <string.h>
+#include "atlas_mem.h"
 #include "atlas_icall.h"
 
 // 0.<minor>.<patch>, no feature tag (docs/031 §5.2): main bumps <patch> once per merged branch. Each feature keeps
@@ -63,11 +64,7 @@ void AtlasLogV(const char* fmt, va_list a) {
 }
 static void Log(const char* fmt, ...) { va_list a; va_start(a, fmt); AtlasLogV(fmt, a); va_end(a); }
 
-static bool Readable(DWORD addr, SIZE_T n) {
-  MEMORY_BASIC_INFORMATION m;
-  return VirtualQuery((void*)(DWORD_PTR)addr, &m, sizeof m) && m.State == MEM_COMMIT && !(m.Protect & (PAGE_NOACCESS | PAGE_GUARD))
-      && (DWORD_PTR)addr + n <= (DWORD_PTR)m.BaseAddress + m.RegionSize;
-}
+static bool Readable(DWORD addr, SIZE_T n) { return AtlasReadable((DWORD_PTR)addr, n); }  // atlas_mem.h: every region the range spans
 
 static DWORD PhysicsWorld() { return Readable(kPhysicsWorld, 4) ? *(const volatile DWORD*)(DWORD_PTR)kPhysicsWorld : 0xFFFFFFFF; }
 
@@ -135,12 +132,10 @@ static CRITICAL_SECTION g_logCs;
 
 static void __cdecl IcAtlasLog(const void* ms) {
   char s[1024]; s[0] = 0;
-  MEMORY_BASIC_INFORMATION m;
   int n = 0;
-  if (ms && VirtualQuery(ms, &m, sizeof m) && m.State == MEM_COMMIT && !(m.Protect & (PAGE_NOACCESS | PAGE_GUARD))
-      && (const BYTE*)ms + 8 <= (const BYTE*)m.BaseAddress + m.RegionSize) {
+  if (Readable((DWORD)(DWORD_PTR)ms, 8)) {
     n = *(const int*)((const BYTE*)ms + 4);
-    if (n < 0 || n > 4096 || (const BYTE*)ms + 8 + (SIZE_T)n * 2 > (const BYTE*)m.BaseAddress + m.RegionSize) n = 0;
+    if (n < 0 || n > 4096 || !Readable((DWORD)(DWORD_PTR)ms + 8, (SIZE_T)n * 2)) n = 0;
   }
   const wchar_t* w = (const wchar_t*)((const BYTE*)ms + 8);
   int i = 0; for (; i < n && i < (int)sizeof s - 1; i++) s[i] = w[i] >= 0x20 && w[i] < 0x7F ? (char)w[i] : '_';

@@ -63,6 +63,7 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
+#include "atlas_mem.h"
 #include "atlas_icall.h"
 #include <malloc.h>
 
@@ -738,11 +739,7 @@ static const struct { DWORD a; BYTE n; BYTE b[14]; const char* what; } kShape[] 
 };
 static const int kShapeN = (int)(sizeof kShape / sizeof kShape[0]);
 
-static bool Readable(DWORD addr, SIZE_T n) {
-  MEMORY_BASIC_INFORMATION m;
-  return VirtualQuery((void*)(DWORD_PTR)addr, &m, sizeof m) && m.State == MEM_COMMIT && !(m.Protect & (PAGE_NOACCESS | PAGE_GUARD))
-      && (DWORD_PTR)addr + n <= (DWORD_PTR)m.BaseAddress + m.RegionSize;
-}
+static bool Readable(DWORD addr, SIZE_T n) { return AtlasReadable((DWORD_PTR)addr, n); }  // atlas_mem.h: every region the range spans
 static bool IsTs3n(DWORD a) {
   HMODULE m = NULL; wchar_t f[MAX_PATH];
   if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)(DWORD_PTR)a, &m)) return false;
