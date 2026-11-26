@@ -474,5 +474,5 @@ the last sim hour is not evicted again (Prom's teens).
 **Tests.** `node tools/selftest/fardesc/run.ts` (138 checks, plus the pin-rule fingerprint: `FarDescSites.kPinRulesHash`
 over the "pin-rules" regions of FarDesc.cs and FarDescCore.cs; a changed pin rule fails until kProven and the swaps are
 re-reviewed), `tools/selftest/fardesc/store.cmd` (27 checks), `native/atlas-oop/test/fd.ps1` (host store, 153 + 42 checks). Game queue: s3
-`tools/harness/queues/atlas-far-desc-1126.json` on branch `feature/atlas-fardesc-queues-1126` (`b3fe13896`, pinned to 0344fc3; OFF, shadow, test moves,
+`tools/harness/queues/atlas-far-desc-1126.json` on branch `feature/atlas-fardesc-queues-1126` (`c693d16e9`, pinned to 26cd1a8; OFF, shadow, test moves,
 D0), dry-run only.
