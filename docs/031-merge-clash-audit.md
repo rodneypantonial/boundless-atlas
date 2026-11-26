@@ -558,3 +558,41 @@ s3 `game-copy/atlas-main7/` (`atlas.asi` sha256 `048d509e...`, `atlas-oop.dll` `
 `feature/atlas-ctor-rules-1126` c9fb368b7) repinned to it: version regex `0\.3\.12`, `atlas:icalls reader` required,
 `atlas:icalls ... SKIP` forbidden, and the repro waits for the `p1` and `reader` flags instead of `OwnReader.sLines`.
 Dry-run 5/5. The older s3 queue `atlas-stream-reader-1126` is not repinned.
+
+## 15. Frozen park on main (2026-11-27, 0.3.13)
+
+Merged `feature/frozen-park-1126` (979186e, docs/042: frozen park G-202, RG-3 placement file G-203, travel-save damage
+guard; freeze native 3, park `0.3.0-pk3`) with `git merge --no-ff` in a temporary worktree on 5f19c26 as 726514d; main
+fast-forwarded. Start line `atlas 0.3.13 p1=2 loadA=4 w8192=1 rings=2 fz=3 rebase=2 oop=1 seed=1 born=2`.
+
+Text conflicts: `atlas_icall.h` and `AtlasNative.cs` only (the branch's placement group took 8).
+
+Merge fixes:
+- **Group 10 `place`.** Born holds 8 and the reader 9 on main, so the four `Atlas.ParkNative::Place*` calls are group
+  10 (`kIcGroupPlace`, `AtlasNative.kPlace`); `Placement.Boot` already asks `Has(kPlace)` and every placement call runs
+  behind it. Log line `atlas:icalls place: 4 registered ..., group 10 flag set`; `AtlasNative.Groups()` answers
+  `place`. docs/042 §6 and the index line say group 10.
+- **SaveBracket orders** (code unchanged, comment completed): gates park 5, rings 10, rebase 20, oop 30, born 35;
+  handlers loader A 10, park 15, freeze 20, born 35, seed 40.
+
+Self-checks of the merged build (726514d): P1 30/30, physics 14/14, loader A 20/20, born 22/22, reader 13/13, rings
+41/41, rebase 195/195, W8192 212/212 (rundll32, `/W4 /WX`); script build PASS; freeze 444/444, park 64/64, savebracket
+18/18, seedsims 53333/53333; `stream-reader-check` 76/76, `ctor-census` 11/11; world-empty, world-pack, world-stitch,
+lot-census, atlas-oop-install, caw-run, caw-setup, caw-b7. No game run. Staged: s3 `game-copy/atlas-main8/`
+(`atlas.asi` sha256 `4f715d40...`, `atlas-oop.dll` `db70f9aa...` = atlas-main7) and `game-copy/mod-sets/atlas-main8/`
+(`atlas.package` `a067380d...`); s3 queue `atlas-frozen-park-1126` (branch `feature/atlas-park-queues-1126` 2bb86f309)
+repinned to it: version regex `0\.3\.13 ... fz=3 ... born=`, place line group 10, `atlas:icalls freeze` required,
+`atlas:icalls ... SKIP` forbidden, every Atlas repro waits for the `freeze` (and `place`) flags. Dry-run 8/8.
+
+Branches that now need a rebase onto main (trial `git merge-tree` against 726514d; groups 8 born, 9 reader, 10 place
+are taken, the next new group is 11; the next version is 0.3.14):
+- `feature/far-desc-store-1126` (fe0f0c1, on d0be788, 0.3.10): text conflicts in `atlas_icall.h`, `AtlasNative.cs`,
+  `atlas.cpp`, `PLAN.md`, `docs/index.md`; its group 8 `FarDesc` must become 11; start-line field `fd=`. SaveBracket
+  gate `fd` 40, handler `fd` 50 (free).
+- `feature/terrain-tile-pager-1126` (ea298d1, on d0be788, 0.3.10): conflicts in `atlas.cpp` (version and start-line
+  fields `tiles=`, `paint=` against main's `born=`) and `docs/index.md`; no internal calls.
+- `feature/rebase-p3-1126` (2051e8e) and `feature/rebase-r7-1126` (7eaeb51, contains P3), both on 88a440c (0.3.11):
+  only `PLAN.md` conflicts, but both still call themselves 0.3.11 and need a new version; SaveBracket gate `rebase` 20
+  (as main) plus a new handler `rebase` 30 (free on main: handlers 10, 15, 20, 35, 40).
+- `feature/caw-region-path-1126` (31ed9ec, on d0be788): `PLAN.md` and `docs/index.md` only; no native or script
+  overlap.
