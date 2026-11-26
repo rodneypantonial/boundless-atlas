@@ -1,0 +1,321 @@
+# 031. Merge clash audit before the Atlas merge window (2026-11-26)
+
+Static audit, read-only: no branch checked out, no build, no game run. Every open 1126 branch of both repos was compared
+with `git diff <base>...<branch>`; textual conflicts come from `git merge-tree` and from a sequential trial merge in
+throw-away clones (outside both repos). Sources: the branch files themselves, sims3-modernization ("s3")
+`docs/68-hook-conflict-map.md`, `tools/hook-sites.ts`, `docs/data/apex-hooks.csv`, `game-copy/ts3native.ini.m1126b`,
+`docs/registry.md`, `docs/data/registry-reservations.json` (working copy). Tags: **[verified]** = read in the branch
+source or ini; **[inferred]** = follows from the source but not run or disassembled.
+
+Snapshot (branches were still moving during the audit; `oop-plugin`, `rebase-p1`, s3 `atlas-loader-a`, s3
+`atlas-rebase-p1` and s3 `atlas-oop` were re-read at these heads):
+
+| Repo | Base | Branch heads |
+|---|---|---|
+| Atlas | main `27413bc` (docs/030 landed during the audit) | loader-a `bb30a7a`, region-files `45c2ebe`, caw-roads-b7 `753e512`, rings-fog `708d58e`, frozen-sim `99a5ad2`, oop-plugin `ec9ea57`, rebase-p1 `59418ad` |
+| s3 | master `c6acf5561` | atlas-p0-load `9a296c455`, atlas-p1-probe `19f1972a8`, atlas-8192-patches `a5f727001`, atlas-loader-a `305c609ba`, atlas-rings-fog `098cec47b`, atlas-frozen-sim `00a22bee5`, atlas-rebase-p1 `3dda8af02`, atlas-oop `8aa30fd4c`, simdesc-index `cf472d671`, nonsim-lot-push-delta `03f3f5cdc`, native-simthread-heapcores `ac7bee7f1`, cleanup-keep-probe-out `cad249ab3`, farsim-shadow `ee2beecce`, sim-reset-alarms `723f326c7`, farlight-farhold `a1736fb17`, m2a-lotpool `99f9c626d` |
+
+s3 `atlas-rings-fog`, `atlas-frozen-sim` and `atlas-oop` are cut from `atlas-p0-load` and carry its five commits.
+
+## 1. Summary: what must change before or at merge
+
+| # | Clash | Severity | Branch that changes | Fix |
+|---|---|---|---|---|
+| C1 | Rebase shape checks hit ts3native / Apex detours under m1126b (§2.2) | blocks P1 rebase on the shipped stack | rebase-p1 | accept a jump at the four entries, or read the owners' switches (as W8192 does for R7) |
+| C2 | Freeze swaps `LoadSaveManager.SaveGame` / `SaveTravel` itself; loader A's `SaveBracket` swaps the same two (§3.1) | second swap refused: one feature loses its save hook | frozen-sim | register in `SaveBracket` at order 20, drop its two `Hook` lines, carry `SaveBracket.cs` |
+| C3 | Loader A page-in returns before `AtlasPagedLot(.., 0)` (§4.1) | a lot paged back by loader A stays "paged" in rings: imposter rebuild held, `lot+0xBA` zeroed in every save | loader-a (at the rings merge) | call `AtlasPagedLot(lotId, lot, 0)` in `Imposter` op 3 before the return |
+| C4 | `[PagedLots] Oop=1` holds only the W8192 / physics-root patches; rings, rebase and freeze install at boot (§2.4) | breaks docs/025 §6.1 "nothing patched before the gate" | oop-plugin, rings-fog, rebase-p1 | route every installer through `AtlasPatchesApply` (or each checks the gate) |
+| C5 | Doc number 028 used twice: main `028-ea-hide-fog-mechanisms.md`, caw-roads-b7 `028-caw-roads-b7.md` (§6) | doc and claim ids V-028-1..4, I-028-1..3 ambiguous | caw-roads-b7 | renumber to 032 (next free after this doc), claims to V-032 / I-032, fix `docs/028 §3` refs in `world8192.cpp`, `cawb7.cpp`, `tools/caw/*` |
+| C6 | Rebase "damaged" never reaches the save guard (§4.3) | a save after a rebase fault is not refused natively | rebase-p1 (after rings) | add save-guard source 4 `rebase-damaged` (`kSources` 5) and set it with `g_damaged` |
+| C7 | Rings `g_block[]` not cleared at world quit; `g_paged[16]` / `g_owed[16]` drop entries silently when full (§7) | a stale refusal can outlive its world; the 17th paged lot is unguarded | rings-fog | clear sources 1-3 in `IcQuit`; count overflows and refuse a 17th page-out |
+| C8 | Two `0.2.2-*` builds (rings, rebase) and three builds that keep `0.2.1-w8192` (§5) | version read-backs cannot tell builds apart | every Atlas native branch | scheme in §5.2 |
+| C9 | Queue `extraAsi` exists only on s3 `atlas-p0-load` (§8) | p1-probe, 8192, loader-a, rebase-p1 queues need it | s3 merge order | merge `atlas-p0-load` first |
+| C10 | Atlas OOP save gate needs ts3fixes `SaveGates` (s3 `atlas-oop`) | Oop=1 reports D6 code 2 without it | s3 merge order | s3 `atlas-oop` before an Oop=1 test set; Atlas side already stands down |
+
+Everything else in this doc is a textual merge conflict (resolve by union) or a note with no change needed.
+
+## 2. Native sites
+
+### 2.1 Every Atlas site that another module also patches, detours or calls
+
+Method: each Atlas checked or written range against every address in s3 docs/68 (S3SS §1.1, S3PP §1.2, Apex §1.5,
+ts3native §2, planned §3) and `apex-hooks.csv`, overlap window [site, site + length) against [owner, owner + 8).
+`tools/hook-sites.ts` (ts3native literal addresses) gives the same hits plus call-only references. Switch values are
+from `game-copy/ts3native.ini.m1126b` [verified]. Site counts per build: loader A 11 shape sites (no write), rings 12
+(3 hooks written: `0xAD9F80` 6 B, `0xAC3680` 10 B, `0x742A50` 6 B; 9 shapes incl. the `.rdata` slot `0x11601E0`), W8192 14
+written (R1-R7, 7 paint) + read helper `0x5FE380`, atlas.cpp physics root (data `0xFEFBCC` written, reader `0x682337`,
+setter `0x6E8340` read), P1 17 entries logged only (`Inspect`, flags a jump, refuses nothing), rebase 47 shapes (no write),
+freeze and OOP none (only the internal-call registrar `0xE82550` call and the image stamp). CAW-B7 patches
+`Sims3Common.dll` in CAW's process, not TS3W.exe: no overlap possible.
+
+| Atlas build | Atlas site (bytes) | Kind | Other owner | Owner kind | m1126b switch | Effect under m1126b |
+|---|---|---|---|---|---|---|
+| rebase | `0x4E16F0` lock enter (8) | shape | ts3native `[RouteAsync]` | detour | `RouteAsync Enabled=1` | **mismatch -> rebase SKIP** |
+| rebase | `0x4E16F0` | shape | ts3native `[RouteJobPhases]`, `[Verify]` | detour | `RouteJobPhases Enabled=0`, `Verify Enabled=0` | none today |
+| rebase | `0x4E16F0` | shape | Apex Frame Profiler | entry | developer mode only (off) | none |
+| rebase | `0x4E17B0` lock leave (8) | shape | ts3native `[RouteGate]` | detour | `RouteGate Enabled=1` | **mismatch -> SKIP** |
+| rebase | `0x4E17B0` | shape | `[RouteAsync] RefcountGuard` | call-site retarget elsewhere, calls only | `RefcountGuard=1` | none (call) |
+| rebase | `0x6819B0` LooseQuadTree_Reinsert (9) | shape | ts3native `[RouteGate] Sites=1` (count-only stub) | detour | `RouteGate Sites=1` | **mismatch -> SKIP** |
+| rebase | `0x939104` id hash 0x409 buckets (14) | shape | Apex ObjectLookupIndex / ObjectIdMap at `0x939100` | entry jmp | Apex default on | **mismatch -> SKIP on every Apex run** [inferred: byte `0x939104` inside the entry jmp] |
+| rebase | `0x939104` | shape | ts3native `[IdCache]` (8-byte prologue `0x939100`), `[Verify]` idLookup | detour | `IdCache Enabled=0`, `Verify=0` | none today |
+| rebase | `0x7D98C0` RemoteCall_Dispatch (6) | shape | ts3native `[LotStream] SyncWait`, `[Verify]` remoteSync | detour | `LotStream Enabled=0`, `Verify=0` | none today |
+| rebase | `0x836200` routing world global (6) | shape | ts3native `[RouteSnap] Mode=1` T4 body replacement | patch | `RouteSnap Mode=0` | none today |
+| rebase | `0x935770`, `0x686A90`, `0x938B50` | shape | `[RouteToObjRO]` (+Tail), `[AutShadow]`, `[UnseenProbe]`, `[UnseenThrottle]` | calls only, no bytes | `RouteToObjRO=1`, `AutShadow=1` | none (calls) |
+| W8192 | R7 `0x82A1D2..0x82A1DA` | patch | ts3native `[EaCrashFixes] PortalFlagRefs` (11 B at `0x82A1CF`) | patch (jmp to stub) | `PortalFlagRefs=1` | R7 stands down by design (reads ts3native.ini), R1-R6 go in [verified, main `world8192.cpp`] |
+| P1 / loader A | `0xAC1130` scene add | logged entry, **called** by loader A `pub` | S3SS LotStreamingOpt object throttle | detour | S3SS on in our config | loader A's scene add runs through S3SS's throttle; see §4.4 |
+| P1 / loader A | `0xAC1130` | as above | ts3native `[LotStream]`; Apex lot streaming group | detour / entry | `LotStream=0`; Apex group off | none today |
+| P1 | `0x939420` destroy by id | logged entry | ts3native `[RouteGate] Sites=1` #4 | detour | on | P1 logs "(detoured)"; no refusal |
+| rings | `0x742A50` save entry (6) | **hook** | ts3native `[SaveWrite]` call site `0x742A95` in the same function | call retarget | `SaveWrite Enabled=1` | no byte overlap (`0x742A95` is 0x45 past the hook); both run, rings first [verified docs/029 table] |
+| rings | `0xAC3680` regen (10) | **hook** | ts3fixes `SeasonImposter` swaps `World.RegenImposter`, which ends in `0xAC3680` | managed swap upstream | ts3fixes switch | layered, not overlapping: a queued season regen of a paged lot is held and owed; see §4.5 |
+| loader A | `0xD7F82C`, `0xD80C26`..`0xD811EB`, `0xD81CF5`, `0xD81D12` | shapes | ts3native `[RouteAsync] TaskServe` (`0xD7FA74`, `0xD7FB53`, `0xD7FE01`, `0xD800FC`), `[HostMapIterFix]` (`0xD814B6`, checks `0xD81499`-`0xD814BA`), `[Diag] TaskSeam` (`0xD80D14`), S3PP stage profiler (`0xD7F8B0`, `0xD7FC60`), S3SS GCFinalizeThrottle (`0xD81A1D`) | call retargets / detours / imm | `TaskServe=1`, `HostMapIterFix=1`, `TaskSeam=0`, S3PP on, S3SS on | **no byte overlap** with any of the 11 sites; same functions (see §4.2) |
+| rings | other 11 sites, fog `0xC12E7E`/`0xC12E85`/`0xC1335F`/`0xC13386`, sky `0xC6D825`, imposter `0xAEB35A`/`0xAD9C00`, `0x784F74`, `0x11601E0` | shapes | none | - | - | clean |
+| W8192 | R1-R6, 7 paint sites, `0x5FE380`, `0xFEFBCC` | patch / read | none | - | - | clean |
+| freeze, OOP | none | - | - | - | - | clean |
+
+Atlas vs Atlas native: no two Atlas builds write the same bytes [verified]. Rings and loader A both depend on
+`0x742A50` (rings hooks it; loader A refuses saves through rings' `AtlasSaveBlock`), which is a designed hand-off.
+
+### 2.2 C1: rebase SKIP under m1126b
+
+`rebase.cpp` compares 47 shapes on its boot thread right after `atlas.asi` loads and SKIPs the whole build on any
+mismatch (`SKIP shape N/M, first mismatch`) [verified, `Boot`]. Four of them are entries other modules detour with the
+m1126b set: `0x4E16F0`, `0x4E17B0`, `0x6819B0` (ts3native, on) and `0x939104` (inside Apex's `0x939100` entry jmp). The
+result also depends on load order: `atlas.asi` sorts before `ts3native.asi`, so a fast boot thread can pass the check and
+then run its calls through the detours, which is harmless, while a slow one SKIPs [inferred]. The coordinator's
+rebase review saw the SKIP.
+
+Fix (rebase-p1): rebase only calls these four functions or reads data near them, it never patches them. Either
+(a) accept `E9` (and `FF 25`) at the entry of `0x4E16F0`, `0x4E17B0`, `0x6819B0`, `0x939100` and check the bytes after
+the longest known owner patch (8 bytes: compare `0x939108`.. for the 0x409 bucket constant at `0x93910D`), or (b) read
+`ts3native.ini` `[RouteAsync] Enabled`, `[RouteGate] Enabled/Sites`, `[IdCache] Enabled`, `[Verify] Enabled` the way W8192
+reads `PortalFlagRefs` (rebase already opens `ts3native.ini` for `[MonoThread] Mode`). (a) also covers Apex and module
+order. Same rule for any later Atlas shape list: a callee entry is not a shape.
+
+Separate gate, not a clash: rebase refuses while `[MonoThread] Mode != 0` ("mono-worker-on"), and m1126b ships
+`MonoThread Enabled=1 Mode=1`; the s3 queue `atlas-rebase-p1-1126` sets `MonoThread.Mode=0` for its jobs [verified]. So
+rebase cannot run on the shipped s3 set until the Mono worker gets a drain (rebase.cpp header).
+
+### 2.3 Rebase vs ts3native position caches [inferred, low]
+
+A rebase moves every object. ts3native caches keyed by world position (`[RouteCache]` negative plan cache,
+`[HeightCache]`, `[FootprintIndex]`) are all `Enabled=0` in m1126b, so nothing is stale today. If one is switched on,
+it needs a flush at the rebase gate (rebase could signal through the `[Rewind] Park` channel it already uses).
+
+### 2.4 C4: the OOP gate covers only part of `atlas.asi`
+
+oop-plugin moves `PhysicsRoot` and `World8192Install` into `AtlasPatchesApply()`, run once from `DllMain` or from the
+store's worker after the gate (docs/025 §6.1) [verified, oop-plugin `atlas.cpp`]. Rings (`rings.cpp` Boot thread:
+three hooks), rebase (Boot thread: internal calls) and freeze (internal calls) install on their own threads
+regardless of `[PagedLots] Oop`. With Oop=1 and a failed gate, rings' hooks are still in. Fix at merge: each Boot
+waits for `AtlasPatchesApply` (export an "applied" event, or have `AtlasPatchesApply` call `RingsInstall` /
+`RebaseInstall`), so the gate is one switch for the whole module. Owner: oop-plugin (mechanism), rings-fog and
+rebase-p1 (call it).
+
+## 3. Managed swaps
+
+### 3.1 C2: `SaveGame` / `SaveTravel` swapped twice
+
+| Method | Atlas swaps | ts3fixes swaps |
+|---|---|---|
+| `LoadSaveManager.SaveGame(LoadSaveFileInfo, bool)` | loader-a `SaveBracket` (handlers: loader A order 10); frozen-sim `Freeze.ApplyHooks` directly | none |
+| `LoadSaveManager.SaveTravel()` | same two | none |
+| `OptionsModel.SaveGame(bool, bool, bool)` | none | `DisposeSpread` (master; s3 `atlas-oop` adds the `SaveGates` veto there) |
+| `Autonomy.Update` | frozen-sim (`FzAutonomyHook`) | `UnseenThrottle` (master) |
+| 20 other freeze targets (`Relationship.DecayAll`, `Household.Members.GetActorsOfType`, `EventListener.DoesEventApply`, `GameStates.PostTravelingFixUp`, `AlienUtils.AlienVisitationCallBack`, `ReportCardHelper.ReportCardArrives`, `Household.OneDayPassedUniversityUpdates`, `MaintenanceComponent.DoesActiveHouseholdHaveFirefighterWithJobOnLot`, `Passport.HouseholdSimDied`, `LifeEventRewards.ShowLoadingRewardsCallback`, 4 x `ImprovedProtestSituation`, 2 x `NpcParty`, 2 x `PromSituation`, `RomanceVisibilityState.DoReputationTracking`, `FutureDescendantService.BuildDescendantHouseholdSpecs`) | frozen-sim | none on master or any 1126 branch [verified, `git grep` of every `Patch(` / `Hook(` / `Swap` call in `mods/` on master and the four ts3fixes branches] |
+
+Rings, rebase, region-files, caw-roads-b7 and oop-plugin swap nothing. `FreezeSwap.cs` is byte-identical on loader-a
+and frozen-sim (blob `245b202`) and keeps one `sDone` list, so after both merge the second
+`Patch(LoadSaveManager.SaveGame)` returns "patched twice": whichever of `SaveBracket.Register` and `Freeze.ApplyHooks` runs
+second loses its save hook [verified, `FreezeSwap.Patch`]. `SaveBracket.cs` already names freeze as order 20.
+Fix (frozen-sim): carry `SaveBracket.cs` (identical copy), replace the two `Hook(typeof(LoadSaveManager), ...)` lines with
+`SaveBracket.Register("freeze", 20, pre, post)` where pre releases the holds and returns the token, post re-holds.
+
+`Autonomy.Update`: FreezeSwap chains with a ts3fixes swap (its header comment), and the hook bodies compose (each
+returns early for its own Sims; a held Sim is household, so UnseenThrottle never throttles it). The method yields
+(s3 `swap-stack-audit.csv`: `Autonomy::Update > Motives::UpdateMotives`); FreezeSwap ports `StubDirect`, so saved
+frames are handled the same way. Action: add the 23 Atlas rows to s3 `swap-stack-audit.csv` (or an Atlas copy) so
+the next audit sees both mods.
+
+### 3.2 ts3fixes `simdescindex` vs freeze `Hide` [inferred]
+
+Freeze's `Hide` / `Unhide` take held Sims out of their household's description lists with raw `IList.RemoveAt` /
+`Insert` for one call. `SimDescIndex` (s3 simdesc-index, default off) re-checks a hit at its slot and compares the
+household count on every lookup, so a lookup inside a hidden call falls back to EA's walk and stays exact
+[verified, header]. Open: `DescWriterScan` scans every non-EA assembly for adds to a member list and turns
+`simdescindex` off for the session on a hit; the Atlas script dll may count as a hit. Check: run
+`node tools/static/desc-writer-scan.ts` on the Atlas package before turning both on.
+
+## 4. Shared state written by two features
+
+| State | Writers | Clash | Fix |
+|---|---|---|---|
+| `lot+0xBA` (imposter dirty) | P1 `Imposter` (op 0/1/2 put back), loader A (held from begin, published at `pub`), rings save guard (0 during the native save for paged lots, 1 after) | C3 below | loader-a op 3 |
+| script-host pending list `H+0xBD8` node `+0x20` | loader A only (park = 4) | ts3native reads or retargets nearby code, never the list (§4.2) | none |
+| sky fog `sky+0x840` / `+0x850` | rings only; EA's own stores at `0xC12E7E/85` | none in either repo; Apex reads the D3D9 result | none |
+| global alarm queue `AlarmManager.Global.mTimerQueue` | freeze (takes held timers off, puts back with rule R) | s3 `simresetalarms` mode 1 takes handles out of the owner index for one `OnReset` call; s3 `farhold` skips per-lot managers only | none; freeze drops a timer EA cancelled while held, so a reset of a held Sim is safe [inferred] |
+| aging list `AgingManager.mAgingStates` | freeze (off while held, hourly re-check) | ts3fixes `DeadRefs` removes states of gone descriptions only; a held Sim is not gone | none |
+| save refusal | rings `g_block[4]` (p1-damaged, p1-pageout-open, loadA, harness-test) at `0x742A50`; ts3fixes `SaveGates` veto in `OptionsModel.SaveGame` (Atlas OOP); rebase `g_damaged` (not wired) | C6; two layers is fine: `SaveGates` refuses before EA's flag is set, the guard refuses inside the native save | add source 4 `rebase-damaged` |
+
+### 4.1 C3: loader A page-in leaves the lot "paged" in rings
+
+After the trial merge, `pagedlots.cpp` `Imposter` returns at `if (op == 3)` (loader A) before rings' line
+`AtlasPagedLot(lotId, lot, op == 1)` [verified, merged file]. The lot stays in `g_paged`: `RegenStub` keeps holding its
+imposter rebuild, `SaveEntry` zeroes its `lot+0xBA` in every save, and the owed rebuild is never recorded. Fix: call
+`AtlasPagedLot(lotId, lot, 0)` before the op 3 return.
+
+### 4.2 Loader A and the ts3native script-host patches
+
+None of loader A's 11 shapes is touched by any other module (§2.1). m1126b turns on `[RouteAsync] TaskServe` (RunTask
+call sites) and `[HostMapIterFix]` (an erase call inside `ProcessTaskState 0xD80BC0`, the function whose state switch
+skips parked nodes). Different bytes, same loop: the loader A queue should run on m1126b as it is (it does: it pins
+`ts3native.ini.m1126b`), so no extra arm is needed.
+
+### 4.3 C6: rebase damage
+
+`Rebase.cs` refuses its own next run when `RebaseNative.Damaged() != 0` ("do not save"), but nothing blocks a player
+save. Rings' guard is the place: extend `kSrc` to `{ "p1-damaged", "p1-pageout-open", "loadA", "harness-test",
+"rebase-damaged" }` and call `AtlasSaveBlock(4, ...)` where `g_damaged` is set.
+
+### 4.4 Loader A `pub` through S3SS's object throttle [inferred]
+
+S3SS LotStreamingOpt detours `0xAC1130` (on in our config). Loader A's `pub` step calls `0xAC1130` and then counts the
+lot as published. If S3SS defers part of the object adds, the lot is published with objects still pending; that is
+EA's own state under S3SS, so no corruption, but loader A's "pub ms" includes only the first slice. Note for docs/023
+§9; no code change.
+
+### 4.5 Rings regen hold and ts3fixes `SeasonImposter`
+
+`SeasonImposter` queues `World.RegenImposter` calls and replays them through `0xAC3680`; rings holds a regen of a paged
+lot and owes it. Composes as designed (docs/029 names `SeasonImposter`). No change.
+
+## 5. Versions, build files, ini
+
+### 5.1 Textual conflicts (sequential trial merge, order of §9)
+
+| File | Branches | Kind | Resolution |
+|---|---|---|---|
+| `native/atlas/atlas.cpp` | rings-fog (`0.2.2-rings`), rebase-p1 (`0.2.2-rebase1`), oop-plugin (`AtlasPatchesApply`) | version line twice; oop restructures `DllMain` | take oop's structure, one version line per §5.2 |
+| `native/atlas/build.cmd` | rings-fog `rings.cpp`, frozen-sim `freeze.cpp`, rebase-p1 `rebase.cpp`, oop-plugin `oop.cpp` + page-core hash + `ATLAS_OUT` | each rewrote the one `cl` line | one `cl` line: `atlas.cpp pagedlots.cpp world8192.cpp rings.cpp freeze.cpp rebase.cpp oop.cpp` with oop's `/DATLAS_PAGECORE_HASH=%PCH%` and header |
+| `native/atlas/atlas.ini` | loader-a `[PagedLots] LoaderA, BudgetMs, Verbose`; rings-fog `[PagedLots] SaveGuard` + `[Rings]`; oop-plugin `[PagedLots] Oop, OopVerbose`; frozen-sim `[Regions]`; rebase-p1 `[Rebase]` | all append after `[PagedLots] FarM` | union; no key is defined twice. `[PagedLots] Verbose` (loader A) and `[Rings] Verbose` / `[Regions] Verbose` / `[Rebase] Verbose` are different sections. Rings also reads `[Rings] D1Rings`, which no ini lists: add it with its default |
+| `mods/atlas/src/PagedLots.cs` | loader-a, rings-fog, frozen-sim, rebase-p1, oop-plugin | each adds a boot or quit line | union |
+| `native/atlas/pagedlots.cpp` | loader-a, rings-fog, oop-plugin | merges clean, but C3 is a semantic conflict | §4.1 |
+| `PLAN.md`, `docs/index.md` | all docs branches | appends | union |
+
+Exports (`AtlasLoaderASelfCheck`, `AtlasSelfCheckRings`, `AtlasRebaseSelfCheck`, `AtlasCawSelfCheck` in the CAW dll)
+and internal calls (`Atlas.Native::LoadA*` 7, `Atlas.Native::Oop*` 4, `Atlas.RingsNative::*` 14,
+`Atlas.RebaseNative::*` 5, `Atlas.FreezeNative::*` 2) have no duplicate names [verified]. `Atlas.Native` becomes a
+`partial` class on oop-plugin; loader-a adds to the same class: keep `partial`.
+
+### 5.2 Versioning scheme (proposal)
+
+Today: main `0.2.1-w8192`; loader-a, frozen-sim, oop-plugin keep `0.2.1-w8192` (they changed native code without a
+bump); rings `0.2.2-rings`; rebase `0.2.2-rebase1`. s3 queues read back `0.2.1-w8192` (8192), `0.2.2-rings`,
+`0.2.2-rebase1`.
+
+- `ATLAS_VERSION` = `0.<minor>.<patch>` with no feature tag. Atlas main bumps `<patch>` once per merged native branch,
+  in merge order; the merge window starts `0.3.0`.
+- Each feature keeps its own integer, already in the code: `P1_VERSION`, `kLaVersion`, `RINGS_VERSION`, `RB_VERSION`,
+  `FZ_VERSION`, `OOP_CLIENT_VERSION`, `kAtlasOopPluginVersion`, W8192 site set. The start line prints all of them:
+  `atlas 0.3.4 p1=2 loadA=4 rings=1 rebase=1 fz=1 oop=1 w8192=1`.
+- A feature branch builds as `0.<minor>.<patch>-<branch-tag>` (as now) and never reuses a released number; it takes its
+  final number at merge.
+- s3 queues read back the feature integer they test (`rings=1`) plus `atlas 0\.3\.\d+`, and pin the `extraAsi`
+  sha256 for the exact build. Then a merge of another feature does not break a queue's read-back, and the sha pin
+  still tells builds apart.
+
+## 6. Doc numbers, claim ids, ledger, registry, repros, saves
+
+| Item | Finding | Action |
+|---|---|---|
+| Atlas doc 028 | C5: main has `028-ea-hide-fog-mechanisms.md`; caw-roads-b7 adds `028-caw-roads-b7.md` with claims V-028-1..4, I-028-1..3 (main uses C-028-1..5 only) | caw-roads-b7: rename to `032-caw-roads-b7.md`, claims V-032-* / I-032-*, update `docs/028` references in `world8192.cpp`, `cawb7.cpp`, `tools/caw/*`, PLAN, index |
+| Atlas docs 029-031 | 029 rings-fog, 030 main (gap register), 031 this doc | none |
+| Atlas claim ids | new: loader-a V-023-17..20, I-023-13..14; frozen-sim I-022-35..36; rings C-029-1..6; caw V-028-* (see above). Main max V-023=16, I-023=12, I-022=34 | no duplicates |
+| s3 docs | 354 farsim, 357 sim-reset, 358 farlight, 359 simdesc, 362 heapcores; master has 350-353, 355, 356, 360, 361 | no duplicates |
+| s3 ledger | §623 farsim, §626 sim-reset, §627 farlight, §628 simdesc, §632 heapcores; master has 620-622, 624, 625, 629-631, 633 | no duplicates; text conflicts only (appends) |
+| s3 fixes slots | farsim 1780-1827 + 1898, sim-reset 1828-1833, farlight 1834-1897, simdesc 1899-1922 | no overlap; each branch rewrote the "next free" row: after all four, next free is **1923** |
+| s3 native counters | heapcores v227 (block 6894), next v228 | only one native branch |
+| reservations | every number above is in `docs/data/registry-reservations.json`, but only in the **uncommitted** working copy of the main checkout (+231 lines); committed master stops at `ledger-623` | commit the reservations file with the first merge, or a later merge loses them |
+| s3 `builds.json` | five branches append the same `ts3native.ini.m1126b` row (same sha) | keep one |
+| s3 `repros.json` | new ids: p0 6, p1 1, 8192 2, loader-a 1 (+updates), rings 1, frozen 3, rebase-p1 1, oop (P0's 6 + its own), farsim 1, farlight 5, sim-reset 1 new + 1 changed (`service-leave-reset`). P0's 6 are carried by rings, frozen, oop | no id duplicates beyond the carried P0 rows; the rings / frozen diffs (-1905 / -2373 lines) are append-position churn, not deletions (no master entry removed or changed). Resolve every conflict as a JSON union by id |
+| save names | Repro-atlas-p1-1126, Repro-atlas-loader-a(-mid)-1126, Repro-atlas-rings-paged-1126, Repro-atlas-rings-refused-1126, Repro-FrozenSim-1126, FarLight-SR | all distinct; none saves over a Baseline save |
+| staged files | Atlas queues stage `atlas.asi` in their own folders: `game-copy/atlas/` (P0, carried by rings / frozen / oop), `atlas-p1/`, `atlas-w8192/`, `atlas-loader-a/`, `atlas-rings/`, `atlas-frozen/`; mod sets `game-copy/mod-sets/atlas-*` | no path shared by two features; the shared `game-copy/atlas/atlas.asi` pin is P0's sha `5a321125..` in all three copies |
+| s3 `PatchHandlers.cs`, `Fixes.cs`, `CheckLiveMap.cs`, `Instantiator.cs`, `build-fixes.ts`, `proven-fixes.txt`, `selftest-all.ts` | simdesc, sim-reset, farsim, farlight each add lines | union; `PatchHandlers.cs` conflicts in 3 merges |
+
+## 7. Leak rule: every held structure in the Atlas builds
+
+Rule (s3 memory "no leaks in new builds"): drop on destroy, reset on world quit, size counter.
+
+| Build | Structure | Drop on destroy | Reset on quit | Size counter | Verdict |
+|---|---|---|---|---|---|
+| rings | `g_paged[16]` paged lots | no: a destroyed lot stays until quit (checked by vtable + id at use) | yes (`IcQuit`) | `paged=` in summary | **partial: no overflow counter, the 17th lot is silently unguarded** |
+| rings | `g_owed[16]` owed regens | taken by `RegenOwed` | yes | none | **violation: silent drop when full, no counter** |
+| rings | `g_block[4][160]` save-block reasons | n/a | **no** | logged on change | **violation: a block can outlive its world** |
+| rings | `g_d0`, `g_build`, `g_dropped` id sets (grow x2) | rebuilt every commit | `g_dropped` cleared at quit; `g_build` per begin | `d0` via `Count(100)` | complies (no counter for `g_dropped`) |
+| rings | viewers `g_vx/g_vz` | per tick | per tick | overflow flag | complies |
+| rings | `Rings.cs` `sClouds` | removed with the cloud set | `CloudsClear` at quit, only if rings ran | `Count` | complies |
+| loader A | `la.nodes`, `la.byAddr` | per run | `LoadAAbort` from `PagedLots.WorldQuit` | `lac` counters, status | complies |
+| loader A | `g_laCodes[32]` log limiter | n/a | session | suppressed count | complies (bounded) |
+| P1 (main, inherited by all) | `PagedLots.sStatics` (live static object -> token, strong refs) | no | **no** (built once, `WorldQuit` does not clear it) | **none** | **violation, pre-existing on main** |
+| P1 | `sBefore`, `sQueued` | per page | yes | none | partial (no counter) |
+| freeze | `sHeld` (per held Sim: timers, aging state, field snapshots) | **no** hook for a held Sim that dies or is deleted; `HourlyCheck` still dereferences `h.Desc` | yes (ids moved to `sReholdAfterLoad`) | `held` in Status | **violation: no drop on destroy** |
+| freeze | `sReholdAfterLoad` | dropped at the next load (refused if gone) | **kept across quit on purpose** (in-session reload) | none | partial: needs a counter and a note in the rule's exceptions |
+| freeze | `sLinkCache` (object -> id, strong refs) | no; cleared on every hold / release / quit | yes | **none** | partial: add a size counter; refs to destroyed objects live until the next hold change |
+| freeze | `sLinkFields`, `sWalkFields`, `sRows*` per type | n/a (types) | no | none | complies (bounded by types) |
+| SaveBracket | `sEntries` handlers | n/a | static by design | logged | complies |
+| FreezeSwap | `sDone` | n/a | process lifetime by design | none | complies |
+| rebase | `g_snap`, `g_r` buffers | per run (freed at run end and before the next) | no quit hook, freed at the next run | none | partial: add a quit free and a counter |
+| OOP client | `g_vj[16]` verify jobs | ring, overwritten | no | none | complies (bounded) |
+| OOP plugin (x64, Apex host) | `g_cache` (lot, gen) entries | bytes LRU-capped at 256 MB; entries erased only on `Release` / `Forget`, which `oop.cpp` never sends | **no** | `cacheMb` only | **violation: entry count unbounded per session, no quit reset, no entry counter** |
+| OOP plugin | `g_seen` rate-limit map | n/a | no | `suppressed` | partial: unbounded by key count |
+| OOP plugin | `g_live` ids | replaced by `LiveIds(0)` | not sent | size returned | partial |
+| W8192, atlas.cpp, CAW-B7 | fixed site tables | n/a | n/a | counters thread | complies |
+| region-files | tool only (`tools/world-regions.ts`) | n/a | n/a | n/a | out of scope |
+
+Violations to fix before ON: rings `g_owed` / `g_block` / `g_paged` overflow (rings-fog), `PagedLots.sStatics` (main;
+whoever merges P1 work next), freeze drop-on-destroy (frozen-sim: hook `SimDescription.Dispose` or check
+`h.Desc.IsValid` in `HourlyCheck` and release), OOP `g_cache` entries (oop-plugin: send `Forget` for dropped lots and at
+world quit, count entries).
+
+## 8. Merge-order dependencies
+
+- s3 `atlas-p0-load` first among the Atlas queues: `extraAsi` (queue.ts, `extra-asi.ts`), `turbo-compat.ts` Bin
+  states and docs/TESTING.md live only there. p1-probe, 8192, loader-a and rebase-p1 queues use `extraAsi` without
+  carrying it (C9).
+- s3 `atlas-oop` brings ts3fixes `SaveGates.cs` and the `DisposeSpread` call; Atlas Oop's save gate needs it (C10).
+  It also builds a new ts3fixes package, so it goes before the s3 feature branches' package rebuild or with it.
+- Atlas rings-fog before loader-a: loader A links `AtlasSaveBlock` through `/alternatename` to a logging no-op until
+  rings is in [verified]. Merging loader A first is safe but its save drain then refuses nothing.
+- Atlas loader-a before frozen-sim: `SaveBracket.cs` (C2).
+- Atlas oop-plugin last among native branches: its `AtlasPatchesApply` should absorb the other installers (C4).
+- caw-roads-b7 before rings-fog only for doc numbering (C5); code is independent (CAW process).
+- s3 queues pin `atlas.asi` sha256 per branch build; after each Atlas merge, rebuild and repin the queues that test
+  merged features, read-backs per §5.2.
+
+## 9. Recommended merge order
+
+Atlas (main):
+1. `region-files` (tool and docs only; `docs/index.md` union).
+2. `caw-roads-b7` after renumbering its doc to 032 (C5).
+3. `rings-fog` after C7 (rings `g_block` / overflow), version per §5.2.
+4. `loader-a` with C3 (op 3 `AtlasPagedLot`).
+5. `frozen-sim` after C2 (SaveBracket order 20) and its leak fix.
+6. `rebase-p1` after C1 (shapes) and C6 (save-guard source 4).
+7. `oop-plugin` with C4 (one gate for all installers) and its cache fix.
+
+s3 (master), conflicts by trial merge in this order:
+1. `cleanup-keep-probe-out`, `nonsim-lot-push-delta`, `m2a-lotpool` (clean).
+2. `native-simthread-heapcores` (51, builds.json, index).
+3. `simdesc-index`, `sim-reset-alarms`, `farsim-shadow`, `farlight-farhold` (PLAN, 51, builds.json, registry, index,
+   `PatchHandlers.cs`, `swap-stack-audit.csv`, repros.json: unions).
+4. `atlas-p0-load` (PLAN, repros.json), then `atlas-p1-probe` (clean), `atlas-8192-patches`, `atlas-rings-fog`,
+   `atlas-loader-a`, `atlas-frozen-sim`, `atlas-rebase-p1`, `atlas-oop` (PLAN and repros.json unions only).
+
+Commit `docs/data/registry-reservations.json` from the main checkout with the first s3 merge (§6).
+
+## 10. Not checked
+
+- No disassembly: the Apex `0x939100` entry-jmp length is taken from docs/68 and apex-hooks.csv, not read.
+- No game run of any combination; every runtime claim above is [inferred] unless marked.
+- s3 branches' own swap lists were checked against the 23 freeze targets and the save methods only, not against each
+  other (the s3 merger's `swap-stack-audit.csv` check covers that).
+- `DescWriterScan` on the Atlas package (§3.2) not run.
