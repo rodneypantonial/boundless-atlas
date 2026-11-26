@@ -195,7 +195,7 @@ Wall-clock for Claude with agents and Rodney's help. Game jobs listed separately
 | TP-2 | host side: tile store ops in `atlas-oop.dll` (protocol 3): `OptBegin` (N, k, count, flag, scale, generation), `OptPut` (rows), `OptBuild`, `OptTiles` (up to 16 tiles per call), `OptThreshold` (O9 arguments -> threshold + fields), `OptEnd`; counters in `Drain` | 45-60 min | 0 | TP-1 | |
 | TP-3 | game side: `[Terrain] TilePager=0` in `atlas.ini`, detours O1 / O9 / O10, load patches O4 / O5, tile cache, prefetch worker, sync miss with counter, stand-down to vanilla on host loss, drop everything on unload and quit, light-key log lines, shape checks (N, k, chunk box), install through main's install gate (`tools/atlas-oop-install.ts`); offline self-check: synthetic maps through the stub path vs the flat array | 1.5-2 h | 0 | TP-2 | |
 | TP-4 | queue on the s3 branch from `feature/atlas-main3-queues-1126`, dry-run only: 8192 m strip world and 2048 m world, pager on vs off, largest free block, misses, fetch latency, frame / tick p99, exactness compare (pick, routing, terrain height at fixed points, chunk triangle counts) | 30-45 min | 4-6 (when run) | TP-3 | |
-| TP-5 | height samples in tiles (H1-H5, H9) | 3-5 h | 2-3 | TP-4 result; s3 360 O1 | reserve |
+| TP-5 | height samples in tiles (H1-H5, H9) | 3-5 h | 2-3 | TP-4 result; s3 360 O1 | census done (§9), build gated on TP-4 `big=` |
 | TP-6 | paint tile pager (docs/015 §1.4) | 3-4 h | 2-3 | sidecar of resource 0x3D8632D0 | **built** (§8.7), queue dry-run only |
 | TP-7 | water grid second height map (H7): build from the host or tiles | 1-2 h | 1-2 | TP-5 | reserve |
 
@@ -356,6 +356,8 @@ Effort for TP-3: 1.5-2 h build plus the self-check; the TP-4 queue 30-45 min aft
   chain must put into Bin state apex-oop-atlas instead of the atlas-main5 dll). Read: equal hash and count = exact;
   big= at `tp-edittown` / `tp-bulldozed` about 250 MB higher on the on arm = the copy left the process.
 - 2026-11-27: **TP-6 built** (paint pager, protocol 4, §8.7) and its queue pair added (§8.8). Next: TP-5 census (§9).
+- 2026-11-27: **TP-5 census** (§9): H1 redirect is one vtable slot plus a shape side table; build only if TP-4's
+  on arm still lacks room at `tp-edittown`; TP-7 may go first.
 
 ## 6. Claims
 
@@ -550,3 +552,95 @@ repro and the same build. Read: the `atlas:paint load gen` line (G-489: absent m
 rollback or sentinel fault. Hash: equal P4 count and hash means the load-time reads are exact (the type map build is
 deterministic). P1-P3 run from chunk builds whose call set depends on camera timing, so their counts can differ
 between runs: equal count and hash means exact; unequal counts are inconclusive, not a failure.
+
+## 9. TP-5 census: height samples in tiles (2026-11-27)
+
+Static only (Steam 1.67, Capstone on the game copy, rel32 / vtable scans). Nothing run. Starting point s3 docs/360 O1.
+TP-7 (water grid's second map) waits on this section.
+
+### 9.1 When the array exists [verified in s3 360 §2, not re-read]
+
+The game loads worlds in mode 1: the height map (`holder+0x08`, 134.3 MB at 8192 m) is loaded on demand only (edit
+modes `0xC6D61B`, Edit Town / bulldoze / save `0xC63840`) and freed by the game's own unload (Buy exit, Edit Town
+exit). In live play it is normally absent; the exception is the EA leak after Build mode terrain edits (s3 360 §4).
+So TP-5's gain is in exactly the window where TP-4 measures the peak (`tp-edittown`, `tp-bulldozed`, the save): with
+TP-3 the 268.5 MB optimizer copy is already out, and the height array is then the largest block left there.
+
+### 9.2 The height-field shape (H1) [verified this pass unless marked]
+
+- `0xC2A840` (`__thiscall` on the terrain data holder, `ret 0x14`: cell x, cell z, tree, a4, vec*): bounds-checks the
+  cell against `holder+0xCC` / `+0xD0`, takes the cell record from `holder+0xBC`, releases the old shape at
+  `cell+0x38` (`0xC2A891`). With a tree argument it builds a kd-tree shape (no height reads). With none it reads the
+  stride (`0xAA8550` at `0xC2A9AA`) and base (`0xF1D820` at `0xC2A9B8`) of `holder+0x08` **without a null check**,
+  allocates a 0xA0 shape and calls `0xC29B80(base + z0 * stride + x0 * 2, stride, 257, 257)`, then stores it at
+  `cell+0x38` (`0xC2AA9A`).
+- Shape fields: `+0x90` raw sample pointer, `+0x94` stride in bytes, `+0x98` / `+0x9C` width / height (257). The shape
+  holds no reference on the array.
+- Vtable `0x107690C`, 12 slots. Of the 12 slot functions only slot 10 (`0xC29C60`, at `0x1076934`) reads `+0x90..+0x9C`:
+  it clamps (x, z) to the 257 x 257 window and returns one sample as a float splat (`ret 0xC`: out*, x, z). Slots 4 and
+  7 (generic shape code `0x684E20`, `0x684810`) touch only stack slots at those offsets.
+- Clone (slot 2, `0xC2AAF0`) allocates 0xA0 and runs `0xC2A240`, which sets the same vtable `0x107690C` and copies
+  `+0x90..+0x9C` verbatim: clones hold the same raw pointer.
+- Callers of `0xC2A840`: `0xC2EECB` (terrain data loader, tree argument from the stored shapes), `0xC8334A` (chunk
+  build `0xC83200`, tree 0: the height-field path), `0xC84460` (inside the table function at `0xC842F0`, a tree
+  argument from the caller) [call sites verified; which of the last two pass a tree at run time is inferred].
+- `0xC83200` has one caller, `0xC84FCE` in the terrain update; its holder test `0xC2A540` returns "stored shape"
+  when `holder+0x1C` (not loaded) is set. That the height-field branch only runs with the array loaded is
+  [inferred]: `0xC2A9AA` would fault on a null map.
+
+**s3 360 O1, answered in part:** shapes and their clones keep raw pointers into the array and nothing swaps them at
+unload. Any height-field shape built in an edit mode that survives the game's unload reads freed memory on the next
+ray into that cell [inferred: shape lifetime past the unload not read]. A slot 10 redirect (9.4) would make those
+reads safe as a side effect.
+
+### 9.3 Every other access [verified this pass]
+
+- Base getter `0xF1D820` is generic (`mov eax, [ecx+0x38]; ret`), 57 call sites. The 8 in the terrain ranges are the
+  H1-H6 sites of §1.2 (`0xC2422C`, `0xC243A9`, `0xC245F7`, `0xC24F9C`, `0xC25C53`, `0xC2815C`, `0xC29F69`, `0xC2A9B8`).
+  The other 49: about 20 sampled contexts take `this` from unrelated objects (`+0x210` members, `0x444710` results,
+  globals) [inferred: the rest not read]. The getter cannot be hooked; its terrain call sites can.
+- Stride `0xAA8550`: exactly 5 callers, `0xC243B4`, `0xC24606`, `0xC25C5E`, `0xC28167`, `0xC2A9AA`.
+- Accessors: `0xAA83D0` only from `0xC875AD` (kd-tree builder), `0xAA8410` only from `0xC251F7`; bilinear `0xC29EE0`
+  from `0x672CAF` (water grid), `0xAB7489`, `0xB77B77`, `0xB77BE7`.
+- Sample allocation `0xAA8640`: from `0xC2A330` (loader `0xC2A290`, callers `0xC2EFA2`, `0xC62B39`, `0xC6D63C`) and
+  `0xC2A3EB` (water loader `0xC2A370`, caller `0x672B19`).
+- Saver `0xAA8360`: only `0xC2C8C8` ("Save World", like the paint saver).
+
+### 9.4 Design for a TP-5 build (not built)
+
+- **Storage:** 257 x 257 per-cell tiles (132 KB, shared edge rows duplicated) in the host, as TP-6 does for paint:
+  the loader `0xAA8640` gets a small stand-in, the file read goes into staging pieces and is uploaded per cell.
+- **H1:** write one dword, vtable slot `0x1076934`, to our sampler. At creation (`0xC2A840` return) record the shape's
+  cell from `(ptr - base) / stride` in a side table keyed by shape; clones (`0xC2A240`) inherit the entry. The sampler
+  clamps like EA and reads from the tile cache. Exact by construction (one 16-bit sample, same clamp). Cost: one table
+  lookup per sample on the ray path (the sim thread): needs a timing check against `[HeightCache]` (s3 docs/68, which
+  detours `0xC2A570` / `0xC2A840`: build order with it is a precondition).
+- **H3 / H4:** the 4 getter sites plus their stride sites inside one cell: hand them the tile's base and stride 514
+  (each works inside one cell [015 §2.4, inferred per site]; a site that crosses a cell edge needs a rect fill into
+  a scratch buffer instead).
+- **H2 / H5:** replace `0xC29EE0`, `0xAA83D0`, `0xAA8410` (4 / 1 / 4 samples, any cell).
+- **H6:** TP-3's copy build reads the array row by row: with tiles it becomes a streaming pass over the host's
+  copy (or the host builds the optimizer copy from its own tiles: no game reads at all).
+- **H8 / H9:** saver refills first (like TP-6); reload and unload drop tiles and side table.
+- About 20 sites (2 alloc, 8 getter, 5 stride, 3 functions, vtable slot, clone, saver, free). Effort 3-5 h build plus
+  an oracle like `paint_oracle.py` (EA's `0xC29C60`, `0xC29EE0`, `0xC24380` in Unicorn on tiled vs flat arrays).
+
+### 9.5 Verdict
+
+- **Gain:** 134.3 MB at 8192 m, only while the array is loaded (edit modes, save). 33.6 MB at 4096 m.
+- **Order:** build TP-5 only if the TP-4 on arm (optimizer copy out) still shows `big=` at `tp-edittown` /
+  `tp-bulldozed` too low for the next steps (large-world Edit Town, TP-7). The water grid's second map (H7, 134.3 MB,
+  transient) is the same size and comes back at each water rebuild: if both are needed, TP-7 first is cheaper
+  (one loader site and one sweep reader, 1-2 h) and reuses TP-5's tile store only for its source.
+- **Risk:** the sampler redirect sits on the ray path of every terrain query in edit modes; s3's `[HeightCache]` and
+  `[TerrainGrave]` hook the same functions.
+
+| ID | Claim | Based on | Tag |
+|---|---|---|---|
+| V-044-11 | Of the height-field shape's 12 vtable slots only `0xC29C60` (slot 10) reads its sample pointer, stride and size | Capstone scan of every slot function, `0x107690C..0x1076938` | verified |
+| V-044-12 | The shape clone `0xC2A240` copies the raw sample pointer and keeps vtable `0x107690C` | `0xC2A24E..0xC2A27E` | verified |
+| V-044-13 | `0xAA8550` (stride) has exactly 5 call sites, `0xAA8640` (sample allocation) 2 | rel32 scan of `.text` | verified |
+| I-044-4 | Height-field shapes can outlive the game's unload and then read freed memory (s3 360 O1) | no swap at unload; lifetime not read | inferred |
+
+Open: G-491: shape lifetime against the unload `0xC638E0` (who else releases `cell+0x38`); G-492: which of
+`0xC84460` / `0xC8334A` run in edit modes with a null tree (the H1 traffic).
