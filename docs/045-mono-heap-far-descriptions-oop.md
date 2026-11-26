@@ -274,51 +274,16 @@ exemptions and leak counters (memory rule "no leaks in new builds").
 | MH-0 | D0 job (§5): census line, step command, queue | 1-2 h | 4 jobs |
 | MH-1 | Static: full enumerator table of the three roots and wrappers with class a / b / c per method, as CSV (extend s3 `tools/world-query-census.ts`) | 2-3 h | 0 |
 | MH-2 | R computer + evict test in shadow (counters only: size of R, `mhEvictLeft`, pin reasons) | 3-5 h | 2 jobs |
-| MH-3 | Store record in the docs/025 host: blob + facet row, keyed by id | 4-6 h | 0 |
-| MH-4 | Evict / materialise at the tick boundary, mini stand-in, genealogy swap, F0b alarm and aging hold | 8-12 h | 4 jobs |
-| MH-5 | By-id miss path through the docs/359 hook and `MiniSimDescription.Find` | 2-3 h | 1 job |
-| MH-6 | Class (b) pick hooks: facets, superset filter, rejection draw, selftest on synthetic pools | 8-12 h | 3 jobs |
-| MH-7 | Class (c) closed forms from the far model (FS packages), applied at materialisation | 4-8 h | 2 jobs |
-| MH-8 | Saves: page write, mini records in the `.sims3`, SaveBracket entry; save matrix with no-mod and lost-page loads | 8-12 h | 8-11 jobs |
-| MH-9 | NRaas StoryProgression stand-down / census hook | 2-4 h | 1 job |
-
-Total 42-67 h and 25-28 jobs, after D0 and only past the threshold in §0. Seed-only Sims (s3 361) stay the first
-answer for generated populations; this store is for EA-written and promoted ones.
-
-## 7. Claims
-
-| Id | Claim | Tag |
-|---|---|---|
-| C-045-1 | All description enumeration in EA scripts goes through `sHouseholdList`, `sAllRelationships`, `sMiniSims` or a by-id lookup; counts as in §3.2 | verified (decompile count, regex; field reads inlined in other classes would show up as name matches) |
-| C-045-2 | `sAllRelationships` is keyed by description objects, so a pair needs both objects resident | verified |
-| C-045-3 | Genealogy nodes hold either a description or a mini | verified (fields) |
-| C-045-4 | Per resident far Sim 17-45 KB live (ceiling 95 KB) | inferred, D0 settles |
-| C-045-5 | Heap leaves its start size at live data of about 180-250 MB | inferred from s3 199 numbers, growth rule not read |
-| C-045-6 | Superset filter + rejection draw equals EA's pick distribution over the full pool | inferred (standard), MH-6 selftest |
-| C-045-7 | Eviction after load returns no address space; far records must be born out of process | verified mechanism (s3 198, 344), consequence inferred |
-| C-045-8 | Materialisation 1-5 ms per household | inferred from docs/023 |
-
-## 8. Build (branch `feature/far-desc-store-1126`, 2026-11-27)
-
-Built without a game run (Rodney's call: D0 has not run, so every size in §0 and §4 stays an **estimate**).
-Default off: `[FarDesc] Enable=0` registers no internal call and swaps nothing. Code: `mods/atlas/src/FarDescCore.cs`
-(pure parts), `mods/atlas/src/FarDesc.cs` (game half), `native/atlas/fardesc.cpp` (store, internal-call group 11).
-
-| Id | State | Check |
-|---|---|---|
-| MH-0 | `Census()` line, `D0Step(n)`, `D0Pairs(k)` (Enable 2 or 3); D0 job in s3 queue `atlas-far-desc-1126` | never run |
-| MH-1 | `tools/mh-census.ts`, `docs/data/mh1-enumerators.csv` (397 methods: a 182, b 64, c 33, s 46, u 39, x 33) | `--check` and regex self-tests pass |
-| MH-2 | R pass over the three roots, genealogy fields, careers, partners, roles, urnstones; far groups; once per sim hour | offline Graph self-test |
-| MH-3 | File store in `atlas.asi` (`ts3native\atlas\fd\<guid>\work\`, `save\`), not yet the docs/025 host (needs a protocol bump) | native self-test 27 checks |
-| MH-4 | Evict (EA export, dry-import fidelity census, put + read back, EA emigration removal) and materialise (travel-import id rule, household ids restored) | compiles; never run |
-| MH-5 | `SimDescription.Find` and `Household.Find` swapped; a miss loads the group | compiles; never run |
-| MH-6 | Pick engine (superset filter + rejection draw, exact odds self-tested, C-045-6) and the 64-site table; **no site hooked yet** | offline odds self-test |
-| MH-7 | Aging day adds and daily pair decay at materialise; career and bills catch-up open | offline closed-form tests |
+| MH-3 | File store in `atlas.asi` (`ts3native\atlas\fd\<guid>\work\`, `save\`); the docs/025 64-bit host store is built by a separate agent from this branch, the file store stays the fallback interface | native self-test 27 checks |
+| MH-4 | Evict (EA export, fidelity census stored in the record and compared after the real import, put + read back, EA emigration removal with EA's `AddMiniSim`) and materialise (travel-import id rule, household ids restored) | compiles; never run |
+| MH-5 | `SimDescription.Find`, `Household.Find` and `MiniSimDescription.Find` swapped; a miss loads the group, inline also while paused, in CAS, build or a save | gate self-test; never run |
+| MH-6 | Pick engine (superset filter + rejection draw, exact odds self-tested, C-045-6); 38 of 64 sites covered (§8.2) | offline odds self-test |
+| MH-7 | Aging day adds, daily pair decay, career catch-up (no pay, no bills, `DemotionChecker` once) at materialise | offline closed-form tests |
 | MH-8 | Store commit before EA writes the `.sims3` (gate, order 40; failure refuses the save); Save As moves the store; resident wins at load | native self-test; never run |
 | MH-9 | NRaas StoryProgression at boot, load or later = stand down, every group loads back | never run |
 
-Because no class (b) site is hooked, `Enable=1` always stands down (no gaps). `Enable=3` (test moves on harness
-commands) waives that gate for test worlds; `Enable=2` loads every stored group back (the way to turn the store off).
+While any class (b) site is open, `Enable=1` stands down (no gaps). `Enable=3` (test moves on harness commands)
+waives that gate for test worlds; `Enable=2` loads every stored group back (the way to turn the store off).
 
 **MH-1 against §3.2.** Sites / methods found: `sHouseholdList` 82 / 67 (doc 91 / 72), `sAllRelationships` 27 / 15
 (28 / 16), `sMiniSims` 25 / 14 (26 / 14). Wrappers the doc missed: one-argument `Relationship.Get(desc)` (40 sites),
@@ -329,21 +294,72 @@ commands) waives that gate for test worlds; `Enable=2` loads every stored group 
 `Household.DestroyHouseholdsWithoutGuardians`. Facet hints for parties, wedding, chef, roommates and story picks are
 partly inferred.
 
-**Decisions for Rodney.**
-1. Townie households are not forced resident (departs from §3.1): service, role and special households stay resident.
-2. A by-id lookup of a stored Sim while the gate is closed (paused, CAS, build, save) returns EA's answer, null, and
-   counts `mhFindGated`; tests require 0. The other choice is an inline load against the gating rule.
-3. The store lives in `atlas.asi` files (out of the game's heap; the Windows file cache holds it), not in the docs/025
-   host yet.
-4. No minis are created; groups are closed, so existing minis stay and `MiniSimDescription.Find` is not hooked.
+### 8.1 Rodney's answers (2026-11-27) and the gaps closed
 
-**Open (from the rule review).** Holders outside R's roots (situations, opportunities, memories, rosters) are not
-enumerated; `mhEvictLeft` shows them only after the fact, so `Enable=1` also needs a soak with it at 0. A Find miss
-inside an EA walk over `sAllRelationships` would throw (the household list is guarded with `QuietList`, the
-dictionary is not). `SimDescription.Dispose` of the dry-import copy fires EA's destroyed events for ids that stay
-live. A record kept after a materialise is dropped at the next evict of all its Sims or at load (resident wins); a
-failed save between the two can leave two records for one Sim (load: newer stamp wins).
+1. A by-id lookup or a pick that hits a stored Sim while paused, in CAS, build or a save **loads inline**
+   (`FarDescCore.LookupGate`): it only restores EA's own object, so the lookup gives the vanilla answer and no sim time
+   passes. `mhFindGated` counts these inline loads. Off, stood down, another thread, a load, travel and menus still
+   refuse; moving out and the evictor's own load-back keep the full gate.
+2. **Minis for stored Sims.** The evict's `Dispose` runs EA's `AddMiniSim` (made or refreshed from the live
+   description) and the mini reads `Instantiated` as in vanilla (`mhMiniMade`). `MiniSimDescription.Find` is swapped:
+   a stored Sim whose mini EA dropped (`RemoveMSD`, a travel clear) loads back (`mhMiniFind`).
+3. **Townie households may move out**; service, role, special and (new) property-owning households stay resident.
+4. **Store in the 64-bit host (docs/025)**: a separate agent builds it on its own branch from this tip; `fardesc.cpp`'s
+   file store stays the fallback interface; `oop` / protocol files are not edited here.
 
-**Tests.** `node tools/selftest/fardesc/run.ts` (62 checks), `tools/selftest/fardesc/store.cmd` (27 checks). Game
+Gaps from the rule review, closed:
+- **Holders outside R's roots** (`FarDescHolders.cs`): every `SimDescription` held by a field of a game or mod class
+  is pinned: static fields of the game and mod assemblies (two levels in), every game object (one level), every
+  description and its managers (two levels, own household skipped). A static collection holding over half of all
+  descriptions that is not one of EA's registries the removal clears is logged once (`atlas:fd holder-registry <name>`)
+  and the pass keeps everything resident; so does a pass over 400,000 objects. `mhEvictLeft` stays as the check.
+- **EA walks over `sAllRelationships`**: `RelGuard` keeps the generation of the outer and every inner dictionary
+  across a move, as `QuietList` keeps the household list's version.
+- **Dry import removed**: an imported copy links to the live partner, family and career, and EA's `Dispose` of it
+  would clear those links and send destroyed events. The fidelity census goes into the record (section 6) and is
+  compared after the real import (`mhFidelityFail`, an ERROR line; the group stays).
+- **Boot order**: the on-line ends `boot static-ctor|late`. A late boot may find `Find` compiled; the swap is refused,
+  `hooks n/m` shows it and the store stands down (load-back only). A re-JIT-safe install is not built: the game's
+  mscorlib has no `Thread` class or environment variables, and waiting in the static constructor would delay
+  `Enable=0` boots. The queue checks `hooks n/n`.
+- **MH-7 careers**: NPCs without a Sim object are not paid (EA's `FinishWorking` pays from the start stamp the work
+  interaction sets) [verified, static]; far households have no home lot, so no bills come through a mailbox
+  [inferred]; with work days crossed EA's own `DemotionChecker` runs once at load-back (`mhUpkeepCareer`) [inferred].
+
+### 8.2 Class (b) sites
+
+Covered without a swap (`FarDescSites.kProven`, 35): the pool rule keeps every stored Sim out. A stored Sim has no home
+lot, no Sim object, no role, no property, no special household, and its group has no relationship, genealogy,
+coworker or boss edge to a resident (`FarDesc.Compute` pins all of those) [inferred per site from the decompile].
+- Home lot (`GetHouseholdsLivingInWorld`, `AllSimsLivingInWorld`, roommate actions): AddRoommate, KillRoommate,
+  RemoveRoommate, Stakeout, TriggerLunarEvents, ScheduleTodaysprotest, GetRandomNpcCelebrityGuest, PopulateMatches,
+  UpdateSimsToShow, SpellSummon, TryGetCandidateResidentialLots, CreatePetInNeighbor, AddHorse, AddPet,
+  PetPopulationDemographic.Value.
+- Sim objects: the three tournament opponents (`TournamentManagement.GetWeightedOpponents`), FindSimToTrap,
+  SendNPCTrickOrTreaters, FindSimsOfRelationshipType (also coworker edges).
+- Roles: PerformanceCareer.OnLevelUp. Property: PropertyData.PrivateLot.Dispose.
+- NPC parties (GetCandidateHosts, ScheduleUniversityWelcomeParty, the ten Start*Party): `RemoveInvalidHosts` drops hosts
+  without a home lot or Sim object before any draw; guests come from the host's relationships.
+
+Swapped (3): `StoryAction.SelectRandomSimDescription`, `SelectRandomHousehold`, `FindOccultSimDescription`. Nothing
+stored: EA's body. Stored Sims: a uniform draw over EA's resident pool plus every stored Sim / household the facet
+filter lets through; StoryAction's own rules decide each drawn candidate, a stored one after it is loaded back.
+
+Open (26), each needs a swap with its rules written from the behaviour:
+- Townie pools (`AllTownieSimDescriptions`, `GetTownieHouseholds`): NPCShowManager.GetRandomNPC (its townie
+  fallback), ShowStage.CreateAnNPCPerformer, RoommateValidation, PossiblySpawnZombie, TryHaveWedding, HireNewChef,
+  FindSuitableVirtualHome, CreateRomanticInterest, and RoleManagerTask's `FillRoles` (the task itself yields, so the
+  swap goes on `FillRoles`, not `Simulate`).
+- Careers: RefreshProfessors, Daycare.UpdateDaycareChildren (a shuffle over all households), PrivateEye coworkers,
+  Career.ChooseBoss, Occupation.AddCoworker. Their pools interleave with fallbacks that create a household when the
+  pool is empty, so the empty test needs the far count too.
+- StoryAction constructors AddSim and AddServoBot (household pick inside the constructor).
+- Demographics.Collect and seven `EveryHumanSimDescription` ratios (elder density and the occult populations), plus
+  PromSituation (instantiates every teen) and Secrets.GetFormatedString (five age-bucket draws). Collect cannot be a
+  pick: a stored group's share has to be added to each demographic. Plan: at evict, EA's own `Add` calls run on cleared
+  clones of each demographic for the group; Collect adds those deltas before `Complete`. Not exact to the bit: float
+  sums in another order, and `RemoveItem`'s clamp in the friend histograms depends on what else was added [inferred].
+
+**Tests.** `node tools/selftest/fardesc/run.ts` (70 checks), `tools/selftest/fardesc/store.cmd` (27 checks). Game
 queue: s3 `tools/harness/queues/atlas-far-desc-1126.json` on branch `feature/atlas-fardesc-queues-1126` (OFF, shadow,
 test moves, D0), dry-run only.
