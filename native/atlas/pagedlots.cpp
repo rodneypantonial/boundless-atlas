@@ -727,7 +727,8 @@ static int Inspect() {
 // docs/021 §3: EA rebuilds a lot's imposter at save only when lot+0xBA (dirty) is set (gate 0xAD9730); a rebuild
 // while the lot is paged out would bake an empty lot. The probe notes the byte before page-out and puts it back
 // after the drop and after page-in, so its own destroys and creates leave the gate as it was [inferred that this is
-// enough; World.RegenImposter from script is not blocked here]. op 0 = note, 1 = after drop, 2 = after page-in.
+// enough; World.RegenImposter from script is not blocked here]. op 0 = note, 1 = after drop, 2 = after page-in, 3 = after
+// a loader A page-in: log only (loader A held the byte while the lot was half done and published EA's value with it).
 static BYTE g_dirtyWas;
 static DWORD g_dirtyLot;
 static int g_inCount;
@@ -737,6 +738,7 @@ static int Imposter(u64 lotId, int op) {
   BYTE now = RB(lot + 0xBA);
   if (op == 0) { if (lot != g_dirtyLot) g_inCount = 0; /* memory reuse is compared per lot */ g_dirtyWas = now; g_dirtyLot = lot; Log("p1 imposter: lot+0xBA (imposter dirty) is %d before page-out", now); return now; }
   if (lot != g_dirtyLot) return -1;
+  if (op == 3) { Log("p1 imposter: lot+0xBA %d after page-in, kept as loader A published it (%d before page-out)", now, g_dirtyWas); return now; }
   if (now != g_dirtyWas) RB(lot + 0xBA) = g_dirtyWas;
   Log("p1 imposter: lot+0xBA %d %s, %s %d", now, op == 1 ? "after drop" : "after page-in", now != g_dirtyWas ? "put back to" : "unchanged from", g_dirtyWas);
   return now;
@@ -864,7 +866,7 @@ static DWORD WINAPI Boot(LPVOID) {
     { "Atlas.Native::Micros", (const void*)IcMicros },
     { "Atlas.Native::LoadABegin", (const void*)IcLoadABegin }, { "Atlas.Native::LoadAStep", (const void*)IcLoadAStep },
     { "Atlas.Native::LoadAAbort", (const void*)IcLoadAAbort }, { "Atlas.Native::LoadAPath", (const void*)IcLoadAPath },
-    { "Atlas.Native::LoadAStatus", (const void*)IcLoadAStatus } };
+    { "Atlas.Native::LoadAStatus", (const void*)IcLoadAStatus }, { "Atlas.Native::LoadAHurry", (const void*)IcLoadAHurry } };
   for (int i = 0; i < (int)(sizeof kIcs / sizeof kIcs[0]); i++) ((void(__cdecl*)(const char*, const void*))(DWORD_PTR)aAddIcall)(kIcs[i].name, kIcs[i].fn);
   Log("paged lots: probe on (Probe=1, FarM=%d), %d internal calls registered, command file atlas-cmd.txt next to the asi", g_farM, (int)(sizeof kIcs / sizeof kIcs[0]));
   LoaderAInit(ini);

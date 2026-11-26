@@ -674,12 +674,29 @@ script tick:
 | Stage | Thread | Does |
 |---|---|---|
 | W1 | worker | the probe's `LastPage`: read, length, CRC-32, DBPF index, header. The sim thread keeps ticking |
-| call | sim | package open, resource table, lot vtable `+0x24` under `lot+0xD0`, names (`In` mode 1); right after the call every new pending node at state 0 gets state 4 |
+| call | sim | package open, resource table, lot vtable `+0x24` under `lot+0xD0`, names (`In` mode 1); right after the call every new pending node at state 0 **whose id is an object the call put in the lot** gets state 4. Other new nodes (the second append path `0xD7F6F0`) are left to EA and counted |
 | release | sim | N parked nodes per tick back to 0, in bind order; `0xD80BC0` and `0xD7FE80` init them in the same simulate pass. N halves when the tick's excess over the 20-tick base passes `BudgetMs`, doubles under a quarter of it, +1 under half (1..256) |
 | publish | sim | when no released node is at state 0 any more: scene add `0xAC1130` under `lot+0xD0` |
 
 Until publish: no scene add (the imposter stays), `lot+0xBA` held at its value from the begin, and if `lot+0xC1`
-turns on or `Busy()` reports a save or no world, every parked node is released at once (§3.3 rules 3 and 4).
+turns on or `Busy()` reports a save or no world, every parked node is released at once (§3.3 rules 3 and 4). At
+publish the byte gets the held value OR what EA wrote meanwhile (`loadA imposter: lot+0xBA held .., EA left ..,
+published ..`): the lot is whole by then, so EA's mark stands.
+
+Rule review fixes (2026-11-26, same day):
+
+- **Household and selected Sims (script half, before every step):** everything parked is released at once when a
+  household, selected or unknown-scope Sim (no description or no household) is within `FarM` of the lot or refers to
+  it (on it, home, exit slot, posture container, queued interaction target), when the lot is the active or pending
+  active lot, or when the active household is unknown (`loadA: hurry (<reason>): N parked nodes released at once`).
+- **Save:** EA's `Gameflow.DisableSave` cannot hold a save for us: its lock is a running interaction of a Sim (an
+  instance without an actor is dropped on the next check). Instead: `loadA` refuses while a save is in progress; each
+  tick, `OptionsModel.SaveGameInProgress` releases everything (EA's save task sets it and yields a tick before it
+  checks and writes); and inside the save, synchronously, `LoadSaveManager.ObjectGroupSaving` releases everything. A
+  save therefore meets EA's own state 0, not 4 [inferred for the order; the queue saves mid-release and reloads that
+  save].
+- `Finish` reports EA's path only when the call ran (`r <= -20`); a worker still running refuses the next `loadA`,
+  and its handle is closed only after it ends.
 Dispatch: the script half sends only the paged lot (`loadA` refuses any other lot id: main-world lots keep EA's
 load); the native side takes EA's path (`In` mode 0) when the switch is off, a shape check failed at start, the
 pending list does not read as a sane ring, the worker does not start, or W1 refuses the page. After the call there
@@ -699,15 +716,22 @@ paged in the first place.
 | `0xD80F3D`, `0xD810F1`, `0xD811EB` | `cmp eax,1/2/3`; the last `jne 0xD80C7A`, which is the next-node step | **state 4 is skipped** (closes the "from the decompile" part of §9.8.2) | [verified] |
 | `0xD81CF5`, `0xD81D14` | `call 0xD80BC0`, then (one `mov ecx,ebx` later) `call 0xD7FE80`; the in-between `0xD81CFA..0xD81D0D` only runs two calls when `[esi+0xA2C] <= 0` | release and init in the same pass | [verified] |
 | `0xC70320` | `55 8B EC 83 E4 F0 81 EC 34 03 00 00`; callers: only the three vtables `0x10641D4`, `0x106528C`, `0x1079D8C` | the call, unchanged | [verified] |
+| `0xD7F82C` | `lea ecx,[esi+0xBD8]; call 0xD78130` in `0xD7F6F0` (esi = host object), the **second append path**; called only from host methods `0xD80B80` / `0xD80BA0` (slots `0x108B770` / `0x108B774`, `add ecx,-8` then the call) | why only nodes of the page's ids are parked | [verified] |
+| `0xD80E9E..0xD8130B` | destroy-queue walk: for each id in the queue at `H+0xC04`, find the pending node by id (`0xD80ED0..0xD80EEA`); at `0xD8126C` `cmp [node+0x20],0; jne 0xD8130B`: the node is dropped **only at state 0**, any other state is skipped | a parked object destroyed while parked keeps its node; after release EA runs `PostLoad` on it as it would for a state-1 node | [verified] |
+| `0xD77BDC` | find-by-id in `0xD77BA0` (slot `0x108B83C`): walks the ring comparing `+0x18` / `+0x1C`, no state test | lookups by id find parked nodes | [verified] |
+| `0xD781D0` | list free, called once from `0xD7CDC6` (`lea ecx,[esi+0xBD8]`, host reset): frees every node whatever its state | a parked node at teardown is freed, never initialised | [verified] |
 
-The ten shape rows are checked byte for byte at start (`loader A: on ..., shape 10/10`); any mismatch sends every
+The eleven shape rows (the ten above it plus `0xD7F82C`) are checked byte for byte at start (`loader A: on ...,
+shape 11/11`); any mismatch sends every
 `loadA` to EA's path. No byte of the game is written, no detour; S3PP's entry detour on `0xD80BC0` and s3
 `[HostMapIterFix]` (`0xD814B6`) do not touch the checked bytes, and sims3-modernization has no patch at any of them
 [verified grep of its native and mod sources].
 
-**Self-check (synthetic, `rundll32 atlas.asi,AtlasLoaderASelfCheck`, and at start with `Probe=1`): PASS, 16 checks.**
+**Self-check (synthetic, `rundll32 atlas.asi,AtlasLoaderASelfCheck`, and at start with `Probe=1`): PASS, 18 checks.**
 A fake host with EA's ring layout and a fake tick (0 -> init and 1, 1 -> 3, 3 erased, other states skipped): only
-the nodes appended after the old tail and at state 0 are parked; a tick inits only unparked nodes; release goes in
+the nodes appended after the old tail, at state 0 and with a page id are parked; a foreign node appended after the
+old tail stays at 0, is counted and is initialised by the next tick (a mutation that drops the id test fails 4
+checks); a tick inits only unparked nodes; release goes in
 bind order; pending clears after the tick; a node someone took off the list is not written; a tail no longer in the
 list parks nothing; an empty list parks from the sentinel; a broken ring is refused; batch control; byte compare.
 The probe's own self-check passes with the new `loadA same` parse (30 checks).
@@ -724,10 +748,10 @@ half's `p1 loadA: native 0, path A, K ticks, ...`. `status` adds a `loadA status
    the init (step 8). The own create loop of §9.2 A1/A2 is not built.
 3. W1 checks the page; EA's package code then reads the file again on the sim thread (warm file cache). Feeding the
    W1 buffer to the call (memory stream) is not built.
-4. Save with parked nodes: no save hook. The pager releases everything when `Busy()` sees a save, but our task does
-   not run during a save, so a save that starts inside the release window meets state-4 nodes. The host's save and
-   teardown walks over the list are not read (§9.8.2 open). The window is a few ticks per lot; the queue does not
-   save while a `loadA` is running.
+4. Save: two nets release everything before or inside a save (rule review fixes above); no save is held back. A
+   save that walks the pending list before its first object group, started outside `OptionsModel` and inside the
+   one tick before our check, would still meet state 4. The host's save walk over the list is not read. The queue
+   saves once mid-release (dense lot, harness pace 1 node every 10 ticks) and reloads that save.
 5. One lot at a time (the probe has one page); "between lots" is a design rule here, not exercised.
 6. No guard detour on `0xC70320` (§9.4 second bullet): build A never leaves a lot half-created across ticks, only
    parked inits, so nothing of ours is in flight inside EA's function.

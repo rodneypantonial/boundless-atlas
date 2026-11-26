@@ -14,13 +14,19 @@
 // next tick):
 //   W1   worker thread: page file read, length, CRC-32, DBPF index, header (the probe's LastPage, unchanged)
 //   call sim thread: package open, resource table, lot vtable +0x24, names (In mode 1); the new pending nodes of the
-//        script host are parked right after the call, before the next tick can see them
+//        script host whose id is an object the call put in the lot (the lot was empty: drop left 0) are parked right
+//        after the call, before the next tick can see them. A node of any other id (the second append path 0xD7F6F0,
+//        host methods 0xD80B80 / 0xD80BA0) is left to EA and counted
 //   rel  sim thread: N parked nodes per tick back to state 0, in bind order; EA's 0xD80BC0 moves them to the init
 //        map and 0xD7FE80 runs ScriptProxy.PostLoad in the same simulate pass (0xD81CF5, then 0xD81D14). N follows
 //        the measured tick excess against BudgetMs
 //   pub  sim thread: when no released node is still at state 0, the scene add (0xAC1130) under lot+0xD0
 // Until pub the lot keeps its imposter: no scene add, lot+0xBA held at its value from the begin, and if the lot is
 // made active (lot+0xC1) or a save is being written, every parked node is released at once (§3.3 rules 3 and 4).
+// The script half adds, checked before every step: a household, selected or unknown-scope Sim within FarM of the lot
+// or referring to it, or the lot becoming the active or pending active lot (LoadAHurry); and it releases everything when a
+// save starts (OptionsModel.SaveGameInProgress each tick, and synchronously from LoadSaveManager.ObjectGroupSaving
+// inside the save), so a save meets EA's own state 0, not a parked node.
 //
 // Park (§9.8.2, verified with capstone on Steam 1.67): host object H = [0x11EE514] (0xD7F360 stores it, the
 // interface is H+8). Pending list: sentinel H+0xBD8 (next) / H+0xBDC (prev), node 0x30 bytes, +0 next, +4 prev
@@ -47,8 +53,8 @@ static struct {
   u64 guid; char world[128];
   DWORD host, lot, oldTail;
   double w1Ms, waitMs, callMs, parkMs, sceneMs, excessMs, maxExcessMs, baseTick, lastStep, begun;
-  LaNode* nodes; DWORD* byAddr; int count, next, released, perTick, ticks, waitTicks, lost, unparked;
-  BYTE dirty; int dirtyFixes; bool hurry, releasedLast;
+  LaNode* nodes; DWORD* byAddr; int count, next, released, perTick, maxPerTick, every, stepNo, ticks, waitTicks, lost, unparked, foreign;
+  BYTE dirty, eaDirty; int dirtyFixes; bool hurry, releasedLast;
 } la;
 
 // ---- the host's pending list (H = the host object; the self-check passes a fake one) ----
@@ -73,9 +79,18 @@ static int FindParked(DWORD node) {          // index in la.nodes, or -1 (la.byA
   return -1;
 }
 
-// Parks every node appended after oldTail that is at state 0. Returns the count; -1 when oldTail is no longer in the
-// list or the list is not sane (then nothing is parked and EA inits the lot on the next tick as it always does).
-static int ParkNew(DWORD H, DWORD oldTail) {
+static int CmpU64(const void* a, const void* b) { u64 x = *(const u64*)a, y = *(const u64*)b; return x < y ? -1 : x > y; }
+static bool HasId(const u64* ids, int n, u64 id) {
+  int lo = 0, hi = n - 1;
+  while (lo <= hi) { int m = (lo + hi) / 2; if (ids[m] == id) return true; if (ids[m] < id) lo = m + 1; else hi = m - 1; }
+  return false;
+}
+
+// Parks every node appended after oldTail that is at state 0 and whose id is in ids (sorted): the objects of this
+// page. A state-0 node of another id is left to EA and counted in la.foreign. Returns the count parked; -1 when
+// oldTail is no longer in the list or the list is not sane (then nothing is parked and EA inits the lot on the next
+// tick as it always does).
+static int ParkNew(DWORD H, DWORD oldTail, const u64* ids, int nIds) {
   DWORD s = H + kListNext, start;
   if (ListWalk(H, NULL, 0) < 0) return -1;
   if (oldTail == s) start = RD(s);
@@ -86,7 +101,11 @@ static int ParkNew(DWORD H, DWORD oldTail) {
     start = RD(oldTail);
   }
   int n = 0;
-  for (DWORD p = start; p != s; p = RD(p)) if (RD(p + kNodeState) == 0) n++;
+  la.foreign = 0;
+  for (DWORD p = start; p != s; p = RD(p)) {
+    if (RD(p + kNodeState) != 0) continue;
+    if (HasId(ids, nIds, RD(p + kNodeIdLo) | (u64)RD(p + kNodeIdHi) << 32)) n++; else la.foreign++;
+  }
   free(la.nodes); free(la.byAddr); la.nodes = NULL; la.byAddr = NULL; la.count = la.next = 0;
   if (!n) return 0;
   if (n > kMaxNodes) return -1;
@@ -94,6 +113,7 @@ static int ParkNew(DWORD H, DWORD oldTail) {
   if (!la.nodes || !la.byAddr) { free(la.nodes); free(la.byAddr); la.nodes = NULL; la.byAddr = NULL; return -1; }
   for (DWORD p = start; p != s; p = RD(p)) {
     if (RD(p + kNodeState) != 0) continue;   // not a fresh bind: EA's own handling
+    if (!HasId(ids, nIds, RD(p + kNodeIdLo) | (u64)RD(p + kNodeIdHi) << 32)) continue; // not this page's: EA's
     LaNode& e = la.nodes[la.count];
     e.node = p; e.idLo = RD(p + kNodeIdLo); e.idHi = RD(p + kNodeIdHi);
     la.byAddr[la.count * 2] = p; la.byAddr[la.count * 2 + 1] = (DWORD)la.count;
@@ -158,10 +178,28 @@ static bool LoaderAPage(PageHeader* h, wchar_t* page, double* ms) {
   return true;
 }
 static void LoaderABefore() { la.oldTail = RD(la.host + kListPrev); }
-static void LoaderAAfter(DWORD) {
+// The ids the call put in the lot's object vector (the lot was empty before: drop checked 0 left).
+static int LotIds(DWORD lot, u64** out) {
+  *out = NULL;
+  DWORD b = 0;
+  int n = LotObjects(lot, &b);
+  if (n <= 0) return n;
+  u64* ids = (u64*)malloc((size_t)n * sizeof(u64));
+  if (!ids) return -1;
+  int k = 0;
+  for (int i = 0; i < n; i++) { DWORD o = RD(b + (DWORD)i * 4); if (o && Readable(o, 0x10)) ids[k++] = RD(o + 8) | (u64)RD(o + 0xC) << 32; }
+  qsort(ids, (size_t)k, sizeof(u64), CmpU64);
+  *out = ids;
+  return k;
+}
+static void LoaderAAfter(DWORD lot) {
   double t = Now();
-  int n = ParkNew(la.host, la.oldTail);
+  u64* ids = NULL;
+  int nIds = LotIds(lot, &ids);
+  int n = nIds > 0 ? ParkNew(la.host, la.oldTail, ids, nIds) : -1;
+  free(ids);
   la.parkMs = Now() - t;
+  if (la.foreign) Log("loadA: %d new pending nodes are not objects of this page; left to EA", la.foreign);
   if (n < 0) { la.unparked = 1; Log("loadA: no park (the list tail moved or the list is not sane); EA inits the lot on the next tick"); }
 }
 
@@ -183,9 +221,28 @@ static void ReleaseAll(const char* why) {
   Log("loadA: %s: %d parked nodes released at once (%d lost)", why, r, la.lost);
 }
 
+// From the script half: a household, selected or unknown Sim near the lot or referring to it, or the lot about to
+// be active. Releases every parked node now; the stages go on (inits, then publish).
+static int LoadAHurry(const char* why) {
+  if (la.state < 2 || la.hurry) return 0;
+  la.hurry = true;
+  char m[200]; _snprintf(m, sizeof m, "hurry (%s)", why); m[sizeof m - 1] = 0;
+  ReleaseAll(m);
+  return 1;
+}
+
+// The worker handle is closed only once the worker has ended; a worker still running blocks the next begin.
+static bool WorkerGone() {
+  if (!la.worker) return true;
+  if (WaitForSingleObject(la.worker, 0) == WAIT_TIMEOUT) return false;
+  CloseHandle(la.worker); la.worker = NULL;
+  return true;
+}
+
 static void Finish(int path) {
   la.path = path; la.state = 0;
-  if (la.worker) { WaitForSingleObject(la.worker, 5000); CloseHandle(la.worker); la.worker = NULL; }
+  if (la.worker && WaitForSingleObject(la.worker, 5000) == WAIT_TIMEOUT) Log("loadA: W1 worker still running; its handle stays open and the next loadA is refused until it ends");
+  WorkerGone();
   free(la.nodes); free(la.byAddr); la.nodes = NULL; la.byAddr = NULL; la.count = la.next = 0;
 }
 
@@ -198,8 +255,9 @@ static int EaPath(const char* why) {
 }
 
 // 1 = loader A in flight (call LoadAStep each tick); anything else is the final code (EA's path ran, or refused).
-static int LoadABegin(u64 guid, const char* world, int tickBaseUs) {
+static int LoadABegin(u64 guid, const char* world, int tickBaseUs, int maxPerTick) {
   if (la.state) return -1;
+  if (!WorkerGone()) { Log("loadA: REFUSED the W1 worker of the last loadA is still running"); return -1; }
   la.guid = guid; strncpy(la.world, world, sizeof la.world - 1); la.world[sizeof la.world - 1] = 0;
   la.path = 0;
   if (!g_loaderA) return EaPath("LoaderA=0");
@@ -209,13 +267,15 @@ static int LoadABegin(u64 guid, const char* world, int tickBaseUs) {
   la.host = RD(kScriptHostPP);
   if (!la.host || ListWalk(la.host, NULL, 0) < 0) return EaPath("script host pending list not sane");
   la.w1Done = 0; la.w1Why = NULL; la.w1Ms = la.waitMs = la.callMs = la.parkMs = la.sceneMs = la.excessMs = la.maxExcessMs = 0;
-  la.released = la.ticks = la.waitTicks = la.lost = la.unparked = la.dirtyFixes = 0; la.hurry = la.releasedLast = false;
-  la.perTick = 4; la.count = la.next = 0; la.baseTick = tickBaseUs / 1000.0; la.lot = 0;
+  la.released = la.ticks = la.waitTicks = la.lost = la.unparked = la.foreign = la.dirtyFixes = 0; la.hurry = la.releasedLast = false;
+  int cap = maxPerTick & 0xFF; la.every = (maxPerTick >> 8) & 0xFF; la.stepNo = 0; // harness pace: cap | every << 8
+  la.eaDirty = 0; la.maxPerTick = cap > 0 && cap < kMaxPerTick ? cap : kMaxPerTick;
+  la.perTick = la.maxPerTick < 4 ? la.maxPerTick : 4; la.count = la.next = 0; la.baseTick = tickBaseUs / 1000.0; la.lot = 0;
   la.begun = la.lastStep = Now();
   la.state = 1;
   la.worker = CreateThread(NULL, 0, W1, NULL, 0, NULL);
   if (!la.worker) return EaPath("worker thread not started");
-  Log("loadA dispatch: loader A, W1 on a worker, budget %d ms, base tick %.2f ms", g_budgetMs, la.baseTick);
+  Log("loadA dispatch: loader A, W1 on a worker, budget %d ms, base tick %.2f ms, at most %d per tick%s", g_budgetMs, la.baseTick, la.maxPerTick, la.every > 1 ? " (harness pace: one batch every few ticks)" : "");
   return 1;
 }
 
@@ -240,28 +300,36 @@ static int LoadAStep() {
     int r = In(la.guid, la.world, 1);
     la.callMs = Now() - t;
     la.state = 3;
-    if (r != 0) { ReleaseAll("the lot load did not give the page"); Finish(2); return r; }
+    if (r != 0) { ReleaseAll("the lot load did not give the page"); Finish(r > -20 ? 0 : 2); return r; } // > -20: refused before EA's call
+
     la.lot = FindLot(la.h.lotId);
-    Log("loadA: call %.2f ms, %d bound proxies parked in %.2f ms", la.callMs, la.count, la.parkMs);
+    Log("loadA: call %.2f ms, %d bound proxies parked in %.2f ms, %d other new nodes left to EA", la.callMs, la.count, la.parkMs, la.foreign);
     return 1;
   }
   // states 3 and 4: the lot keeps its imposter until the last init
-  if (la.lot && RB(la.lot + 0xBA) != la.dirty) { RB(la.lot + 0xBA) = la.dirty; la.dirtyFixes++; }
+  if (la.lot && RB(la.lot + 0xBA) != la.dirty) { la.eaDirty |= RB(la.lot + 0xBA); RB(la.lot + 0xBA) = la.dirty; la.dirtyFixes++; }
   if (!la.hurry && ((la.lot && RB(la.lot + 0xC1)) || Busy())) { la.hurry = true; ReleaseAll(la.lot && RB(la.lot + 0xC1) ? "the lot was made active" : "a save or world change began"); }
+  else if (la.hurry && la.next < la.count) ReleaseAll("hurry asked before the park"); // a hurry from the script half at state 2
   if (la.releasedLast) {                     // the batch of the last step ran its PostLoad in the tick just ended
     double ex = tick - la.baseTick; if (ex < 0) ex = 0;
     la.excessMs += ex; if (ex > la.maxExcessMs) la.maxExcessMs = ex;
     la.perTick = NextPerTick(la.perTick, ex, g_budgetMs);
   }
   la.releasedLast = false;
+  if (la.perTick > la.maxPerTick) la.perTick = la.maxPerTick;
   if (la.state == 3) {
-    if (la.next < la.count) { la.releasedLast = Release(la.host, la.perTick) > 0; la.ticks++; }
+    if (la.next < la.count && (la.every <= 1 || la.stepNo++ % la.every == 0)) { la.releasedLast = Release(la.host, la.perTick) > 0; la.ticks++; }
     if (la.next >= la.count) la.state = 4;
     return 1;
   }
   int pending = Pending(la.host);
   if (pending && ++la.waitTicks < kMaxWaitTicks) return 1;
   if (pending) Log("loadA: %d released nodes still at state 0 after %d ticks; finishing anyway", pending, la.waitTicks);
+  if (la.lot) {                              // the lot is whole now: what EA marked while we held the byte counts
+    BYTE held = RB(la.lot + 0xBA), put = (BYTE)(held | la.eaDirty);
+    RB(la.lot + 0xBA) = put;
+    Log("loadA imposter: lot+0xBA held %d, EA left %d, published %d", held, la.eaDirty, put);
+  }
   if (la.lot) {                              // publish: the scene half of Lot_LoadObjectLayer, as the probe's `in`
     CRITICAL_SECTION* cs = (CRITICAL_SECTION*)(DWORD_PTR)(la.lot + 0xD0);
     double t = Now();
@@ -286,8 +354,8 @@ static int LoadAAbort() {
 static int LoadAStatus() {
   int pending = 0;
   if (la.state >= 3) { __try { pending = Pending(la.host); } __except (OurFault(GetExceptionInformation()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) { pending = -1; } }
-  Log("loadA status: LoaderA=%d shape %s, state %d, last path %s, lot 0x%016I64X, parked %d, released %d, pending %d, lost %d, per tick %d, budget %d ms",
-      g_loaderA, g_laShape ? "ok" : "FAIL", la.state, la.path == 2 ? "A" : la.path == 1 ? "EA" : "none", la.h.lotId, la.count, la.released, pending, la.lost, la.perTick, g_budgetMs);
+  Log("loadA status: LoaderA=%d shape %s, state %d, last path %s, lot 0x%016I64X, parked %d, released %d, pending %d, lost %d, other %d, per tick %d, budget %d ms",
+      g_loaderA, g_laShape ? "ok" : "FAIL", la.state, la.path == 2 ? "A" : la.path == 1 ? "EA" : "none", la.h.lotId, la.count, la.released, pending, la.lost, la.foreign, la.perTick, g_budgetMs);
   return la.state;
 }
 
@@ -312,6 +380,7 @@ static void LoaderAInit(const wchar_t* ini) {
     { 0x00D78153, "89 37 8B 4E 04 89 4F 04 8B 56 04 89 3A 89 7E 04" }, // append: node+0 next, +4 prev, at the tail
     { 0x00D81CF5, "E8 C6 EE FF FF" }, { 0x00D81D12, "8B CB E8 67 E1 FF FF" }, // ScriptTick, then the init walk
     { 0x00D7F35D, "8D 48 08 A3 14 E5 1E 01" },           // [0x11EE514] = host object, interface at +8
+    { 0x00D7F82C, "8D 8E D8 0B 00 00 E8 F9 88 FF FF" },  // second append path 0xD7F6F0 (host methods 0xD80B80 / 0xD80BA0)
   };
   int ok = 0, n = (int)(sizeof kShape / sizeof kShape[0]);
   DWORD bad = 0;
@@ -353,11 +422,13 @@ static int LaSelfCheck() {
   DWORD a = FakeAppend(H, 1, 0);               // a bind from before our call: not ours
   DWORD tail = RD(H + kListPrev);
   Chk(tail == a, "loadA: tail is the last append");
-  DWORD b = FakeAppend(H, 2, 0), c = FakeAppend(H, 3, 0), d = FakeAppend(H, 4, 0), e = FakeAppend(H, 5, 2);
-  Chk(ParkNew(H, tail) == 3, "loadA: parks the three new state-0 nodes");
+  DWORD b = FakeAppend(H, 2, 0), c = FakeAppend(H, 3, 0), x = FakeAppend(H, 9, 0), d = FakeAppend(H, 4, 0), e = FakeAppend(H, 5, 2);
+  static const u64 kPage[] = { 2, 3, 4, 5, 6 };      // the page's object ids; 9 is a foreign append (0xD7F6F0 path)
+  Chk(ParkNew(H, tail, kPage, 5) == 3 && la.foreign == 1, "loadA: parks the three new state-0 nodes of the page, counts the foreign one");
+  Chk(RD(x + kNodeState) == 0, "loadA: a foreign node after the old tail is left at state 0");
   Chk(RD(a + kNodeState) == 0 && RD(e + kNodeState) == 2 && RD(b + kNodeState) == kParked && RD(d + kNodeState) == kParked, "loadA: old and non-zero nodes untouched");
   g_fakeInitCount = 0; FakeTick(H);
-  Chk(g_fakeInitCount == 1 && g_fakeInits[0] == 1 && RD(c + kNodeState) == kParked, "loadA: a tick inits only the node that is not parked");
+  Chk(g_fakeInitCount == 2 && g_fakeInits[0] == 1 && g_fakeInits[1] == 9 && RD(c + kNodeState) == kParked, "loadA: a tick inits only the nodes that are not parked");
   la.next = 0; la.released = 0; la.lost = 0;
   Chk(Release(H, 2) == 2 && RD(b + kNodeState) == 0 && RD(c + kNodeState) == 0 && RD(d + kNodeState) == kParked, "loadA: release two, in bind order");
   Chk(Pending(H) == 2, "loadA: two released nodes pending");
@@ -369,10 +440,10 @@ static int LaSelfCheck() {
   free((void*)(DWORD_PTR)d);
   FakeTick(H); FakeTick(H); FakeTick(H);        // drain: everything ends at 3 and is erased
   Chk(ListWalk(H, NULL, 0) == 1, "loadA: drained ring keeps only the foreign state-2 node");
-  Chk(ParkNew(H, b) == -1, "loadA: a tail no longer in the list parks nothing");
+  Chk(ParkNew(H, b, kPage, 5) == -1, "loadA: a tail no longer in the list parks nothing");
   DWORD f = FakeAppend(H, 6, 0);
   FakeUnlink(e); free((void*)(DWORD_PTR)e);
-  Chk(ParkNew(H, s) == 1 && RD(f + kNodeState) == kParked, "loadA: from an empty list the sentinel is the tail");
+  Chk(ParkNew(H, s, kPage, 5) == 1 && RD(f + kNodeState) == kParked, "loadA: from an empty list the sentinel is the tail");
   RD(s) = 0;
   Chk(ListWalk(H, NULL, 0) == -1, "loadA: broken ring refused");
   RD(s) = f;
@@ -380,6 +451,7 @@ static int LaSelfCheck() {
   free(la.nodes); free(la.byAddr); la.nodes = NULL; la.byAddr = NULL; la.count = la.next = la.released = la.lost = 0;
   free(mem);
   Chk(NextPerTick(4, 10, 3) == 2 && NextPerTick(1, 10, 3) == 1 && NextPerTick(4, 0.5, 3) == 8 && NextPerTick(4, 1.2, 3) == 5 && NextPerTick(4, 2, 3) == 4 && NextPerTick(kMaxPerTick, 0, 3) == kMaxPerTick, "loadA: batch size control");
+  Chk(HasId(kPage, 5, 6) && !HasId(kPage, 5, 9) && !HasId(kPage, 0, 2), "loadA: id lookup");
   Chk(Bytes((DWORD)(DWORD_PTR)"\x8B\x43\x20", "8B 43 20") && !Bytes((DWORD)(DWORD_PTR)"\x8B\x43\x21", "8B 43 20"), "loadA: byte shape compare");
   int checks = g_checks - c0, fails = g_fails - f0;
   Log("loadA self-check: %s (%d checks, %d failed)", fails ? "FAIL" : "PASS", checks, fails);
@@ -391,10 +463,10 @@ extern "C" void CALLBACK AtlasLoaderASelfCheck(HWND, HINSTANCE, LPSTR, int) { La
 
 // ---- internal calls ----
 
-static int LoadABeginImpl(u64 guid, const void* world, int base) { char w[128]; Str(world, w, sizeof w); return LoadABegin(guid, w, base); }
-static int __cdecl IcLoadABegin(DWORD gLo, DWORD gHi, const void* world, int tickBaseUs) {
+static int LoadABeginImpl(u64 guid, const void* world, int base, int pace) { char w[128]; Str(world, w, sizeof w); return LoadABegin(guid, w, base, pace); }
+static int __cdecl IcLoadABegin(DWORD gLo, DWORD gHi, const void* world, int tickBaseUs, int maxPerTick) {
   int r = -99;
-  __try { r = LoadABeginImpl(gLo | (u64)gHi << 32, world, tickBaseUs); } __except (Fault("LoadA", GetExceptionInformation())) { r = -99; }
+  __try { r = LoadABeginImpl(gLo | (u64)gHi << 32, world, tickBaseUs, maxPerTick); } __except (Fault("LoadA", GetExceptionInformation())) { r = -99; }
   if (r == -99) LoadAAbort();
   return r;
 }
@@ -407,3 +479,9 @@ static int __cdecl IcLoadAStep() {
 static int __cdecl IcLoadAAbort() { return LoadAAbort(); }
 static int __cdecl IcLoadAPath() { return la.path; }
 static int __cdecl IcLoadAStatus() { return LoadAStatus(); }
+static int HurryImpl(const void* why) { char w[160]; Str(why, w, sizeof w); return LoadAHurry(w); }
+static int __cdecl IcLoadAHurry(const void* why) {
+  int r = -99;
+  __try { r = HurryImpl(why); } __except (Fault("LoadA", GetExceptionInformation())) { r = -99; }
+  return r;
+}
