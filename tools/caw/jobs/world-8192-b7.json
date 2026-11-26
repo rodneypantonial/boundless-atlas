@@ -1,0 +1,33 @@
+{
+  "id": "world-8192-b7",
+  "note": "docs/028 §3: first CAW 8192 m try, with the B7 patch DLL (SizeList, PaintIndex, PhysicsRoot on; the host's new step skips the size dialog, so SizeList only proves its log line). Flat 8192 m world, a layer, a lot below and one above 4096 m, a road from (540, 500) north to z 5960 and east to x 5960 (171 + 170 pieces), saved: the paint map has 262,144 tiles, so the save must write version 4 (the w8192 counters line in run1-caw-b7.log says v4 1 or more). Reopened with the DLL and read back. Routing: the save rebuilds it; CAW's routing writer at 8192 m is unread (docs/008 §2.5, 14-bit chunk field), the reopen is the first look. Memory: 8193 x 8193 heights in a 4 GB process (docs/008 §2.5): watch peak address space. Needs a quiet machine, 30-60 min.",
+  "readyTimeoutS": 300,
+  "timeoutMin": 90,
+  "b7": { "SizeList": 1, "PaintIndex": 1, "PhysicsRoot": 1, "Verbose": 0 },
+  "heightmaps": [{ "file": "flat-8192.png", "size": 8192 }],
+  "runs": [
+    { "steps": [
+      { "op": "new", "image": "${out}/flat-8192.png", "heightScale": 100, "timeoutS": 3600 },
+      { "op": "info", "expect": { "sizeX": 8192, "sizeZ": 8192, "lots": 0 } },
+      { "op": "layer" },
+      { "op": "lot", "x": 500, "z": 500, "w": 30, "h": 40 },
+      { "op": "lot", "x": 6000, "z": 6000, "w": 64, "h": 64, "type": "Commercial" },
+      { "op": "road", "path": "540,500;540,5960;5960,5960", "seg": 32, "expect": { "pieces": 341, "joined": 340, "roads": 341 } },
+      { "op": "save", "path": "${out}/Atlas8192B7.world", "timeoutS": 3600 },
+      { "op": "info", "expect": { "sizeX": 8192, "lots": 2, "roads": 341 } },
+      { "op": "close" }
+    ] },
+    { "steps": [
+      { "op": "open", "path": "${out}/Atlas8192B7.world", "timeoutS": 3600 },
+      { "op": "info", "expect": { "sizeX": 8192, "sizeZ": 8192, "lots": 2, "roads": 341 } },
+      { "op": "camera", "x": 5900, "y": 400, "z": 5600, "tx": 6000, "ty": 30, "tz": 6000 },
+      { "op": "wait", "s": 5 },
+      { "op": "screenshot", "path": "${out}/far-corner.png" },
+      { "op": "close" }
+    ] }
+  ],
+  "expect": {
+    "files": [{ "path": "${out}/Atlas8192B7.world", "minBytes": 1000000 }],
+    "maxPeakVirtMB": 3900
+  }
+}
