@@ -1,0 +1,239 @@
+# 044. Terrain tile pager: census, approach, packages (2026-11-26)
+
+Rodney (2026-11-26): build the terrain tile pager and try to move it out of process; use another thread if
+performance is a concern. Goal: EA's per-world terrain arrays (height samples, optimizer copy, and paint / blend
+layers if they are the same kind) no longer need one contiguous in-process block for the whole live area. Only
+tiles near the camera and the Sims stay resident; the rest lives in the out-of-process store (docs/025), fetched on
+demand and prefetched by a worker thread.
+
+Read for this doc: docs/040 (HS-1 sites, branch `research/hard-stops-engine-1126`), docs/041 §4-5 (tile pager
+reserve), docs/025 (OOP store, protocol 2), docs/039 §2 (memory), docs/043 (per-square terrain costs, branch
+`research/bare-squares-1126`), docs/015 §1-2 (paint and height reader census), sims3-modernization ("s3") docs/360
+(optimizer copy lifetime). New disassembly this pass: capstone on Steam 1.67 `game-copy/bin/TS3W.exe` (s3 game
+copy), every function of the optimizer class `0xC87C00..0xC88C00` and its outside callers. No Ghidra run (a game
+chain was running), no game run.
+
+Tags: **[verified]** read in this pass; **[verified NNN]** verified in that doc, not re-read; **[inferred]**;
+**[open]**.
+
+## 0. Verdict
+
+- **The three arrays are not the same kind, and only one of them is a contiguous block in play.**
+  - **Height samples** (N x N x 2, 134.3 MB at 8192 m) and the **optimizer copy** (N x N x 4, 268.5 MB) are *not
+    allocated in plain live play*: the game loads every world in on-demand mode (load mode 1) and builds both only
+    for Build mode terrain edits, Edit Town, bulldoze, saves with dirty terrain and the water grid build
+    [verified s3 360 §2]. They are HS-1's transient contiguous peaks (docs/037, 040), not resident floor.
+  - **Paint / blend layers** are resident in play, but they are not one block: one 32-bit table entry per 16 m
+    tile per layer plus a separate 256-byte heap block per non-uniform tile [verified 015 §1.1]. They cost
+    address space by count, not by contiguity. They are the largest *resident* terrain item at 8192 m (12-26 KB
+    per 64 m square, about 200-420 MB at 8192 m [inferred 043 from 037]; docs/015 §4 estimated about 140 MB).
+- **Chosen for the optimizer copy: (d) + (a).** The out-of-process host owns the whole copy and runs its
+  whole-map consumers (the copy itself, the error pass, the threshold search); the game keeps only a tile cache
+  for the two per-chunk loads of the chunk mesh build, filled from the host by a worker thread, with a
+  synchronous fetch on a miss. The 268.5 MB block and its single contiguous request disappear; the game holds the
+  tile budget (16 MB default, allocated in 1 MB pieces) and nothing contiguous above 1 MB. Exactness comes from a port of EA's whole-map
+  functions proven bit-identical against EA's own bytes in an emulator (TP-1), and from redirecting two loads
+  without touching EA's recursion code.
+- **Kill criteria checked:**
+  - Both per-chunk hot loads can be redirected exactly: each is a three-instruction `row table -> row 0 ->
+    [row0 + idx*4]` sequence with the index in a register and dead scratch registers after it (§2.3) [verified].
+    **Go.**
+  - **The threshold search `0xC88B30` would break (a) alone:** it runs the triangle recursion over *every* chunk up
+    to 16 times (a binary search on the error threshold, §2.2), so through a tile cache it pages the whole copy up
+    to 16 times per call. That is why the whole-map consumers move to the host and only the per-chunk reads stay
+    in process. With that split, no whole-map reader remains in the game. **Go.**
+  - Per-access cost in the game: one integer division (or a reciprocal multiply), a table lookup and a tag check
+    on a hit, against vanilla's stride-N random reads into a 268 MB array that miss the CPU cache on most
+    accesses [inferred]. Chunk builds run only in the edit-mode states above, never in plain play. **Go**; T-3
+    measures it.
+- **Height samples (134.3 MB on demand): (a), a later package (TP-5).** About 12 hook sites plus height-field
+  shapes that keep raw pointers into the array (s3 360 O1) and two s3 detours on the same path (`[HeightCache]`,
+  `[TerrainGrave]`). After TP-1..TP-4 the HS-1 peak is 134.3 MB in one block instead of 402.8 MB in two.
+- **Paint: tile pager of docs/015 §1.4 (TP-6), the in-play lever.** Read-only after load, four read entries,
+  pages by distance. This is where "only tiles near the camera stay resident" buys address space in plain play.
+- **Not chosen:** (b) a reserved, uncommitted flat range with a guard-page handler still reserves the whole
+  268.5 MB range, and address space is the constraint, not commit: **no gain** unless the range is also smaller,
+  which is (c). (c) A smaller live window with re-basing is already the design for region worlds: switch mode
+  (one 2048 m region: 8.4 + 16.8 MB) and window mode (2 x 2 regions: 33.6 + 67.1 MB) (docs/022, 041 §5). It does
+  nothing for a single 8192 m EA world (the strip world, block mode), which is what this pager is for.
+
+## 1. Census: every reader and writer of each array
+
+Columns: pattern (row-major scan, random point, region box), thread, how it can be redirected, cost.
+
+### 1.1 Optimizer copy (N x N x 4: low word height, high word error) [verified this pass unless marked]
+
+Object at `builder+0x68`: `+0x00` row-pointer table (row 0 = the block), `+0x04` threshold word, `+0x08` N,
+`+0x0C` k (N = 2^k + 1), `+0x10` levels, `+0x14` output index vector (or null), `+0x18` / `+0x1C` counters,
+`+0x20` chunks per side, `+0x24` chunk number, `+0x28` / `+0x2C` chunk origin, `+0x30` height scale (float),
+`+0x34` byte.
+
+| # | Site | Role | Pattern | Thread | Redirect | Cost |
+|---|---|---|---|---|---|---|
+| O1 | `0xC883E0` (callers `0xC2424A`, `0xC24FBA`) | sizes N, frees on resize (`0xC88437` / `0xC8843F`), allocates row table (`0xC8847A`) and **block (`0xC884A5`)**, builds row pointers, calls O2 | whole map | caller's: world init / update gate / load job (s3 360 §2; O3 there open) | **replace function** (detour at entry, `thiscall`, `ret 0x10`) | upload of the height rows to the host (134 MB in 256 KB calls, about 0.1 s [inferred from 025 §9.1]) + host build |
+| O2 | `0xC88330` | copies `count` x `count` samples (stride from arg 2) into the low words, pads each row to N with its last sample, copies row `count - 1` into rows `count..N-1` (`memcpy` `0xF7E8A6`), calls O3 | row-major scan, writes | same | moves into the host with O1 (port, TP-1) | host |
+| O3 | `0xC87C60` | error pass: clears every high word (`0xC87C90..0xC87C9E`), local midpoint errors per row, then (only when byte `[0x118454C]` is set) a max-propagation over k levels | whole map, multi-level | same | moves into the host (port, TP-1); the flag byte is read in the game and sent | host |
+| O4 | `0xC88590` load at **`0xC885B9..0xC885C2`** | triangle recursion: error word of the midpoint `(l + r) / 2`, compared with `[+0x04]`; pushes indices into `[+0x14]` when set | region box (one chunk) | chunk build (`0xC26810` from `0xC84090` / `0xC274A0`) | **redirect the load**: 9 bytes `mov edx,[esi]` / `mov ecx,[edx]` / `mov dx,[ecx+edi*4+2]` -> `call` stub + 4 `nop`; in `edi` = index, `esi` = this; out `dx`; `ecx`, `edx` dead after (next use `0xC885B0` / `0xC885DE` / `0xC885FE` reload them) | stub per access |
+| O5 | `0xC88690` load at **`0xC88806..0xC8880E`** | vertex heights: low word of each collected index, times `[+0x30]` | region box (the same chunk's vertices) | chunk build | **redirect the load**: 8 bytes `mov ecx,[eax]` / `mov edx,[ecx]` / `movzx ecx,word [edx+ebx*4]` -> `call` stub + 3 `nop`; in `ebx` = index, `eax` = this (kept, read at `0xC88817`); out `ecx`; `edx` dead; `xmm0` live across (stub must keep XMM) | stub per access |
+| O6 | `0xC888F0` | chunk corners from `[+0x20]`, `[+0x24]`, N; four calls of O4 | index arithmetic only, no copy access | chunk build, threshold search | none needed | - |
+| O7 | `0xC889C0` (one caller `0xC2698B`) | triangle list of one chunk: O6 twice (count, then fill `[+0x14]`), clears `[+0x14]`, then O5 | drives O4 / O5 | chunk build | none needed | - |
+| O8 | `0xC88AB0` (one caller, O9) | runs O6 over **every chunk**, sums counts, stops early past a per-chunk cap | **whole map** | threshold search | moves into the host with O9 | - |
+| O9 | **`0xC88B30`** (callers `0xC242CB`, `0xC24322`, `0xC24364`, `0xC24F39`) | binary search (at most 16 rounds) for the error threshold that fits a triangle budget; returns it as float; leaves `[+0x04]`, `[+0x10]`, `[+0x18]`, `[+0x1C]`, `[+0x20]`, `[+0x24]`, `[+0x28]`, `[+0x2C]` set | **whole map, up to 16 times** | after each copy build, update `0xC85182` / `0xC851D2`, rebuild `0xC605F0` [verified s3 360] | **replace function**; host runs the port and returns the threshold and the field values | one call |
+| O10 | `0xC87C30` (callers `0xC24197` jmp from unload `0xC24190`, `0xC2585E` teardown) | frees block (`0xC87C3F`) and row table (`0xC87C47`), zeroes N | - | unload job | **replace function**: our sentinel -> drop our state and tell the host; else original | - |
+| O11 | `0xC87C10` (caller `0xC260D0`), `0xC87C00` (caller `0xC2682C`) | constructor zeroing / a sub-object init at `+0x08` of another object | no copy access | - | none | - |
+| O12 | `0xC26810` | reads `optimizer+8` (N) at `0xC268D1` only; the other `+0x68` uses in it are a vtable slot of another object (`0xC26CF4`) | - | chunk build | none (N stays real) | - |
+| O13 | `0xC24260`, `0xC24330` | test the optimizer pointer, call O9 | - | - | none | - |
+
+- Outside callers into `0xC87C00..0xC88C00` (rel32 scan of `.text`): exactly the list above plus `0xC88BF0`, a
+  different function after the class (callers `0xB603CA`, `0xC0B0CA`, `0xC88FC4`) [verified]. No immediate
+  reference to any class function. A reader that walks the row table by hand outside the class was not searched
+  across the whole image [inferred none; s3 360 §3 found none on the camera, routing and save paths].
+- So after the patches, **the copy's slots are read in the game only at O4 and O5**, and both read inside the
+  chunk box of `[+0x20]` / `[+0x24]` [verified O6 arithmetic: corners at `(cs*cx, cs*cz)` with
+  `cs = (N - 1) / chunks`, midpoints only between them].
+
+### 1.2 Height samples (N x N x 2, on demand) [verified 015 §2.2 / s3 360 unless marked]
+
+| # | Reader | Pattern | Thread | Redirect | Note |
+|---|---|---|---|---|---|
+| H1 | height-field cell shapes `0xC2A840` (callers `0xC2EECB`, `0xC8334A`, `0xC84460` [verified]): base + cell offset + stride, sampled through `0xC29C60` (vtable slot `0x1076934`); clone `0xC2AAF0` | random point inside a cell | sim (rays: routing, script height, camera, picking) | virtual slot + clone | shapes keep raw pointers, freed array not swapped (s3 360 O1); s3 detours `0xC2A570`, `0xC2A840` |
+| H2 | bilinear `0xC29EE0` | random point (4 samples); the water build sweeps the whole map | sim / load | replace function | |
+| H3 | height-field chunk mesh `0xC24380` | region box (every second sample of a cell) | main | getter call site + stride | |
+| H4 | normal / light maps `0xC245D0`, `0xC28140`, `0xC25C30` | region box | main | getter call sites | |
+| H5 | accessors `0xAA83D0` (kd-tree builder `0xC87420`), `0xAA8410` | 1 / 4 samples, chunk-local | main | replace functions | |
+| H6 | optimizer copy (O1 above) | row-major, whole map | - | **solved by TP-3**: the upload reads it once | |
+| H7 | water grid's private height map `0xC2A370` (`0x672B19`), released at `0x673222` | whole map, transient | load / rebuild | own package (TP-7) | 134.3 MB more at 8192 m |
+| H8 | saver `0xAA8360` | whole array | "Save World" tool only | none needed in the game | |
+| H9 | loader `0xAA8640` alloc `0xAA86FB` (null-checked), free `0xAA87ED` | whole array | load job | load into tiles | |
+
+### 1.3 Paint and blend layers (resident) [verified 015 §1.2]
+
+Nine reader functions P1-P9 of one class: rect copies `0xC22360` / `0xC22390`, presence `0xC23800` /
+`0xC23820`, triangle test `0xC22EF0`, point reads `0xC21FF0` / `0xC22050`, savers, loaders, free. Writers only in
+the loaders: read-only after load. Thread: main (chunk build), sim (save, lot change, P5 routing points). Pattern:
+region boxes near the camera (P1-P3, P6), random points (P5, world-builder vector, small, stays resident).
+
+### 1.4 Other terrain users named in the request
+
+| Item | What it is | Array? | Verdict |
+|---|---|---|---|
+| Cell builders `0xC8035E`, `0xC83D70` | inside the stored-data path `0xC83D00` (callers `0xC84AF2`, `0xC84F84`, `0xC852B1`): build a resource key from the cell's x / y (`[esi+4]`, `[esi+8]`), type `0xAE39399F`, and load it through the resource manager (`0xC7EDB0`, `0x4AFD20`) [verified] | no: per-cell resources, cached by EA's resource cache | not part of this pager; residency is G-481 (docs/043) |
+| Water | H7 (transient second height map), water grid `0x6729D0` | yes, transient | TP-7 |
+| Routing | route planner reads heights through H1 rays only when the map is loaded; otherwise stored kd-tree shapes [inferred s3 360 §8] | no in play | exactness check in TP-4 |
+| Picking | terrain rays `0xC2A570`, `0xC2A6D0` -> H1 | no in play | exactness check in TP-4 |
+| Paint load | loaders P8 (`0xC238E0`, `0xC23CB0`), reload job `0xC62AC0` | per-tile blocks | TP-6 |
+
+## 2. The approach in detail
+
+### 2.1 Address-space math (8192 m; per 64 m square from docs/043)
+
+| Item | Per 64 m square | 8192 m vanilla | With TP-1..TP-4 | With TP-5 | With TP-6 |
+|---|---|---|---|---|---|
+| Optimizer copy (HS-1 paths only) | 16 KB | **268.5 MB, one block** | tile budget, default 16 MB in 1 MB pieces; nothing larger | same | same |
+| Height samples (HS-1 paths only) | 8 KB | 134.3 MB, one block | 134.3 MB, one block | tile budget 8-34 MB [inferred 015 §2.4] | same |
+| Water build second map (transient) | 8 KB | 134.3 MB | 134.3 MB | 134.3 MB (TP-7) | same |
+| Paint / blend (resident) | 12-26 KB | 200-420 MB [inferred 043] | same | same | resident set near the camera, about 11-29 MB per 2048 m of view [inferred 043] |
+| **HS-1 peak, two blocks** | | **402.8 MB** (537 with water) | **150 MB** (284 with water) | **24-50 MB** + water | |
+| Largest single request | | 268.5 MB | 134.3 MB | 134.3 MB (water) until TP-7 | |
+
+- Against docs/039 §2.2: the 8192 m content budget is 262-1,112 MB and the save low point has about a 400 MB
+  margin. TP-1..TP-4 take 252 MB off every HS-1 moment, including the dirty-terrain save, which is the peak to plan
+  for (s3 360 §8).
+- The channel view is 2 MB and already mapped when any Apex service is on (docs/025 §4.1); the host memory
+  (268.5 MB plus a copy of the heights, 134 MB) is 64-bit and outside the constraint.
+
+### 2.2 Why the threshold search must leave the game
+
+`0xC88B30` sets `[+0x20]` = chunks per side and searches `[+0x04]` between 0 and 0xFFFF; each round calls
+`0xC88AB0`, which runs `0xC888F0` (four recursions of O4) for every chunk (`(N / chunks)^2` iterations at
+`0xC88ACB`) and stops early when a chunk passes the cap (argument 3). At low thresholds the recursion touches most
+midpoints. Through a 16 MB tile cache that is the whole 268.5 MB pulled up to 16 times per call: seconds of IPC on
+the calling thread. In the host it is the same code over a flat 64-bit array.
+
+### 2.3 Redirected loads (exact by construction)
+
+The game keeps running EA's own O6 / O7 recursion and vertex code; only the two loads change. The stub returns the
+same 16-bit word the vanilla load would return, given a tile cache filled with the host's copy, so the triangle
+lists and vertex heights are identical if and only if the host's copy is identical. That one condition is what
+TP-1 proves: the host port of O2 + O3 (and O8 / O9) against EA's bytes run in an emulator on synthetic height maps.
+
+Stub contract: O4 in `edi`, out `dx`, may clobber `ecx` / `edx`, keeps everything else and the flags are dead
+(`cmp` follows). O5 in `ebx`, out `ecx` zero-extended, may clobber `edx`, keeps `eax` and **all XMM registers**
+(`xmm0` is live across the site).
+
+### 2.4 Tile cache and threads
+
+- Tile = 64 x 64 slots x 4 bytes = 16 KB, key `(tz, tx)`; lookup table `(N / 64 + 1)^2` entries (66 KB at
+  8192 m). Fixed pool of slots allocated once per build (budget / 16 KB, in 1 MB pieces), so eviction reuses memory and nothing
+  big is allocated during play.
+- Hit path (lock-free): table entry -> slot, read the word, re-check the slot's tag; a mismatch (evicted and
+  refilled meanwhile) goes to the slow path. Writers clear the tag before refilling and set it after (x86 store
+  order).
+- Miss: synchronous fetch from the host on the calling thread (counter `tpMiss`, latency histogram), insert,
+  evict least recently used.
+- Prefetch worker: driven by the camera position and the selected / household Sims' positions (read on the main
+  thread into a small shared ring), it fetches the tiles of the chunks around them in batches (16 tiles per
+  256 KB call).
+- Host loss mid-build: the copy cannot be served, so the game stands down to vanilla: the original `0xC883E0` is
+  called on the still-loaded height map (EA's own allocation), and the stubs switch to the vanilla row 0. This is
+  vanilla behaviour, not an Atlas fallback path (docs/025 §6.1).
+
+### 2.5 Household rule
+
+The pager changes no Sim state and no result: every reader sees bit-identical values (§2.3), so household Sims see
+vanilla terrain results. Prefetch priority is the only place Sims appear: household and selected Sims' positions
+are prefetch sources, never skipped.
+
+## 3. Packages and handoffs
+
+Wall-clock for Claude with agents and Rodney's help. Game jobs listed separately.
+
+| Package | Content | Effort | Game jobs | Depends on | Status |
+|---|---|---|---|---|---|
+| **TP-0** | this doc: census, approach, math | done | 0 | - | **done** |
+| **TP-1** | exactness core: portable C++ port of O2, O3, O6/O4 (count mode), O8, O9 (`native/atlas/terrainopt.h`), and an emulator oracle that runs EA's own bytes from the game copy on synthetic height maps and compares every slot and every threshold | 1-2 h | 0 | - | see §5 |
+| TP-2 | host side: tile store ops in `atlas-oop.dll` (protocol 3): `OptBegin` (N, k, count, flag, scale, generation), `OptPut` (rows), `OptBuild`, `OptTiles` (up to 16 tiles per call), `OptThreshold` (O9 arguments -> threshold + fields), `OptEnd`; counters in `Drain` | 45-60 min | 0 | TP-1 | |
+| TP-3 | game side: `[Terrain] TilePager=0` in `atlas.ini`, detours O1 / O9 / O10, load patches O4 / O5, tile cache, prefetch worker, sync miss with counter, stand-down to vanilla on host loss, drop everything on unload and quit, light-key log lines, shape checks (N, k, chunk box), install through main's install gate (`tools/atlas-oop-install.ts`); offline self-check: synthetic maps through the stub path vs the flat array | 1.5-2 h | 0 | TP-2 | |
+| TP-4 | queue on the s3 branch from `feature/atlas-main3-queues-1126`, dry-run only: 8192 m strip world and 2048 m world, pager on vs off, largest free block, misses, fetch latency, frame / tick p99, exactness compare (pick, routing, terrain height at fixed points, chunk triangle counts) | 30-45 min | 4-6 (when run) | TP-3 | |
+| TP-5 | height samples in tiles (H1-H5, H9) | 3-5 h | 2-3 | TP-4 result; s3 360 O1 | reserve |
+| TP-6 | paint tile pager (docs/015 §1.4) | 3-4 h | 2-3 | sidecar of resource 0x3D8632D0 | reserve, biggest in-play lever |
+| TP-7 | water grid second height map (H7): build from the host or tiles | 1-2 h | 1-2 | TP-5 | reserve |
+
+**Handoff rule:** each package ends with a commit, a status line in §5 and the next package's first step. A new
+agent resumes from §5.
+
+## 4. Tests
+
+- **Offline (TP-1, TP-3):** synthetic height maps (flat, ramp, random, ridge, spikes at tile seams, sizes
+  `count` in {2, 3, 16, 17, 33, 100, 129, 257, 513}, flag byte 0 and 1): emulator(EA bytes) == port for every slot,
+  and for O9 the threshold and every field; then the stub path through the tile cache == the flat array for every
+  index, with a cache budget smaller than the map so eviction runs.
+- **Game (TP-4, dry run only today):** T-1 8192 m strip: Edit Town entry and one bulldoze, pager off vs on:
+  largest free block before / at the peak, `tpMiss`, fetch latency p50 / p99, frame p99 during the chunk rebuild;
+  T-2 the same on the 2048 m world (no regression where HS-1 is harmless); T-3 exactness: chunk triangle counts per
+  chunk and terrain heights / picks / route lengths at fixed points, on vs off.
+
+## 5. Status and handoff
+
+- 2026-11-26: TP-0 written. Next: TP-1.
+
+## 6. Claims
+
+| ID | Claim | Based on | Tag |
+|---|---|---|---|
+| V-044-1 | The copy's slots are read in the game only at `0xC885BD` (error word) and `0xC8880A` (height); written only by `0xC88330` and `0xC87C60` | disassembly of `0xC87C00..0xC88C00`; rel32 scan of all outside callers | verified (class range + callers); whole-image hand walk of the row table not excluded |
+| V-044-2 | `0xC88B30` runs the triangle recursion over every chunk up to 16 times | `0xC88B70..0xC88BCF` (16-round loop), `0xC88AB0` chunk loop | verified |
+| V-044-3 | Registers `ecx` / `edx` are dead after the O4 load; `edx` is dead after the O5 load and `eax` / `xmm0` are live | `0xC885B0..0xC885FE`, `0xC88806..0xC88847` | verified |
+| V-044-4 | `0xC26810` reads only N from the optimizer | `0xC268CE..0xC268D1`; other `+0x68` uses are a vtable slot of another object | verified |
+| V-044-5 | `0xC83D70` / `0xC8035E` are per-cell resource loads (type `0xAE39399F`), not array readers | `0xC83D50..0xC83DA2`, `0xC80330..0xC80364` | verified |
+| I-044-1 | Neither the height map nor the copy exists in plain live play | s3 360 §2 (load mode 1) | verified there, not re-read |
+| I-044-2 | The stub costs less per access than vanilla's cache misses | stride-N reads into a 268 MB array | inferred, T-1 |
+| I-044-3 | The host build plus upload takes about as long as EA's in-process build | 025 §9.1 bandwidth; error pass size | inferred, T-1 |
+
+## 7. Open
+
+- G-486: thread of the load job and the chunk builds that reach O4 / O5 (s3 360 O3); the tile cache is built for
+  more than one reader thread either way.
+- G-487: value of the flag byte `[0x118454C]` in the game (the error pass's second phase); TP-1 covers both values.
+- G-488: chunks per side (`[+0x20]`) and the budget arguments the game passes to `0xC88B30`; sets the prefetch box.
+- G-481 (docs/043): residency of the per-cell terrain resources.
