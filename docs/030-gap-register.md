@@ -550,13 +550,13 @@ Severity: **GAME** = blocks a game run, **SHIP** = blocks a ship, **NICE** = nic
 | G-444 | 039 §2.3 | largest-free-block loss per world switch over many legs (one round trip measured: 0 MB) | regions | NICE | T6: s3 `travel-3x-session`, five legs | 1 job |
 | G-445 | 039 §3.2, I-039-3 | native limit on world entries per save; away-to-away travel leg (region A to B, neither home); Traveler's handling of it not read | regions | SHIP | read Traveler's departure flow (cite only); T7 trip to three installed worlds + reload | 30 min static + 1-2 jobs |
 | G-446 | 039 §3.2 item 3 | compat with NRaas Traveler when both replace the departure flow | regions, compat | SHIP | stand-down rule per s3 compat track | design 30 min |
-| G-486 | 044 §1.2, C-044-4 | live bytes per `SimDescription` with its graph (17-45 KB inferred, ceiling 95), per relationship pair, per mini | farDesc, W8192 | SHIP | D0 MemDiag job (044 §5, arms a-c) | 1-2 h + 3 jobs |
-| G-487 | 044 §2 item 3, C-044-5 | Boehm heap growth rule in EA's build (when it leaves the 352 MB start size; live + 100-170 MB inferred) | farDesc, W8192 | NICE | static read of the expand decision in the collector, or D0-b heap steps | 30 min |
-| G-488 | 044 §3.1, §5 D0-d | size of the related set R in real play (200-500 inferred) | farDesc | SHIP | D0-d: 2 sim days on Bridgeport aged with an R census line | 1 job |
-| G-489 | 044 §3.2, C-044-1 | full a / b / c table of every walker of `sHouseholdList`, `sAllRelationships`, `sMiniSims` and wrappers; class (b) list in 044 §3.4 is partial | farDesc | GAME | MH-1 static CSV | 2-3 h |
-| G-490 | 044 §3.4, C-044-6 | class (b) picks whose EA predicate cannot be written as a facet superset | farDesc | SHIP | MH-1 per-site read, MH-6 selftest | in MH-6 |
-| G-491 | 044 §3.6 item 5 | NRaas StoryProgression with far households outside `sHouseholdList` (population control sees R only) | farDesc, compat | SHIP | MH-9 stand-down rule or census hook | 2-4 h |
-| G-492 | 044 §3.8, C-044-8 | materialise cost per far household (1-5 ms inferred) inside the loader A budget | farDesc | NICE | MH-4 timers | in MH-4 |
+| G-486 | 045 §1.2, C-045-4 | live bytes per `SimDescription` with its graph (17-45 KB inferred, ceiling 95), per relationship pair, per mini | farDesc, W8192 | SHIP | D0 MemDiag job (045 §5, arms a-c) | 1-2 h + 3 jobs |
+| G-487 | 045 §2 item 3, C-045-5 | Boehm heap growth rule in EA's build (when it leaves the 352 MB start size; live + 100-170 MB inferred) | farDesc, W8192 | NICE | static read of the expand decision in the collector, or D0-b heap steps | 30 min |
+| G-488 | 045 §3.1, §5 D0-d | size of the related set R in real play (200-500 inferred) | farDesc | SHIP | D0-d: 2 sim days on Bridgeport aged with an R census line | 1 job |
+| G-489 | 045 §3.2, C-045-1 | full a / b / c table of every walker of `sHouseholdList`, `sAllRelationships`, `sMiniSims` and wrappers; class (b) list in 045 §3.4 is partial | farDesc | GAME | MH-1 static CSV | 2-3 h |
+| G-490 | 045 §3.4, C-045-6 | class (b) picks whose EA predicate cannot be written as a facet superset | farDesc | SHIP | MH-1 per-site read, MH-6 selftest | in MH-6 |
+| G-491 | 045 §3.6 item 5 | NRaas StoryProgression with far households outside `sHouseholdList` (population control sees R only) | farDesc, compat | SHIP | MH-9 stand-down rule or census hook | 2-4 h |
+| G-492 | 045 §3.8, C-045-8 | materialise cost per far household (1-5 ms inferred) inside the loader A budget | farDesc | NICE | MH-4 timers | in MH-4 |
 
 ## 5. docs/022 kill criteria status (§10)
 

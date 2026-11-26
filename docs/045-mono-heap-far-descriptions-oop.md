@@ -1,4 +1,4 @@
-# 044. Mono heap and far Sims: what the state machine leaves behind, filtered view, out-of-process description store (2026-11-26)
+# 045. Mono heap and far Sims: what the state machine leaves behind, filtered view, out-of-process description store (2026-11-26)
 
 Question (Rodney, 2026-11-26): "Mono script heap growth with more Sims and lots: why is this an issue when we
 converted far Sims to state machines? If state machine memory is big, move that off process too." Coordinator
@@ -289,11 +289,11 @@ answer for generated populations; this store is for EA-written and promoted ones
 
 | Id | Claim | Tag |
 |---|---|---|
-| C-044-1 | All description enumeration in EA scripts goes through `sHouseholdList`, `sAllRelationships`, `sMiniSims` or a by-id lookup; counts as in §3.2 | verified (decompile count, regex; field reads inlined in other classes would show up as name matches) |
-| C-044-2 | `sAllRelationships` is keyed by description objects, so a pair needs both objects resident | verified |
-| C-044-3 | Genealogy nodes hold either a description or a mini | verified (fields) |
-| C-044-4 | Per resident far Sim 17-45 KB live (ceiling 95 KB) | inferred, D0 settles |
-| C-044-5 | Heap leaves its start size at live data of about 180-250 MB | inferred from s3 199 numbers, growth rule not read |
-| C-044-6 | Superset filter + rejection draw equals EA's pick distribution over the full pool | inferred (standard), MH-6 selftest |
-| C-044-7 | Eviction after load returns no address space; far records must be born out of process | verified mechanism (s3 198, 344), consequence inferred |
-| C-044-8 | Materialisation 1-5 ms per household | inferred from docs/023 |
+| C-045-1 | All description enumeration in EA scripts goes through `sHouseholdList`, `sAllRelationships`, `sMiniSims` or a by-id lookup; counts as in §3.2 | verified (decompile count, regex; field reads inlined in other classes would show up as name matches) |
+| C-045-2 | `sAllRelationships` is keyed by description objects, so a pair needs both objects resident | verified |
+| C-045-3 | Genealogy nodes hold either a description or a mini | verified (fields) |
+| C-045-4 | Per resident far Sim 17-45 KB live (ceiling 95 KB) | inferred, D0 settles |
+| C-045-5 | Heap leaves its start size at live data of about 180-250 MB | inferred from s3 199 numbers, growth rule not read |
+| C-045-6 | Superset filter + rejection draw equals EA's pick distribution over the full pool | inferred (standard), MH-6 selftest |
+| C-045-7 | Eviction after load returns no address space; far records must be born out of process | verified mechanism (s3 198, 344), consequence inferred |
+| C-045-8 | Materialisation 1-5 ms per household | inferred from docs/023 |
