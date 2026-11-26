@@ -65,13 +65,14 @@ namespace Atlas
             World.OnWorldQuitEventHandler += delegate { OnQuit(); };
         }
 
-        static void Say(string line) { try { SeedNative.Log(line); } catch (Exception) { } }
+        static void Say(string line) { if (AtlasNative.Has(AtlasNative.kSeed)) { try { SeedNative.Log(line); } catch (Exception) { } } }
 
         static bool On()
         {
             if (sState != 0) return sState == 1;
             sState = -1;
             int sw, native;
+            if (!AtlasNative.Has(AtlasNative.kSeed)) return false; // never call a missing internal call (AtlasNative.cs)
             try { sw = SeedNative.Switch("SeedSims"); sVerbose = SeedNative.Switch("Verbose"); native = SeedNative.Switch("Version"); }
             catch (Exception) { return false; }  // asi without seedsims.cpp, or SeedSims=0: nothing registered
             if (sw != 1) return false;

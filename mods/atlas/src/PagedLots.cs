@@ -107,6 +107,7 @@ namespace Atlas
         public static void Start()
         {
             Halt();
+            if (!AtlasNative.Has(AtlasNative.kP1)) return; // never call a missing internal call (AtlasNative.cs)
             try { if (Native.Version() <= 0) return; } catch (Exception) { return; }
             sInstance = new PollTask();
             Simulator.AddObject(sInstance);
@@ -232,14 +233,14 @@ namespace Atlas
 
         public static void Say(string line)
         {
-            try { Native.Log(line); } catch (Exception) { }
+            if (AtlasNative.Has(AtlasNative.kP1)) { try { Native.Log(line); } catch (Exception) { } }
         }
 
         // The world is gone: nothing of this session's lot state holds any more. A paged-in lot may still be verified
         // against the page header after a reload (stage 4); a page that was out when the world closed is abandoned.
         public static void WorldQuit()
         {
-            try { if (Native.LoadAAbort() != 0) Say("atlas:loadA world-quit lot=0x" + sLot.ToString("X16") + " loader A was in flight; parked proxies released"); } catch (Exception) { }
+            if (AtlasNative.Has(AtlasNative.kP1)) try { if (Native.LoadAAbort() != 0) Say("atlas:loadA world-quit lot=0x" + sLot.ToString("X16") + " loader A was in flight; parked proxies released"); } catch (Exception) { }
             if (sStage == kWritten || sStage == kDropped) { Say("p1: world quit with a page out (stage " + sStage + "); the page is abandoned"); sStage = kNone; sLot = 0; }
             else if (sStage == kIn) sStage = kInReloaded;
             // docs/031 §7: the statics map holds strong refs to the world's objects; rebuilt on the next page-out (BuildStatics)
@@ -263,6 +264,8 @@ namespace Atlas
         public static string Start(string text)
         {
             if (sBusy || sQueued != null) throw new InvalidOperationException("p1: a command is still running");
+            string missing = AtlasNative.Missing(AtlasNative.kP1);
+            if (missing != null) { AtlasNative.Say("p1: RESULT REFUSED " + missing); throw new InvalidOperationException("p1: RESULT REFUSED " + missing); }
             if (Native.Version() <= 0) throw new InvalidOperationException("p1: native probe off");
             sResult = null; sQueued = sCommand = text ?? "";
             return "queued";
@@ -274,6 +277,7 @@ namespace Atlas
             bool busy = sBusy || sQueued != null, pass = !busy && sResult != null && sResult.StartsWith("p1: RESULT PASS");
             r["busy"] = busy; r["pass"] = pass; r["failed"] = !busy && sResult != null && !pass;
             r["result"] = sResult ?? ""; r["command"] = sCommand ?? ""; r["stage"] = sStage; r["damaged"] = sDamaged;
+            r["native"] = AtlasNative.Has(AtlasNative.kP1); // the harness waits for true before its first Start (never calls a missing call)
             return r;
         }
 
@@ -308,6 +312,8 @@ namespace Atlas
             string r;
             try
             {
+                string missing = AtlasNative.Missing(AtlasNative.kP1);
+                if (missing != null) { AtlasNative.Say("p1: RESULT REFUSED " + missing); return "p1: RESULT REFUSED " + missing; }
                 if (Native.Version() <= 0) return "p1: RESULT REFUSED native probe off";
                 sPick = 0;
                 if (arg == ulong.MaxValue) { arg = sLot; if (arg == 0) { Say("p1: RESULT REFUSED no last paged lot for 'same'"); return "p1: RESULT REFUSED no last paged lot for 'same'"; } }
@@ -908,7 +914,8 @@ namespace Atlas
             try { LoadSaveManager.ObjectGroupSaving += OnGroupSaving; sSaveHook = true; }
             catch (Exception e) { Say("atlas:loadA save-hook-failed lot=0x0000000000000000 LoadSaveManager.ObjectGroupSaving not hooked: " + e.GetType().Name); }
             int on;
-            try { on = Native.LoadASaveDrain(-1); } catch (Exception) { on = -1; }
+            if (!AtlasNative.Has(AtlasNative.kP1)) on = -1;
+            else try { on = Native.LoadASaveDrain(-1); } catch (Exception) { on = -1; }
             if (on != 0) return; // LoaderA=0 or shape check failed: no save bracket handler for loader A
             string why = SaveBracket.Register("loadA", 10, delegate(string kind, bool travelling) { SaveDrain(kind); return null; },
                 delegate(object token, string kind, uint result) { SaveDrainEnd(); });
@@ -922,6 +929,7 @@ namespace Atlas
         internal static void SaveDrain(string what)
         {
             int left;
+            if (!AtlasNative.Has(AtlasNative.kP1)) return;
             try { left = Native.LoadASaveDrain(1); } catch (Exception) { return; }
             if (left == -2) return; // loader A not in flight
             int passes = 0;
@@ -940,12 +948,12 @@ namespace Atlas
 
         internal static void SaveDrainEnd()
         {
-            try { Native.LoadASaveDrain(0); } catch (Exception) { }
+            if (AtlasNative.Has(AtlasNative.kP1)) { try { Native.LoadASaveDrain(0); } catch (Exception) { } }
         }
 
         static void OnGroupSaving(IScriptObjectGroup group)
         {
-            try { Native.LoadAHurry("a save is writing"); } catch (Exception) { }
+            if (AtlasNative.Has(AtlasNative.kP1)) { try { Native.LoadAHurry("a save is writing"); } catch (Exception) { } }
         }
 
         // For the harness: caps loader A's release batch for the next loadA and releases only every everyTicks ticks

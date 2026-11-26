@@ -35,10 +35,11 @@
 #include <stdio.h>
 #include <stdarg.h>
 #include <string.h>
+#include "atlas_icall.h"
 
 // 0.<minor>.<patch>, no feature tag (docs/031 §5.2): main bumps <patch> once per merged branch. Each feature keeps
 // its own integer, all printed on the start line; queues read back the feature integer plus "atlas 0\.3\.\d+".
-#define ATLAS_VERSION "0.3.9"
+#define ATLAS_VERSION "0.3.10"
 extern const int g_verP1, g_verLoadA, g_verW8192, g_verRings, g_verFz, g_verRb, g_verOop, g_verSeed;  // pagedlots.cpp, loadera.inl,
                                                                     // world8192.cpp, rings.cpp, freeze.cpp, rebase.cpp, oop.cpp,
                                                                     // seedsims.cpp
@@ -126,7 +127,7 @@ static DWORD WINAPI SceneQuadTree(LPVOID) {
 // Always-on script log: Atlas.AtlasNative::Log (mods/atlas/src/AtlasNative.cs) is registered whenever atlas.asi loads on
 // Steam 1.67, whatever the switches say, so always-on script code (the save bracket) reaches atlas.log with every
 // feature off. Rate limit: the first kLogFirst lines per code (first two words), then one notice and a count at each
-// power of two. 5 ms poll like freeze.cpp: the calls must exist before the tuning loader runs.
+// power of two. Registered through AtlasIcallsAdd (below), like every other group.
 static const DWORD kLogHostStamp = 0x52DEC247, kLogHostSize = 0x00E5A000, kLogScriptHostPP = 0x011EE514, kLogAddIcall = 0x00E82550;
 static const LONG kLogFirst = 20;
 static struct { char key[48]; LONG n; } g_logKinds[32];
@@ -156,16 +157,49 @@ static void __cdecl IcAtlasLog(const void* ms) {
   else if (!(c & (c - 1))) Log("atlas:log '%s': %ld lines so far, only the first %ld are written", g_logKinds[slot].key, (long)c, (long)kLogFirst);
 }
 
+// ---- internal calls (atlas_icall.h): one wait and one registration path for every feature ----
+// The script domain, or 0 while Mono is not up. [0x11EE514] is the host object H (0xD7F360 stores it); its Mono state is
+// the interface at H+8 ([0x11D4BBC] = H+8, 0xD7F37E), whose methods keep the domain at this+0xAC4: MonoScriptHost_Init
+// 0xD7E560 (this = H+8, it passes H as [esi-8]) writes mono_interp_init's domain there at 0xD7E616, mono_array_new's
+// caller 0xD710A0 reads it. So the domain is H+0xACC (verified, capstone on Steam 1.67). Up to 0.3.9 every wait read
+// H+0xAC4, which nothing writes: the waits never ended and no Atlas internal call was ever registered in the game.
+static DWORD ScriptDomain(DWORD* hostOut) {
+  DWORD host = 0, dom = 0;
+  if (Rd(kLogScriptHostPP, &host) && host) Rd(host + 8 + 0xAC4, &dom);
+  *hostOut = host;
+  return dom;
+}
+static SRWLOCK g_icLock = SRWLOCK_INIT;
+static volatile LONG g_icGroups;  // bit per group: all its calls are registered
+static bool g_icProbe;            // Atlas.AtlasNative::Registered is registered (under g_icLock)
+static int __cdecl IcRegistered(int group) { return group > 0 && group < 32 ? (int)((g_icGroups >> group) & 1) : 0; }
+
+bool AtlasIcallsAdd(int group, const char* who, const AtlasIcall* ics, int n) {
+  typedef void(__cdecl* AddIcall)(const char*, const void*);
+  const AddIcall add = (AddIcall)(DWORD_PTR)kLogAddIcall;
+  const DWORD t0 = GetTickCount();
+  DWORD host = 0, dom = 0, next = 10000;
+  while (!(dom = ScriptDomain(&host))) {
+    const DWORD ms = GetTickCount() - t0;
+    if (ms >= 600000) { Log("atlas:icalls %s SKIP no script domain in 600 s (host 0x%08lX): %d internal calls not registered", who, host, n); return false; }
+    if (ms >= next) { Log("atlas:icalls %s waiting %lu s: host [0x011EE514] = 0x%08lX, domain [host+0xACC] = 0", who, ms / 1000, host); next += 10000; }
+    Sleep(5);
+  }
+  AcquireSRWLockExclusive(&g_icLock);
+  if (!g_icProbe) { add("Atlas.AtlasNative::Registered", (const void*)IcRegistered); g_icProbe = true; }  // before any group bit
+  for (int i = 0; i < n; i++) add(ics[i].name, ics[i].fn);
+  InterlockedOr(&g_icGroups, 1L << group);
+  ReleaseSRWLockExclusive(&g_icLock);
+  Log("atlas:icalls %s: %d registered %lu ms after start of wait (domain 0x%08lX), group %d flag set", who, n, GetTickCount() - t0, dom, group);
+  return true;
+}
+
 static DWORD WINAPI AtlasNativeBoot(LPVOID) {
   const BYTE* img = (const BYTE*)GetModuleHandleA(NULL);
   const BYTE* nt = img + *(const LONG*)(img + 0x3C);
   if (*(const DWORD*)(nt + 8) != kLogHostStamp || *(const DWORD*)(nt + 0x50) != kLogHostSize) { Log("atlas:log SKIP not-steam-1.67, Atlas.AtlasNative::Log not registered"); return 0; }
-  for (int i = 0; ; i++, Sleep(5)) {
-    DWORD host = *(const DWORD*)(DWORD_PTR)kLogScriptHostPP;
-    if (host && Readable(host + 0xAC4, 4) && *(const DWORD*)(DWORD_PTR)(host + 0xAC4)) break;
-    if (i == 120000) { Log("atlas:log SKIP no-script-host (600 s)"); return 0; }
-  }
-  ((void(__cdecl*)(const char*, const void*))(DWORD_PTR)kLogAddIcall)("Atlas.AtlasNative::Log", (const void*)IcAtlasLog);
+  static const AtlasIcall kIcs[] = { { "Atlas.AtlasNative::Log", (const void*)IcAtlasLog } };
+  if (!AtlasIcallsAdd(kIcGroupLog, "log", kIcs, 1)) return 0;
   Log("atlas:log native on, 1 internal call registered (Atlas.AtlasNative::Log)");
   return 0;
 }

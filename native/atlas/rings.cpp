@@ -53,6 +53,7 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
+#include "atlas_icall.h"
 #include <math.h>
 
 #define RINGS_VERSION 2  // 2: the save guard decides in the managed SaveBracket gate; 0x742A50 is the backstop
@@ -767,13 +768,7 @@ static DWORD WINAPI Boot(LPVOID) {
       g_cloudsLive ? "on" : "off");
   if (g_fogLive) Log("atlas:fog apex=%s: we set EA's fog inputs only; what the bridge draws is Apex's (look job screenshots)", GetModuleHandleA("ApexRadiance.asi") ? "present" : "absent");
   if (!g_fogLive && !g_impLive && !g_guardLive && !g_cloudsLive) return 0;
-  // the script host's domain exists once Mono is up (host = [0x11EE514], domain at +0xAC4); same wait as pagedlots.cpp
-  for (int i = 0; i < 1200; i++, Sleep(500)) {
-    DWORD host = Readable(0x011EE514, 4) ? RD(0x011EE514) : 0;
-    if (host && Readable(host + 0xAC4, 4) && RD(host + 0xAC4)) break;
-    if (i == 1199) { Log("atlas:rings FAULT step=icalls no script host in 600 s (script half idle; hooks stay inert)"); return 0; }
-  }
-  static const struct { const char* name; const void* fn; } kIcs[] = {
+  static const AtlasIcall kIcs[] = {
     { "Atlas.RingsNative::Tick", (const void*)IcTick }, { "Atlas.RingsNative::SquareM", (const void*)IcSquareM },
     { "Atlas.RingsNative::Begin", (const void*)IcBegin }, { "Atlas.RingsNative::Viewer", (const void*)IcViewer },
     { "Atlas.RingsNative::Lot", (const void*)IcLot }, { "Atlas.RingsNative::Commit", (const void*)IcCommit },
@@ -785,7 +780,7 @@ static DWORD WINAPI Boot(LPVOID) {
     { "Atlas.RingsNative::Refused", (const void*)IcRefused }, { "Atlas.RingsNative::Clouds", (const void*)IcClouds },
     { "Atlas.RingsNative::IniSet", (const void*)IcIniSet }, { "Atlas.RingsNative::Gate", (const void*)IcGate },
     { "Atlas.RingsNative::BlockSource", (const void*)IcBlockSource } };
-  for (int i = 0; i < (int)(sizeof kIcs / sizeof kIcs[0]); i++) ((void(__cdecl*)(const char*, const void*))(DWORD_PTR)0x00E82550)(kIcs[i].name, kIcs[i].fn);
+  if (!AtlasIcallsAdd(kIcGroupRings, "rings", kIcs, (int)(sizeof kIcs / sizeof kIcs[0]))) { Log("atlas:rings FAULT step=icalls not registered (script half idle; hooks stay inert)"); return 0; }
   Log("atlas:rings icalls %d registered", (int)(sizeof kIcs / sizeof kIcs[0]));
   return 0;
 }

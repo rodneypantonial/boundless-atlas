@@ -19,12 +19,12 @@
 #include <stdlib.h>
 #include <stdarg.h>
 #include <wchar.h>
+#include "atlas_icall.h"
 
 #define SD_VERSION 1
 extern const int g_verSeed = SD_VERSION;  // atlas.cpp start line
 
 static const DWORD kSdHostStamp = 0x52DEC247, kSdHostSize = 0x00E5A000;  // TS3W.exe Steam 1.67
-static const DWORD kSdScriptHostPP = 0x011EE514, aSdAddIcall = 0x00E82550;
 static const int kSdMaxFile = 65536;                                      // SeedCore.kMaxFileBytes
 
 static wchar_t g_sdDir[MAX_PATH], g_sdRoot[MAX_PATH];
@@ -163,21 +163,12 @@ static DWORD WINAPI SdBoot(LPVOID) {
   const BYTE* nt = img + *(const LONG*)(img + 0x3C);
   DWORD stamp = *(const DWORD*)(nt + 8), size = *(const DWORD*)(nt + 0x50);
   if (stamp != kSdHostStamp || size != kSdHostSize) { SdLog("atlas:seed SKIP not-steam-1.67 (link stamp 0x%08X, image size 0x%08X)", stamp, size); return 0; }
-  // the script half first calls at world load, long after the script host exists; poll until it does
-  for (int i = 0; ; i++, Sleep(5)) {
-    DWORD host = *(DWORD*)(DWORD_PTR)kSdScriptHostPP;
-    if (host && SdReadable(host + 0xAC4, 4) && *(DWORD*)(DWORD_PTR)(host + 0xAC4)) break;
-    if (i == 120000) { SdLog("atlas:seed SKIP no-script-host (600 s)"); return 0; }
-  }
-  typedef void(__cdecl* AddIcall)(const char*, const void*);
-  AddIcall add = (AddIcall)(DWORD_PTR)aSdAddIcall;
-  add("Atlas.SeedNative::Switch", (const void*)IcSdSwitch);
-  add("Atlas.SeedNative::Log", (const void*)IcSdLog);
-  add("Atlas.SeedNative::ReadLen", (const void*)IcSdReadLen);
-  add("Atlas.SeedNative::ReadChar", (const void*)IcSdReadChar);
-  add("Atlas.SeedNative::Write", (const void*)IcSdWrite);
-  add("Atlas.SeedNative::NewSeed", (const void*)IcSdNewSeed);
-  add("Atlas.SeedNative::Clean", (const void*)IcSdClean);
+  static const AtlasIcall kIcs[] = {
+    { "Atlas.SeedNative::Switch", (const void*)IcSdSwitch }, { "Atlas.SeedNative::Log", (const void*)IcSdLog },
+    { "Atlas.SeedNative::ReadLen", (const void*)IcSdReadLen }, { "Atlas.SeedNative::ReadChar", (const void*)IcSdReadChar },
+    { "Atlas.SeedNative::Write", (const void*)IcSdWrite }, { "Atlas.SeedNative::NewSeed", (const void*)IcSdNewSeed },
+    { "Atlas.SeedNative::Clean", (const void*)IcSdClean } };
+  if (!AtlasIcallsAdd(kIcGroupSeed, "seed", kIcs, 7)) { SdLog("atlas:seed SKIP internal calls not registered"); return 0; }
   SdLog("atlas:seed native %d on (SeedSims=1, Verbose=%d), 7 internal calls registered, folder %s", SD_VERSION, g_sdVerbose, SdRoot() ? "ok" : "MISSING");
   return 0;
 }

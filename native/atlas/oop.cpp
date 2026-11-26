@@ -498,9 +498,10 @@ void AtlasOopBoot(const wchar_t* dir, DWORD linkStamp) {
 void AtlasOopTestScriptWait(DWORD ms) { g_scriptWaitMs = ms; }
 void AtlasOopTestGuards(const volatile DWORD* routingWorld, const volatile DWORD* worldManager) { g_routingWorld = routingWorld, g_worldManager = worldManager; }
 #else
+#include "atlas_icall.h"
 // ---- in the game: start from a static initializer (like pagedlots.cpp) and register the script half's calls ----
 
-static const DWORD kHostStamp = 0x52DEC247, kHostSize = 0x00E5A000, kScriptHostPP = 0x011EE514, aAddIcall = 0x00E82550; // as pagedlots.cpp
+static const DWORD kHostStamp = 0x52DEC247, kHostSize = 0x00E5A000; // as pagedlots.cpp
 
 // code: D6 from the script half (0 = save bracket live); wait 1 at world load start (blocks up to 10 s)
 static void __cdecl IcOopGate(int code, int wait) { AtlasOopScriptGate(code); if (wait) AtlasOopWaitVerdict(10000); }
@@ -522,16 +523,11 @@ static DWORD WINAPI Register(LPVOID) {
     AtlasOopScriptGate(98);
     return 0;
   }
-  for (int i = 0; i < 1200; i++, Sleep(500)) {
-    DWORD host = *(const DWORD*)(DWORD_PTR)kScriptHostPP;
-    if (host && !IsBadReadPtr((const void*)(DWORD_PTR)(host + 0xAC4), 4) && *(const DWORD*)(DWORD_PTR)(host + 0xAC4)) break;
-    if (i == 1199) { Log("script calls not registered: no script host in 600 s"); AtlasOopScriptGate(99); return 0; }
-  }
-  static const struct { const char* name; const void* fn; } kIcs[] = {
+  static const AtlasIcall kIcs[] = {
     { "Atlas.Native::OopGate", (const void*)IcOopGate }, { "Atlas.Native::OopState", (const void*)IcOopState },
     { "Atlas.Native::OopSaveOk", (const void*)IcOopSaveOk }, { "Atlas.Native::OopStatus", (const void*)IcOopStatus },
     { "Atlas.Native::OopWorldQuit", (const void*)IcOopWorldQuit } };
-  for (int i = 0; i < 5; i++) ((void(__cdecl*)(const char*, const void*))(DWORD_PTR)aAddIcall)(kIcs[i].name, kIcs[i].fn);
+  if (!AtlasIcallsAdd(kIcGroupOop, "oop", kIcs, 5)) { Log("script calls not registered: no script domain in 600 s"); AtlasOopScriptGate(99); return 0; }
   Log("script calls registered: OopGate, OopState, OopSaveOk, OopStatus, OopWorldQuit");
   return 0;
 }
