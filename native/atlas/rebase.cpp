@@ -1063,6 +1063,8 @@ static int Session(int dx, int dz) {
   if (g_mis - mis0 > 20) Log("MISMATCH and %d more", g_mis - mis0 - 20);
   Log("rollback %s: slots %d, mismatches after %d", rbOk ? "done" : rd == 2 ? "stopped at the ceiling" : r.rbFault ? "faulted" : "incomplete (lock)", rs, left);
   if (!rbOk || left) SetDamaged("rollback did not restore every value");
+  // a lock not taken by its deadline while the sim thread ran the slice: the main thread may be inside that lock's owner
+  if (r.abortWhy && strstr(r.abortWhy, "lock") && r.simSlices) SetDamaged("lock timeout on the sim thread");
   if (r.fault) { Log("RESULT FAIL fault (damaged; do not save)"); return -99; }
   Log("RESULT FAIL %s step (%d, %d): %s, %d mismatches, %ld drops, rollback %s", mode, dx, dz, fwhy, mis, drops - drops0, rbOk && !left ? "clean" : "FAILED (damaged)");
   return 0;
