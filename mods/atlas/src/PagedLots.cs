@@ -78,7 +78,7 @@ namespace Atlas
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int LoadAHurry(string why);
         // the save bracket handler (SaveBracket, order 10): -1 is loader A on (0) / off (-1); 1 latch + release all, 2 count, 3 block the save (timeout), 0 unlatch + unblock
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int LoadASaveDrain(int phase);
-        // our own script stream reader (native/atlas/streamreader.inl, docs/033): switch values; loader A's stage; the page's script stream
+        // our own script stream reader (native/atlas/streamreader.inl, docs/035): switch values; loader A's stage; the page's script stream
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int OwnReader(int what);
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int LoadAState();
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int ScriptStream(byte[] dst, int cap);

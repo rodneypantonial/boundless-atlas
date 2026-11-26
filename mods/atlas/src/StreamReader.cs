@@ -1,4 +1,4 @@
-// Our own reader of EA's script stream (resource 0x06B981ED, the PersistWriter format; docs/033). Resumable: a cursor
+// Our own reader of EA's script stream (resource 0x06B981ED, the PersistWriter format; docs/035). Resumable: a cursor
 // that does at most K units per Step under a time budget, so a page-in never runs one whole stream read in one tick
 // (docs/023 §9.9). Pure: no EA types here. What EA decides per class (type, constructor, field match, formatter) comes
 // from the binder (ReaderGame.cs in game, the offline test binder in tools/stream-reader-test).

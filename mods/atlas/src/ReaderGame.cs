@@ -1,4 +1,4 @@
-// Our own script stream reader in the game (docs/033 §6): EA's class decisions as the binder of StreamReader.cs, the
+// Our own script stream reader in the game (docs/035 §4): EA's class decisions as the binder of StreamReader.cs, the
 // slices inside loader A, and the swap of ScriptCore.LoadSaveManager.BeginLoadObjects that hands EA the finished graph.
 //
 // Switch: [PagedLots] OwnReader (native, atlas.ini), default 0; needs LoaderA=1. With 0 nothing here is installed. Used

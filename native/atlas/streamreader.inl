@@ -1,4 +1,4 @@
-// Our own script stream reader, native half (docs/033 §6): switches and the stream bytes for the script half
+// Our own script stream reader, native half (docs/035 §4): switches and the stream bytes for the script half
 // (mods/atlas/src/ReaderGame.cs). Included by pagedlots.cpp after loadera.inl: it uses loader A's state (the page W1
 // checked) and that file's helpers.
 //

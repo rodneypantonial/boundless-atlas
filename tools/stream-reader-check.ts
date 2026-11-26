@@ -1,4 +1,4 @@
-// Offline self-check of our script stream reader (mods/atlas/src/StreamReader.cs, docs/033 §5).
+// Offline self-check of our script stream reader (mods/atlas/src/StreamReader.cs, docs/035 §5).
 //   node tools/stream-reader-check.ts                      synthetic streams only (written from the format)
 //   node tools/stream-reader-check.ts --save <folder> ...  also the recorded script stream of each save (.sims3 folder)
 //        [--asi native/atlas/out/atlas.asi]               and the native half's RefPack decode of each (rundll32, 32-bit)

@@ -1,7 +1,7 @@
-// Offline self-check of mods/atlas/src/StreamReader.cs (docs/033 §5). Built and run by tools/stream-reader-check.ts with
+// Offline self-check of mods/atlas/src/StreamReader.cs (docs/035 §5). Built and run by tools/stream-reader-check.ts with
 // the .NET Framework compiler; no game DLL is referenced, so nothing of EA's runs here.
 //   synthetic   streams written from the format (marked synthetic in the output), read by our reader and by RefModel,
-//               a plain recursive model of EA's two passes written from docs/033 §3; graphs compared record by record
+//               a plain recursive model of EA's two passes written from docs/035 §3; graphs compared record by record
 //   real <file> recorded streams from harness saves: the validate stage over every record (structure only: offline no
 //               game type resolves, so classes are matched by name)
 using System;
@@ -35,7 +35,7 @@ namespace T
     public class Throws { public int A; public Throws() { throw new InvalidOperationException(); } }
     public class Blob { public string Text; public object Ref; } // fix-up class: its own body format (like an IPersistable)
 
-    // ---- the model of EA's reader (docs/033 §3): recursive, two passes; also the fix-up engine of the test binder ----
+    // ---- the model of EA's reader (docs/035 §3): recursive, two passes; also the fix-up engine of the test binder ----
     public sealed class RefModel
     {
         public const int Pre = 0, Ref = 1, Create = 2, Skip = 3;
@@ -373,7 +373,7 @@ namespace T
         public object FixResolve(int j) { object o = Engine.Tab[j >> 8][j & 0xFF]; return o != null || Engine.Off[j >> 8][j & 0xFF] < 0 ? o : Engine.LoadRec(j, RefModel.Ref); }
     }
 
-    // ---- synthetic stream writer (the format of docs/033 §2) ----
+    // ---- synthetic stream writer (the format of docs/035 §2) ----
     public sealed class Writer
     {
         readonly MemoryStream cls = new MemoryStream(); readonly BinaryWriter cw;
@@ -381,7 +381,7 @@ namespace T
         public int ClassCount;
         public Writer() { cw = new BinaryWriter(cls, Encoding.UTF8); }
         public static void CInt(BinaryWriter w, int v)
-        {   // signed compressed integer, as EA's writer (docs/033 §2.3)
+        {   // signed compressed integer, as EA's writer (docs/035 §2.2)
             if ((uint)(v + 64) >= 128u) { if ((uint)(v + 8192) >= 16384u) { if ((uint)(v + 1048576) >= 2097152u) { if ((uint)(v + 134217728) >= 268435456u) w.Write((byte)((v >> 28) | 0x80)); w.Write((byte)((v >> 21) | 0x80)); } w.Write((byte)((v >> 14) | 0x80)); } w.Write((byte)((v >> 7) | 0x80)); }
             w.Write((byte)(v & 0x7F));
         }

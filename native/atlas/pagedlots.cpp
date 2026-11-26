@@ -749,7 +749,7 @@ static int Fault(const char* what, const EXCEPTION_POINTERS* x) {
   return r;
 
 #include "loadera.inl" // loader A, build A of docs/023 §9: compiled here so it shares this file's helpers
-#include "streamreader.inl" // our own script stream reader, native half (docs/033)
+#include "streamreader.inl" // our own script stream reader, native half (docs/035)
 
 static int __cdecl IcVersion() { return P1_VERSION; }
 static int __cdecl IcFarM() { return g_farM; }
