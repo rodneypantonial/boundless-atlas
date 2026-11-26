@@ -345,6 +345,16 @@ Effort for TP-3: 1.5-2 h build plus the self-check; the TP-4 queue 30-45 min aft
     pointer, valid while the copy exists because EA frees both in one unload job [inferred, s3 360 §4]; the
     `+0x34` byte can differ from vanilla after a failed first build (EA's resize clears it) [inferred harmless: no
     reader found in the class]. Next: TP-4 queue.
+- 2026-11-26: **TP-4 queue prepared, dry-run only.** Threshold hash added (`10f9afe`): every `0xC88B30` result
+  (arguments and every field it leaves) folds into an FNV-1a hash in call order, logged as `atlas:tiles threshold #n
+  ... hash` and `atlas:tiles thresholds (why): N calls, hash H`; `[Terrain] TilePager=2` hooks only `0xC88B30` and
+  keeps EA's copy in process (the off arm). Self-check 24/24, host path and EA path fold equal hashes. sims3-modernization
+  branch `feature/atlas-tile-pager-queue-1126` (`3b40a6de9`, from `84a9850c6` plus the HS-1 queue commits): queue
+  `atlas-tile-pager-1126`, repro `atlas-tp-strip-8192` (HS-1 T1a steps, mem marks `tp-*`, `AtlasNative.Groups` oop
+  wait before the first `reflect_call`, optimizer field reads), jobs off (TilePager=2) then on (TilePager=1) on one
+  pinned build `game-copy/atlas-tp1126/` (atlas.asi `35a122ae...`, atlas-oop.dll protocol 3 `a6cbaa3e...`, which the
+  chain must put into Bin state apex-oop-atlas instead of the atlas-main5 dll). Read: equal hash and count = exact;
+  big= at `tp-edittown` / `tp-bulldozed` about 250 MB higher on the on arm = the copy left the process.
 
 ## 6. Claims
 
