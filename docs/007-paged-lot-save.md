@@ -25,6 +25,13 @@ Tags: **[verified]** = read in the decompile or the decompiled scripts of our co
 > and leaf decor on an allow-list: a class with an inbound holder or a shared owned record stays resident instead
 > of getting a token, so only the `object` and `null` token kinds of §3 remain (`description` and `household`
 > are dropped, pending P0). The verdict table below is the state before this change.
+>
+> **Revived 2026-11-26 for 8192 m (docs/012):** Rodney keeps a filled 8192 m world as a goal, and it does not fit
+> without far lots out of memory. For that goal the **whole-lot design of §3-§8 holds again**, with all four
+> token kinds; P1-P6 and P5b are packages of docs/012 phase 2. New there: pinned lots (lots holding a rabbit
+> hole, urnstone or other docs/011 row 8 class stay resident), a resident budget set from the largest free
+> block, and an in-game bake that makes the world born paged and replaces the blocked offline writer B5. P7
+> stays dropped. The allow-list reduction above applies only to the filled 4096 m reserve R1.
 
 ## 0. Verdict
 

@@ -140,6 +140,10 @@ is a later goal, not a requirement of this plan.
 > the imposter cap and far residents as `SimDescription` only. Height samples, water grid and routing stay
 > resident (213 MB). Terrain paging is dropped. A world filled like 16 towns is dropped as a goal. Paged lots
 > (docs/007) are a reserve, not a need. The table and bullets below are kept as the earlier estimate.
+>
+> **Overruled by Rodney 2026-11-26, see docs/012:** a filled 8192 m world stays a goal. The second bullet below
+> holds again (far lots out of memory and far Sims without a Sim object), P5 is docs/012 phases 2-4 and P6
+> "all quarters filled" is docs/012 phase 5.
 
 | Item | 8192 m, resident | With paging |
 |---|---|---|

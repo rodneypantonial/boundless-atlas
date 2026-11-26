@@ -12,12 +12,18 @@ to stream and costs little stays instantiated (resident). Rank by memory saved a
 
 ## 0. Decision
 
+> **Overruled by Rodney 2026-11-26 for 8192 m:** he rejected the content budget below. A filled 8192 m world
+> (sixteen towns' worth) **stays a goal**; the path is docs/012 (resident set of one to three towns, far lots
+> paged with the world born paged, imposter cap, far Sims, paint out of the process). The 4096 m decision, the
+> table of §2 and the rule "stream only what is heavy" stand. The 8192 m bullet, §3.2 and the docs/007 and
+> docs/008 lines of §5 are kept as written and no longer hold for 8192 m.
+
 - **Filled 4096 m world (four towns' worth): two targets are enough.** (1) keep the lot imposter and unnamed EA
   cores at their 2048 m level, (2) keep far residents as `SimDescription` only. Together 220-473 MB of 510-1,247 MB
   steady growth [inferred]. **All objects stay resident at 4096 m**, so the paged-lot save path of docs/007 is not
   needed there and its build packages are parked.
 - **8192 m world: caps, not streaming.** A world filled like 16 towns grows 2.5-5.8 GB and does not fit with any
-  small set; it is dropped as a goal. The 8192 m target is a **content budget of two to three towns' worth**
+  small set; it is dropped as a goal (**overruled, see docs/012**). The 8192 m target is a **content budget of two to three towns' worth**
   (world check tool), the same two targets, and a **paint layer cap** (three full layers). Height samples, water
   grid and routing stay resident (213 MB). Terrain paging is dropped.
 - **Reserve, only if a measurement misses the margin:** paging of the heavy object families (far decor and far
@@ -115,6 +121,8 @@ filled 4096 m run measures under 800 MB free with S1 and S2 on.
 
 ### 3.2 8192 m
 
+> Overruled 2026-11-26: the content budget is not the 8192 m target. See docs/012 §3.
+
 Sixteen towns with S1 + S2 still grow 1,432-3,457 MB: no fit. With the content budget, terrain at full size
 (rows 14-16 resident: 213 MB), paint capped to three layers and S1 + S2:
 
@@ -147,7 +155,8 @@ and thin: about one eighth as dense as an EA town. Density, not area, is what th
   classes hold neither. Shell and imposter paging (P7) and the offline page writer (B5) are dropped.
 - **docs/008 B6:** "a filled 8192 m world needs paged lots and far Sims" is replaced by §3.2: content budget,
   S1, S2, paint cap. Terrain paging is dropped. P5 becomes "S1 + S2 on, content budget raised step by step";
-  P6 "all quarters filled" is dropped as a goal.
+  P6 "all quarters filled" is dropped as a goal. (Overruled 2026-11-26: docs/012 brings P6 back and makes
+  docs/007 a need at 8192 m.)
 - **sims3-modernization docs/344, docs/340:** the object L2 pilot (Z0-Z3) and packages LZ-2 .. LZ-7 and LZ-9 are
   parked; L2 Sims stays "go, first" and must hold from load; LZ-1 (probe) and LZ-8 (memory A/B) stay. New there:
   M1.
