@@ -6,7 +6,8 @@
 // so only drawn candidates load. FarDescCore.Pick gives EA's odds (uniform over the accepted pool, offline self-test).
 // First-match sites keep EA's order: resident households in list order, then stored Sims in store order (a loaded
 // group is appended to the household list, so that is the order EA itself would walk after the load).
-// No hook yields. Sites not in this file are not hooked yet: [FarDesc] Enable=1 stands down until all 64 are.
+// kProven lists the sites whose pool rule keeps every stored Sim out (no swap needed). No hook yields. Sites in neither
+// list are not covered yet: [FarDesc] Enable=1 stands down until all 64 are.
 using System;
 using System.Collections.Generic;
 using System.Reflection;
@@ -21,8 +22,51 @@ namespace Atlas
     {
         const BindingFlags kInst = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
 
+        // Sites whose pool can never hold a stored Sim, with the rule that keeps it out. A stored Sim has no home lot,
+        // no Sim object, no role, no property, is in no special household, and its group has no relationship,
+        // genealogy, coworker or boss edge to a resident Sim (FarDesc.Compute pins all of those). EA's rule read in the
+        // decompile [inferred per site; docs/045 §8 table]. Changing any of those pin rules reopens these sites.
+        internal static readonly string[][] kProven = {
+            new string[] { "Athletic.FindSoccerOpponentAndSetSkill", "TournamentManagement.GetWeightedOpponents: Sim objects only" },
+            new string[] { "LogicSkill.FindSuitableChessRankOpponent", "TournamentManagement.GetWeightedOpponents: Sim objects only" },
+            new string[] { "MartialArts.FindSparTournamentOpponent", "TournamentManagement.GetWeightedOpponents: Sim objects only" },
+            new string[] { "PropertyData.PrivateLot.Dispose", "other households that own property on the lot: owners stay resident" },
+            new string[] { "TrickOrTreatSituation.SendNPCTrickOrTreaters", "Sim objects at home of households in the world" },
+            new string[] { "AddRoommate.AddRoommate", "households with a home lot" },
+            new string[] { "KillRoommate.SelectTarget", "households with a home lot" },
+            new string[] { "RemoveRoommate.SelectTarget", "households with a home lot" },
+            new string[] { "FireFightingJob.FindSimToTrap", "Sims with a Sim object" },
+            new string[] { "PerformanceCareer.OnLevelUp", "Sims with an active proprietor role" },
+            new string[] { "NpcParty.GetCandidateHosts", "every caller drops hosts without a home lot or Sim object (RemoveInvalidHosts) before any draw; known hosts come from the active household's relationships" },
+            new string[] { "NpcParty.ScheduleUniversityWelcomeParty", "RemoveInvalidHosts before the shuffle" },
+            new string[] { "PrivateEyeInteractions.Stakeout.InitiateCrimeToWitness", "living-in-world households (home lot), Sim objects" },
+            new string[] { "LunarCycleManager.TriggerLunarEvents", "living-in-world households (home lot), Sim objects" },
+            new string[] { "ImprovedProtestSituation.ScheduleTodaysprotest", "living-in-world households (home lot), Sim objects" },
+            new string[] { "NpcParty.GetRandomNpcCelebrityGuest", "living-in-world households (home lot)" },
+            new string[] { "SocialComponent.FindSimsOfRelationshipType", "coworkers, role givers and actors on lots: Sim objects or coworker edges" },
+            new string[] { "OnlineDatingManager.OnlineDatingRecord.PopulateMatches", "living-in-world households (home lot)" },
+            new string[] { "SmartphoneModel.UpdateSimsToShow", "living-in-world households (home lot)" },
+            new string[] { "SpellBook.CastSpell.SpellSummon", "urnstones with Sim objects, living-in-world households (home lot)" },
+            new string[] { "Occupation.TryGetCandidateResidentialLots", "living-in-world households (home lot)" },
+            new string[] { "PetAdoption.CreatePetInNeighbor", "living-in-world households (home lot)" },
+            new string[] { "AddHorse.AddHorse", "living-in-world households (home lot)" },
+            new string[] { "AddPet.AddPet", "living-in-world households (home lot)" },
+            new string[] { "Demographics.PetPopulationDemographic.Value", "counts living-in-world households (home lot)" },
+            new string[] { "NpcBonfireParty.StartNpcBonfireParty", "hosts: RemoveInvalidHosts; guests: the host's relationships" },
+            new string[] { "NpcCostumeParty.StartNpcCostumeParty", "hosts: RemoveInvalidHosts; guests: the host's relationships" },
+            new string[] { "NpcFeastParty.StartNpcFeastParty", "hosts: RemoveInvalidHosts; guests: the host's relationships" },
+            new string[] { "NpcHouseParty.StartNpcHouseParty", "hosts: RemoveInvalidHosts; guests: the host's relationships" },
+            new string[] { "NpcJuiceKeggerParty.StartNpcJuiceKeggerParty", "hosts: RemoveInvalidHosts; guests: the host's relationships" },
+            new string[] { "NpcParty.StartNpcParty", "hosts: RemoveInvalidHosts; guests: the host's relationships" },
+            new string[] { "NpcPoolParty.StartNpcPoolParty", "hosts: RemoveInvalidHosts; guests: the host's relationships" },
+            new string[] { "NpcMasqueradeBallParty.StartNpcMasqueradeBallParty", "hosts: RemoveInvalidHosts; guests: the host's relationships" },
+            new string[] { "NpcTailgatingParty.StartNpcTailgatingParty", "hosts: RemoveInvalidHosts; guests: the host's relationships" },
+            new string[] { "NpcVictoryParty.StartNpcVictoryParty", "hosts: RemoveInvalidHosts; guests: the host's relationships" },
+        };
+
         internal static void Apply()
         {
+            foreach (string[] pr in kProven) FarDesc.Proven(pr[0]);
             Type sa = typeof(StoryAction), cp = typeof(StoryProgressionService.StoryActionCreationParams);
             Type sdPred = sa.GetNestedType("SimDescriptionPredicate", BindingFlags.NonPublic | BindingFlags.Public);
             Type hhPred = sa.GetNestedType("HouseholdPredicate", BindingFlags.NonPublic | BindingFlags.Public);

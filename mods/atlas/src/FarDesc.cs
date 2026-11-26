@@ -248,6 +248,14 @@ namespace Atlas
             if (sHooksOk > before) sPickHooked[i] = true;
         }
 
+        // A site whose pool rule can never take a stored Sim (FarDescSites.kProven): covered without a swap
+        internal static void Proven(string key)
+        {
+            int i = Array.IndexOf(kPickSites, key);
+            if (i < 0) { Say("atlas:fd ERROR step site: " + key + " is not in the class (b) table"); return; }
+            sPickHooked[i] = true;
+        }
+
         // site hooks take EA's own path (same answer, same random draws) while nothing is stored
         internal static bool FarActive { get { return sSimGroup.Count > 0; } }
 
@@ -412,6 +420,8 @@ namespace Atlas
             {
                 if (h.SharedFamilyInventory != null && h.SharedFamilyInventory.Inventory != null && !h.SharedFamilyInventory.Inventory.IsEmpty) return true;
                 if (h.SharedFridgeInventory != null && h.SharedFridgeInventory.Inventory != null && !h.SharedFridgeInventory.Inventory.IsEmpty) return true;
+                // owned property (lots, rabbit holes): PropertyData.PrivateLot.Dispose and real-estate pay read it (docs/045 §8)
+                if (h.RealEstateManager != null && h.RealEstateManager.AllProperties.Count > 0) return true;
             }
             catch (Exception) { return true; }  // unknown: keep resident
             return false;
