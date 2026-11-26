@@ -362,7 +362,7 @@ AoLrStatus LrStatus() {
   return s;
 }
 
-// Ops 28, 30, 31, 32 (Load, 29, needs the plugin's file thread: plugin.cpp). Caller holds g_mu.
+// Ops 28, 30-33 (Load, 29, needs the plugin's file thread: plugin.cpp). Caller holds g_mu.
 bool LrHandle(uint32_t op, uint32_t arg, uint8_t* io, uint32_t inLen, uint32_t* outLen, uint32_t cap) {
   if (op == kAoLrPut) {
     AoLrPutIn h;
@@ -414,6 +414,21 @@ bool LrHandle(uint32_t op, uint32_t arg, uint8_t* io, uint32_t inLen, uint32_t* 
     memcpy(io, &r, sizeof r);
     if (r.count) memcpy(io + sizeof r, hops.data(), r.count * sizeof(AoLrHop));
     *outLen = (uint32_t)(sizeof r + r.count * sizeof(AoLrHop));
+    return true;
+  }
+  if (op == kAoLrGet) {
+    AoLrGetIn g;
+    if (inLen < sizeof g || cap <= sizeof(AoLrGetOut)) return false;
+    memcpy(&g, io, sizeof g);
+    AoLrGetOut o{0, 0, 0, 0};
+    auto it = g_lr.tiles.find(LrKey(g.tx, g.tz));
+    if (it != g_lr.tiles.end() && g.offset <= it->second.bytes.size()) {
+      const LrTile& t = it->second;
+      o.total = (uint32_t)t.bytes.size(), o.hash = t.hash, o.epoch = t.epoch;
+      o.count = std::min<uint32_t>(o.total - g.offset, cap - (uint32_t)sizeof o);
+      if (o.count) memcpy(io + sizeof o, t.bytes.data() + g.offset, o.count);
+    }
+    memcpy(io, &o, sizeof o), *outLen = (uint32_t)sizeof o + o.count;
     return true;
   }
   if (op == kAoLrDrop) {

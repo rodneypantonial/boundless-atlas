@@ -6,7 +6,7 @@
 
 static const uint32_t kAtlsTag = 0x534C5441;       // 'ATLS'
 static const uint32_t kAtlasOopProto = 6;          // bump on any change below (2: Hello carries the page root, Forget all, erased; 3: terrain store ops 9-15; 4: paint ops 16-18;
-                                                   // 5: far description store ops 19-27, feature/far-desc-host-1127; 6: long-route tile store ops 28-32, docs/046 LR-2 / LR-4)
+                                                   // 5: far description store ops 19-27, feature/far-desc-host-1127; 6: long-route tile store ops 28-33, docs/046 LR-2 / LR-4)
 static const uint32_t kAtlasOopPluginVersion = 5;   // 2: terrain copy store (protocol 3, docs/044); 3: paint block store (protocol 4, docs/044 TP-6);
                                                    // 4: far description store (protocol 5); 5: long-route tiles and tile graph (protocol 6)
 
@@ -40,6 +40,7 @@ enum AtlasOp : uint32_t {
   kAoLrStatus = 30,  // nothing -> AoLrStatus
   kAoLrRoute = 31,   // AoLrRouteIn -> AoLrRouteOut + AoLrHop[count]
   kAoLrDrop = 32,    // AoLrKey -> nothing; arg 1: every tile (world quit drops them too, through Forget all)
+  kAoLrGet = 33,     // AoLrGetIn -> AoLrGetOut + up to one payload of the tile's bytes from offset (LR-3's enter reads a tile back)
 };
 
 // Why a page is bad (AoStatus.reason, AoStatus.verifyReason). Text: AoReasonText.
@@ -124,5 +125,8 @@ struct AoLrStatus { uint32_t state, tiles, entrances[kLrModes], loadMs, loaded, 
 struct AoLrRouteIn { uint32_t mode, maxHops; float sx, sz, gx, gz; };
 struct AoLrRouteOut { uint32_t found, count, expanded, us; float cost; uint32_t reserved; };
 struct AoLrHop { int32_t tx, tz; float x, z; };              // an entrance on the way, in order
+struct AoLrGetIn { int32_t tx, tz; uint32_t offset, reserved; };
+struct AoLrGetOut { uint32_t total, hash, epoch, count; };    // count: bytes that follow; total 0: no such tile
 static_assert(sizeof(AoLrPutIn) == 24 && sizeof(AoLrAck) == 16 && sizeof(AoLrKey) == 8 && sizeof(AoLrStatus) == 40, "atlas oop: one layout for x86 and x64");
 static_assert(sizeof(AoLrRouteIn) == 24 && sizeof(AoLrRouteOut) == 24 && sizeof(AoLrHop) == 16, "atlas oop: one layout for x86 and x64");
+static_assert(sizeof(AoLrGetIn) == 16 && sizeof(AoLrGetOut) == 16, "atlas oop: one layout for x86 and x64");

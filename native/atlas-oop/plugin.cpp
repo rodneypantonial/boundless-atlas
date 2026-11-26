@@ -361,7 +361,7 @@ bool Handle(uint32_t op, uint32_t arg, uint8_t* io, uint32_t inLen, uint32_t* ou
     g_lrCv.notify_one();
     return true;
   }
-  if (op >= kAoLrPut && op <= kAoLrDrop) return LrHandle(op, arg, io, inLen, outLen, cap);
+  if (op >= kAoLrPut && op <= kAoLrGet) return LrHandle(op, arg, io, inLen, outLen, cap);
   if (op == kAoPrepare) {
     AoPrepareIn h;
     if (inLen < sizeof h) return false;

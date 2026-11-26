@@ -2,7 +2,7 @@
 // region store host) and LR-5 (the native guard for far goals in Route_PlanCommon 0x7606E0).
 //
 // Switches ([LongRoute], each 0 = off, Steam 1.67 only):
-//   Pack=1   tiles leaving the window are packed from the live graph R and sent to the host (protocol 6, ops 28-32);
+//   Pack=1   tiles leaving the window are packed from the live graph R and sent to the host (protocol 6, ops 28-33);
 //            needs the region store ([PagedLots] Oop=1). The caller is the slide (LR-3, not built): AtlasLrLeave.
 //   Guard=1  the call of Route_PlanLocked 0x82C6E0 at 0x760DE1 inside Route_PlanCommon goes through Guard first.
 //

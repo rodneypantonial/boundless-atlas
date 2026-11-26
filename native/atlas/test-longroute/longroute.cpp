@@ -199,6 +199,25 @@ int main(int argc, char** argv) {
     uint32_t got = 0;
     CHECK(AtlasOopTerCall(kAoLrPut, 0, in, sizeof in, &a, sizeof a, &got, "put") && a.state == 0);
   }
+  {  // read the stored tile back in pieces (LR-3's enter): the same bytes
+    std::vector<BYTE> back;
+    BYTE io[4096];
+    for (uint32_t off = 0;;) {
+      const AoLrGetIn g{7, -3, off, 0};
+      uint32_t got = 0;
+      AoLrGetOut o{};
+      CHECK(host::LrHandle(kAoLrGet, 0, (memcpy(io, &g, sizeof g), io), sizeof g, &got, sizeof io));
+      memcpy(&o, io, sizeof o);
+      back.insert(back.end(), io + sizeof o, io + sizeof o + o.count);
+      off += o.count;
+      if (!o.count || off >= o.total) break;
+    }
+    CHECK(back.size() == n && !memcmp(back.data(), t.data(), n));
+    const AoLrGetIn none{99, 99, 0, 0};
+    uint32_t got = 0;
+    memcpy(io, &none, sizeof none);
+    CHECK(host::LrHandle(kAoLrGet, 0, io, sizeof none, &got, sizeof io) && got == sizeof(AoLrGetOut) && ((AoLrGetOut*)io)->total == 0);
+  }
   host::LrFree();
   // 3. AtlasLrLeave without the store armed packs nothing
   g_armed = 0;
