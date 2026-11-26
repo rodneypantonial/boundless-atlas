@@ -15,3 +15,7 @@ enum { kIcGroupLog = 1, kIcGroupP1 = 2, kIcGroupOop = 3, kIcGroupFreeze = 4, kIc
 
 // Steam 1.67 only (the caller checks the link stamp first). False: not registered (its line in atlas.log says why).
 bool AtlasIcallsAdd(int group, const char* who, const AtlasIcall* ics, int n);
+
+// Starts a thread that may register internal calls: counted until it returns, so Registered(0) can say when every
+// group is final (bit 0: no counted boot runs; bit 1: also the patch registry released or stood down; atlas.cpp).
+HANDLE AtlasIcBoot(LPTHREAD_START_ROUTINE fn);

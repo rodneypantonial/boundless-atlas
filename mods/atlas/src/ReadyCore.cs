@@ -1,0 +1,38 @@
+namespace Atlas
+{
+    // Pure part of the registration-complete wait (AtlasNative.Decided, docs/031 §16.2): which native Ready bit a group
+    // needs before "not registered" counts as off, the pacing of the Registered probe and the in-world timeout. No game
+    // types, so tools/selftest/ready checks it offline.
+    public static class ReadyCore
+    {
+        // Registered(0) bits (atlas.cpp IcReady): 1 = no counted boot thread runs (the groups outside the patch registry are
+        // final), 2 = that, and the registry released or stood down (every group is final)
+        public const int kBitUnheld = 1, kBitAll = 2;
+        public const int kProbeNames = 8;       // Registered, Registered1..7 (atlas.cpp kIcProbeNames): one try per name
+        public const int kProbeGapMs = 1000;    // one probe try per second at most, so early asks cannot spend all names
+        public const int kTimeoutMs = 120000;   // in-world wait after world load finished, then the group counts as off
+
+        // Groups whose boot thread starts at the patch registry's release ([PagedLots] Oop=1: world load start; atlas.cpp):
+        // freeze 4, rebase 5, rings 6, seed 7, place 10. The others (log, p1, oop, born, reader) start in DllMain or the
+        // static starters.
+        public static bool Held(int group) { return group == 4 || group == 5 || group == 6 || group == 7 || group == 10; }
+
+        // True: the group's state will not change any more (its flag is set, or the bit it needs says no boot can set it).
+        public static bool Decided(bool has, int readyBits, int group)
+        {
+            return has || (readyBits & (Held(group) ? kBitAll : kBitUnheld)) != 0;
+        }
+
+        // A probe try is due: names left, and the first try or a second since the last one (TickCount wraps: unchecked).
+        public static bool ProbeDue(int tries, int lastMs, int nowMs)
+        {
+            return tries < kProbeNames && (tries == 0 || unchecked(nowMs - lastMs) >= kProbeGapMs);
+        }
+
+        // worldMs: TickCount at world load finished, 0 outside a world (no timeout runs in the menus or during a load).
+        public static bool TimedOut(int worldMs, int nowMs)
+        {
+            return worldMs != 0 && unchecked(nowMs - worldMs) >= kTimeoutMs;
+        }
+    }
+}

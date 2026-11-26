@@ -42,6 +42,7 @@ namespace Atlas
         public static void Start()
         {
             Halt();
+            if (!AtlasNative.Decided("rebase", AtlasNative.kRebase, Start)) return; // not known yet (docs/031 §16.2): retried
             if (!AtlasNative.Has(AtlasNative.kRebase)) return; // never call a missing internal call (AtlasNative.cs)
             try { if (RebaseNative.Version() <= 0) return; } catch (Exception) { return; }
             sInstance = new RebaseTask();

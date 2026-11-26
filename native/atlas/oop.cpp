@@ -540,7 +540,7 @@ static struct OopStarter {
     while (n && g_dir[n - 1] != L'\\') n--;
     if (!n) return;
     g_dir[n] = 0;
-    HANDLE t = CreateThread(NULL, 0, Register, NULL, 0, NULL);
+    HANDLE t = AtlasIcBoot(Register);
     if (t) CloseHandle(t);
   }
 } g_oopStarter;

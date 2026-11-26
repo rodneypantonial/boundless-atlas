@@ -104,7 +104,9 @@ namespace Atlas
         {
             if (sBooted) return;
             int on, verbose;
-            if (!AtlasNative.Has(AtlasNative.kFreeze)) return; // never call a missing internal call (AtlasNative.cs); BootLate asks again
+            // not known yet (docs/031 §16.2): BootLate runs once freeze and place are decided; placement registers after freeze
+            if (!AtlasNative.Decided("freeze", AtlasNative.kFreeze, BootLate) || !AtlasNative.Decided("place", AtlasNative.kPlace, BootLate)) return;
+            if (!AtlasNative.Has(AtlasNative.kFreeze)) { sBooted = true; return; } // decided off: never call a missing internal call (AtlasNative.cs)
             try { on = FreezeNative.Switch("FreezeLeftBehind"); verbose = FreezeNative.Switch("Verbose"); }
             catch (Exception) { return; }  // calls not registered: switch off, or the asi not there (yet); retried at app start
             sBooted = true;

@@ -70,6 +70,7 @@ namespace Atlas
         static bool On()
         {
             if (sState != 0) return sState == 1;
+            if (!AtlasNative.Decided("seed", AtlasNative.kSeed, OnLoad)) return false; // not known yet (docs/031 §16.2): OnLoad runs again
             sState = -1;
             int sw, native;
             if (!AtlasNative.Has(AtlasNative.kSeed)) return false; // never call a missing internal call (AtlasNative.cs)

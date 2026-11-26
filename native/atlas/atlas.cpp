@@ -167,7 +167,13 @@ static DWORD ScriptDomain(DWORD* hostOut) {
 static SRWLOCK g_icLock = SRWLOCK_INIT;
 static volatile LONG g_icGroups;  // bit per group: all its calls are registered
 static bool g_icProbe;            // Atlas.AtlasNative::Registered is registered (under g_icLock)
-static int __cdecl IcRegistered(int group) { return group > 0 && group < 32 ? (int)((g_icGroups >> group) & 1) : 0; }
+static int IcReady();              // group 0: the registration-complete bits (after the patch registry below)
+static int __cdecl IcRegistered(int group) { return group == 0 ? IcReady() : group > 0 && group < 32 ? (int)((g_icGroups >> group) & 1) : 0; }
+// Eight names of the same call: a missing internal call may be tried once per method (docs/031 §12), so the script half
+// spends one name per try and can ask again when it asked before atlas.asi registered (AtlasNative.cs TryProbe).
+static const char* const kIcProbeNames[8] = { "Atlas.AtlasNative::Registered", "Atlas.AtlasNative::Registered1", "Atlas.AtlasNative::Registered2",
+  "Atlas.AtlasNative::Registered3", "Atlas.AtlasNative::Registered4", "Atlas.AtlasNative::Registered5", "Atlas.AtlasNative::Registered6",
+  "Atlas.AtlasNative::Registered7" };
 
 bool AtlasIcallsAdd(int group, const char* who, const AtlasIcall* ics, int n) {
   typedef void(__cdecl* AddIcall)(const char*, const void*);
@@ -181,7 +187,7 @@ bool AtlasIcallsAdd(int group, const char* who, const AtlasIcall* ics, int n) {
     Sleep(5);
   }
   AcquireSRWLockExclusive(&g_icLock);
-  if (!g_icProbe) { add("Atlas.AtlasNative::Registered", (const void*)IcRegistered); g_icProbe = true; }  // before any group bit
+  if (!g_icProbe) { for (int i = 0; i < 8; i++) add(kIcProbeNames[i], (const void*)IcRegistered); g_icProbe = true; }  // before any group bit
   for (int i = 0; i < n; i++) add(ics[i].name, ics[i].fn);
   InterlockedOr(&g_icGroups, 1L << group);
   ReleaseSRWLockExclusive(&g_icLock);
@@ -226,11 +232,63 @@ void AtlasPatchRegister(const char* name, AtlasInstallFn fn) {
   else if (g_nInstalls >= 16) Log("patches: %s DROPPED, registry full (16)", name);
 }
 
+// ---- registration complete (Ready, docs/031 §16.2) ----
+// Every thread that may register internal calls starts through AtlasIcBoot, which counts it before it starts and
+// uncounts it when it returns (registered, off or SKIP: its own line says which). Registered(0) answers:
+//   bit 0  no counted boot runs: the groups outside the registry (log, p1, born, reader, oop) are final
+//   bit 1  bit 0, and the registry released every held install (their boots were counted) or stood down: all are final
+// The script half waits for the bit a group needs before it takes the group as off (AtlasNative.Decided, ReadyCore.cs).
+static volatile LONG g_icBoots;  // counted boot threads not yet returned
+static volatile LONG g_regRan;   // 1: Release ran every held install, or the registry stood down
+static int IcReadyBits(LONG boots, int regState, LONG regRan) { return boots > 0 ? 0 : 1 | (regState != 0 && regRan ? 2 : 0); }
+static int IcReady() { return IcReadyBits(g_icBoots, g_regState, g_regRan); }
+static DWORD WINAPI IcBootTramp(LPVOID fn) {
+  const DWORD r = (reinterpret_cast<LPTHREAD_START_ROUTINE>(fn))(NULL);
+  if (InterlockedDecrement(&g_icBoots) == 0) Log("atlas:icalls ready %d: groups 0x%04lX", IcReady(), (unsigned long)g_icGroups);
+  return r;
+}
+HANDLE AtlasIcBoot(LPTHREAD_START_ROUTINE fn) {
+  InterlockedIncrement(&g_icBoots);
+  HANDLE t = CreateThread(NULL, 0, IcBootTramp, reinterpret_cast<LPVOID>(fn), 0, NULL);
+  if (!t) InterlockedDecrement(&g_icBoots);
+  return t;
+}
+
+// rundll32 atlas.asi,AtlasSelfCheckReady: the bit table, then three counted threads on this process's own counter
+static HANDLE g_readyTestEv;
+static DWORD WINAPI ReadyTestBoot(LPVOID) { WaitForSingleObject(g_readyTestEv, 5000); return 0; }
+#pragma comment(linker, "/EXPORT:AtlasSelfCheckReady=_AtlasSelfCheckReady@16")
+extern "C" void CALLBACK AtlasSelfCheckReady(HWND, HINSTANCE, LPSTR, int) {
+  int checks = 0, fails = 0;
+  auto ck = [&](bool ok, const char* what) { checks++; if (!ok) { fails++; Log("atlas:ready self-check FAIL %s", what); } };
+  ck(IcReadyBits(1, 1, 1) == 0, "a running boot: nothing final");
+  ck(IcReadyBits(0, 0, 0) == 1, "registry held: only bit 0");
+  ck(IcReadyBits(0, 1, 0) == 1, "released, installs still running: only bit 0");
+  ck(IcReadyBits(0, 1, 1) == 3, "released and ran: both bits");
+  ck(IcReadyBits(0, 2, 1) == 3, "stood down: both bits");
+  ck(IcReadyBits(0, 2, 0) == 1, "refused flag without regRan: only bit 0");
+  for (int i = 0; i < 200 && g_icBoots; i++) Sleep(10);  // rundll32 starters (off: they return at once)
+  ck(g_icBoots == 0, "starters returned before the test");
+  HANDLE ev = g_readyTestEv = CreateEventA(NULL, TRUE, FALSE, NULL), t[3];
+  for (int i = 0; i < 3; i++) t[i] = AtlasIcBoot(ReadyTestBoot);
+  ck(t[0] && t[1] && t[2] && g_icBoots == 3, "three boots counted before they run");
+  ck((IcRegistered(0) & 1) == 0, "Registered(0) not ready while they run");
+  SetEvent(ev);
+  WaitForMultipleObjects(3, t, TRUE, 5000);
+  for (int i = 0; i < 100 && g_icBoots; i++) Sleep(10);
+  ck(g_icBoots == 0 && (IcRegistered(0) & 1) == 1, "Registered(0) bit 0 once they returned");
+  ck(IcRegistered(0) == IcReadyBits(0, g_regState, g_regRan), "Registered(0) = the bit table");
+  ck(IcRegistered(-1) == 0 && IcRegistered(32) == 0, "out-of-range group = 0");
+  for (int i = 0; i < 3; i++) if (t[i]) CloseHandle(t[i]);
+  CloseHandle(ev);
+  Log("atlas:ready self-check %s (%d checks, %d failed)", fails ? "FAIL" : "PASS", checks, fails);
+}
+
 // A boot thread as an install. Released in DllMain it only starts (it runs once the loader lock is released, as from
 // the starter before); released on the sim thread it is waited for up to 10 s, so its internal calls are in before the
 // world loads (the script host exists by then, so the boot's wait for it ends at once).
 bool AtlasStartBoot(LPTHREAD_START_ROUTINE fn) {
-  HANDLE t = CreateThread(NULL, 0, fn, NULL, 0, NULL);
+  HANDLE t = AtlasIcBoot(fn);
   if (!t) { Log("patches: FAULT step=boot CreateThread failed (error %lu)", GetLastError()); return false; }
   if (g_regOnSim && WaitForSingleObject(t, 10000) != WAIT_OBJECT_0) Log("patches: a boot thread still runs after 10 s on the sim thread: going on without it");
   CloseHandle(t);
@@ -247,6 +305,7 @@ static void Release(bool onSim) {
   g_regOnSim = onSim;
   Log("patches: release of %d installs; physics world [0x%08lX] = 0x%08lX at apply", g_nInstalls, kPhysicsWorld, PhysicsWorld());
   for (int i = 0; i < g_nInstalls; i++) RunInstall(g_installs[i].name, g_installs[i].fn, "released");
+  InterlockedExchange(&g_regRan, 1);  // every held boot is counted now: Ready bit 1 once they return
 }
 void AtlasPatchesApply() { Release(true); }  // oop.cpp, on the sim thread
 
@@ -256,7 +315,7 @@ void AtlasPatchesRefuse(const char* why) {
   const bool first = g_regState == 0;
   if (first) g_regState = 2;
   ReleaseSRWLockExclusive(&g_regLock);
-  if (first) Log("patches: none of %d installs will run: %s", g_nInstalls, why);
+  if (first) { InterlockedExchange(&g_regRan, 1); Log("patches: none of %d installs will run: %s", g_nInstalls, why); }
 }
 
 static bool InstallPhysicsRoot() { return PhysicsRoot(g_ini); }
@@ -293,7 +352,7 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD why, LPVOID) {
   HANDLE t = CreateThread(NULL, 0, SceneQuadTree, NULL, 0, NULL); // runs once the loader lock is released; read only
   if (t) CloseHandle(t);
   InitializeCriticalSection(&g_logCs);
-  t = CreateThread(NULL, 0, AtlasNativeBoot, NULL, 0, NULL);
+  t = AtlasIcBoot(AtlasNativeBoot);
   if (t) CloseHandle(t);
   return TRUE;
 }

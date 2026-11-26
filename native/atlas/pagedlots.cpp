@@ -878,7 +878,7 @@ static struct Starter {
     while (n && g_dir[n - 1] != L'\\') n--;
     if (!n) return;
     g_dir[n] = 0;
-    HANDLE t = CreateThread(NULL, 0, Boot, NULL, 0, NULL);
+    HANDLE t = AtlasIcBoot(Boot);
     if (t) CloseHandle(t);
   }
 } g_starter;

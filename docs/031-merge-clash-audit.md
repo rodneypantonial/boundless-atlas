@@ -613,3 +613,40 @@ loader A 20/20, born 22/22, reader 13/13, rings 41/41, rebase 195/195, W8192 212
 atlas-oop-install, caw-run, caw-setup, caw-b7. Staged: s3 `game-copy/atlas-main9/` (`atlas.asi` `3d6545bf...`,
 `atlas-oop.dll` `db70f9aa...` = atlas-main8) and `game-copy/mod-sets/atlas-main9/` (`atlas.package` `a067380d...` =
 atlas-main8).
+
+### 16.2 Startup race: boots wait for registration complete (still 0.3.13)
+
+**Problem (static review, not seen in a log yet).** A script boot asked `AtlasNative.Has(group)` once and took "no flag"
+as off for the session, but the flag can still be on its way: atlas.asi registers each group on its own boot thread
+once the script domain exists, P1 runs its self-check first, and with `[PagedLots] Oop=1` the held boots (freeze,
+place, rebase, rings, seed) start only at the registry's release at world load start. `Freeze.Boot` and
+`OwnReader.Install` gave up after world-load-started; `SeedSims.On` latched `sState = -1` before it asked; the
+placement group is set after the freeze flag on the same thread, so `Park.Boot` could see freeze without place; and the
+one probe of `Registered` latched every group off if it came before the log group's thread. With Oop=1 the reader also
+asked at world-load-started before `Oop.Report(true)` had installed loader A, so `OwnReader(5)` was still 0.
+
+**Fix.** Native (`atlas.cpp`, `atlas_icall.h`): every thread that can register internal calls starts through
+`AtlasIcBoot` (DllMain's log boot, the P1 and OOP starters, every `AtlasStartBoot`), which counts it before it starts
+and uncounts it when it returns. `Registered(0)` answers the Ready bits: bit 0 = no counted boot runs (log, p1, born,
+reader, oop are final), bit 1 = bit 0 and the registry released every held install or stood down (all groups final).
+Line `atlas:icalls ready <bits>: groups 0x....` each time the count drops to 0. `Registered` is registered under eight
+names (`Registered`, `Registered1`..`Registered7`), so the script half can probe again (one name per try, one try a
+second) when it asked before atlas.asi registered: a missing internal call may be tried only once per method (§12).
+
+Script (`AtlasNative.cs`, new `ReadyCore.cs`): `AtlasNative.Decided(who, group, retry)` is true once the group's flag is
+set or the bit it needs is set (held groups need bit 1); otherwise the boot returns, the waiter is logged
+(`atlas:ready <who> waiting for group g (native ready b, probe p)`) and `retry` runs later: at startup-app and
+world-load-started (`AtlasNative.Pump`), and in the world on a task (`ReadyTask`, every 10 ticks) until no boot waits.
+In the world a group still undecided 120 s after world load finished times out (`atlas:ready <who> TIMEOUT ...: off
+this session`); there is no timeout in the menus. Each waiter ends with `atlas:ready <who> group g decided after n s at
+<where>: registered | off (<why>)`. Boots behind it: `Freeze.Boot` (freeze and place), `OwnReader.Install`,
+`PollTask.Start` (p1 and born), `RingsTask.Start`, `RebaseTask.Start`, `SeedSims.On` (latches only after it is
+decided), `Oop.Report`. `OwnReader.Install("world-load-started")` now runs after `Oop.Report(true)`. Late boots stay
+safe: `FreezeSwap.Patch` refuses an already compiled method. `AtlasNative.Groups()` adds `ready` and `waiting`.
+
+Checks: `rundll32 atlas.asi,AtlasSelfCheckReady` 12/12 (bit table, three counted threads: not ready while they run,
+bit 0 once they returned); `node tools/selftest/ready/run.ts` 62/62 (group to bit, held table, probe pacing and cap,
+timeout only in a world, TickCount wrap). All other self-checks as §16.1, PASS. Start line unchanged (0.3.13): queues
+tell this build by sha256. Staged: s3 `game-copy/atlas-main10/` (`atlas.asi` `f7bc229d...`, `atlas-oop.dll`
+`db70f9aa...` = atlas-main8) and `game-copy/mod-sets/atlas-main10/` (`atlas.package` `64629489...`). Not proven in the
+game: an Oop=1 job should show `atlas:ready freeze waiting` at tuning time and `decided ... registered` at world load.
