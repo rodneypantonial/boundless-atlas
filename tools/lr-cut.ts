@@ -38,6 +38,7 @@
 //                      "tile0": [tx, tz] }   (tile0: world tile of block chunk (0, 0), default [0, 0])
 //          relative paths are taken from the manifest's folder. Writes <dir>/tiles.lrts, <dir>/block.rtdata (RTData
 //          in the inputs' version: 12-byte head, offset table, records) and <dir>/lr-cut.json (bands, links, checks).
+//        node tools/lr-cut.ts fixture <out.lrts>   a 2048 m walk grid store for native/atlas/test-longroute
 //        node tools/lr-cut.ts --self-check
 // Reads EA-built graphs as data; the outputs hold EA-built routing data and stay outside git (game-copy/ or caw-copy/).
 import assert from 'node:assert/strict';
@@ -364,7 +365,16 @@ export function runCut(manifest: string, out: string, kmin = 3, kmax = 16, epoch
 const [cmd, ...args] = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url) ? process.argv.slice(2) : ['--imported'];
 if (cmd === '--imported') { /* imported as a module */ }
 else if (cmd === '--self-check') selfCheck();
-else if (cmd === 'cut') {
+else if (cmd === 'fixture') {  // the C++ host check's input (native/atlas/test-longroute): a 64 x 64-chunk walk grid at tile0 (10, 20)
+  if (!args[0]) throw new Error('usage: fixture <out.lrts>');
+  const w = 64, ref = (dx: number, dz: number) => ((dx + 3) << 10) | ((dz + 3) << 13);
+  const g: Graph = { version: 2, w, h: w, chunks: Array.from({ length: w * w }, (_, c) => {
+    const cx = c % w, cz = Math.floor(c / w), refs = [[1, 0], [-1, 0], [0, 1], [0, -1]].filter(([dx, dz]) => cx + dx >= 0 && cz + dz >= 0 && cx + dx < w && cz + dz < w).map(([dx, dz]) => ref(dx, dz));
+    return [{ edges: refs.length, flags: 0x50, type: 0x10, blocked: false, edgeBytes: true, surface: 0, bx: 128, bz: 128, refs, edgeByte: refs.map(() => 7) }];
+  }) };
+  writeFileSync(args[0], packStore(cutAndJoin(g, [10, 20], 1).tiles));
+  console.log(`fixture: 16 tiles written to ${args[0]}`);
+} else if (cmd === 'cut') {
   const opt = (k: string, d: string) => { const i = args.indexOf(k); return i >= 0 ? args[i + 1] : d; };
   if (!args[0] || !args.includes('--out')) throw new Error('usage: cut <manifest.json> --out <dir> [--kmin 3] [--kmax 16] [--epoch 1]');
   if (!runCut(args[0], opt('--out', ''), Number(opt('--kmin', '3')), Number(opt('--kmax', '16')), Number(opt('--epoch', '1')))) process.exit(1);

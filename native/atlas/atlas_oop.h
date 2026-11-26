@@ -5,8 +5,10 @@
 #include <stdint.h>
 
 static const uint32_t kAtlsTag = 0x534C5441;       // 'ATLS'
-static const uint32_t kAtlasOopProto = 4;          // bump on any change below (2: Hello carries the page root, Forget all, erased; 3: terrain store ops 9-15; 4: paint ops 16-18)
-static const uint32_t kAtlasOopPluginVersion = 3;   // 2: terrain copy store (protocol 3, docs/044); 3: paint block store (protocol 4, docs/044 TP-6)
+static const uint32_t kAtlasOopProto = 6;          // bump on any change below (2: Hello carries the page root, Forget all, erased; 3: terrain store ops 9-15; 4: paint ops 16-18;
+                                                   // 5: far description store ops 19-27, feature/far-desc-host-1127; 6: long-route tile store ops 28-32, docs/046 LR-2 / LR-4)
+static const uint32_t kAtlasOopPluginVersion = 5;   // 2: terrain copy store (protocol 3, docs/044); 3: paint block store (protocol 4, docs/044 TP-6);
+                                                   // 4: far description store (protocol 5); 5: long-route tiles and tile graph (protocol 6)
 
 enum AtlasOp : uint32_t {
   kAoHello = 0,    // AoHelloIn -> AoHelloOut
@@ -30,6 +32,14 @@ enum AtlasOp : uint32_t {
   kAoPaintPut = 16,     // AoPaintIn + count x (uint32 key, 256 bytes) -> uint32 blocks held; a new gen drops the old map
   kAoPaintGet = 17,     // AoPaintIn + uint32 keys[count] -> count x 256 bytes; fails unless every key is held
   kAoPaintForget = 18,  // AoPaintIn (count 0) -> nothing; frees the map of that gen
+  // 19-27: far description store (feature/far-desc-host-1127, protocol 5); never reuse them here.
+  // Long-route tile store and tile graph (docs/046 LR-2, LR-4; tile format LRT1 in tools/lr-cut.ts): routing tiles of
+  // 512 m that left the live window (or were cut offline), and the coarse route over them. Keyed by world tile (tx, tz).
+  kAoLrPut = 28,     // AoLrPutIn + bytes (one piece of a tile; offset 0 starts it) -> AoLrAck; the tile goes in on its last piece
+  kAoLrLoad = 29,    // wchar_t path[kAoPath] of an LRS1 store under the page root -> nothing; read on the plugin's thread (poll LrStatus)
+  kAoLrStatus = 30,  // nothing -> AoLrStatus
+  kAoLrRoute = 31,   // AoLrRouteIn -> AoLrRouteOut + AoLrHop[count]
+  kAoLrDrop = 32,    // AoLrKey -> nothing; arg 1: every tile (world quit drops them too, through Forget all)
 };
 
 // Why a page is bad (AoStatus.reason, AoStatus.verifyReason). Text: AoReasonText.
@@ -101,3 +111,18 @@ static const uint32_t kAoPaintRec = 4 + 256;
 
 static_assert(sizeof(AoPaintIn) == 8, "atlas oop: one layout for x86 and x64");
 static_assert(sizeof(AoTerBegin) == 24 && sizeof(AoTerPut) == 16 && sizeof(AoTerThrIn) == 24 && sizeof(AoTerThr) == 32 && sizeof(AoTerStatus) == 64, "atlas oop: one layout for x86 and x64");
+
+// Long-route tile store (docs/046 LR-2, LR-4). World tiles of 16 x 16 chunks (512 m); positions in world metres.
+static const uint32_t kLrTileMagic = 0x3154524C, kLrStoreMagic = 0x3153524C, kLrHead = 32, kLrLink = 12, kLrSide = 16;
+enum AoLrMode : uint32_t { kLrWalk = 0, kLrCar = 1, kLrModes = 2 };
+enum AoLrState : uint32_t { kLrNone = 0, kLrLoading, kLrReady, kLrBad };
+enum AoLrFound : uint32_t { kLrNoRoute = 0, kLrPath, kLrDirect, kLrNoTile, kLrNoWaypoint, kLrCapped, kLrBadMode };
+struct AoLrPutIn { int32_t tx, tz; uint32_t epoch, total, offset, reserved; };
+struct AoLrAck { uint32_t state, hash, tiles, reason; };       // state 1: piece taken, 2: tile stored (hash = its FNV-1a), 0: refused
+struct AoLrKey { int32_t tx, tz; };
+struct AoLrStatus { uint32_t state, tiles, entrances[kLrModes], loadMs, loaded, bad, queries, worstQueryUs, hostMb; };
+struct AoLrRouteIn { uint32_t mode, maxHops; float sx, sz, gx, gz; };
+struct AoLrRouteOut { uint32_t found, count, expanded, us; float cost; uint32_t reserved; };
+struct AoLrHop { int32_t tx, tz; float x, z; };              // an entrance on the way, in order
+static_assert(sizeof(AoLrPutIn) == 24 && sizeof(AoLrAck) == 16 && sizeof(AoLrKey) == 8 && sizeof(AoLrStatus) == 40, "atlas oop: one layout for x86 and x64");
+static_assert(sizeof(AoLrRouteIn) == 24 && sizeof(AoLrRouteOut) == 24 && sizeof(AoLrHop) == 16, "atlas oop: one layout for x86 and x64");
