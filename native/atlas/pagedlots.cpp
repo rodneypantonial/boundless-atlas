@@ -33,6 +33,9 @@
 typedef unsigned __int64 u64;
 typedef void* P;
 
+void AtlasSaveBlock(int src, const char* why);        // rings.cpp: the save guard's shared block list (src 1 = page-out open)
+void AtlasPagedLot(u64 id, DWORD lot, int on);         // rings.cpp: lots whose imposter rebuild and save bake are held
+
 // ---- log ----
 
 static wchar_t g_dir[MAX_PATH];   // folder of the asi, with a trailing backslash
@@ -450,12 +453,14 @@ static int OutBegin(u64 lotId, const char* saveId, const char* world, u64 guid, 
   }
   T1(aTableCtor, g.table, 0);
   g.stage = 1;
+  AtlasSaveBlock(1, "EA's script save cycle is open for a page-out");
   return 0;
 }
 
 static int OutWrite(DWORD count, DWORD census) {
   if (g.stage != 1) return -1;
   g.stage = 0;
+  AtlasSaveBlock(1, NULL);
   DWORD lot = g.lot, r = 0;
   BYTE had75 = RB(lot + 0x75), ctxOk = 0;
   bool cycleOpen = true, wrote = false;
@@ -728,6 +733,7 @@ static int Imposter(u64 lotId, int op) {
   if (op == 0) { if (lot != g_dirtyLot) g_inCount = 0; /* memory reuse is compared per lot */ g_dirtyWas = now; g_dirtyLot = lot; Log("p1 imposter: lot+0xBA (imposter dirty) is %d before page-out", now); return now; }
   if (lot != g_dirtyLot) return -1;
   if (now != g_dirtyWas) RB(lot + 0xBA) = g_dirtyWas;
+  AtlasPagedLot(lotId, lot, op == 1);  // [PagedLots] SaveGuard holds the imposter rebuild while the lot is empty
   Log("p1 imposter: lot+0xBA %d %s, %s %d", now, op == 1 ? "after drop" : "after page-in", now != g_dirtyWas ? "put back to" : "unchanged from", g_dirtyWas);
   return now;
 }
@@ -766,6 +772,8 @@ static int Fault(const char* what, const EXCEPTION_POINTERS* x) {
   if (!OurFault(x)) return EXCEPTION_CONTINUE_SEARCH;
   Log("p1: native fault 0x%08X at 0x%p in %s, step '%s'. The world may be damaged: do not save.", x->ExceptionRecord->ExceptionCode, x->ExceptionRecord->ExceptionAddress, what, g_step);
   g.stage = 0;
+  AtlasSaveBlock(0, "a P1 native fault: the world may be damaged");
+  AtlasSaveBlock(1, NULL);
   return EXCEPTION_EXECUTE_HANDLER;
 }
 #define GUARDED(name, expr) \

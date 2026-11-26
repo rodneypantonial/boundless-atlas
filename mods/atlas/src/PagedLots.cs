@@ -71,8 +71,8 @@ namespace Atlas
 
         static Instantiator()
         {
-            World.OnWorldLoadFinishedEventHandler += delegate { PollTask.Start(); };
-            World.OnWorldQuitEventHandler += delegate { PollTask.Halt(); PagedLots.WorldQuit(); };
+            World.OnWorldLoadFinishedEventHandler += delegate { PollTask.Start(); RingsTask.Start(); };
+            World.OnWorldQuitEventHandler += delegate { PollTask.Halt(); PagedLots.WorldQuit(); RingsTask.Quit(); };
         }
     }
 
@@ -320,6 +320,7 @@ namespace Atlas
         {
             sDamaged = true;
             Say("p1: DAMAGED (" + why + "): every later command is refused. Do not save this session; restart the game.");
+            Rings.SaveBlock(0, why); // [PagedLots] SaveGuard=1 refuses every later normal save of this session
         }
 
         static string FirstFrame(Exception e)
@@ -828,6 +829,7 @@ namespace Atlas
             if (rc != 0) return "REFUSED page-in " + rc + " (nothing loaded, the lot stays dropped; 'in' can be retried)";
             sStage = kIn;
             Native.Imposter(sLot, 2);
+            Rings.RegenAfterPageIn(sLot);
             Native.Mem("after in");
             if (PageMarshaler.sUnresolved != 0) { Damage("unresolved tokens: paged-in objects hold null where they held an object"); return "FAIL in unresolved tokens " + PageMarshaler.sUnresolved; }
             return "PASS in";

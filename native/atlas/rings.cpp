@@ -1,0 +1,711 @@
+// Rings: EA distance fog set from the ring sizes, the imposter pager (D0 veto) and the paged-lot save guard (docs/028,
+// designs docs/021 §7 and §9, docs/019 §T). Compiled into atlas.asi beside atlas.cpp; starts itself from a static
+// initializer like pagedlots.cpp. Steam 1.67 only (link stamp and image size); every switch off by default.
+//
+// [Rings] Fog=1           writes EA's fog distance inputs on the sky object (sky = [[0x11ECBC4] + 0x64]): the near pair
+//                         at sky+0x840 and the far pair at sky+0x850, each (start, end, start, start), both set to
+//                         (start, end) from the rings: start = (D1Rings - 1) * SquareM, end = D1Rings * SquareM (1536 m
+//                         and 2048 m at the defaults). EA recomputes FogParams (sky+0x7A0) from them every frame in
+//                         0xC13310. Data writes only, no hook. The curves at sky+0x860 / +0x870 are not touched. The
+//                         script half calls Tick every sim tick: four compares; a write only when EA re-read its config
+//                         (0xC128C0) or at the first tick. The originals are restored at world quit and when the switch
+//                         is turned off in atlas.ini during play (re-read every 200 ticks), and only when our values are
+//                         still there. Apex draws the frame on the bridge: we log what EA computes (read-back of
+//                         FogParams), not what Apex draws.
+// [Rings] ImposterPager=1 a veto at the entry of the imposter show path 0xAD9F80 (thiscall, imposter state =
+//                         LotRenderer+0x370, plain ret). LotRenderer_Update 0xAEB2E0 calls it every frame for a lot with
+//                         mask 0 and no detailed view. A lot whose 512 m square is D0 (more than D1Rings squares from
+//                         every viewer point) is not shown, and a shown one is freed with EA's own 0xAD9C00 (scene
+//                         remove + release of the three scene objects) and marked not shown (+0x14). When the lot
+//                         leaves D0 the veto lifts and EA's show path loads it again on the next frame. Never vetoed:
+//                         EA's build running (+0x15) or a rebuild pending (+0x24), the active lot (lot+0xC1), and every
+//                         lot the script half flags exempt (household home, active lot) or that is near a viewer point.
+//                         Viewer points (script half): camera target, every Sim of the active household, the selected
+//                         Sim, every Sim of unknown scope. No household = no viewer = nothing vetoed. The set is lifted
+//                         outside live mode, in map view, during a save and travel.
+// [PagedLots] SaveGuard=1 (a) a veto at the entry of Lot_MarkImposterDirty 0xAC3680 (World.RegenImposter's only caller
+//                         is the script call at 0x784F74) for a lot that is paged out: the rebuild is owed and the script
+//                         half asks for it after page-in; (b) a gate at the entry of the save script call
+//                         LoadSaveManager_SaveGame_Impl 0x742A50 (cdecl handle, isTravelSave, isTraveling): a normal save
+//                         is refused with code 4281420 while a block is set (P1 damaged, P1 page-out cycle open, loader A,
+//                         harness test); EA shows its "save failed, error code" dialog and the file on disk is not
+//                         touched (docs/353 rule 3 of sims3-modernization). A travel save cannot be refused: it is saved
+//                         and logged. While a lot is paged, its imposter dirty byte lot+0xBA is held at 0 for the save
+//                         (the rebuild gate 0xAD9730 then copies the stored imposter instead of baking an empty lot) and
+//                         put back after it.
+// [Rings] Verbose=1       one set line per pager update and a fog read-back per minute. Default 0: lines only on change.
+//
+// Log (atlas.log, tags atlas:rings / atlas:fog / atlas:imp / atlas:saveguard): start line with the switches read back,
+// the shape check and the self-check; one line per decision (fog apply / restore, veto / reshow / drop / shown per lot,
+// save refuse / allow, regen blocked); FAULT lines always; repeated kinds rate-limited (first 20 each, then counted in
+// the summary). Counters in the summary line (every 5 min, at world quit, on Status).
+//
+// Household Sims: the pager only hides a far lot's picture; it never changes a Sim, and household lots are never vetoed
+// (exempt + viewer points). The fog is drawn only. The save guard never changes a Sim either.
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <stdio.h>
+#include <stdarg.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+
+#define RINGS_VERSION 1
+typedef unsigned __int64 u64;
+
+void AtlasLogV(const char* fmt, va_list a);  // atlas.cpp
+
+#define RD(addr) (*(DWORD*)(DWORD_PTR)(addr))
+#define RB(addr) (*(BYTE*)(DWORD_PTR)(addr))
+
+static bool g_selfTest;  // the self-check drives the real paths: only its own lines reach the log
+static void Log(const char* fmt, ...) {
+  if (g_selfTest && strncmp(fmt, "atlas:rings self-check", 22)) return;
+  va_list a; va_start(a, fmt); AtlasLogV(fmt, a); va_end(a);
+}
+
+// ---- rate limit: first kFirst lines of a kind, then counted ----
+enum { kFogApply, kFogReadback, kImpVeto, kImpReshow, kImpDrop, kImpShown, kSaveDecide, kRegen, kDirtyHeld, kScript, kKinds };
+static volatile LONG g_lines[kKinds], g_quiet;
+static const LONG kFirst = 20;
+static bool Allow(int kind) {
+  if (InterlockedIncrement(&g_lines[kind]) <= kFirst) return true;
+  InterlockedIncrement(&g_quiet);
+  return false;
+}
+
+// ---- config ----
+static int g_fogOn, g_impOn, g_guardOn, g_verbose, g_squareM = 512, g_d1Rings = 4;
+static float g_fogStart, g_fogEnd;
+static char g_ini[MAX_PATH];
+static bool g_fogLive, g_impLive, g_guardLive;  // switch on, shape matched, hooks in
+static bool g_fogOk, g_impHooked;               // what Reread may turn back on
+
+static const DWORD kHostStamp = 0x52DEC247, kHostSize = 0x00E5A000;
+static const DWORD kWorldMgrPP = 0x011ECBC4, kLotVtable = 0x01065268;
+static const DWORD aShow = 0x00AD9F80, aImpFree = 0x00AD9C00, aMarkDirty = 0x00AC3680, aSaveImpl = 0x007692B0, aSave = 0x00742A50;
+
+static bool Readable(DWORD addr, SIZE_T n) {
+  MEMORY_BASIC_INFORMATION m;
+  return addr && VirtualQuery((void*)(DWORD_PTR)addr, &m, sizeof m) && m.State == MEM_COMMIT && !(m.Protect & (PAGE_NOACCESS | PAGE_GUARD))
+      && (DWORD_PTR)addr + n <= (DWORD_PTR)m.BaseAddress + m.RegionSize;
+}
+
+// ---- fog ----
+// near pair at +0x840 and far pair at +0x850, each (start, end, start, start): 0xC128C0 builds them from FogDistances
+// (a, b, c, d) as (a, c, a, a) and (b, d, b, b) [verified 0xC12E66..0xC12E85]; 0xC13310 takes min(weather, near) and
+// lerps to far by the zoom factor [verified 0xC1335F..0xC133A7].
+static void FogWant(float s, float e, float* v) { v[0] = s; v[1] = e; v[2] = s; v[3] = s; v[4] = s; v[5] = e; v[6] = s; v[7] = s; }
+// FogParams = (-1 / (end - start), end / (end - start), factor, curve) [verified 021 §7]; false when not decodable
+static bool FogDecode(const float* p, float* s, float* e) {
+  if (!(p[0] < 0)) return false;
+  float range = -1.0f / p[0];
+  *e = p[1] * range; *s = *e - range;
+  return true;
+}
+static DWORD Sky() {
+  if (!Readable(kWorldMgrPP, 4)) return 0;
+  DWORD wm = RD(kWorldMgrPP);
+  if (!Readable(wm, 0x68) || !RB(wm + 0x41)) return 0;  // no world loaded
+  DWORD sky = RD(wm + 0x64);
+  return Readable(sky + 0x790, 0xF0) ? sky : 0;
+}
+static struct { DWORD sky; bool have; float orig[8]; int readbackIn; } g_fog;
+static volatile LONG g_fogApplies, g_fogReapplies, g_fogRestores, g_fogKept;
+static char g_fogRead[64] = "none";
+
+static void FogReadback(DWORD sky) {
+  float s = 0, e = 0;
+  if (!FogDecode((const float*)(DWORD_PTR)(sky + 0x7A0), &s, &e)) { _snprintf(g_fogRead, sizeof g_fogRead, "undecodable"); return; }
+  bool match = fabsf(s - g_fogStart) < 1.0f && fabsf(e - g_fogEnd) < 1.0f;
+  _snprintf(g_fogRead, sizeof g_fogRead, "%.0f-%.0f %s", s, e, match ? "match" : "differs");
+  if (Allow(kFogReadback) || g_verbose)
+    Log("atlas:fog readback sky=0x%08lX FogParams start=%.0f end=%.0f want=%.0f-%.0f %s", sky, s, e, g_fogStart, g_fogEnd,
+        match ? "match" : "differs (camera zoomed in below 200 m, weather or regional fog nearer, or under water)");
+}
+
+static void FogTick() {
+  DWORD sky = Sky();
+  if (!sky) return;
+  float* cur = (float*)(DWORD_PTR)(sky + 0x840);
+  float want[8]; FogWant(g_fogStart, g_fogEnd, want);
+  if (sky != g_fog.sky) { g_fog.sky = sky; g_fog.have = false; }
+  if (!memcmp(cur, want, sizeof want)) {
+    if (g_fog.readbackIn > 0 && --g_fog.readbackIn == 0) FogReadback(sky);
+    return;
+  }
+  const char* why = g_fog.have ? "config-reread" : "first";
+  memcpy(g_fog.orig, cur, sizeof want); g_fog.have = true;
+  memcpy(cur, want, sizeof want);
+  InterlockedIncrement(why[0] == 'f' ? &g_fogApplies : &g_fogReapplies);
+  g_fog.readbackIn = 30;
+  if (Allow(kFogApply))
+    Log("atlas:fog apply why=%s sky=0x%08lX near %.0f-%.0f far %.0f-%.0f -> %.0f-%.0f", why, sky, g_fog.orig[0], g_fog.orig[1], g_fog.orig[4], g_fog.orig[5], g_fogStart, g_fogEnd);
+}
+
+static void FogRestore(const char* why) {
+  if (!g_fog.have) return;
+  g_fog.have = false;
+  DWORD sky = Sky();
+  float want[8]; FogWant(g_fogStart, g_fogEnd, want);
+  if (!sky || sky != g_fog.sky) { InterlockedIncrement(&g_fogKept); Log("atlas:fog restore-skip why=%s sky gone (the world's own values come with the next load)", why); return; }
+  float* cur = (float*)(DWORD_PTR)(sky + 0x840);
+  if (memcmp(cur, want, sizeof want)) { InterlockedIncrement(&g_fogKept); Log("atlas:fog restore-skip why=%s EA re-read its config since (its values are in place)", why); return; }
+  memcpy(cur, g_fog.orig, sizeof want);
+  InterlockedIncrement(&g_fogRestores);
+  Log("atlas:fog restore why=%s sky=0x%08lX near %.0f-%.0f far %.0f-%.0f", why, sky, g_fog.orig[0], g_fog.orig[1], g_fog.orig[4], g_fog.orig[5]);
+}
+
+// ---- id sets (linear probing, key 0 = empty; lot ids are never 0) ----
+struct IdSet { u64* keys; DWORD cap, n; };
+static DWORD Hash(u64 k) { k ^= k >> 33; k *= 0xFF51AFD7ED558CCDull; k ^= k >> 33; return (DWORD)k; }
+static bool SetHas(const IdSet* s, u64 k) {
+  if (!s->n || !k) return false;
+  DWORD m = s->cap - 1;
+  for (DWORD i = Hash(k) & m; s->keys[i]; i = (i + 1) & m) if (s->keys[i] == k) return true;
+  return false;
+}
+static bool SetAdd(IdSet* s, u64 k) {
+  if (!k) return false;
+  if ((s->n + 1) * 2 > s->cap) {
+    DWORD cap = s->cap ? s->cap * 2 : 64;
+    u64* keys = (u64*)calloc(cap, sizeof(u64));
+    if (!keys) return false;
+    IdSet t = { keys, cap, 0 };
+    for (DWORD i = 0; i < s->cap; i++) if (s->keys[i]) SetAdd(&t, s->keys[i]);
+    free(s->keys); *s = t;
+  }
+  DWORD m = s->cap - 1, i = Hash(k) & m;
+  for (; s->keys[i]; i = (i + 1) & m) if (s->keys[i] == k) return false;
+  s->keys[i] = k; s->n++;
+  return true;
+}
+static bool SetDel(IdSet* s, u64 k) {  // backward-shift delete
+  if (!s->n || !k) return false;
+  DWORD m = s->cap - 1, i = Hash(k) & m;
+  while (s->keys[i] && s->keys[i] != k) i = (i + 1) & m;
+  if (!s->keys[i]) return false;
+  s->keys[i] = 0; s->n--;
+  for (DWORD j = (i + 1) & m; s->keys[j]; j = (j + 1) & m) {
+    DWORD h = Hash(s->keys[j]) & m;
+    if (((j - h) & m) >= ((j - i) & m)) { s->keys[i] = s->keys[j]; s->keys[j] = 0; i = j; }
+  }
+  return true;
+}
+static void SetClear(IdSet* s) { if (s->keys) memset(s->keys, 0, s->cap * sizeof(u64)); s->n = 0; }
+
+// ---- rings (pure, self-checked) ----
+static const int kMaxViewers = 64;
+static int g_vx[kMaxViewers], g_vz[kMaxViewers], g_viewers; static bool g_viewerOverflow;
+static int Sq(float v) { return (int)floorf(v / (float)g_squareM); }
+static int RingOf(int sx, int sz) {
+  int best = 0x7FFFFFFF;
+  for (int i = 0; i < g_viewers; i++) {
+    int dx = abs(sx - g_vx[i]), dz = abs(sz - g_vz[i]), r = dx > dz ? dx : dz;
+    if (r < best) best = r;
+  }
+  return best;
+}
+// 1 = the lot's square is D0 (veto); never with no viewer point, an overflowed viewer list, or an exempt lot
+static int LotIsD0(float x, float z, int exempt) {
+  if (exempt || !g_viewers || g_viewerOverflow) return 0;
+  return RingOf(Sq(x), Sq(z)) > g_d1Rings ? 1 : 0;
+}
+
+// ---- imposter pager ----
+static SRWLOCK g_d0Lock = SRWLOCK_INIT;
+static IdSet g_d0, g_build;            // g_d0 read on the main thread under the lock; g_build sim thread only
+static IdSet g_dropped;                // main thread only
+static volatile LONG g_droppedClear;   // set by the sim thread at world quit, done by the main thread
+static volatile LONG g_vetoes, g_drops, g_shown, g_skipBuild, g_skipActive, g_setChanges, g_faults;
+static int g_liftWhy = -1;             // last commit reason (0 = set in force)
+static const char* const kLiftWhy[] = { "ok", "not-live", "map-view", "no-household", "save", "world-quit", "switch-off", "travel" };
+
+static void __fastcall ImpFreeEA(BYTE* imp) { ((void(__fastcall*)(BYTE*, void*))(DWORD_PTR)aImpFree)(imp, 0); }
+static void(__fastcall* g_impFree)(BYTE*) = ImpFreeEA;  // the self-check puts a fake here
+
+static int ImpVetoBody(BYTE* imp, const char** step) {
+  if (g_droppedClear) { SetClear(&g_dropped); g_droppedClear = 0; }
+  *step = "lookup";
+  u64 id = *(u64*)(imp + 0x30);
+  AcquireSRWLockShared(&g_d0Lock); bool d0 = SetHas(&g_d0, id); ReleaseSRWLockShared(&g_d0Lock);
+  if (!d0) {
+    if (g_dropped.n && SetDel(&g_dropped, id)) {
+      InterlockedIncrement(&g_shown);
+      if (Allow(kImpShown)) Log("atlas:imp shown lot=0x%016I64X EA show path runs again (left D0)", id);
+    }
+    return 0;
+  }
+  if (imp[0x15] || imp[0x24]) { InterlockedIncrement(&g_skipBuild); return 0; }  // EA's build running or a rebuild pending: EA first
+  DWORD lot = *(DWORD*)(imp + 0x2C);
+  if (lot && (!Readable(lot, 0x430) || RD(lot) != kLotVtable || RB(lot + 0xC1))) { InterlockedIncrement(&g_skipActive); return 0; }  // active or not a plain lot
+  InterlockedIncrement(&g_vetoes);
+  if (*(DWORD*)(imp + 8) || *(DWORD*)(imp + 0xC) || *(DWORD*)(imp + 0x10) || imp[0x14]) {
+    *step = "free (0xAD9C00)";
+    g_impFree(imp);
+    imp[0x14] = 0;
+    SetAdd(&g_dropped, id);
+    InterlockedIncrement(&g_drops);
+    if (Allow(kImpDrop)) Log("atlas:imp drop lot=0x%016I64X imposter freed (D0)", id);
+  }
+  return 1;
+}
+static int Fault(const char* area, const char* step, const EXCEPTION_POINTERS* x) {
+  InterlockedIncrement(&g_faults);
+  Log("atlas:%s FAULT step=%s code=0x%08lX at 0x%p", area, step, x->ExceptionRecord->ExceptionCode, x->ExceptionRecord->ExceptionAddress);
+  return EXCEPTION_EXECUTE_HANDLER;
+}
+// 1 = veto (the stub returns), 0 = EA's show path
+static int __fastcall ImpVeto(BYTE* imp) {
+  if (!g_impLive) return 0;
+  const char* step = "enter";
+  __try { return ImpVetoBody(imp, &step); }
+  __except (Fault("imp", step, GetExceptionInformation())) { g_impLive = false; Log("atlas:imp FAULT pager off for the session (fallback: EA shows every imposter)"); return 0; }
+}
+static __declspec(naked) void ImpStub() { __asm {
+  push ecx
+  call ImpVeto
+  pop ecx
+  test eax, eax
+  jz pass
+  ret
+pass:
+  sub esp, 0x44
+  push esi
+  mov esi, ecx
+  push 0x00AD9F86
+  ret
+} }
+
+static void Commit(int why) {
+  if (why) SetClear(&g_build);
+  DWORD added = 0, removed = 0;
+  for (DWORD i = 0; i < g_build.cap; i++) {
+    u64 k = g_build.keys[i];
+    if (k && !SetHas(&g_d0, k)) { added++; if (Allow(kImpVeto)) Log("atlas:imp veto lot=0x%016I64X why=D0 ring>%d", k, g_d1Rings); }
+  }
+  for (DWORD i = 0; i < g_d0.cap; i++) {
+    u64 k = g_d0.keys[i];
+    if (k && !SetHas(&g_build, k)) { removed++; if (Allow(kImpReshow)) Log("atlas:imp reshow lot=0x%016I64X why=%s", k, why ? kLiftWhy[why] : "left-D0"); }
+  }
+  AcquireSRWLockExclusive(&g_d0Lock);
+  IdSet t = g_d0; g_d0 = g_build; g_build = t;
+  ReleaseSRWLockExclusive(&g_d0Lock);
+  if (added || removed) InterlockedIncrement(&g_setChanges);
+  if (why != g_liftWhy) Log("atlas:imp set why=%s d0=%lu viewers=%d%s", kLiftWhy[why], g_d0.n, g_viewers, g_viewerOverflow ? " (viewer list full: nothing vetoed)" : "");
+  else if (added || removed || g_verbose) Log("atlas:imp set why=%s d0=%lu +%lu -%lu viewers=%d", kLiftWhy[why], g_d0.n, added, removed, g_viewers);
+  g_liftWhy = why;
+}
+
+// ---- save guard ----
+static CRITICAL_SECTION g_cs;
+static const int kSources = 4;
+static const char* const kSrc[kSources] = { "p1-damaged", "p1-pageout-open", "loadA", "harness-test" };
+static char g_block[kSources][160];
+struct Paged { u64 id; DWORD lot; bool owed; };
+static Paged g_paged[16]; static int g_pagedN;
+static u64 g_owed[16]; static int g_owedN;
+static volatile LONG g_refused, g_allowed, g_travel, g_regenBlocked, g_dirtyHeld;
+static const DWORD kRefuseCode = 4281420;  // 'ATL': never one of EA's eLoadSaveErrorCode values (0..17)
+
+// Shared helper for P1 (pagedlots.cpp), loader A and the script half: why = NULL or "" clears the source.
+void AtlasSaveBlock(int src, const char* why) {
+  if (src < 0 || src >= kSources) return;
+  EnterCriticalSection(&g_cs);
+  bool was = g_block[src][0] != 0, now = why && *why;
+  if (now) { strncpy(g_block[src], why, sizeof g_block[src] - 1); g_block[src][sizeof g_block[src] - 1] = 0; } else g_block[src][0] = 0;
+  LeaveCriticalSection(&g_cs);
+  if (was != now) Log("atlas:saveguard block src=%s %s%s", kSrc[src], now ? "set why=" : "cleared", now ? why : "");
+}
+// P1 calls this after a drop (on = 1) and after the page-in (on = 0).
+void AtlasPagedLot(u64 id, DWORD lot, int on) {
+  EnterCriticalSection(&g_cs);
+  int i = 0;
+  while (i < g_pagedN && g_paged[i].id != id) i++;
+  if (on && i == g_pagedN && g_pagedN < 16) { g_paged[g_pagedN].id = id; g_paged[g_pagedN].lot = lot; g_paged[g_pagedN].owed = false; g_pagedN++; }
+  else if (!on && i < g_pagedN) {
+    if (g_paged[i].owed && g_owedN < 16) g_owed[g_owedN++] = id;
+    g_paged[i] = g_paged[--g_pagedN];
+  }
+  LeaveCriticalSection(&g_cs);
+  if (g_guardLive || g_verbose) Log("atlas:saveguard paged lot=0x%016I64X %s", id, on ? "on (imposter rebuild and save bake held)" : "off");
+}
+static bool Paged_(u64 id) { for (int i = 0; i < g_pagedN; i++) if (g_paged[i].id == id) return true; return false; }
+
+static int __fastcall RegenGuard(DWORD lot) {
+  if (!g_guardLive || !lot) return 0;
+  u64 id = RD(lot + 0x48) | (u64)RD(lot + 0x4C) << 32;
+  EnterCriticalSection(&g_cs);
+  bool paged = Paged_(id);
+  for (int i = 0; paged && i < g_pagedN; i++) if (g_paged[i].id == id) g_paged[i].owed = true;
+  LeaveCriticalSection(&g_cs);
+  if (!paged) return 0;
+  InterlockedIncrement(&g_regenBlocked);
+  if (Allow(kRegen)) Log("atlas:saveguard regen-blocked lot=0x%016I64X why=paged (rebuild owed after page-in)", id);
+  return 1;
+}
+static __declspec(naked) void RegenStub() { __asm {
+  push ecx
+  call RegenGuard
+  pop ecx
+  test eax, eax
+  jz pass
+  ret
+pass:
+  push esi
+  mov esi, ecx
+  cmp dword ptr [esi + 0x364], 0
+  push 0x00AC368A
+  ret
+} }
+
+static __declspec(naked) DWORD __cdecl SaveOrigEA(DWORD, DWORD, DWORD) { __asm {
+  push esi
+  mov eax, 0x007692B0
+  call eax
+  push 0x00742A56
+  ret
+} }
+static DWORD(__cdecl* g_saveOrig)(DWORD, DWORD, DWORD) = SaveOrigEA;  // the self-check puts a fake here
+
+static int BlockReason(char* why, size_t cap) {
+  int src = -1;
+  EnterCriticalSection(&g_cs);
+  for (int i = 0; i < kSources && src < 0; i++) if (g_block[i][0]) { src = i; strncpy(why, g_block[i], cap - 1); why[cap - 1] = 0; }
+  LeaveCriticalSection(&g_cs);
+  return src;
+}
+static DWORD __cdecl SaveEntry(DWORD handle, DWORD travelSave, DWORD traveling) {
+  if (!g_guardLive) return g_saveOrig(handle, travelSave, traveling);
+  bool travel = travelSave || traveling;
+  char why[160] = ""; int src = BlockReason(why, sizeof why);
+  if (src >= 0 && !travel) {
+    InterlockedIncrement(&g_refused);
+    Log("atlas:saveguard refuse src=%s why=%s code=%lu (EA's save-failed dialog; the file on disk is untouched)", kSrc[src], why, kRefuseCode);
+    return kRefuseCode;
+  }
+  if (src >= 0) { InterlockedIncrement(&g_travel); Log("atlas:saveguard travel-unrefusable src=%s why=%s: saved anyway", kSrc[src], why); }
+  DWORD held[16]; u64 heldId[16]; int nHeld = 0, nPaged;
+  EnterCriticalSection(&g_cs);
+  nPaged = g_pagedN;
+  for (int i = 0; i < g_pagedN; i++) {
+    DWORD lot = g_paged[i].lot;
+    if (!Readable(lot, 0x430) || RD(lot) != kLotVtable || (RD(lot + 0x48) | (u64)RD(lot + 0x4C) << 32) != g_paged[i].id) continue;
+    if (RB(lot + 0xBA)) { RB(lot + 0xBA) = 0; heldId[nHeld] = g_paged[i].id; held[nHeld++] = lot; }
+  }
+  LeaveCriticalSection(&g_cs);
+  for (int i = 0; i < nHeld; i++) { InterlockedIncrement(&g_dirtyHeld); if (Allow(kDirtyHeld)) Log("atlas:saveguard dirty-held lot=0x%016I64X lot+0xBA 0 for the save (no empty bake)", heldId[i]); }
+  DWORD r = 0;
+  __try { r = g_saveOrig(handle, travelSave, traveling); }
+  __finally { for (int i = 0; i < nHeld; i++) RB(held[i] + 0xBA) = 1; }
+  InterlockedIncrement(&g_allowed);
+  if (Allow(kSaveDecide) || nPaged || g_verbose) Log("atlas:saveguard allow travel=%d paged=%d dirty-held=%d result=%lu", travel ? 1 : 0, nPaged, nHeld, r);
+  return r;
+}
+
+// ---- hook sites ----
+struct Hook { const char* name; DWORD addr; BYTE len; BYTE want[10]; void* to; };
+static Hook g_hShow = { "show 0xAD9F80", 0x00AD9F80, 6, { 0x83, 0xEC, 0x44, 0x56, 0x8B, 0xF1 }, (void*)ImpStub };
+static Hook g_hRegen = { "regen 0xAC3680", 0x00AC3680, 10, { 0x56, 0x8B, 0xF1, 0x83, 0xBE, 0x64, 0x03, 0x00, 0x00, 0x00 }, (void*)RegenStub };
+static Hook g_hSave = { "save 0x742A50", 0x00742A50, 6, { 0x56, 0xE8, 0x5A, 0x68, 0x02, 0x00 }, (void*)SaveEntry };  // call rel32 -> 0x7692B0
+// read-only shape sites (bytes of EA's code the switches depend on)
+struct Shape { const char* name; DWORD addr; BYTE len; BYTE want[8]; };
+static const Shape kFogShape[] = {
+  { "fog near store 0xC12E7E", 0x00C12E7E, 7, { 0x0F, 0x29, 0x86, 0x40, 0x08, 0x00, 0x00 } },
+  { "fog far store 0xC12E85", 0x00C12E85, 7, { 0x0F, 0x29, 0x8E, 0x50, 0x08, 0x00, 0x00 } },
+  { "fog near read 0xC1335F", 0x00C1335F, 7, { 0x0F, 0x28, 0x9E, 0x40, 0x08, 0x00, 0x00 } },
+  { "fog far read 0xC13386", 0x00C13386, 7, { 0x0F, 0x28, 0x9E, 0x50, 0x08, 0x00, 0x00 } },
+  { "sky 0xC6D825", 0x00C6D825, 3, { 0x8B, 0x4E, 0x64 } } };
+static const Shape kImpShape[] = { { "show call 0xAEB35A", 0x00AEB35A, 5, { 0xE8, 0x21, 0xEC, 0xFE, 0xFF } },
+                                   { "free 0xAD9C00", 0x00AD9C00, 6, { 0x56, 0x8B, 0xF1, 0x8B, 0x46, 0x08 } } };
+static const Shape kGuardShape[] = { { "regen call 0x784F74", 0x00784F74, 5, { 0xE8, 0x07, 0xE7, 0x33, 0x00 } },
+                                     { "save slot 0x11601E0", 0x011601E0, 4, { 0x50, 0x2A, 0x74, 0x00 } } };
+
+static int g_shapeOk, g_shapeAll;
+static bool ShapesMatch(const Shape* s, int n, const char* sw) {
+  bool ok = true;
+  for (int i = 0; i < n; i++) {
+    g_shapeAll++;
+    if (Readable(s[i].addr, s[i].len) && !memcmp((void*)(DWORD_PTR)s[i].addr, s[i].want, s[i].len)) { g_shapeOk++; continue; }
+    ok = false; Log("atlas:rings shape-mismatch switch=%s site=%s", sw, s[i].name);
+  }
+  return ok;
+}
+static bool HookMatch(const Hook* h, const BYTE* at) { g_shapeAll++; bool ok = !memcmp(at, h->want, h->len); if (ok) g_shapeOk++; return ok; }
+// jmp rel32 to the stub, the rest no-ops; NULL = written and read back
+static const char* HookWrite(const Hook* h, BYTE* at) {
+  BYTE put[10]; memset(put, 0x90, sizeof put);
+  put[0] = 0xE9; DWORD rel = (DWORD)(DWORD_PTR)h->to - ((DWORD)(DWORD_PTR)at + 5); memcpy(put + 1, &rel, 4);
+  DWORD old = 0;
+  if (!VirtualProtect(at, h->len, PAGE_EXECUTE_READWRITE, &old)) return "VirtualProtect failed";
+  memcpy(at, put, h->len);
+  VirtualProtect(at, h->len, old, &old);
+  FlushInstructionCache(GetCurrentProcess(), at, h->len);
+  return memcmp(at, put, h->len) ? "read-back differs" : NULL;
+}
+static bool Install(Hook* h, const char* sw) {
+  BYTE* at = (BYTE*)(DWORD_PTR)h->addr;
+  if (!Readable(h->addr, h->len) || !HookMatch(h, at)) { Log("atlas:rings shape-mismatch switch=%s site=%s (another module's patch or another game build)", sw, h->name); return false; }
+  const char* why = HookWrite(h, at);
+  if (why) { Log("atlas:rings FAULT step=install site=%s %s", h->name, why); return false; }
+  return true;
+}
+
+// ---- self-check (no game needed): rundll32 atlas.asi,AtlasSelfCheckRings, and at start before any hook is written ----
+static int g_checks, g_fails;
+static void Chk(bool ok, const char* what) { g_checks++; if (!ok) { g_fails++; Log("atlas:rings self-check FAIL %s", what); } }
+static int g_fakeFrees; static void __fastcall FakeFree(BYTE* imp) { g_fakeFrees++; *(DWORD*)(imp + 8) = 0; *(DWORD*)(imp + 0xC) = 0; *(DWORD*)(imp + 0x10) = 0; }
+static DWORD g_fakeSaveCalls; static BYTE* g_fakeLot;
+static BYTE g_seenBA;
+static DWORD __cdecl FakeSave(DWORD, DWORD, DWORD) { g_fakeSaveCalls++; g_seenBA = g_fakeLot[0xBA]; return 0; }
+
+static bool SelfCheck() {
+  g_checks = g_fails = 0; g_selfTest = true;
+  int sq = g_squareM, d1 = g_d1Rings; g_squareM = 512; g_d1Rings = 4;
+  // fog vectors and the FogParams decode
+  float v[8]; FogWant(1536, 2048, v);
+  Chk(v[0] == 1536 && v[1] == 2048 && v[2] == 1536 && v[3] == 1536 && v[4] == 1536 && v[5] == 2048, "fog vectors (start, end, start, start)");
+  float p[4] = { -1.0f / 512.0f, 2048.0f / 512.0f, 1, 1 }, s = 0, e = 0;
+  Chk(FogDecode(p, &s, &e) && fabsf(s - 1536) < 0.01f && fabsf(e - 2048) < 0.01f, "FogParams decode");
+  p[0] = 0; Chk(!FogDecode(p, &s, &e), "FogParams decode refuses a zero range");
+  // ring math
+  Chk(Sq(0) == 0 && Sq(511.9f) == 0 && Sq(512) == 1 && Sq(-0.5f) == -1, "square of a coordinate (floor)");
+  g_viewers = 0; g_viewerOverflow = false;
+  Chk(LotIsD0(9000, 9000, 0) == 0, "no viewer point: nothing is D0");
+  g_vx[0] = 0; g_vz[0] = 0; g_viewers = 1;
+  Chk(LotIsD0(4 * 512 + 10, 0, 0) == 0, "ring 4 is D1");
+  Chk(LotIsD0(5 * 512 + 10, 0, 0) == 1, "ring 5 is D0");
+  Chk(LotIsD0(5 * 512 + 10, 5 * 512 + 10, 0) == 1, "diagonal ring 5 is D0 (Chebyshev)");
+  Chk(LotIsD0(-4 * 512 + 10, 0, 0) == 0 && LotIsD0(-5 * 512 - 10, 0, 0) == 1, "negative side: -4 is D1, -6 is D0");
+  Chk(LotIsD0(5 * 512 + 10, 0, 1) == 0, "exempt lot is never D0");
+  g_vx[1] = 8; g_vz[1] = 0; g_viewers = 2;  // squares: the lot (square 5) is ring 3 from it
+  Chk(LotIsD0(5 * 512 + 10, 0, 0) == 0, "second viewer point nearer: not D0");
+  g_viewerOverflow = true; Chk(LotIsD0(5000, 5000, 0) == 0, "overflowed viewer list: nothing is D0");
+  g_viewerOverflow = false; g_viewers = 0;
+  // id set
+  IdSet t = { NULL, 0, 0 };
+  for (u64 k = 1; k <= 300; k++) SetAdd(&t, k * 0x9E3779B97F4A7C15ull);
+  bool all = true; for (u64 k = 1; k <= 300; k++) all = all && SetHas(&t, k * 0x9E3779B97F4A7C15ull);
+  Chk(all && t.n == 300 && !SetHas(&t, 7), "id set add / has / miss after growth");
+  Chk(!SetAdd(&t, 1 * 0x9E3779B97F4A7C15ull) && t.n == 300, "id set refuses a duplicate");
+  for (u64 k = 1; k <= 300; k += 2) SetDel(&t, k * 0x9E3779B97F4A7C15ull);
+  all = true; for (u64 k = 1; k <= 300; k++) all = all && (SetHas(&t, k * 0x9E3779B97F4A7C15ull) == ((k & 1) == 0));
+  Chk(all && t.n == 150, "id set delete keeps every other key reachable");
+  free(t.keys);
+  // veto decisions on a fake imposter state and lot
+  BYTE* lot = (BYTE*)calloc(1, 0x430); BYTE* imp = (BYTE*)calloc(1, 0x40);
+  *(DWORD*)lot = kLotVtable; *(DWORD*)(imp + 0x2C) = (DWORD)(DWORD_PTR)lot; *(u64*)(imp + 0x30) = 0x1122334455667788ull;
+  void(__fastcall* realFree)(BYTE*) = g_impFree; g_impFree = FakeFree;
+  bool live = g_impLive; g_impLive = true;
+  SetClear(&g_d0); SetClear(&g_dropped); g_fakeFrees = 0;
+  Chk(ImpVeto(imp) == 0, "not in D0: EA's show path");
+  SetAdd(&g_d0, 0x1122334455667788ull);
+  *(DWORD*)(imp + 8) = 0x1234; imp[0x14] = 1;
+  Chk(ImpVeto(imp) == 1 && g_fakeFrees == 1 && imp[0x14] == 0 && !*(DWORD*)(imp + 8) && SetHas(&g_dropped, 0x1122334455667788ull), "D0 and shown: freed, not shown, remembered");
+  Chk(ImpVeto(imp) == 1 && g_fakeFrees == 1, "D0 and not shown: veto without a second free");
+  imp[0x15] = 1; Chk(ImpVeto(imp) == 0, "EA's build running: EA first"); imp[0x15] = 0;
+  imp[0x24] = 1; Chk(ImpVeto(imp) == 0, "rebuild pending: EA first"); imp[0x24] = 0;
+  lot[0xC1] = 1; Chk(ImpVeto(imp) == 0, "active lot: never vetoed"); lot[0xC1] = 0;
+  SetClear(&g_d0);
+  LONG shown = g_shown; Chk(ImpVeto(imp) == 0 && g_shown == shown + 1 && !g_dropped.n, "left D0: EA shows again, counted once");
+  g_impLive = false; SetAdd(&g_d0, 0x1122334455667788ull); Chk(ImpVeto(imp) == 0, "pager off: never vetoes");
+  SetClear(&g_d0); g_impFree = realFree; g_impLive = live;
+  // save guard on a fake lot
+  *(DWORD*)(lot + 0x48) = 0x55667788; *(DWORD*)(lot + 0x4C) = 0x11223344; lot[0xBA] = 1;
+  DWORD(__cdecl* realSave)(DWORD, DWORD, DWORD) = g_saveOrig; g_saveOrig = FakeSave; g_fakeLot = lot;
+  bool guard = g_guardLive; g_guardLive = true; g_fakeSaveCalls = 0;
+  Chk(SaveEntry(1, 0, 0) == 0 && g_fakeSaveCalls == 1, "no block: the save runs");
+  AtlasSaveBlock(3, "self-check");
+  Chk(SaveEntry(1, 0, 0) == kRefuseCode && g_fakeSaveCalls == 1, "block set: normal save refused with our code");
+  Chk(SaveEntry(1, 1, 0) == 0 && g_fakeSaveCalls == 2, "block set: travel save still runs");
+  AtlasSaveBlock(3, NULL);
+  AtlasPagedLot(0x1122334455667788ull, (DWORD)(DWORD_PTR)lot, 1);
+  g_seenBA = 9;
+  Chk(SaveEntry(1, 0, 0) == 0 && g_seenBA == 0 && lot[0xBA] == 1, "paged lot: lot+0xBA held 0 during the save, put back after");
+  Chk(RegenGuard((DWORD)(DWORD_PTR)lot) == 1, "paged lot: RegenImposter blocked");
+  AtlasPagedLot(0x1122334455667788ull, (DWORD)(DWORD_PTR)lot, 0);
+  Chk(g_owedN == 1 && g_owed[0] == 0x1122334455667788ull, "page-in: the blocked rebuild is owed");
+  g_owedN = 0;
+  Chk(RegenGuard((DWORD)(DWORD_PTR)lot) == 0, "not paged: RegenImposter runs");
+  g_saveOrig = realSave; g_guardLive = guard;
+  // hook write on a buffer
+  BYTE* buf = (BYTE*)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+  if (buf) {
+    memcpy(buf, g_hRegen.want, g_hRegen.len);
+    Hook h = g_hRegen; h.to = (void*)(buf + 0x800);
+    Chk(HookMatch(&h, buf), "hook bytes match before the write");
+    Chk(!HookWrite(&h, buf) && buf[0] == 0xE9 && *(DWORD*)(buf + 1) == 0x800 - 5 && buf[5] == 0x90 && buf[9] == 0x90, "hook write: jmp rel32 to the stub, no-ops after");
+    Chk(!HookMatch(&h, buf), "a written site no longer matches (no double install)");
+    VirtualFree(buf, 0, MEM_RELEASE);
+  } else Chk(false, "test buffer");
+  free(lot); free(imp);
+  g_squareM = sq; g_d1Rings = d1;
+  // rate limit last: it uses up a kind's budget
+  LONG q = g_quiet; for (int i = 0; i < 25; i++) Allow(kScript);
+  Chk(g_quiet == q + 5, "rate limit: 20 lines, then counted");
+  // the self-check went through the real paths: counters, rate limits and shape tallies start from zero for the game
+  g_selfTest = false;
+  for (int i = 0; i < kKinds; i++) g_lines[i] = 0;
+  g_quiet = 0; g_vetoes = g_drops = g_shown = g_skipBuild = g_skipActive = g_setChanges = g_faults = 0;
+  g_refused = g_allowed = g_travel = g_regenBlocked = g_dirtyHeld = 0; g_shapeOk = g_shapeAll = 0;
+  SetClear(&g_d0); SetClear(&g_dropped); g_pagedN = g_owedN = 0;
+  Log("atlas:rings self-check %s (%d checks, %d failed)", g_fails ? "FAIL" : "PASS", g_checks, g_fails);
+  return !g_fails;
+}
+#pragma comment(linker, "/EXPORT:AtlasSelfCheckRings=_AtlasSelfCheckRings@16")
+extern "C" void CALLBACK AtlasSelfCheckRings(HWND, HINSTANCE, LPSTR, int) { SelfCheck(); }
+
+// ---- summary ----
+static ULONGLONG g_lastSummary;
+static void Summary(const char* tag) {
+  Log("atlas:rings summary tag=%s fog applies=%ld reapplies=%ld restores=%ld kept=%ld readback=%s; imp d0=%lu vetoes=%ld drops=%ld shown=%ld skip-build=%ld skip-active=%ld set-changes=%ld; "
+      "saveguard refused=%ld allowed=%ld travel=%ld regen-blocked=%ld dirty-held=%ld paged=%d; quiet=%ld faults=%ld",
+      tag, g_fogApplies, g_fogReapplies, g_fogRestores, g_fogKept, g_fogRead, g_d0.n, g_vetoes, g_drops, g_shown, g_skipBuild, g_skipActive, g_setChanges,
+      g_refused, g_allowed, g_travel, g_regenBlocked, g_dirtyHeld, g_pagedN, g_quiet, g_faults);
+}
+
+// ---- internal calls (cdecl; u64 as low, high; sim thread) ----
+static void Str(const void* ms, char* out, size_t cap) {  // EA's MonoString {vtable, length, UTF-16 at +8}
+  out[0] = 0;
+  if (!ms || !Readable((DWORD)(DWORD_PTR)ms, 8)) return;
+  int n = *(const int*)((const BYTE*)ms + 4);
+  if (n < 0 || n > 4096 || !Readable((DWORD)(DWORD_PTR)ms + 8, (SIZE_T)n * 2)) return;
+  const wchar_t* w = (const wchar_t*)((const BYTE*)ms + 8);
+  size_t i = 0;
+  for (; i < (size_t)n && i + 1 < cap; i++) out[i] = w[i] >= 0x20 && w[i] < 0x7F ? (char)w[i] : '_';
+  out[i] = 0;
+}
+static int g_ticks;
+static void Reread() {  // runtime switch-off (and back on) of Fog and ImposterPager
+  int fog = (int)GetPrivateProfileIntA("Rings", "Fog", 0, g_ini), imp = (int)GetPrivateProfileIntA("Rings", "ImposterPager", 0, g_ini);
+  if (g_fogOk && (fog == 1) != g_fogLive) { g_fogLive = fog == 1; Log("atlas:fog switch Fog=%d", fog); if (!g_fogLive) FogRestore("switch-off"); }
+  if (g_impHooked && (imp == 1) != g_impLive) { g_impLive = imp == 1; Log("atlas:imp switch ImposterPager=%d", imp); if (!g_impLive) Commit(6); }
+}
+static int __cdecl IcTick() {
+  __try {
+    if (++g_ticks % 200 == 0) Reread();
+    if (g_fogLive) FogTick();
+    ULONGLONG now = GetTickCount64();
+    if (now - g_lastSummary > 300000) { g_lastSummary = now; Summary("periodic"); }
+    if (g_verbose && g_fogLive && g_ticks % 3600 == 0 && g_fog.have) FogReadback(g_fog.sky);
+  } __except (Fault("fog", "tick", GetExceptionInformation())) { g_fogLive = false; Log("atlas:fog FAULT fog writes off for the session"); }
+  return (g_fogLive ? 1 : 0) | (g_impLive ? 2 : 0) | (g_guardLive ? 4 : 0);
+}
+static int __cdecl IcSquareM() { return g_squareM; }
+static void __cdecl IcBegin() { SetClear(&g_build); g_viewers = 0; g_viewerOverflow = false; }
+// metres as int: the Mono internal-call ABI for int is certain, for float it is not checked here
+static void __cdecl IcViewer(int x, int z) {
+  if (g_viewers >= kMaxViewers) { g_viewerOverflow = true; return; }
+  g_vx[g_viewers] = Sq((float)x); g_vz[g_viewers] = Sq((float)z); g_viewers++;
+}
+static int __cdecl IcLot(DWORD lo, DWORD hi, int x, int z, int exempt) {
+  int d0 = LotIsD0((float)x, (float)z, exempt);
+  if (d0) SetAdd(&g_build, lo | (u64)hi << 32);
+  return d0;
+}
+static int __cdecl IcCommit(int why) {
+  if (!g_impLive) return 0;
+  if (why < 0 || why >= (int)(sizeof kLiftWhy / sizeof kLiftWhy[0])) why = 1;
+  __try { Commit(why); } __except (Fault("imp", "commit", GetExceptionInformation())) { g_impLive = false; Log("atlas:imp FAULT pager off for the session"); }
+  return (int)g_d0.n;
+}
+static void __cdecl IcQuit() {
+  __try {
+    FogRestore("world-quit");
+    if (g_impLive) Commit(5);
+    g_droppedClear = 1;
+    EnterCriticalSection(&g_cs); g_pagedN = 0; g_owedN = 0; LeaveCriticalSection(&g_cs);
+  } __except (Fault("rings", "world-quit", GetExceptionInformation())) {}
+  Summary("world-quit");
+}
+static void __cdecl IcSummary(const void* tag) { char t[32]; Str(tag, t, sizeof t); Summary(t[0] ? t : "status"); }
+static void __cdecl IcSay(const void* line) { char s[512]; Str(line, s, sizeof s); if (Allow(kScript) || strstr(s, "FAULT")) Log("%s", s); }
+static void __cdecl IcSaveBlock(int src, const void* why) {
+  if (src != 0 && src != 3) return;  // the script half owns p1-damaged and harness-test only
+  char w[160]; Str(why, w, sizeof w); AtlasSaveBlock(src, w);
+}
+static int __cdecl IcRegenOwed(DWORD lo, DWORD hi) {
+  u64 id = lo | (u64)hi << 32; int r = 0;
+  EnterCriticalSection(&g_cs);
+  for (int i = 0; i < g_owedN; i++) if (g_owed[i] == id) { g_owed[i] = g_owed[--g_owedN]; r = 1; break; }
+  LeaveCriticalSection(&g_cs);
+  if (r) Log("atlas:saveguard regen-owed lot=0x%016I64X asked after page-in", id);
+  return r;
+}
+static int __cdecl IcCount(int what) {
+  const volatile LONG* c[] = { &g_fogApplies, &g_fogReapplies, &g_fogRestores, &g_vetoes, &g_drops, &g_shown, &g_refused, &g_allowed, &g_regenBlocked, &g_dirtyHeld, &g_faults, &g_quiet };
+  if (what == 100) return (int)g_d0.n;
+  return what >= 0 && what < (int)(sizeof c / sizeof c[0]) ? (int)*c[what] : -1;
+}
+
+static DWORD WINAPI Boot(LPVOID) {
+  g_fogOn = (int)GetPrivateProfileIntA("Rings", "Fog", 0, g_ini);
+  g_impOn = (int)GetPrivateProfileIntA("Rings", "ImposterPager", 0, g_ini);
+  g_guardOn = (int)GetPrivateProfileIntA("PagedLots", "SaveGuard", 0, g_ini);
+  g_verbose = (int)GetPrivateProfileIntA("Rings", "Verbose", 0, g_ini);
+  g_squareM = (int)GetPrivateProfileIntA("Rings", "SquareM", 512, g_ini);
+  g_d1Rings = (int)GetPrivateProfileIntA("Rings", "D1Rings", 4, g_ini);
+  if (g_squareM < 64 || g_squareM > 4096) g_squareM = 512;
+  if (g_d1Rings < 1 || g_d1Rings > 64) g_d1Rings = 4;
+  g_fogStart = (float)((g_d1Rings - 1) * g_squareM); g_fogEnd = (float)(g_d1Rings * g_squareM);
+  char head[200];
+  _snprintf(head, sizeof head, "atlas:rings start version %d Fog=%d ImposterPager=%d SaveGuard=%d Verbose=%d SquareM=%d D1Rings=%d fog %.0f-%.0f m",
+            RINGS_VERSION, g_fogOn, g_impOn, g_guardOn, g_verbose, g_squareM, g_d1Rings, g_fogStart, g_fogEnd);
+  if (g_fogOn != 1 && g_impOn != 1 && g_guardOn != 1) { Log("%s: off", head); return 0; }
+  const BYTE* img = (const BYTE*)GetModuleHandleA(NULL);
+  const BYTE* nt = img + *(const LONG*)(img + 0x3C);
+  DWORD stamp = *(const DWORD*)(nt + 8), size = *(const DWORD*)(nt + 0x50);
+  if (stamp != kHostStamp || size != kHostSize) { Log("%s: SKIP not TS3W.exe Steam 1.67 (link stamp 0x%08lX, image size 0x%08lX)", head, stamp, size); return 0; }
+  if (!SelfCheck()) { Log("%s: SKIP self-check failed", head); return 0; }
+  bool fogShape = g_fogOn == 1 && ShapesMatch(kFogShape, sizeof kFogShape / sizeof kFogShape[0], "Fog");
+  bool impShape = g_impOn == 1 && ShapesMatch(kImpShape, sizeof kImpShape / sizeof kImpShape[0], "ImposterPager");
+  bool guardShape = g_guardOn == 1 && ShapesMatch(kGuardShape, sizeof kGuardShape / sizeof kGuardShape[0], "SaveGuard");
+  // the game has no world yet: nothing runs the patched entries while they are written [inferred: boot thread, before the menu]
+  g_impLive = impShape && Install(&g_hShow, "ImposterPager");
+  g_guardLive = guardShape && Install(&g_hRegen, "SaveGuard");
+  if (g_guardLive && !Install(&g_hSave, "SaveGuard")) {
+    // all-or-nothing: put the regen entry back
+    DWORD old = 0; BYTE* at = (BYTE*)(DWORD_PTR)g_hRegen.addr;
+    if (VirtualProtect(at, g_hRegen.len, PAGE_EXECUTE_READWRITE, &old)) { memcpy(at, g_hRegen.want, g_hRegen.len); VirtualProtect(at, g_hRegen.len, old, &old); FlushInstructionCache(GetCurrentProcess(), at, g_hRegen.len); }
+    g_guardLive = false; Log("atlas:rings FAULT step=install SaveGuard rolled back (regen entry restored)");
+  }
+  g_fogLive = g_fogOk = fogShape;
+  g_impHooked = g_impLive;
+  Log("%s shape %d/%d self-check PASS: fog %s, pager %s, saveguard %s", head, g_shapeOk, g_shapeAll,
+      g_fogLive ? "on" : g_fogOn == 1 ? "SKIP" : "off", g_impLive ? "on" : g_impOn == 1 ? "SKIP" : "off", g_guardLive ? "on" : g_guardOn == 1 ? "SKIP" : "off");
+  if (g_fogLive) Log("atlas:fog apex=%s: we set EA's fog inputs only; what the bridge draws is Apex's (look job screenshots)", GetModuleHandleA("ApexRadiance.asi") ? "present" : "absent");
+  if (!g_fogLive && !g_impLive && !g_guardLive) return 0;
+  // the script host's domain exists once Mono is up (host = [0x11EE514], domain at +0xAC4); same wait as pagedlots.cpp
+  for (int i = 0; i < 1200; i++, Sleep(500)) {
+    DWORD host = Readable(0x011EE514, 4) ? RD(0x011EE514) : 0;
+    if (host && Readable(host + 0xAC4, 4) && RD(host + 0xAC4)) break;
+    if (i == 1199) { Log("atlas:rings FAULT step=icalls no script host in 600 s (script half idle; hooks stay inert)"); return 0; }
+  }
+  static const struct { const char* name; const void* fn; } kIcs[] = {
+    { "Atlas.RingsNative::Tick", (const void*)IcTick }, { "Atlas.RingsNative::SquareM", (const void*)IcSquareM },
+    { "Atlas.RingsNative::Begin", (const void*)IcBegin }, { "Atlas.RingsNative::Viewer", (const void*)IcViewer },
+    { "Atlas.RingsNative::Lot", (const void*)IcLot }, { "Atlas.RingsNative::Commit", (const void*)IcCommit },
+    { "Atlas.RingsNative::Quit", (const void*)IcQuit }, { "Atlas.RingsNative::Summary", (const void*)IcSummary },
+    { "Atlas.RingsNative::Say", (const void*)IcSay }, { "Atlas.RingsNative::SaveBlock", (const void*)IcSaveBlock },
+    { "Atlas.RingsNative::RegenOwed", (const void*)IcRegenOwed }, { "Atlas.RingsNative::Count", (const void*)IcCount } };
+  for (int i = 0; i < (int)(sizeof kIcs / sizeof kIcs[0]); i++) ((void(__cdecl*)(const char*, const void*))(DWORD_PTR)0x00E82550)(kIcs[i].name, kIcs[i].fn);
+  Log("atlas:rings icalls %d registered", (int)(sizeof kIcs / sizeof kIcs[0]));
+  return 0;
+}
+
+static struct RingsStarter {
+  RingsStarter() {
+    InitializeCriticalSection(&g_cs);
+    HMODULE self = NULL;
+    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)(void*)&Boot, &self)) return;
+    DWORD n = GetModuleFileNameA(self, g_ini, MAX_PATH);
+    if (n < 4 || n >= MAX_PATH) { g_ini[0] = 0; return; }
+    // rundll32 (self-check) must not start the boot thread: only inside the game exe
+    char exe[MAX_PATH] = ""; GetModuleFileNameA(NULL, exe, MAX_PATH);
+    const char* base = strrchr(exe, '\\'); base = base ? base + 1 : exe;
+    strcpy(g_ini + n - 3, "ini");
+    if (_stricmp(base, "TS3W.exe")) return;
+    HANDLE t = CreateThread(NULL, 0, Boot, NULL, 0, NULL);
+    if (t) CloseHandle(t);
+  }
+} g_ringsStarter;
