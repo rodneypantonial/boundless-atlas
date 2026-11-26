@@ -436,7 +436,7 @@ shift in place, one write pass; **R** = rebuild from source; **I** = intercept a
 | Routing: lot portal records | position `+0x50 / +0x54`, 14-bit chunk `+0x4C`, 3 writers, 7 readers [verified 010] | S for the position; the chunk field is rebuilt from the position by the docs/010 hooks | [verified 010] sites |
 | Routing: plans in flight | planner nodes hold 16-bit chunk + 16-bit waypoint [verified 010]; world A* `0x676260` [verified s3 15]; 64-byte path node: x, y, z at `+0x00`, portal object id `+0x20` [verified s3 99 §3] | no search during a slide: the slide holds the routing lock `world+0x918` and drains the s3 route worker first; plan-time records (start, goal, candidate and blocker-query points as x / z pairs) do not outlive a plan | [verified] node layout and lock |
 | Routing: finished routes | **container found (RB-1, §8.7.7 item 2).** A route is the native peer of a script `Route`: handle type `0x25` in the script host's handle table (`0x74B2C0`, lock `0x1004124`). Route: path list `+0xE0`, current path `+0xEC`, destination matrix `+0x100..+0x13F`, vectors `+0x70 / +0x80 / +0x90`, destination container `+0x144` [verified s3 93; stores re-read]. Path (0x190 bytes): 48-byte nodes `+0x98..+0xA0` (position `+0x00`), vectors `+0xC0`, `+0x110`, `+0x130`, `+0x150`, blocker records `+0xD0..+0xD8` (40 bytes, **x and z as two floats at `+0x18 / +0x1C`** [verified s3 94]), interest points `+0x170`. **No chunk reference is stored in a finished path** (nodes hold scalars only [verified s3 94]). A followed path is also held by the steering component (`+0x58 / +0x5C`) and outlives a replan [verified s3 93] | S on the typed slots; enumeration = every live script `Route` (the managed walk meets them) plus the two path references of each steering component, each path shifted once (visited set) | [verified] layouts; destination container records [inferred] |
-| Per-lot routing data, footprints | lot table of the lot planner `[world+0x95C]`, hash `+0x48..+0x50` [verified s3 60]. **RB-1 (§8.7.7 item 2): a lot's routing data is lot-local** (quadtree per level, cells, rooms, in-room search; origin at the lot corner [verified s3 98]). World-space parts of an entry: the two lot matrices `+0xA0..+0xDF` (world to lot) and `+0xE0..+0x11F` (lot to world), copied in `0x630CF0` from the lot's builders `0xAB2F00` / `0xAB2E30`. The entry of the world lot (`0xC88FD0`) is skipped there and works in world space | lots: **none** for the graph; **R** for the two matrices (copy from the builders again, after the lot row). World lot: its quadtree and the footprints in it are world-space: P on the tree by whole cells + EA's polygon invalidate (footprint virtual `+0x18`, `0x80E0B0`, lazy rebuild); tree node layout not read (RB-2) | [verified] lot-local, matrices; world lot [inferred] |
+| Per-lot routing data, footprints | lot table of the lot planner `[world+0x95C]`, hash `+0x48..+0x50` [verified s3 60]. **RB-1 (§8.7.7 item 2): a lot's routing data is lot-local** (quadtree per level, cells, rooms, in-room search; origin at the lot corner [verified s3 98]). World-space parts of an entry: the two lot matrices `+0xA0..+0xDF` (world to lot) and `+0xE0..+0x11F` (lot to world), copied in `0x630CF0` from the lot's builders `0xAB2F00` / `0xAB2E30`. The entry of the world lot (`0xC88FD0`) is skipped there and works in world space | lots: **none** for the graph; **R** for the two matrices (copy from the builders again, after the lot row). World lot: **P** on its trees (child pointers moved at the 2048 m depth; nodes hold no coordinates) + **S** on the cached polygons of its footprints; EA's polygon invalidate `0x80E0B0` is **not** used (it empties fill-once polygons). RB-2: §8.7.8 items 1, 4 | [verified] lot-local, matrices, tree layout, polygon frame (RB-2) |
 | Water and footprint grid | one allocation, built at `0xC2A370` [verified 015] | P (block move by whole cells) | [inferred] |
 | Heights | one allocation `0xAA8640`, 8 raw-pointer sites, sampler `0xC29C60`; optimizer copy `0xC883E0` [verified 015] | P: move the kept rows or columns (17 MB per 2048 x 4096 m strip), write the new strip | [verified 015] holders |
 | Terrain cells and their meshes | table `0xC2C0D0`, loader `0xC2DC70`, key `0xC2EDF2` (z << 16 \| x) [verified 006, 017]; meshes are cell-local [verified 004 V-004-7] | P for the table, re-key, S for each cell's transform | [inferred] |
@@ -445,18 +445,18 @@ shift in place, one write pass; **R** = rebuild from source; **I** = intercept a
 | Lot positions, bounds, lot hash grid | lot vtable `0x1065268`, hash key `0xC688A0` [verified 006, 016]. Lots are `WM+0x9C..+0xA0` (`WM` = `[0x11ECBC4]`); per lot: float bounds `+0x134..+0x148`, integer bounds `+0x154..+0x160`, origin `+0x190 / +0x198` [verified s3 38; integer bounds read in `0xC68680`], **lot-to-world matrix `+0x1B0..+0x1EF`** (RB-1: written only by `0xAB8CF0`, which also posts the lot-moved message `0x41F88AC`). Index `WM+0x1D8`: 16 m cells, key z << 16 \| x, rebuilt by `0xC68680` under the lock `WM+0x228` whenever `WM+0x1CC` is set | S on the three field groups of each lot, then **EA's lot-moved call `0xAB8CF0`** with the shifted matrix, then set `WM+0x1CC`: EA rebuilds the index at the next query | [verified] |
 | Lot imposters, lot renderer | `LotRenderer+0x370`, show path `0xAD9F80`; models are lot-local [verified 021]. **RB-1 (§8.7.7 item 5):** the lot renderer caches lot-to-world `+0x1F0..+0x22F`, world-to-lot `+0x1B0..+0x1EF`, a point `+0x1A0`, filled at `0xAEA440`. Its message handler `0xAE97C0` takes `0x41F88AC` -> `0xAE4870`: both matrices, the three models of one holder through their virtual `+0x20` (`0xAD9CE0`), bounds (`0xAE3970`) | **R by EA's lot-moved message** (one `0xAB8CF0` per lot, lot row above) | [verified] handler; that the three models are the imposter set [inferred] |
 | Lot detail geometry (walls, floors, roofs) | **RB-1 (§8.7.7 item 5): lot-local under a model matrix.** The three lot renderer builders `0xAE3290`, `0xAE41C0`, `0xAE5000` set each model's transform to `LotRenderer+0x1F0` through virtual `+0x20`. The floor render manager has its own `0x41F88AC` handler (`0xAA5270`, `0xAA5D30`); wall and roof managers have none | covered by the render row: every root scene model's matrix is shifted, which is right for lot-local and for world-baked vertices alike. A model with a zero translation is counted (`bakedModels`) and its lot rebuilt by EA's message `0x519BAB5` | [verified] three builders; walls and roofs under them [inferred] |
-| Road network | **new holder (RB-1).** `World/RoadNetwork/*` and `World/Road/*` allocations at `0xB7446A`..`0xB7F9F9`: intersections, splines, bridges, stickers, a spline partition | R: built from the regions' road resources with the window offset, as the new column's roads are anyway; or S on control points + partition rebuild once the layout is read (RB-2) | [verified] that it exists; layout open |
-| Ponds | pond list `WM+0x100..+0x104`; `0xB5FC40` passes a world x, z straight to the polygon test on `pond+0x480` | S on the polygon points; script `PondInfo` by the managed walk | [inferred] world space |
+| Road network | **new holder (RB-1).** `World/RoadNetwork/*` and `World/Road/*` allocations at `0xB7446A`..`0xB7F9F9`: intersections, splines, bridges, stickers, a spline partition | S on element boxes and positions + EA's partition re-insert; fallback R: EA's clear-all and loader with the window offset (RB-2, §8.7.8 item 2) | [verified] owner, header, partitions, world space; spline slots open |
+| Ponds | pond list `WM+0x100..+0x104`; `0xB5FC40` passes a world x, z straight to the polygon test on `pond+0x480` | S on the vertex vector `+0x21C`, `+0x230` and the lookup origin (`+0x480` is a cell lookup); script `PondInfo` is only a local (RB-2, §8.7.8 item 2) | [verified] world space |
 | World bounds, camera bounds | reader `0xC65E00`, `WM+0xB4..+0xC4` [verified 006] | unchanged: the window's extent does not move | [verified 006] |
-| Camera | camera manager `[0x11E9400]`, camera object at `+0x8C`; position getter = virtual `+0x34`, position-and-target setter = virtual `+0x2C` (the bodies of the script calls `0x73D410` / `0x73D550`). Copies: world terrain `+0x110`, `WM+0x3A0`, 10-entry speed ring `WM+0x310` [verified s3 38] | S through the camera's own setter (read, add, set); S on the copies, speed ring cleared | [verified] access; lerp and tether state inside the camera [inferred] |
-| Audio emitters, effects | Audio component (bit `0x4000`): cached world position `+0x10..+0x1C`; `0x9436A0` re-reads the transform every audio update and sends a position command per playing sound when it moved past a threshold. Effect emitters are objects: the `Swarm` position call `0x776930` writes the object's transform (`0x959D30`) | audio: none needed, the next audio update corrects every playing sound (S on the cache saves the burst); emitters: the object pass; live particles R (restarted under the fade) | [verified] audio cache and emitter path; particle store open |
+| Camera | camera manager `[0x11E9400]`, camera object at `+0x8C`; position getter = virtual `+0x34`, position-and-target setter = virtual `+0x2C` (the bodies of the script calls `0x73D410` / `0x73D550`). Copies: world terrain `+0x110`, `WM+0x3A0`, 10-entry speed ring `WM+0x310` [verified s3 38] | S on the controller slots with the range test, velocities zeroed (the setter `0x974770` lerps and clamps: not used); S on the copies, speed ring cleared. The active controller is at `[0x11E9400]+0x14` then `+0x8C` (RB-2, §8.7.8 item 6) | [verified] |
+| Audio emitters, effects | Audio component (bit `0x4000`): cached world position `+0x10..+0x1C`; `0x9436A0` re-reads the transform every audio update and sends a position command per playing sound when it moved past a threshold. Effect emitters are objects: the `Swarm` position call `0x776930` writes the object's transform (`0x959D30`) | audio: none needed, the next audio update corrects every playing sound (S on the cache saves the burst); emitters: the object pass; live particles R (unparented effects restarted under the fade, §8.7.8 item 6) | [verified] audio cache and emitter path; particle layout open |
 | Render side, Apex bridge | world matrices arrive per frame; history and instance tracking are keyed on world position [inferred] | a "camera cut" for the frame of the slide; Apex's area: proposal with proof | [inferred] |
 | Managed: fields, statics, arrays, collections | 326 fields of the three vector types (32 static), 25 collections, 20 arrays, 105 embedding-struct fields; 326 declaring types [measured, RB-1 census, fact 10a]. `Sim`, `GameObject`, `SimDescription`, `Household` declare none | S by a **typed-field index** and a linear block walk, no mark (§8.7.7 item 7) | [measured]; walk [inferred] |
 | Managed: collections keyed by a position | `Vector3.GetHashCode` is x ^ y ^ z, so a shift moves the bucket. Three long-lived: `Route.AddDestinationLocationCallbacks` (SimIFace `Route.cs` 286, static), `FireFightingJob.mPossiblePlacementPositions` (72), `Sim.IsPointSafelyRoutable.mRoutableCache` (`Sim.cs` 44375) | **re-key**: take the pairs out, shift, insert again; the routable cache is cleared | [verified] |
 | Managed: `Lot.mWorldToLotTransform` | `Lot.cs` 630: a world-to-lot matrix, its translation is not a position and fails the range test | R: fetched again from the native lot | [verified] |
 | Managed: routes | `Route` 19 and `RouteManager` 8 calls; the plan is native | with the native path, above | [inferred] |
 | Managed: alarms and events with positions | objects on the managed heap | typed walk | [inferred] |
-| Managed: locals of yielded script tasks | task stacks, untyped | §8.5 | [inferred] |
+| Managed: locals of yielded script tasks | task stacks: per yielded task state, one saved cell per depth at `state+0x3C + 4 * depth` (`+0x20` arena base, `+0x24` arena size, `+0x28` this) [verified s3 130 §1.6, §10.5]; locals untyped in the arena | §8.5: range-tested scan of each cell's arena block (RB-2, §8.7.8 item 7) | [verified] layout; types [inferred] |
 | Positions kept as two floats, or packed | **counted (RB-1, §8.7.7 item 3).** Script side: none (no x / z float pair fields, no integer casts of a position, `LotLocation` is lot-local tiles). Native side: listed with a method each in §8.7.7 item 3 | per form | [measured] script; native [verified] per row there |
 | Saved positions | the `.sims3` | none: the save hub slides the window back to the save's origin slots before the native save (exact both ways, §8.1), or the sidecar records the window origin. Saves follow block mode (§2.3) | [inferred] |
 
@@ -491,7 +491,7 @@ the passes are raw memory work and can be split over cores while the game is par
 | Table moves (heights strip, grids, type map) | 17-70 MB | 10-40 ms |
 | Routing chunk table, portals, paths, lot hash | thousands of records | 1-5 ms |
 | Managed typed walk | 100-300 MB heap | 100-400 ms, the cost of one full mark; less on several cores. **RB-1: 10-40 ms** with the typed-field index and a linear block walk (§8.7.7 item 7) |
-| **Total** | | **about 0.15-0.6 s**, once per 2048 m of travel; a fade of 0.5-1 s, or a hitch of that size with no fade. Counted per item in §8.7.4: 0.15-0.65 s. **After RB-1 (§8.7.7): about 0.05-0.25 s** |
+| **Total** | | **about 0.15-0.6 s**, once per 2048 m of travel; a fade of 0.5-1 s, or a hitch of that size with no fade. Counted per item in §8.7.4: 0.15-0.65 s. **After RB-1 (§8.7.7): about 0.05-0.25 s; after RB-2 (§8.7.8): 0.05-0.24 s** |
 
 Off thread and outside the stall: reading and decoding the new column's regions (heights, paint, cells, routing
 chunks, lot pages) before the slide; paging its lots in afterwards as in block mode.
@@ -635,10 +635,11 @@ Status after the RB-1 static pass (§8.7.7):
 1. Matrix and bounds offsets inside the scene model. **Closed** (item 4).
 2. Frame of the lot detail geometry and of terrain cell render nodes. **Closed for lots** (item 5); terrain cell
    nodes are covered by the render row whatever their frame (item 6).
-3. Field list of per-lot routing data, the steering component and the footprint component. **Closed**, except
-   the node layout of the world lot's quadtree (items 1, 2).
+3. Field list of per-lot routing data, the steering component and the footprint component. **Closed**; the
+   world lot's quadtree layout closed in RB-2 (§8.7.8 item 1).
 4. Container of a finished route and its chunk references. **Closed**: no chunk reference is stored (item 2).
-5. Camera lerp and tether state; the particle store of running effects. Open, not in this pass.
+5. Camera lerp and tether state; the particle store of running effects. **Closed for the camera** (§8.7.8
+   item 6); particle layout open, with an EA restart as the method.
 6. RB-0 item 5 (positions as two floats or packed). **Closed** (items 3, 7).
 7. EA 1.69 addresses. Open.
 
@@ -672,12 +673,13 @@ above to the steering side (§8.7.1), and the transform event `0x0E` re-makes a 
   same step, so lot-local data is unchanged. Footprint polygon caches (`[fp+0x38] + level * 0x24`, valid byte
   `+0x20`) are lazy and have EA's invalidate `0x80E0B0`; whether a cached polygon is lot-local or world-space
   was not read, so every cache is invalidated (one byte per level) [inferred safe: rebuilt on first use].
+  **Corrected in RB-2 (§8.7.8 item 4): not safe; world-lot polygons are shifted instead.**
 - **Two matrices per entry** (`+0xA0`, `+0xE0`): copied from the lot in `0x630CF0` [verified]. Method: copy
   again from `0xAB2F00` / `0xAB2E30` after the lot's own fields moved. They are built from the lot origin and
   angle on each call, so nothing else is cached there [verified, `0xAB2E30` body].
 - **World lot.** `0x630CF0` skips the lot returned by `0xC88FD0`; its entry keeps identity matrices [verified],
   so its quadtree and the footprints of off-lot objects are in world space [inferred]. Method: P by whole cells
-  + invalidate. **Open: the tree's node layout** (`0x6646F0`). Fallback with no layout: EA's per-object re-make
+  + invalidate. **Open: the tree's node layout** (`0x6646F0`); closed in RB-2 (§8.7.8 item 1). Fallback with no layout: EA's per-object re-make
   `0x8334A0` for each off-lot object with a footprint; exact but about 10-30 us each [inferred], so it is the
   fallback and not the plan.
 - **Finished routes.** Rows "Routing: finished routes" of §8.2. `0x74B2C0` [verified]: a handle with top byte
@@ -806,7 +808,7 @@ four to eight. **Managed pass: 10-40 ms.**
 The largest passes are now the render copy and the table moves; both are plain loops that split over helper
 threads inside the handler (§8.7.3). A fade of 0.25-0.5 s covers the slide.
 
-**Still open after RB-1.**
+**Still open after RB-1** (all read in RB-2, §8.7.8; what is left is listed there).
 
 1. Node layout of the world lot's routing quadtree (`0x6646F0`), for the P pass; fallback named in item 2.
 2. Road network layout (splines, intersections, bridges, partition) and the pond polygon frame.
@@ -819,6 +821,175 @@ threads inside the handler (§8.7.3). A fade of 0.25-0.5 s covers the slide.
 
 Items 1-4 and 7 are closed by the RB-2 vacated-range scan if not read first: each is a typed store whose
 misses show as hits in the vacated half.
+
+#### 8.7.8 RB-2 static pass (2026-11-26)
+
+Steam 1.67 `TS3W.exe` copy (capstone, Ghidra headless) and the local script decompile; EA 1.69 not checked; no
+game run. Same form as §8.7.7: where, layout, method, tag.
+
+**Item 1. World-lot routing quadtree: P, exact.**
+
+- **Tree** (`LotQuadTree_SetBounds 0x6646F0`, one caller `0x62FA88` [verified s3 98 §15.7]) [verified]: bounds
+  `+0x04..+0x10` (min x, min z, max x, max z, rounded outward to whole metres), owner planner `+0x20`, root node
+  `+0x24` (released when the bounds are set again), search object `+0x28`, empty-space class `+0x2C` = 12,
+  `+0x30` = FLT_MAX, root side `+0x38` = c x 2^(levels - 1), cell size c `+0x3C` (planner `+0xB8`, c = 1
+  [verified s3 98 §15.7]), levels `+0x40`, level index `+0x44`.
+- **Node** [verified `0x6653A0`, `0x66A040`; leaf entries s3 98 §3]: `+0x04` kind (bits 0-1: 0 leaf, 1
+  internal), sub-cell masks, refcount byte `+0x07`; internal node: parent `+0x08` (set when a leaf is split),
+  four children `+0x0C + 4k`, child k at cell offset (dx, dz) = (k & 1, k >> 1) (table `0xFEED3C`), a null
+  child is empty space; leaf: the entry list `{FootprintMapEntry*, mask lo, mask hi}`. **No node stores a
+  coordinate:** the walk cursor (`0x66A040`) derives the cell from the path (x and z cell index, depth, side
+  halved per level).
+- **Method P.** Root origin and side stay (the window box does not move). With c = 1 the depth whose cell side
+  is 2048 m is d = levels - 12; a 2048 m step moves every depth-d subtree by one cell, whatever the margin
+  offset of the root origin. The pass rewrites the child slots of the depth d - 1 nodes (create missing
+  internal parents with EA's node constructor, the one the split path uses, `0x664CE0` [inferred name]) and the parent link
+  `+0x08` of each moved subtree root; subtrees that leave the window are emptied by the column unload before
+  the slide. Entry masks are relative to their leaf and stay. Before the pass: deferred inserts and removes
+  flushed (pin and unpin every tree, `0x627100` [verified s3 94]). Cost: at most 8 x 8 cells at depth d,
+  microseconds. The world lot's tree covering the whole window is [inferred] (the world lot's footprint
+  rectangle `+0x174 / +0x178` was not read); the method holds for any tree size: a tree smaller than 2048 m
+  has no depth d and is rebuilt by EA's re-insert of its footprints instead.
+- Fallback `0x8334A0` per off-lot object is no longer needed.
+
+**Item 2. Road network and ponds: world space.**
+
+- **Road network** [verified]: world manager `[0x11ECBC4]+0x5C`, built in the world create `0xC622D0` (ctor
+  `0xB7BD60`, loader `0xB80E40`), clear-all `0xB7DC30`. Element header: box `+0x10` (vec4), kind `+0x20`
+  (spline 1 / 2, sticker 5); a sticker keeps its position at `+0x30`, copied raw from the resource with no
+  matrix, so world space. Spatial index: four partitions at `RN+0x50 / +0x74 / +0x98 / +0xBC` (0x38 bytes,
+  vtable `0x106F6F0`; world extent `+0x04 / +0x08` from `WM+0xB4 / +0xB8`, dirty byte `+0x0C`, hash `+0x14`),
+  inserts `0xB7FB30` / `0xB80070` (from `0xB81EE0`, `0xB83DE0`), clear `0xB7B9A0`; readers: road ICs through
+  `0xB85A20`, routing through `0x812340` -> `0xB866A0`.
+- Method: **S** on the element boxes and positions, then clear and re-insert the partitions with EA's inserts,
+  then the road chunk dirty path `0xB890C0` [inferred]; fallback **R**: EA's clear-all and loader with the
+  window offset (tens of ms). The terrain road mask moves with the paint tables (P). Spline, intersection and
+  bridge slots and the partition key were not read: they are the first misses the vacated-range scan would show.
+- **Ponds** [verified]: pond 0x550 bytes, ctor `0xB605E0`, built from the world resource by `0xB63340`, both
+  from the world-load callback `0xC6AEB0`. Fields: world manager `+0x214`, water level `+0x218`, vertex vector
+  `+0x21C`, a vec4 `+0x230`; `+0x480` is a cell lookup with origin `+0x524 / +0x528`, cell size
+  `+0x490 / +0x494`, built byte `+0x520` (builders `0xB62900`, `0xB62650`). `0xB5FC40` gives the same world
+  x, z to the lookup and to the world-bounds clamp `0xC6A250`; no lot matrix on the path. Script `PondInfo` is
+  only ever a local [verified grep]. Method: **S** on `+0x21C`, `+0x230` and the lookup origin (or shift the
+  vertices and run the two builders again); the water model moves with the render pass. Cost 1-3 ms.
+
+**Item 3. Vector slots of the non-simple bodies.**
+
+| Body | Where | Vector fields | Method | Tag |
+|---|---|---|---|---|
+| Animated Sim (0x260) | ctor `0x84EFF0`, vtable `0x1027294`, update `0x853820` | the update and its four callees (`0x84AF20`, `0x852700`, `0x84B0C0`, `0x853500`) write no float field; sub-objects at `+0xAC`, `+0xC0`, `+0x114`, `+0x194` | none | [verified] store scan, depth 1; position read through the owner [inferred] |
+| Car, bicycle, paddle boat (0x100 / 0x100 / 0xF0) | ctors `0x8565D0` / `0x8557A0` / `0x856AC0` on the vehicle base `0x85A100`; vtables `0x10274DC` / `0x10273D0` / `0x10275D4`; shared update `0x85A280` | `+0x20` velocity (`0x859980`), `+0x30` a rotation, `+0xA8..+0xC0` speeds and distances; the update reads both positions from the owner every call | none | [verified] |
+| Rail (0x130) | ctor `0x857220`, vtable `0x1027690`, update `0x8572E0`, select `0x857030` | `+0x100` target track point (copied from a 32-byte record of the track table), `+0x114..+0x11C` a direction, `+0x120..+0x12C` indices and mode | S on `+0x100` (or EA's select `0x857030` again after the table moves) | [verified] |
+| Motion object (0x160) | made in `0x955FB0`, ctor `0x854BA0`, vtable `0x1027390`; `0x8540F0` from `0x8550E0` | `+0xD0..+0x10F` four 16-byte rows copied from a route record, `+0xF0` also from owner virtual `+0x20`, `+0x110..+0x11F` one more row | S per row with the range test (rotations and directions fail it by value) | [verified] stores; which rows are positions [inferred] |
+| **New holder: rail track table** | hash in the locomotion manager `[0x11D9140]` (lookup `0x83CE90`), values = vectors of 32-byte records, point at `+0x00`; script reads it through `0x74E630` | point per record | S on the points | [verified] lookup; world space [inferred]; writer not found |
+
+Correction to §8.7.7 item 1: the "motion matrix `+0xD0..+0xFF`" belongs to the 0x160 motion object, not to the
+0x260 body. Cost: under 1 ms.
+
+**Item 4. Cached footprint polygons: frame of the tree they sit in.**
+
+- **Cache** [verified `0x80E5B0`, `0x80E610`, `0x80EF80`, `0x80E690`]: `[fp+0x38] + level * 0x24`: `+0x00 /
+  +0x04` vector of polygons (16-byte records, each a vector of 8-byte x, z points), bounds `+0x10..+0x1C`
+  (min x, min z, max x, max z), valid byte `+0x20`.
+- **Frame** [verified]: the insert `0x665C50` calls footprint virtual `+0x68` (`0x80E0E0`, all nine footprint
+  classes) with the lot entry's world-to-lot matrix (`entry+0xA0`); it counts lot references in bits 26-30 of
+  `fp+0x34` and on the first one calls virtual `+0xF0` (`0x80EC30`), which transforms every point and the
+  bounds in place. The refill `0x80B060` re-applies `+0xF0` with `entry+0xA0` when that count is non-zero. So a
+  footprint on a lot holds **lot-local** polygons; one in the world lot (identity matrix, §8.7.7 item 2) holds
+  **world-space** polygons.
+- **Correction to §8.7.7 item 2:** invalidating every cache is **not safe**. The rebuild `0x80E5B0` frees the
+  points (`0x61EE20`) and calls the fill virtual `+0xF8`; in five of the nine classes (vtables `0xFEB5F8`,
+  `0xFEB720`, `0xFEBA98`, `0xFEBBC0` = the private footprint, `0x1020AE8`) that slot is `ret 4`, and the lot
+  footprint fill `0x80B060` drops its owner `fp+0x40` after the first build. An invalidate empties them for good.
+- **Method:** lot footprints **none**. World-lot footprints **S** on every cached point and the bounds of every
+  level, x or z by the step. A footprint whose lot count is above 1 (also in a lot's tree) keeps the frame of the
+  tree it entered first, which is not stored: such footprints take EA's re-make `0x8334A0` (few: objects on a
+  lot edge) [inferred]. Cost: about 1-3 ms for the world layer's footprints [inferred].
+
+**Item 5. Floor render manager and `0x705B70`.**
+
+- **Floor manager** [verified]: handler `0xAA5270`, case `0x41F88AC` at `0xAA535C`, behind the lot-id filter
+  `0xAA5D30` (64-bit lot id at message `+0x08`). Per floor level (count `[this+8]+0x70`, base `+0x68`) it gets
+  two floor pieces (`0xAA2430`) and `0xA9D000` calls the scene model writer (virtual `+0x20`) of the model at
+  piece `+0x100` with the matrix at message `+0x10`. It caches no matrix of its own. EA's handlers write an
+  absolute matrix, so running the lot-moved path after the in-place render pass gives the same result, not a
+  double shift [inferred]. Method: covered by the render pass; nothing more.
+- **`0x705B70`** [verified]: re-hangs the model in the scene quadtree (tree at model `+0x30`, then `+0x2C`,
+  passed by `0x6FCBD0`): box test against the tree (`+0x40 / +0x50`), cell and node (`0x705670`, `0x7055D0`),
+  and when the node differs from model `+0x1EC` it moves the model (`0x7062C0`: unlink `0x706200`, link
+  `0x7054F0`, node-vector grow `0xC45E80`, which can allocate); a model outside the root is unlinked
+  (`0x6FB490`). No lock, nothing posted: main thread only, which is where the slide runs (§8.7.3).
+- **Correction to s3 docs/48 and to §8.7.2:** the scene quadtree is not static; EA's writer moves each model in
+  it. The separate rebuild pass (5-20 ms) is dropped when the tree's root box covers the window (sizing at load
+  `0x6E4770` not read); a model outside the root is still drawn through the linear cull path, a speed risk,
+  not a correctness one [inferred]. Per model 0.3-1 us [inferred]; the 8-60 ms render row stays.
+
+**Item 6. Camera and effects.**
+
+- **Camera** [verified]: `[0x11E9400]` is the camera service; its controller glue is at `+0x14` (`0xF20C20`),
+  the active controller at glue `+0x8C` (§8.2 had `+0x8C` on the service itself: corrected). Controllers: main
+  `+0x94` and edit-in-game `+0xB0` (0x9F0 bytes, ctor `0x973B40`, vtable `0x1045CF8`), target `+0x98`. Getter
+  `0x971620` returns `+0x770`. The setter `0x974770` writes target `+0x770` and eye `+0x780`, then lerps
+  (`0x9743C0`, flag `+0x809`), casts a collision ray (`0x686FD0`) and clamps to the world bounds (`0xC6BBC0`):
+  not exact, so **not used**. Position slots: `+0x650`, `+0x670`, `+0x6A0`, `+0x770`, `+0x780`, last good pair
+  `+0x7A0 / +0x7B0`, follow point `+0x820` [inferred], bounds box `+0x840 / +0x850` (`0xAB4040`), `+0x870`;
+  velocities `+0x7E0 / +0x7F0`. Method: **S** with the range test on all three controllers, velocities zeroed,
+  plus the copies and ring of §8.2. Under 0.1 ms.
+- **Effects:** a script `VisualEffect` carries a parent object id (`VisualEffect.cs` 329-330) [verified], so a
+  parented emitter follows its object through the object pass [inferred]; its managed `mPos` / `mTargetPos`
+  are typed fields of the managed walk [verified fields]. Live particles sit in the Swarm renderer (`0x720620`,
+  the active particle sets), world space and layout not read [inferred]. Method: **R** per running unparented
+  effect (stop and start under the fade), or none (old particles end within their life). 1-5 ms [inferred].
+
+**Item 7. Interpreter frames of yielded tasks: layout read, scan bounded.**
+
+- **Layout** [verified s3 130 §1.6, §10.5; s3 57 §3.2]: a yielded task is its task state (0x150 bytes): depth
+  `+0x140`, one saved cell per depth at `+0x3C + 4 * depth`, arena chunk chain `+0x13C`. Cell (0x2C bytes):
+  `+0x00` runtime method, `+0x04` `MonoMethod*`, `+0x08` ip, `+0x0C` eval-stack depth in 8-byte slots,
+  `+0x10 / +0x14` the two area pointers as offsets from the eval base, `+0x18 / +0x1C` return slot and stack
+  args as offsets into the parent's arena, `+0x20` arena base, `+0x24` arena size (`RuntimeMethod+0x38`),
+  `+0x28` `this`. The arena block (args, locals, eval stack and value-type area of that frame) stays on the
+  task's chunk chain (2 KB chunks); it is not copied. At most 63 cells per task.
+- **Scan:** for every household, selected and unknown-scope Sim's yielded tasks (the sleep map of the script
+  host, `host+0x1728` [verified s3 130 §1.6]), test each `[+0x20, +0x20 + size)` block in 4-byte steps for the
+  §8.5 pattern, and `this` through the typed index. Exact bounds, no stack guessing. Cost: tasks x depth x
+  block size, tens of KB for a household: under 0.1 ms [inferred].
+- **Typing** (to tell a real position from a look-alike) needs the local offsets inside the runtime method
+  (upstream mint keeps arg and local offset arrays; their offsets in this build were not read) and the locals
+  signature from the method header [inferred]. Until then a hit vetoes (§8.5) and look-alikes only delay.
+
+**Stall, counted again after RB-2** (same counts as §8.7.4; all [inferred]):
+
+| Pass | RB-1 | RB-2 |
+|---|---|---|
+| Object walk (adds rail `+0x100`, motion object rows) | 1-9 ms | 1-10 ms |
+| Render copy in place (the writer also re-hangs the scene tree, item 5) | 8-60 ms | 8-60 ms |
+| Scene quadtree rebuild | 5-20 ms | 0 when the tree's root covers the window; else 5-20 ms |
+| Physics | 5-25 ms | 5-25 ms |
+| Table moves | 10-40 ms | 10-40 ms |
+| Routing, with the world-lot tree as P and world-lot polygons as S (items 1, 4) | 6-25 ms | 6-25 ms |
+| Lots | 1-3 ms | 1-3 ms |
+| Road network (S + partition re-insert), ponds | 1-5 ms | 2-8 ms |
+| Camera, rail track table | - | under 1 ms |
+| Running effects (restart of unparented ones) | - | 1-5 ms |
+| Household task scan (item 7) | - | under 0.1 ms |
+| Managed | 10-40 ms | 10-40 ms |
+| **Total** | 0.05-0.25 s | **about 0.05-0.15 s with paged lots; 0.1-0.24 s with every lot resident (0.22 s when the scene tree needs no rebuild)** |
+
+The range stands: RB-2 added small passes and removed at most the scene tree rebuild.
+
+**Still open after RB-2.**
+
+1. Road spline, intersection and bridge slots and the partition key (fallback: EA's road reload, item 2).
+2. Swarm particle layout (fallback: effect restart, item 6).
+3. Which motion-object rows are positions; the writer of the rail track table (item 3).
+4. Scene tree root sizing at load (`0x6E4770`), which decides whether the rebuild row is 0 (item 5).
+5. Whether the world lot's routing tree spans the window (item 1; a small tree takes EA's re-insert).
+6. Runtime-method local offsets, to type task locals (item 7).
+7. EA 1.69 addresses.
+
+All are typed stores or have an EA fallback; none blocks the design. The vacated-range scan of the RB-2 game
+job proves items 1-3.
 
 ## 9. Phases and effort
 
@@ -1074,26 +1245,37 @@ sites); each is one static pass of about 1 h. H4 and row 14 are measured in FZ-2
 | I-022-23 | Stored times on the held Sim (about 75 fields on its own classes) and the passes over the active household (160 sites) can each be closed as a list | open: H2, H3 |
 | I-022-4 | In-game edits cannot change a seam (no terrain in saves, lot edges follow the world terrain) | inferred from [verified 018] + community |
 | I-022-5 | A world switch cannot lose its loading screen by threading: teardown, script world and lot loads are sim-thread work | inferred; thread map not traced |
-| I-022-6 | Every position holder is reachable by permute or shift at a 2048 m step | inferred; native object, physics, lot, graph and scene holders located in RB-0 (§8.7); rest RB-2 scan |
-| I-022-7 | Slide stall 0.05-0.25 s (counted per item, §8.7.7; was 0.15-0.65 s in §8.7.4) | inferred, RB-2 / RB-3 |
-| V-022-10 | The scene model's writer `0x6FCF50` stores the world matrix at `+0x80` and updates bound and list itself | verified (RB-1) |
-| V-022-11 | EA has a lot-moved path: `0xAB8CF0` stores `lot+0x1B0` and posts `0x41F88AC`; the lot renderer handler `0xAE4870` moves its matrices and three models | verified (RB-1) |
-| V-022-12 | Lot renderer builders give each model the lot-to-world matrix as its transform (three builders) | verified (RB-1); all wall and roof models under them inferred |
+| I-022-6 | Every position holder is reachable by permute or shift at a 2048 m step | inferred; holders located in RB-0 to RB-2 (§8.7, §8.7.7, §8.7.8); road spline slots and the particle layout have EA rebuilds as fallback; proof = RB-2 game scan |
+| I-022-7 | Slide stall 0.05-0.24 s (counted per item, §8.7.8; 0.05-0.25 s in §8.7.7, 0.15-0.65 s in §8.7.4) | inferred, RB-2 / RB-3 |
+| V-022-27 | The scene model's writer `0x6FCF50` stores the world matrix at `+0x80` and updates bound and list itself | verified (RB-1) |
+| V-022-28 | EA has a lot-moved path: `0xAB8CF0` stores `lot+0x1B0` and posts `0x41F88AC`; the lot renderer handler `0xAE4870` moves its matrices and three models | verified (RB-1) |
+| V-022-29 | Lot renderer builders give each model the lot-to-world matrix as its transform (three builders) | verified (RB-1); all wall and roof models under them inferred |
 | V-022-13 | The avoidance field is reset at the entry of every update (`0x85D994`); only the history list persists and EA's teleport notice clears it | verified (RB-1) |
 | V-022-14 | A lot's routing entry is lot-local except two matrices copied from the lot (`0x630CF0`) | verified (RB-1, s3 98) |
 | I-022-15 | The managed pass needs no mark: typed-field index + linear block walk, 10-40 ms | inferred, RB-3 |
-| I-022-16 | The world lot's routing quadtree and its footprints are in world space | inferred, RB-2 scan |
+| I-022-16 | The world lot's routing quadtree and its footprints are in world space | **verified (RB-2):** frame from the insert `0x665C50` -> `0x80E0E0` -> `0x80EC30` with the identity matrix; that the tree spans the window is inferred |
 | I-022-8 | Household task stacks are position-free often enough for the veto | inferred, RB-1 |
-| V-022-8 | Object transforms live in one store: the Transform component (local position `+0x20`, parent `+0x30`) of the objects in the object service id hash `[0x11DC350]`; only root objects hold a world position | verified (s3 45, 79; `0x959670`, `0x958EE0`, `0x959000` re-read) |
-| V-022-9 | A script position write sends the render message (`0x958430`, ids `0x5358A028` / `0x542246A3`), fires event `0x0E`, updates the world component's lot and tells the steering agent | verified (`0x744E30`, `0x9574A0`, `0x9591B0`, `0x703CB0` cases, `0xC8B140`); "no other follower" is inferred from that body and s3 50, proof = RB-1 scan |
-| V-022-10 | The world component stores a lot id, not a position | verified (`0xC8B140`, `0xC8AF30`) |
-| V-022-11 | The audio component caches a world position at `+0x10` and corrects it from the transform on every audio update | verified (`0x9436A0`) |
-| V-022-12 | The lot index is rebuilt from integer lot bounds `+0x154..+0x160` in 16 m cells under `WM+0x228` when `WM+0x1CC` is set | verified (`0xC68680`, `0xC688A0`) |
-| V-022-13 | A physics shape keeps its position at `+0x10`; the setter `0x6871C0` re-inserts it; the insert refuses positions outside [0, root] on x, y and z | verified (`0x6871C0`, `0x6819B0`, `0x6818F0`) |
-| V-022-14 | The camera is reached through `[0x11E9400]+0x8C`, getter virtual `+0x34`, setter virtual `+0x2C` | verified (`0x73D410`, `0x73D550`, `0x96B390`, `0x96B6D0`) |
+| V-022-30 | Object transforms live in one store: the Transform component (local position `+0x20`, parent `+0x30`) of the objects in the object service id hash `[0x11DC350]`; only root objects hold a world position | verified (s3 45, 79; `0x959670`, `0x958EE0`, `0x959000` re-read) |
+| V-022-31 | A script position write sends the render message (`0x958430`, ids `0x5358A028` / `0x542246A3`), fires event `0x0E`, updates the world component's lot and tells the steering agent | verified (`0x744E30`, `0x9574A0`, `0x9591B0`, `0x703CB0` cases, `0xC8B140`); "no other follower" is inferred from that body and s3 50, proof = RB-1 scan |
+| V-022-32 | The world component stores a lot id, not a position | verified (`0xC8B140`, `0xC8AF30`) |
+| V-022-33 | The audio component caches a world position at `+0x10` and corrects it from the transform on every audio update | verified (`0x9436A0`) |
+| V-022-34 | The lot index is rebuilt from integer lot bounds `+0x154..+0x160` in 16 m cells under `WM+0x228` when `WM+0x1CC` is set | verified (`0xC68680`, `0xC688A0`) |
+| V-022-35 | A physics shape keeps its position at `+0x10`; the setter `0x6871C0` re-inserts it; the insert refuses positions outside [0, root] on x, y and z | verified (`0x6871C0`, `0x6819B0`, `0x6818F0`) |
+| V-022-36 | The camera is reached through `[0x11E9400]+0x8C`, getter virtual `+0x34`, setter virtual `+0x2C` | verified (`0x73D410`, `0x73D550`, `0x96B390`, `0x96B6D0`) |
 | V-022-15 | The rig pose block's root is compared with the transform and published to it in `0x940430` | verified (compare and call); offsets in the block inferred |
-| I-022-10 | The slide can run on one thread inside EA's synchronous main-thread call with the sim thread blocked | inferred, RB-2 |
-| I-022-11 | Scene models keep hierarchy for parented objects, so only root objects need a render update | inferred from the two message ids, RB-2 |
+| I-022-24 | The slide can run on one thread inside EA's synchronous main-thread call with the sim thread blocked | inferred, RB-2 |
+| I-022-25 | Scene models keep hierarchy for parented objects, so only root objects need a render update | inferred from the two message ids, RB-2 |
+| V-022-37 | Routing quadtree nodes hold no coordinates: children `+0x0C + 4k` at (k & 1, k >> 1), parent `+0x08`; cells come from the path; tree bounds `+0x04..+0x10`, root side `+0x38`, c `+0x3C`, levels `+0x40` | verified (RB-2: `0x6646F0`, `0x6653A0`, `0x66A040`) |
+| V-022-38 | Cached footprint polygons (`[fp+0x38] + level * 0x24`) are in the frame of the first routing entry they were inserted into (virtual `+0x68` -> `+0xF0` with `entry+0xA0`) | verified (RB-2: `0x665C50`, `0x80E0E0`, `0x80B060`) |
+| V-022-39 | Invalidating a footprint cache empties it for good in five of nine classes (fill slot `ret 4`) and for the lot footprint after its first build | verified (RB-2: `0x80E5B0`, `0x61EE20`, vtables) |
+| V-022-40 | Ponds are world space: `0xB5FC40` gives world x, z to the pond lookup `+0x480` with no matrix; script `PondInfo` is only a local | verified (RB-2) |
+| V-022-41 | Road elements are world space (sticker position copied raw); the network has four partitions at `RN+0x50..+0xBC` | verified (RB-2); spline slots open |
+| V-022-42 | The camera setter `0x974770` lerps, ray-tests and clamps, so the slide writes controller slots directly | verified (RB-2) |
+| V-022-43 | Car, bicycle and boat bodies read the position from the owner each update and store none; the rail body keeps a track point at `+0x100` | verified (RB-2) |
+| V-022-44 | The floor render manager's lot-moved handler `0xAA5270` calls the scene model writer per floor piece and caches no matrix | verified (RB-2) |
+| V-022-45 | `0x705B70` re-hangs a model in the scene quadtree inside the writer, with no lock and no post | verified (RB-2); corrects s3 docs/48 "static tree" |
+| V-022-46 | A yielded task keeps one cell per depth at `state+0x3C + 4 * depth` with the arena base `+0x20` and size `+0x24`; the arena is not copied | verified (s3 130 §1.6, §10.5) |
+| I-022-26 | Parented effects follow their object; unparented ones are restarted under the fade | inferred, particle layout open |
 | I-022-9 | EA tolerates saved lot state for lots the world file lacks (C1); has a fixup for a Sim outside the world (C2) | open, BK-0 |
 
 ## 14. Method
@@ -1130,3 +1312,11 @@ F0b pass (§11.2): s3 docs/361 §6.5 and docs/324 §5.2 read first. Decompiled r
 the arrival loop of `GameStates`. Counts are regular-expression matches on single lines (scratch script outside
 the repo). Alarm sites were sorted by file and owner argument, not read one by one. NRaas: file names only.
 Nothing was built or run.
+
+RB-2 static pass (§8.7.8): capstone on `0x6646F0`, `0x80E0E0`, `0x80E570`, `0x80E5B0`, `0x80B060`, `0x80EC30`,
+`0x61EE20`, `0x82AAE0` and the footprint class vtables; Ghidra decompiles of `0x664650`, `0x6646F0`, `0x66A040`,
+`0x667960`, `0x6653A0`, `0x665C50`, `0x80E0B0`, `0x80E690`, `0x80EF80`, `0x80F790`, `0x8334A0`, `0x662FF0`,
+`0x62F8A0`; RB-1 decompiles of `0x8321F0`, `0x80E5B0` re-read; s3 docs 57, 94, 98, 111, 130 read first. Road,
+pond, camera, effect, body and floor-manager reads by capstone over the linear disassembly (two helper agents),
+with the local script decompile for `VisualEffect` and `PondInfo`. Claim ids that were used twice in §13 were
+renumbered in this pass, the later row of each pair: the RB-1 rows V-022-10..12 are now V-022-27..29; the RB-0 rows V-022-8..14 are now V-022-30..36; the RB-0 rows I-022-10 / 11 are now I-022-24 / 25. No hook site is proposed.
