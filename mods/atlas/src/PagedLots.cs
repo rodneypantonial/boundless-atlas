@@ -8,14 +8,19 @@
 // calls into TS3W.exe and every file.
 //
 // Household Sims: a lot is refused when it is the active lot, a home or property of the active household, when the
-// active household is unknown, when any Sim is on it, lives on it, or holds an interaction, posture or exit slot on
-// it. [Experimental] HouseholdToo never applies: this is a destroy and a recreate.
+// active household is unknown, when any Sim is on it, lives on it, routes to it, or holds an interaction, posture or
+// exit slot on it, and when anything reachable from the household's Sims, descriptions or the household object is on
+// it. Before the first destroy every object of the lot is checked one by one. [Experimental] HouseholdToo never
+// applies: this is a destroy and a recreate.
+//
+// A step that leaves the world in an unknown state (a native fault, EA's save cycle left open, a page-in that
+// created part of a lot, unresolved tokens) sets the damaged flag: every later command is refused and the harness
+// entry points fail, so a test never goes on to save that session.
 using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Reflection;
 using System.Runtime.CompilerServices;
-using System.Text;
 using Sims3.Gameplay.Abstracts;
 using Sims3.Gameplay.Actors;
 using Sims3.Gameplay.ActorSystems;
@@ -43,11 +48,19 @@ namespace Atlas
         // Write runs EA's lot object save, ends the cycle, checks the package and writes the header. 0 = ok.
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int OutBegin(ulong lotId, string saveId, string world, ulong gameGuid, long simTicks);
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int OutWrite(int objectCount, uint censusHash);
-        // page-in of the last written page: 0 = ok
-        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int In();
-        // last page header on disk (survives a reload and a restart): 0 lot id low, 1 lot id high, 2 count, 3 census hash; 0 when none
+        // the last page on disk, checked in full (header, length, CRC, index) and for this lot: 0 = good
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int PageOk(ulong lotId);
+        // page-in of the last written page into the running game it was written by: 0 = ok
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int In(ulong gameGuid, string world);
+        // last page header on disk: 0 lot id low, 1 lot id high, 2 count, 3 census hash; 0 when none
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern uint Last(int what);
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int FarM();
+        // deletes the probe's page files and the last-page pointer; returns the number of files removed, -1 refused
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int Clean();
+        // imposter dirty byte of the lot (docs/021): 0 note it, 1 / 2 put it back after drop / page-in; returns the byte read
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int Imposter(ulong lotId, int op);
+        // one address-space line in the log for this step; "after in" lines are compared between cycles
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int Mem(string tag);
     }
 
     public class Instantiator
@@ -57,12 +70,12 @@ namespace Atlas
         static Instantiator()
         {
             World.OnWorldLoadFinishedEventHandler += delegate { PollTask.Start(); };
-            World.OnWorldQuitEventHandler += delegate { PollTask.Halt(); };
+            World.OnWorldQuitEventHandler += delegate { PollTask.Halt(); PagedLots.WorldQuit(); };
         }
     }
 
-    // Serves the file-drop command once a second on the sim thread, inside a script task (the context EA's own save
-    // and load script calls run in). Not started when the native half is absent or off.
+    // Runs the queued command and serves the file-drop command on the sim thread, inside a script task (the context
+    // EA's own save and load script calls run in). Not started when the native half is absent or off.
     public class PollTask : Task
     {
         static PollTask sInstance;
@@ -84,15 +97,20 @@ namespace Atlas
 
         public override void Simulate()
         {
+            int n = 0;
             while (mRunning)
             {
                 try
                 {
-                    int cmd = Native.Poll();
-                    if (cmd != 0) PagedLots.Run(cmd, Native.PollArg());
+                    PagedLots.RunQueued();
+                    if (++n % 3 == 0)
+                    {
+                        int cmd = Native.Poll();
+                        if (cmd != 0) PagedLots.Run(cmd, Native.PollArg());
+                    }
                 }
                 catch (Exception e) { PagedLots.Say("p1: RESULT FAIL command threw " + e.GetType().Name + ": " + e.Message); }
-                Simulator.Sleep(30);
+                Simulator.Sleep(10);
             }
             Simulator.DestroyObject(ObjectId);
         }
@@ -168,28 +186,83 @@ namespace Atlas
 
     public static class PagedLots
     {
-        public const int kCmdInspect = 1, kCmdOut = 2, kCmdDrop = 3, kCmdIn = 4, kCmdVerify = 5, kCmdRun = 6, kCmdStatus = 7;
+        public const int kCmdInspect = 1, kCmdOut = 2, kCmdDrop = 3, kCmdIn = 4, kCmdVerify = 5, kCmdRun = 6, kCmdStatus = 7, kCmdClean = 8;
+        static readonly string[] kWords = { "", "inspect", "out", "drop", "in", "verify", "run", "status", "clean" };
         static readonly string[] kGameplay = { "Sims3GameplaySystems", "Sims3GameplayObjects", "Sims3StoreObjects" };
+        // stages: 0 none, 1 page written, 2 lot dropped, 3 paged in, 4 paged in and the world was left since
+        const int kNone = 0, kWritten = 1, kDropped = 2, kIn = 3, kInReloaded = 4;
 
-        // state of the one probe lot of this session (statics survive an in-process reload)
         static ulong sLot;              // lot of the last page-out
-        static int sStage;              // 0 none, 1 page written, 2 dropped, 3 paged in
+        static int sStage;
+        static bool sDamaged;           // sticky for the process: the world or EA's save state is not trustworthy
+        static bool sCritical;          // inside a native step that must not be left by an exception
         static List<string> sBefore;    // sorted "id:class" lines before page-out
         static Dictionary<object, PageToken> sStatics; // live static object -> token, built once
+        static string sQueued, sResult, sCommand; // harness command waiting for the task; its result line
+        static bool sBusy;
+        static FieldInfo sExitSlot;
 
         public static void Say(string line)
         {
             try { Native.Log(line); } catch (Exception) { }
         }
 
-        // Entry for the harness (ts3agent reflect_call "Atlas.PagedLots.Command", one string) and for people.
-        // "inspect", "out <lot|auto>", "drop", "in", "verify", "run <lot|auto>", "status"; lot id decimal or 0x hex.
+        // The world is gone: nothing of this session's lot state holds any more. A paged-in lot may still be verified
+        // against the page header after a reload (stage 4); a page that was out when the world closed is abandoned.
+        public static void WorldQuit()
+        {
+            if (sStage == kWritten || sStage == kDropped) { Say("p1: world quit with a page out (stage " + sStage + "); the page is abandoned"); sStage = kNone; sLot = 0; }
+            else if (sStage == kIn) sStage = kInReloaded;
+            sBefore = null; sQueued = null; sBusy = false;
+        }
+
+        // ---- entry points ----
+
+        // For people: runs now, returns the result line, throws when the result is not PASS.
+        // "inspect", "out <lot|auto>", "drop", "in", "verify", "run <lot|auto>", "status", "clean"; lot id decimal, 0x hex, or "same" (the last paged lot).
         public static string Command(string text)
         {
+            string r = Parse(text);
+            if (!r.StartsWith("p1: RESULT PASS")) throw new InvalidOperationException(r);
+            return r;
+        }
+
+        // For the harness (ts3agent reflect_call): Start queues the command for the probe's own task and returns at
+        // once, State is polled. A walk over script objects can take longer than one agent call may.
+        public static string Start(string text)
+        {
+            if (sBusy || sQueued != null) throw new InvalidOperationException("p1: a command is still running");
+            if (Native.Version() <= 0) throw new InvalidOperationException("p1: native probe off");
+            sResult = null; sQueued = sCommand = text ?? "";
+            return "queued";
+        }
+
+        public static Dictionary<string, object> State()
+        {
+            Dictionary<string, object> r = new Dictionary<string, object>();
+            bool busy = sBusy || sQueued != null, pass = !busy && sResult != null && sResult.StartsWith("p1: RESULT PASS");
+            r["busy"] = busy; r["pass"] = pass; r["failed"] = !busy && sResult != null && !pass;
+            r["result"] = sResult ?? ""; r["command"] = sCommand ?? ""; r["stage"] = sStage; r["damaged"] = sDamaged;
+            return r;
+        }
+
+        public static void RunQueued()
+        {
+            string text = sQueued;
+            if (text == null) return;
+            sBusy = true; sQueued = null;
+            try { sResult = Parse(text); }
+            catch (Exception e) { sResult = "p1: RESULT FAIL " + e.GetType().Name + ": " + e.Message; Say(sResult); }
+            finally { sBusy = false; }
+        }
+
+        static string Parse(string text)
+        {
             string[] w = (text ?? "").Trim().Split(' ');
-            int cmd = Array.IndexOf(new string[] { "", "inspect", "out", "drop", "in", "verify", "run", "status" }, w[0]);
+            int cmd = Array.IndexOf(kWords, w[0]);
             ulong arg = 0;
-            if (w.Length > 1 && w[1] != "auto")
+            if (w.Length > 1 && w[1] == "same") { arg = sLot; if (arg == 0) cmd = -1; } // the lot of the last page, for a second cycle
+            else if (w.Length > 1 && w[1] != "auto")
             {
                 bool hex = w[1].StartsWith("0x") || w[1].StartsWith("0X");
                 if (!ulong.TryParse(hex ? w[1].Substring(2) : w[1], hex ? System.Globalization.NumberStyles.HexNumber : System.Globalization.NumberStyles.None, null, out arg)) cmd = -1;
@@ -204,14 +277,17 @@ namespace Atlas
             try
             {
                 if (Native.Version() <= 0) return "p1: RESULT REFUSED native probe off";
-                switch (cmd)
+                if (arg == ulong.MaxValue) { arg = sLot; if (arg == 0) { Say("p1: RESULT REFUSED no last paged lot for 'same'"); return "p1: RESULT REFUSED no last paged lot for 'same'"; } } // file drop: "out same"
+                if (sDamaged && cmd != kCmdStatus) r = "REFUSED session damaged by an earlier step: do not save, restart the game";
+                else switch (cmd)
                 {
                     case kCmdInspect: r = Inspect(); break;
                     case kCmdOut: r = Out(arg); break;
                     case kCmdDrop: r = Drop(); break;
                     case kCmdIn: r = In(); break;
                     case kCmdVerify: r = Verify(); break;
-                    case kCmdStatus: r = "PASS status stage " + sStage + " lot 0x" + sLot.ToString("X16"); break;
+                    case kCmdClean: r = Clean(); break;
+                    case kCmdStatus: r = (sDamaged ? "FAIL" : "PASS") + " status stage " + sStage + " lot 0x" + sLot.ToString("X16") + (sDamaged ? " damaged" : ""); break;
                     case kCmdRun:
                         r = Out(arg);
                         if (r.StartsWith("PASS")) r = Drop();
@@ -222,10 +298,21 @@ namespace Atlas
                 }
             }
             catch (MissingMethodException) { return "p1: RESULT REFUSED native probe absent"; }
-            catch (Exception e) { r = "FAIL " + e.GetType().Name + ": " + e.Message + " at " + FirstFrame(e); }
+            catch (Exception e)
+            {
+                if (sCritical) Damage("exception out of a native step");
+                r = "FAIL " + e.GetType().Name + ": " + e.Message + " at " + FirstFrame(e);
+            }
+            sCritical = false;
             r = "p1: RESULT " + r;
             Say(r);
             return r;
+        }
+
+        static void Damage(string why)
+        {
+            sDamaged = true;
+            Say("p1: DAMAGED (" + why + "): every later command is refused. Do not save this session; restart the game.");
         }
 
         static string FirstFrame(Exception e)
@@ -235,48 +322,186 @@ namespace Atlas
             return (n > 0 ? s.Substring(0, n) : s).Trim();
         }
 
+        // ---- walking script objects ----
+
+        class ByReference : IEqualityComparer<object>
+        {
+            bool IEqualityComparer<object>.Equals(object a, object b) { return ReferenceEquals(a, b); }
+            int IEqualityComparer<object>.GetHashCode(object o) { return RuntimeHelpers.GetHashCode(o); }
+        }
+
+        static bool Leaf(object v)
+        {
+            return v == null || v is string || v is Type || v is Delegate || v is MemberInfo || v.GetType().IsPrimitive || v.GetType().IsEnum;
+        }
+
+        // the objects an object refers to: array elements, or instance fields up the class chain
+        static void Children(object o, List<object> into)
+        {
+            into.Clear();
+            Array arr = o as Array;
+            if (arr != null)
+            {
+                if (arr.Rank != 1 || arr.GetType().GetElementType().IsPrimitive) return;
+                foreach (object x in arr) if (!Leaf(x)) into.Add(x);
+                return;
+            }
+            for (Type t = o.GetType(); t != null && t != typeof(object); t = t.BaseType)
+                foreach (FieldInfo f in t.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly))
+                {
+                    Type ft = f.FieldType;
+                    if (ft.IsPrimitive || ft.IsEnum || ft == typeof(string) || ft.IsPointer) continue;
+                    object v = null;
+                    try { v = f.GetValue(o); } catch (Exception) { }
+                    if (!Leaf(v)) into.Add(v);
+                }
+        }
+
+        // The lots reached from a set of roots (bounded). A game object that is not a root is noted with its lot and
+        // not walked; lots, and descriptions and households that are not roots, are not walked either, so the walk
+        // stays with the roots' own state. complete = false when the node cap stopped it.
+        static bool Reach(List<object> roots, int maxDepth, int cap, bool lotObjects, Dictionary<object, bool> lots)
+        {
+            Dictionary<object, bool> seen = new Dictionary<object, bool>(new ByReference());
+            Queue<KeyValuePair<object, int>> q = new Queue<KeyValuePair<object, int>>();
+            foreach (object r in roots) if (r != null && !seen.ContainsKey(r)) { seen[r] = true; q.Enqueue(new KeyValuePair<object, int>(r, 0)); }
+            List<object> kids = new List<object>();
+            int nodes = 0;
+            while (q.Count > 0)
+            {
+                if (++nodes > cap) return false;
+                KeyValuePair<object, int> e = q.Dequeue();
+                if (e.Key is Lot && e.Value > 0) { if (lotObjects) lots[e.Key] = true; continue; }
+                if (e.Value > 0)
+                {
+                    GameObject g = e.Key as GameObject;
+                    if (g != null)
+                    {
+                        Lot l = null;
+                        try { if (!g.HasBeenDestroyed) l = g.LotCurrent; } catch (Exception) { }
+                        if (l != null) lots[l] = true;
+                        continue;
+                    }
+                    if (e.Key is SimDescription || e.Key is Household) continue;
+                }
+                if (e.Value >= maxDepth) continue;
+                Children(e.Key, kids);
+                foreach (object v in kids)
+                {
+                    if (v.GetType().IsValueType) { q.Enqueue(new KeyValuePair<object, int>(v, e.Value + 1)); continue; } // boxed struct: its fields
+                    if (seen.ContainsKey(v)) continue;
+                    seen[v] = true;
+                    q.Enqueue(new KeyValuePair<object, int>(v, e.Value + 1));
+                }
+            }
+            return true;
+        }
+
         // ---- which lot ----
 
+        // What one command knows about Sims, built once per command.
+        class Scope
+        {
+            public Sim Active; public Household Hh; public float Far;
+            public Dictionary<object, bool> HouseLots = new Dictionary<object, bool>(new ByReference());   // lots holding anything the household refers to
+            public Dictionary<object, bool> RouteLots = new Dictionary<object, bool>(new ByReference());   // lots routing Sims refer to
+            public bool HouseComplete, RouteComplete = true;
+            public List<Sim> Sims = new List<Sim>(), Routing = new List<Sim>();
+        }
+
+        static Scope BuildScope()
+        {
+            Scope s = new Scope();
+            s.Active = Sim.ActiveActor; s.Hh = Household.ActiveHousehold; s.Far = Native.FarM();
+            foreach (Sim sim in Sims3.Gameplay.Queries.GetObjects<Sim>()) if (sim != null && !sim.HasBeenDestroyed) s.Sims.Add(sim);
+            if (s.Active == null || s.Hh == null) return s;
+            // everything reachable from the household: owned vehicles and boats, placed and carried objects, career, gig
+            // and opportunity targets, every participant of a queued interaction
+            List<object> roots = new List<object>();
+            roots.Add(s.Hh);
+            foreach (Sim sim in s.Hh.AllActors) if (sim != null) roots.Add(sim);
+            foreach (SimDescription d in s.Hh.AllSimDescriptions) if (d != null) roots.Add(d);
+            s.HouseComplete = Reach(roots, 6, 60000, false, s.HouseLots);
+            // a routing Sim's queue and routing state: the lots it is going to or through as far as script state names them
+            foreach (Sim sim in s.Sims)
+            {
+                SimRoutingComponent rc = sim.SimRoutingComponent;
+                if (rc == null || !rc.IsRouting) continue;
+                s.Routing.Add(sim);
+                List<object> r = new List<object>();
+                r.Add(rc); if (sim.InteractionQueue != null) r.Add(sim.InteractionQueue);
+                if (!Reach(r, 5, 5000, true, s.RouteLots)) s.RouteComplete = false;
+            }
+            return s;
+        }
+
         // null = the lot may be paged; else the reason it is refused. Any doubt or exception refuses.
-        static string Refusal(Lot lot)
+        static string Refusal(Lot lot, Scope s)
         {
             try
             {
                 if (lot == null) return "no such lot";
                 if (lot.IsWorldLot) return "world lot";
-                Sim active = Sim.ActiveActor;
-                Household hh = Household.ActiveHousehold;
-                if (active == null || hh == null) return "active household unknown";
+                if (s.Active == null || s.Hh == null) return "active household unknown";
                 if (lot == LotManager.ActiveLot || lot == LotManager.ActiveLotPending) return "active lot";
-                if (lot.Household == hh || hh.LotHome == lot) return "household home lot";
+                if (lot.Household == s.Hh || s.Hh.LotHome == lot) return "household home lot";
                 if (lot.Household != null) return "a household lives here (probe pages unoccupied and community lots only)";
-                foreach (Sims3.UI.IPropertyData p in hh.RealEstateManager.AllProperties) if (p.LotId == lot.LotId) return "household property";
+                foreach (Sims3.UI.IPropertyData p in s.Hh.RealEstateManager.AllProperties) if (p.LotId == lot.LotId) return "household property";
                 if (lot.IsHouseboatLot()) return "pinned: houseboat";
                 if (lot.GetSimsCount() != 0) return "a Sim is on the lot";
-                float far = Native.FarM();
-                foreach (Sim s in hh.AllActors) if (s != null && Dist(s.Position, lot) < far) return "nearer than " + far + " m to a household Sim";
-                if (Dist(CameraController.GetTarget(), lot) < far) return "nearer than " + far + " m to the camera";
-                foreach (Sim s in Sims3.Gameplay.Queries.GetObjects<Sim>())
+                if (!s.HouseComplete) return "household reference walk incomplete (unknown scope)";
+                if (s.HouseLots.ContainsKey(lot)) return "the household refers to an object on the lot";
+                foreach (Sim sim in s.Hh.AllActors) if (sim != null && Dist(sim.Position, lot) < s.Far) return "nearer than " + s.Far + " m to a household Sim";
+                if (Dist(CameraController.GetTarget(), lot) < s.Far) return "nearer than " + s.Far + " m to the camera";
+                foreach (Sim sim in s.Sims)
                 {
-                    string why = SimRefers(s, lot);
+                    string why = SimRefers(sim, lot);
                     if (why != null) return "Sim reference: " + why;
                 }
-                foreach (GameObject o in lot.GetObjects<GameObject>())
-                {
-                    if (o is Sim) return "a Sim is on the lot";
-                    if (o is RabbitHole) return "pinned: rabbit hole";
-                    if (o is IUrnstone) return "pinned: urnstone";
-                    if (Array.IndexOf(kGameplay, o.GetType().Assembly.GetName().Name) < 0) return "object of unknown scope (" + o.GetType().FullName + ")";
-                }
+                // routing: only Sims going to or through this lot block it
+                if (s.RouteLots.ContainsKey(lot)) return "a routing Sim refers to the lot";
+                foreach (Sim sim in s.Routing) if (Dist(sim.Position, lot) < s.Far) return "a Sim is routing within " + s.Far + " m";
+                if (!s.RouteComplete && s.Routing.Count > 0) return "routing reference walk incomplete (unknown scope)";
+                List<ulong> ids = new List<ulong>();
                 int n = Native.LotCount(lot.LotId);
                 if (n < 0) return "native lot not found";
                 if (n == 0) return "no objects";
-                return null;
+                for (int i = 0; i < n; i++) ids.Add(Native.LotObject(lot.LotId, i));
+                return ObjectsRefusal(lot, ids);
             }
             catch (MissingMethodException) { throw; }
             catch (Exception e) { return "check threw " + e.GetType().Name + " (unknown scope)"; }
         }
 
+        // Every object the native lot vector holds, one by one: this is the set the drop destroys.
+        static string ObjectsRefusal(Lot lot, List<ulong> ids)
+        {
+            foreach (ulong id in ids)
+            {
+                string at = "object " + id.ToString("X16") + ": ";
+                IScriptProxy p = Simulator.GetProxy(new ObjectGuid(id));
+                if (p == null) return at + "no script proxy (unknown scope)";
+                GameObject g = p.Target as GameObject;
+                if (g == null) return at + "not a game object (" + (p.Target == null ? "null" : p.Target.GetType().FullName) + ")";
+                if (g is Sim) return at + "a Sim";
+                if (g is RabbitHole) return "pinned: rabbit hole";
+                if (g is IUrnstone) return "pinned: urnstone";
+                if (Array.IndexOf(kGameplay, g.GetType().Assembly.GetName().Name) < 0) return at + "class of unknown scope (" + g.GetType().FullName + ")";
+                if (g.HasBeenDestroyed) return at + "already destroyed";
+                if (g.LotCurrent != lot) return at + "its current lot is another lot";
+                if (g.InUse) return at + "in use";
+                int hops = 0;
+                for (IGameObject q = g.Parent; q != null; q = q.Parent)
+                {
+                    if (q is Sim) return at + "held by a Sim";
+                    if (++hops > 32) return at + "parent chain too long (unknown scope)";
+                }
+                if (g.ItemComp != null && g.ItemComp.InventoryParent != null && g.ItemComp.InventoryParent.Owner is Sim) return at + "in a Sim's inventory";
+            }
+            return null;
+        }
+
+        // distance from a point to the lot centre; FarM is at least 150 m, well past a lot's half diagonal
         static float Dist(Vector3 p, Lot lot)
         {
             Vector3 c = lot.Position;
@@ -286,21 +511,20 @@ namespace Atlas
 
         static bool On(object o, Lot lot)
         {
+            if (o == lot) return true;
             GameObject g = o as GameObject;
             return g != null && !g.HasBeenDestroyed && g.LotCurrent == lot;
         }
 
-        // docs/016 §5, stricter where that was cheaper: any routing Sim blocks, whatever its destination.
+        // docs/016 §5 per Sim; routing is judged in Refusal from the Scope.
         static string SimRefers(Sim s, Lot lot)
         {
-            if (s == null || s.HasBeenDestroyed) return null;
             if (s.LotCurrent == lot) return "on the lot";
             if (s.LotHome == lot) return "home lot";
             SimRoutingComponent rc = s.SimRoutingComponent;
             if (rc == null) return "no routing component (unknown scope)";
-            if (rc.IsRouting) return "a Sim is routing";
-            FieldInfo f = typeof(SimRoutingComponent).GetField("RouteCurrentObject", BindingFlags.Instance | BindingFlags.NonPublic);
-            IScriptProxy ex = f == null ? null : f.GetValue(rc) as IScriptProxy;
+            if (sExitSlot == null) sExitSlot = typeof(SimRoutingComponent).GetField("RouteCurrentObject", BindingFlags.Instance | BindingFlags.NonPublic);
+            IScriptProxy ex = sExitSlot == null ? null : sExitSlot.GetValue(rc) as IScriptProxy;
             if (ex != null && On(ex.Target, lot)) return "exit slot";
             if (s.Posture != null && On(s.Posture.Container, lot)) return "posture container";
             if (s.InteractionQueue != null)
@@ -318,13 +542,15 @@ namespace Atlas
         static string Inspect()
         {
             int native = Native.Inspect();
+            Scope s = BuildScope();
+            Say("p1 inspect: Sims " + s.Sims.Count + ", routing " + s.Routing.Count + ", household walk " + (s.HouseComplete ? "complete" : "INCOMPLETE") + " reaching " + s.HouseLots.Count + " lots, routing walk " + (s.RouteComplete ? "complete" : "INCOMPLETE") + " reaching " + s.RouteLots.Count + " lots");
             int ok = 0, all = 0;
             Lot best = null; float bestD = -1;
             Vector3 cam = CameraController.GetTarget();
             foreach (Lot l in LotManager.AllLots)
             {
                 all++;
-                string why = Refusal(l);
+                string why = Refusal(l, s);
                 float d = Dist(cam, l);
                 Say("p1 lot 0x" + l.LotId.ToString("X16") + " '" + l.Name + "' objects " + Native.LotCount(l.LotId) + " dist " + (int)d + " m: " + (why ?? "pageable"));
                 if (why == null) { ok++; if (d > bestD) { bestD = d; best = l; } }
@@ -332,14 +558,14 @@ namespace Atlas
             return (native == 0 ? "PASS" : "FAIL native inspect " + native + ",") + " inspect lots " + all + " pageable " + ok + " auto 0x" + (best == null ? 0UL : best.LotId).ToString("X16");
         }
 
-        static Lot Auto()
+        static Lot Auto(Scope s)
         {
             Lot best = null; float bestD = -1;
             Vector3 cam = CameraController.GetTarget();
             foreach (Lot l in LotManager.AllLots)
             {
                 float d = Dist(cam, l);
-                if (d > bestD && Refusal(l) == null) { bestD = d; best = l; }
+                if (d > bestD && Refusal(l, s) == null) { bestD = d; best = l; }
             }
             return best;
         }
@@ -377,26 +603,36 @@ namespace Atlas
 
         static string Out(ulong lotId)
         {
-            if (sStage == 1 || sStage == 2) return "REFUSED a page of lot 0x" + sLot.ToString("X16") + " is out (stage " + sStage + "), run 'in' first";
-            Lot lot = lotId == 0 ? Auto() : Find(lotId);
-            if (lotId == 0 && lot == null) return "REFUSED no pageable lot in this world";
-            string why = Refusal(lot);
+            if (sStage == kWritten || sStage == kDropped) return "REFUSED a page of lot 0x" + sLot.ToString("X16") + " is out (stage " + sStage + "), run 'in' first";
+            Scope scope = BuildScope();
+            Lot lot = lotId == 0 ? Auto(scope) : Find(lotId);
+            if (lotId == 0 && lot == null) return "REFUSED no pageable lot in this world right now";
+            string why = Refusal(lot, scope);
             if (why != null) return "REFUSED lot 0x" + lotId.ToString("X16") + ": " + why;
             List<string> before = Census(lot.LotId, null);
             string saveId = null;
             try { using (LoadSaveFileInfo info = LoadSaveManager.GetCurrentSaveGameInfo()) saveId = info != null ? info.ID : null; } catch (Exception) { }
-            long t0 = Simulator.TicksElapsed();
-            int rc = Native.OutBegin(lot.LotId, saveId ?? "", GameUtils.GetCurrentWorld().ToString(), LoadSaveManager.GetCurrentGameGuid(), t0);
-            if (rc != 0) return "FAIL page-out begin " + rc + " (lot untouched)";
+            // docs/021: EA keeps trees and large objects of an inactive lot in the scene; they are in this census and go with the drop
+            int flora = 0;
+            foreach (string line in before) if (line.IndexOf(".Plants.") >= 0 || line.IndexOf("Tree") >= 0) flora++;
+            Say("p1 out: " + flora + " of " + before.Count + " objects have a plant or tree class");
+            Native.Mem("before out");
+            Native.Imposter(lot.LotId, 0);
+            sCritical = true;
+            int rc = Native.OutBegin(lot.LotId, saveId ?? "", GameUtils.GetCurrentWorld().ToString(), LoadSaveManager.GetCurrentGameGuid(), Simulator.TicksElapsed());
+            if (rc == -99) { Damage("native fault in page-out begin"); return "FAIL page-out begin fault"; }
+            if (rc != 0) { sCritical = false; return (rc > -9 ? "REFUSED" : "FAIL") + " page-out begin " + rc + " (lot untouched)"; }
             string seeded;
             try { seeded = Seed(lot); }
             catch (Exception e) { seeded = "seed threw " + e.GetType().Name + ": " + e.Message; }
             // the cycle is open: it must be ended whatever the seeding did, so the write always runs
             rc = Native.OutWrite(before.Count, Hash(before));
+            sCritical = false;
             Say("p1 out: lot 0x" + lot.LotId.ToString("X16") + " '" + lot.Name + "' objects " + before.Count + " census 0x" + Hash(before).ToString("X8") + ", tokens " + seeded);
+            if (rc == -20 || rc == -99) { Damage(rc == -20 ? "EA's script save cycle did not end" : "native fault in page-out"); return "FAIL page-out write " + rc; }
             if (rc != 0) return "FAIL page-out write " + rc + " (lot untouched)";
             if (seeded.StartsWith("seed threw")) return "FAIL " + seeded + " (page written without tokens, lot untouched)";
-            sLot = lot.LotId; sBefore = before; sStage = 1;
+            sLot = lot.LotId; sBefore = before; sStage = kWritten;
             return "PASS out lot 0x" + sLot.ToString("X16") + " objects " + before.Count;
         }
 
@@ -454,12 +690,6 @@ namespace Atlas
             Say("p1 statics: " + sStatics.Count + " live static objects from " + types + " types, plant dictionary " + (dict == null ? "not found" : dict.Count.ToString()));
         }
 
-        class ByReference : IEqualityComparer<object>
-        {
-            bool IEqualityComparer<object>.Equals(object a, object b) { return ReferenceEquals(a, b); }
-            int IEqualityComparer<object>.GetHashCode(object o) { return RuntimeHelpers.GetHashCode(o); }
-        }
-
         // Seeds EA's current writer: each outside object is mapped to the stream index of its token, so the writer
         // emits the token wherever the object is referenced (the writer looks its visited table up first).
         // shortcut: every outside object gets a token record whether the lot refers to it or not (tens of thousands of
@@ -510,26 +740,32 @@ namespace Atlas
 
         static string Drop()
         {
-            if (sStage != 1) return "REFUSED no written page (stage " + sStage + ")";
+            if (sStage != kWritten) return "REFUSED no written page (stage " + sStage + ")";
             Lot lot = Find(sLot);
-            string why = Refusal(lot); // checked again: ticks may have passed since 'out'
+            // checked again, lot and every object: ticks may have passed since 'out'
+            string why = Refusal(lot, BuildScope());
             if (why != null) return "REFUSED lot 0x" + sLot.ToString("X16") + ": " + why + " (page stays on disk, lot untouched)";
+            int page = Native.PageOk(sLot); // header, length, CRC and index of the page on disk, and that it is this lot's
+            if (page != 0) return "REFUSED the page on disk is not good for this lot (" + page + ", lot untouched)";
             if (Native.Last(2) != (uint)sBefore.Count || Native.Last(3) != Hash(sBefore)) return "REFUSED page header does not match the census (lot untouched)";
             List<ulong> ids = new List<ulong>();
             List<string> now = Census(sLot, ids);
-            if (Hash(now) != Hash(sBefore)) return "REFUSED lot changed since page-out (lot untouched)";
-            int destroyed = 0, gone = 0, noScript = 0;
+            if (now.Count != sBefore.Count || Hash(now) != Hash(sBefore)) return "REFUSED lot changed since page-out (lot untouched)";
+            why = ObjectsRefusal(lot, ids); // the exact id list about to be destroyed
+            if (why != null) return "REFUSED " + why + " (lot untouched)";
+            sStage = kDropped;
+            int destroyed = 0, gone = 0;
             foreach (ulong id in ids)
             {
                 IScriptProxy p = Simulator.GetProxy(new ObjectGuid(id));
-                IScriptObject o = p == null ? null : p.Target as IScriptObject;
-                if (p == null) { gone++; continue; } // went with its parent
-                if (o == null) { noScript++; continue; }
+                GameObject o = p == null ? null : p.Target as GameObject;
+                if (o == null) { gone++; continue; } // went with its parent
                 try { o.Destroy(); destroyed++; } catch (Exception e) { Say("p1 drop: " + id.ToString("X16") + " Destroy threw " + e.GetType().Name); }
             }
-            sStage = 2;
             int left = Native.LotCount(sLot);
-            Say("p1 drop: destroyed " + destroyed + ", gone with a parent " + gone + ", no script object " + noScript + ", left in the native lot vector " + left);
+            Say("p1 drop: destroyed " + destroyed + ", gone with a parent " + gone + ", left in the native lot vector " + left);
+            Native.Imposter(sLot, 1); // the destroys must not leave the lot marked for an imposter rebuild while it is empty
+            Native.Mem("after drop");
             for (int i = 0; i < left && i < 20; i++) Say("p1 drop: left " + Native.LotObject(sLot, i).ToString("X16"));
             return left == 0 ? "PASS drop " + ids.Count : "FAIL drop left " + left + " objects (page-in will report the id clashes)";
         }
@@ -538,56 +774,67 @@ namespace Atlas
 
         static string In()
         {
-            if (sStage != 2) return "REFUSED nothing dropped (stage " + sStage + ")";
+            if (sStage != kDropped) return "REFUSED nothing dropped (stage " + sStage + ")";
             // id clash guard (docs/016 §7): an id of the page handed out again while it was out
             int clash = 0;
             foreach (string line in sBefore)
                 if (Simulator.GetProxy(new ObjectGuid(ulong.Parse(line.Substring(0, 16), System.Globalization.NumberStyles.HexNumber))) != null) clash++;
-            if (clash != 0) Say("p1 in: " + clash + " page ids are live before page-in (left by drop or reissued)");
+            if (clash != 0) return "REFUSED " + clash + " page ids are live (left by drop or reissued); the lot stays dropped";
             PageMarshaler.sRead = PageMarshaler.sUnresolved = 0; PageMarshaler.sFirstUnresolved = null;
-            int rc = Native.In();
-            sStage = 3;
+            sCritical = true;
+            int rc = Native.In(LoadSaveManager.GetCurrentGameGuid(), GameUtils.GetCurrentWorld().ToString());
+            sCritical = false;
             Say("p1 in: native " + rc + ", tokens read " + PageMarshaler.sRead + ", unresolved " + PageMarshaler.sUnresolved + (PageMarshaler.sFirstUnresolved == null ? "" : " first " + PageMarshaler.sFirstUnresolved));
-            if (rc != 0) return "FAIL page-in " + rc;
-            return PageMarshaler.sUnresolved == 0 ? "PASS in" : "FAIL in unresolved tokens " + PageMarshaler.sUnresolved;
+            if (rc == -20 || rc == -21 || rc == -99) { Damage("page-in " + rc + ": the lot may be partly created"); return "FAIL page-in " + rc; }
+            if (rc != 0) return "REFUSED page-in " + rc + " (nothing loaded, the lot stays dropped; 'in' can be retried)";
+            sStage = kIn;
+            Native.Imposter(sLot, 2);
+            Native.Mem("after in");
+            if (PageMarshaler.sUnresolved != 0) { Damage("unresolved tokens: paged-in objects hold null where they held an object"); return "FAIL in unresolved tokens " + PageMarshaler.sUnresolved; }
+            return "PASS in";
         }
 
         // ---- verify ----
 
         static string Verify()
         {
+            if (sStage != kIn && sStage != kInReloaded) return "REFUSED no paged-in lot in this session (stage " + sStage + ")";
             ulong lotId = ((ulong)Native.Last(1) << 32) | Native.Last(0);
-            if (lotId == 0) return "REFUSED no page header on disk";
-            if (sStage == 1 || sStage == 2) return "REFUSED page is out (stage " + sStage + ")";
+            if (lotId == 0 || lotId != sLot) return "REFUSED no page header on disk for lot 0x" + sLot.ToString("X16");
             Lot lot = Find(lotId);
             if (lot == null) return "FAIL lot 0x" + lotId.ToString("X16") + " not in this world";
             List<string> now = Census(lotId, null);
             uint want = Native.Last(3), have = Hash(now);
             int diffs = 0;
-            if (sBefore != null && sLot == lotId)
+            if (sBefore != null)
             {
                 Dictionary<string, bool> b = new Dictionary<string, bool>();
                 foreach (string s in sBefore) b[s] = true;
                 foreach (string s in now) { if (!b.Remove(s) && diffs++ < 20) Say("p1 verify: extra " + s); }
                 foreach (string s in b.Keys) if (diffs++ < 20) Say("p1 verify: missing " + s);
             }
-            int dangling = Dangling(lot);
-            Say("p1 verify: lot 0x" + lotId.ToString("X16") + " objects " + now.Count + " (page " + Native.Last(2) + "), census 0x" + have.ToString("X8") + " (page 0x" + want.ToString("X8") + "), dangling " + dangling);
+            bool complete;
+            int dangling = Dangling(lot, out complete);
+            Say("p1 verify: lot 0x" + lotId.ToString("X16") + " objects " + now.Count + " (page " + Native.Last(2) + "), census 0x" + have.ToString("X8") + " (page 0x" + want.ToString("X8") + "), dangling " + dangling + (complete ? "" : " (walk stopped at its node cap)"));
             if (now.Count != (int)Native.Last(2) || have != want) return "FAIL verify census differs (" + diffs + " lines)";
-            return dangling == 0 ? "PASS verify objects " + now.Count : "FAIL verify dangling " + dangling;
+            if (dangling != 0) return "FAIL verify dangling " + dangling;
+            return complete ? "PASS verify objects " + now.Count : "FAIL verify dangling walk incomplete";
         }
 
-        // Walks instance fields from the lot's objects (depth 6, 300,000 nodes) and counts game objects that are
+        // Walks instance fields from the lot's objects (depth 6, 100,000 nodes) and counts game objects that are
         // destroyed or have no proxy: a reference the page brought back to something that no longer exists.
-        static int Dangling(Lot lot)
+        static int Dangling(Lot lot, out bool complete)
         {
             Dictionary<object, bool> seen = new Dictionary<object, bool>(new ByReference());
             Queue<KeyValuePair<object, int>> q = new Queue<KeyValuePair<object, int>>();
             foreach (GameObject o in lot.GetObjects<GameObject>()) { seen[o] = true; q.Enqueue(new KeyValuePair<object, int>(o, 0)); }
+            List<object> kids = new List<object>();
             int bad = 0, nodes = 0;
-            while (q.Count > 0 && nodes < 300000)
+            complete = true;
+            while (q.Count > 0)
             {
-                KeyValuePair<object, int> e = q.Dequeue(); nodes++;
+                if (++nodes > 100000) { complete = false; break; }
+                KeyValuePair<object, int> e = q.Dequeue();
                 object o = e.Key;
                 GameObject g = o as GameObject;
                 if (g != null)
@@ -596,34 +843,27 @@ namespace Atlas
                     if (e.Value > 0 && (g.LotCurrent != lot || g is Sim)) continue; // outside the page: checked, not walked
                 }
                 if (e.Value >= 6 || o is Lot || o is SimDescription || o is Household) continue;
-                Array arr = o as Array;
-                if (arr != null)
+                Children(o, kids);
+                foreach (object v in kids)
                 {
-                    if (arr.GetType().GetElementType().IsPrimitive || arr.Rank != 1) continue;
-                    foreach (object x in arr) Push(q, seen, x, e.Value + 1);
-                    continue;
+                    if (v.GetType().IsValueType) { q.Enqueue(new KeyValuePair<object, int>(v, e.Value + 1)); continue; }
+                    if (seen.ContainsKey(v)) continue;
+                    seen[v] = true;
+                    q.Enqueue(new KeyValuePair<object, int>(v, e.Value + 1));
                 }
-                for (Type t = o.GetType(); t != null && t != typeof(object); t = t.BaseType)
-                    foreach (FieldInfo f in t.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly))
-                    {
-                        Type ft = f.FieldType;
-                        if (ft.IsPrimitive || ft.IsEnum || ft == typeof(string) || ft.IsPointer) continue;
-                        object v = null;
-                        try { v = f.GetValue(o); } catch (Exception) { }
-                        Push(q, seen, v, e.Value + 1);
-                    }
             }
-            if (q.Count > 0) Say("p1 verify: dangling walk stopped at " + nodes + " nodes");
             return bad;
         }
 
-        static void Push(Queue<KeyValuePair<object, int>> q, Dictionary<object, bool> seen, object v, int depth)
+        // ---- clean ----
+
+        static string Clean()
         {
-            if (v == null || v is string || v is Type || v is Delegate || v is MemberInfo || v.GetType().IsPrimitive || v.GetType().IsEnum) return;
-            if (v.GetType().IsValueType) { q.Enqueue(new KeyValuePair<object, int>(v, depth)); return; } // boxed struct: walk its fields, never the same box twice
-            if (seen.ContainsKey(v)) return;
-            seen[v] = true;
-            q.Enqueue(new KeyValuePair<object, int>(v, depth));
+            if (sStage == kWritten || sStage == kDropped) return "REFUSED a page is out (stage " + sStage + "): its file may be the only copy of the lot's objects";
+            int n = Native.Clean();
+            if (n < 0) return "REFUSED native clean " + n;
+            sStage = kNone; sLot = 0; sBefore = null;
+            return "PASS clean " + n + " files";
         }
     }
 }

@@ -10,9 +10,9 @@ run. Addresses are Steam 1.67. Static reads for this doc: headless Ghidra and ca
 
 | Piece | Where | Check |
 |---|---|---|
-| Native half | `native/atlas/pagedlots.cpp`, compiled into `atlas.asi` (`build.cmd`) | builds with `/W4 /WX`; self-check 26 / 26 in a 32-bit host (`rundll32 atlas.asi,AtlasSelfCheck`); on another exe it logs `SKIP not TS3W.exe Steam 1.67` |
+| Native half | `native/atlas/pagedlots.cpp`, compiled into `atlas.asi` (`build.cmd`) | builds with `/W4 /WX`; self-check 28 / 28 in a 32-bit host (`rundll32 atlas.asi,AtlasSelfCheck`); on another exe it logs `SKIP not TS3W.exe Steam 1.67` |
 | Script half | `mods/atlas/src/PagedLots.cs` -> `mods/atlas/out/atlas.package` (`node tools/build-mod.ts`) | compiles against the game's own assemblies with warnings as errors; not loaded in a game yet |
-| Switch | `atlas.ini` `[PagedLots] Probe=0` (default off), `FarM=150` | off: one log line (`paged lots: off`), no internal call registered, the script half stays idle |
+| Switch | `atlas.ini` `[PagedLots] Probe=0` (default off), `FarM=250` (floor 150) | off: one log line (`paged lots: off`), no internal call registered, the script half stays idle |
 | Queue | sims3-modernization branch `feature/atlas-p1-probe-1126`: `tools/harness/queues/atlas-p1-probe-1126.json`, repro `atlas-p1-probe-sv` | dry-run passes against the `extraAsi` branch (§6) |
 
 The probe is a test tool. It is not a feature switch, it never runs by itself, and it works on one lot per command.
@@ -35,6 +35,9 @@ Two ways in, both end on the sim thread inside a script task (the context EA's o
 | `verify` | census against the page header (count, ids, class per id), dangling walk; works after a reload and a restart |
 | `run <lot id or auto>` | `out`, `drop`, `in`, `verify`; stops at the first step that does not pass |
 | `status` | stage and lot of this session |
+| `clean` | deletes every page file of every generation and `p1-last.txt`; refused while a page is out |
+
+`out same` pages the lot of the last page again (second cycle). The harness does not call `Command`: see §9.
 
 Every command ends in one `atlas.log` line: `p1: RESULT PASS ...`, `p1: RESULT FAIL ...` or `p1: RESULT REFUSED ...`.
 A fault inside a native call is caught and logged with the step name (`native fault ... step '...'`).
@@ -123,7 +126,7 @@ This replaces docs/007 §6.2 ("header, then two blocks in one file"): the blocks
 CRC or game build is wrong, when the package length or CRC differs, or when the package index lacks the object list
 for that lot or the script stream.
 
-Self-check (26 checks, at start with `Probe=1` and through the `AtlasSelfCheck` export): CRC-32 and FNV vectors,
+Self-check (28 checks, at start with `Probe=1` and through the `AtlasSelfCheck` export): CRC-32 and FNV vectors,
 header seal and six refusals, a synthetic package in both index layouts with present, absent, truncated and wrong
 version cases, key sanitising (folders, spaces, leading dot, path escape), command parsing.
 
@@ -202,3 +205,80 @@ inspect list before calling it either way.
 | I-020-2 | The probe's page-in restores count, ids and classes with no dangling reference (docs/016 I-016-1) | [inferred], first job |
 | I-020-3 | A read through our own stream context needs no resource manager registration | [inferred], first job |
 | I-020-4 | Dropping the host's cached handle entries at page-out is harmless for the live objects | [inferred] |
+
+## 9. After the rule review (2026-11-26, same day)
+
+What changed against the first build; where this section and an earlier one disagree, this one holds.
+
+**Harness entry.** `Atlas.PagedLots.Start("<text>")` queues the command for the probe's own task and returns;
+`Atlas.PagedLots.State()` is polled (`busy`, `pass`, `failed`, `command`, `result`, `stage`, `damaged`). A walk over
+script objects can outlast one agent call, hence the poll. `Atlas.PagedLots.Command` runs at once and throws when
+the result is not PASS.
+
+**Which lot, and which objects.**
+
+- Before the first destroy every id of the native lot vector is checked one by one (`ObjectsRefusal`), in `out` and
+  again in `drop` on the exact list about to be destroyed: no script proxy, not a `GameObject`, a Sim, a class
+  outside the three EA gameplay assemblies, already destroyed, current lot is another lot, in use, a Sim in the
+  parent chain, in a Sim's inventory, rabbit hole or urnstone. One hit refuses the lot, untouched.
+- A bounded field walk (depth 6, 60,000 nodes) from the household object, its Sims and its descriptions collects the
+  lots of every game object it reaches (owned vehicles and boats, placed objects, career, gig and opportunity
+  targets, every participant of a queued interaction). A lot in that set is refused; a walk that hits its cap
+  refuses every lot (unknown scope).
+- Routing no longer refuses every lot. A routing Sim blocks the lots its routing component and interaction queue
+  name (walk, depth 5, 5,000 nodes, the `Lot` object counts) and any lot within `FarM` of it. The route's native
+  destination point is not read [gap]: a Sim routing to a far lot that no script field names is not seen until it
+  comes within `FarM`.
+- `FarM` default 250 m, floor 150 m, measured to the lot centre (a 64 x 64 lot has a 45 m half diagonal).
+- `drop` asks the native half for the full page check (header, length, CRC, index) and that the page is this lot's.
+
+**Stages and damage.**
+
+- Stages: 0 none, 1 page written, 2 dropped, 3 paged in, 4 paged in and the world was left since. `in` moves to 3
+  only when the native load returned 0; a refusal (page, game or world mismatch, id still live) keeps stage 2 so
+  `in` can be retried.
+- A **damaged** flag, sticky for the process, is set by: a native fault (`-99`), EA's script save cycle left open
+  (`-20` at page-out), a load that ran but did not give the page's objects (`-20`, `-21` at page-in), unresolved
+  tokens, and any exception that leaves a native step. Every later command is refused and both harness entry points
+  fail, so the repro stops before `save_game`. The probe does **not** hook EA's save: a player who saves by hand in
+  a damaged session or at stage 2 is not stopped [gap; a guard on the save path belongs to P3].
+- World quit: stage 3 becomes 4 (verify against the header still works after a reload), a page that was out is
+  abandoned with a log line, the before-list and any queued command are dropped. `verify` refuses at stage 0.
+- `in` compares the header's game guid and world hash with the running game.
+
+**Native.**
+
+- `__try / __finally` in page-out and page-in: `lot+0x75` is put back, the lot's critical section is left, and the
+  table, stream context, I/O set, reader or writer and the package are torn down on every path, each destructor
+  fenced on its own.
+- Fault filter: only hardware faults (access violation, illegal or privileged instruction, divide by zero) raised
+  inside the `TS3W.exe` image or inside `atlas.asi` are caught. Everything else continues the search. The exe
+  imports `longjmp`, `_setjmp3` and `RaiseException`; which one the script interpreter uses to carry a managed
+  exception through native frames is not read [inferred: either passes, a `longjmp` consults no filter and a
+  software exception code is not in the list; the `__finally` blocks run in both cases].
+- `ret` forms rechecked with capstone for every function the probe calls: `0xC70320` 0x10, `0xC6F520` 0xC,
+  `0x7D76F0` 8, `0x9375A0` 8, `0x936DB0` 4, `0x7D69B0` 4, `0x7D6710` / `0x7D71C0` 0x14, `0xC71740` 0xC, `0xAC1130` 8,
+  `0x4A8F70` 8, package open `0x4A76E0` 0xC, set path `0x4A8D30` 4; no stack arguments for `0x936EB0`, `0x936CE0`,
+  `0x94ED90`, `0x7D3F70`, `0x7D4420`, `0x7D3C30`, `0x7D3C60`, `0x7D6660`, `0x4A8D20`, `0x4A6AE0`, `0x72AE00`, AddRef
+  `0x5044C0`, Release `0x4A3AA0`; `0x7D7760` and `0x7D3EC0` end in a tail jump with nothing on the stack;
+  `0xE82550` is cdecl [verified].
+- `atlas.log` holds no absolute path: page files are named relative to the page root.
+
+**docs/021 (imposter).** The probe notes `lot+0xBA` (imposter dirty) before page-out and puts it back after the
+drop and after page-in, with a log line each time, so its own destroys and creates do not arm the rebuild gate
+`0xAD9730` while the lot is empty [inferred that this is enough]. `World.RegenImposter` from script is not blocked
+[gap]. The imposter resources (instance = lot id) are not written by anything the probe calls; no lot field with
+an imposter id is read, so "unchanged" is shown only by the dirty byte lines [gap]. For C-021-3 the log says how many
+of the lot's objects have a plant or tree class and that the lot vector is empty after the drop: they are destroyed
+with the rest. What that looks like stays with the look job.
+
+**Memory lines.** `p1 mem <step>` at before out, after drop and after in: private committed bytes, region count,
+free bytes and largest free run of the process. After the second page-in: `p1 mem reuse: ... %`, within 5% or not
+(recorded, not a gate). The main heap's own core count and the free bytes inside its cores are **not** read: no
+reader exists for the heap at `[0x11CB864]` that this module could reuse (ts3native's pool reader is for the fixed
+pools) [gap; "no new cores" cannot be shown yet, only "committed did not grow"]. The repro also sets `memory: true`.
+
+**Queue.** Two cycles on the same lot (`out auto`, `drop`, `in`, `verify`, `out same`, `drop`, `in`, `verify`),
+household autonomy off from before the first page-out to after the last page-in, save, reload, `verify`, `clean`
+(also in `cleanup`). `"rewind": false`. The save `AtlasP1-SV` stays: the harness has no command that deletes a save.
+A `RESULT REFUSED` is not kill evidence.

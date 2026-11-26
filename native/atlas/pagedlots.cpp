@@ -125,13 +125,14 @@ static void Key(const char* saveId, const char* world, char* out, size_t cap) {
 
 // command line of the file-drop channel: "<word> [auto|<decimal>|0x<hex>]" -> code (0 = not a command)
 static int ParseCmd(const char* line, u64* arg) {
-  static const char* const kWords[] = { "", "inspect", "out", "drop", "in", "verify", "run", "status" };
+  static const char* const kWords[] = { "", "inspect", "out", "drop", "in", "verify", "run", "status", "clean" };
   char w[16] = "", a[40] = "";
   *arg = 0;
   if (sscanf(line, "%15s %39s", w, a) < 1) return 0;
   int code = 0;
-  for (int i = 1; i < 8; i++) if (!strcmp(w, kWords[i])) code = i;
+  for (int i = 1; i < 9; i++) if (!strcmp(w, kWords[i])) code = i;
   if (!code || !*a || !strcmp(a, "auto")) return code;
+  if (!strcmp(a, "same")) { *arg = ~0ull; return code; } // the lot of the last page (script half)
   char* end = NULL;
   *arg = _strtoui64(a, &end, (a[0] == '0' && (a[1] == 'x' || a[1] == 'X')) ? 16 : 10);
   return end && !*end && *arg ? code : 0;
@@ -187,6 +188,8 @@ static bool SelfCheck() {
   Chk(ParseCmd("run auto", &a) == 6 && a == 0, "command: run auto");
   Chk(ParseCmd("out 0x1122334455667788\n", &a) == 2 && a == 0x1122334455667788ull, "command: out hex");
   Chk(ParseCmd("verify", &a) == 5, "command: verify");
+  Chk(ParseCmd("clean", &a) == 8, "command: clean");
+  Chk(ParseCmd("out same", &a) == 2 && a == ~0ull, "command: out same");
   Chk(ParseCmd("format c:", &a) == 0 && ParseCmd("out 12x", &a) == 0 && ParseCmd("", &a) == 0, "command: junk refused");
   Log("p1 self-check: %s (%d checks, %d failed), page format version 1, header %d bytes", g_fails ? "FAIL" : "PASS", g_checks, g_fails, (int)sizeof(PageHeader));
   return !g_fails;
@@ -223,7 +226,7 @@ static bool Readable(DWORD addr, SIZE_T n) {
       && (DWORD_PTR)addr + n <= (DWORD_PTR)m.BaseAddress + m.RegionSize;
 }
 
-static int g_farM = 150;
+static int g_farM = 250;
 static DWORD g_stamp;
 static const char* volatile g_step = "";   // last step entered, named in the log when a call faults
 static wchar_t g_root[MAX_PATH];           // ...\The Sims 3\ts3native\lw\ (trailing backslash)
@@ -327,6 +330,27 @@ static struct {
   BYTE ctx[0x40], set[0x80], rw[0x200], table[0x100]; // EA sizes: 0x18, 0x40, 0xAC (writer) / 0x2C (reader), 0x84
 } g;
 
+// the log never holds an absolute path (user name): page files are named relative to the page root
+static const wchar_t* Rel(const wchar_t* p) {
+  size_t n = wcslen(g_root);
+  return n && !wcsncmp(p, g_root, n) ? p + n : L"(outside the page root)";
+}
+
+// Which faults this file may catch: hardware faults raised inside TS3W.exe's image or inside this module. Anything
+// else continues the search: software exceptions (C++ throws, RaiseException) and faults in other modules or in
+// generated code belong to whoever raised them. EA's script host runs inside the lot save and load (managed
+// callbacks); TS3W.exe imports both longjmp and RaiseException, and a managed exception that unwinds through these
+// frames is not ours to stop [inferred which of the two Mono's interpreter uses; either way it passes: a longjmp
+// never consults a filter, and a software exception code is not in the list].
+static DWORD_PTR g_img, g_self;
+static DWORD g_selfSize;
+static bool OurFault(const EXCEPTION_POINTERS* x) {
+  DWORD code = x->ExceptionRecord->ExceptionCode;
+  DWORD_PTR at = (DWORD_PTR)x->ExceptionRecord->ExceptionAddress;
+  bool hardware = code == EXCEPTION_ACCESS_VIOLATION || code == EXCEPTION_ILLEGAL_INSTRUCTION || code == EXCEPTION_INT_DIVIDE_BY_ZERO || code == EXCEPTION_PRIV_INSTRUCTION;
+  return hardware && ((at >= g_img && at < g_img + kHostSize) || (at >= g_self && at < g_self + g_selfSize));
+}
+
 static DWORD ScriptCtx(const BYTE* set, int* index, int* count) {
   DWORD n = *(const DWORD*)(set + 4), arr = *(const DWORD*)(set + 8);
   if (count) *count = (int)n;
@@ -363,6 +387,17 @@ static void ClosePackage(DWORD pkg, bool commit) {
   T0(RD(RD(pkg + 4) + 4), pkg + 4);                          // Release
 }
 
+// teardown calls run from __finally blocks, also while a fault unwinds: each is fenced so one bad destructor cannot
+// stop the others or replace the fault being reported
+static void Quiet(const char* what, DWORD fn, void* self) {
+  __try { T0(fn, self); }
+  __except (OurFault(GetExceptionInformation()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) { Log("p1: fault in teardown of the %s", what); }
+}
+static void CloseQuiet(DWORD pkg, bool commit) {
+  __try { ClosePackage(pkg, commit); }
+  __except (OurFault(GetExceptionInformation()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) { Log("p1: fault in teardown of the package"); }
+}
+
 static void LogEntry(DWORD type, DWORD group, u64 inst, DWORD size) {
   Log("p1 page: resource type 0x%08X group 0x%08X instance 0x%016I64X, %lu bytes", type, group, inst, size);
 }
@@ -389,7 +424,7 @@ static int OutBegin(u64 lotId, const char* saveId, const char* world, u64 guid, 
   DeleteFileW(g.temp);
   g.lot = lot; g.lotId = lotId; g.guid = guid; g.ticks = ticks; g.worldHash = Fnv(wk);
   g.pkg = OpenPackage(g.temp, true);
-  if (!g.pkg) { Log("p1 out: FAIL package not created at %S", g.temp); return -9; }
+  if (!g.pkg) { Log("p1 out: FAIL package not created at %S", Rel(g.temp)); return -9; }
   g_step = "stream context"; T2(aCtxCtor, g.ctx, g.pkg, 1);  // byte order 1, as EA's save
   g_step = "io set";
   T0(aSetInit, g.set);
@@ -418,30 +453,37 @@ static int OutBegin(u64 lotId, const char* saveId, const char* world, u64 guid, 
 static int OutWrite(DWORD count, DWORD census) {
   if (g.stage != 1) return -1;
   g.stage = 0;
-  DWORD lot = g.lot;
-  // no group record in a page (docs/016 §6.4): EA writes it only when lot+0x75 is set
-  BYTE had75 = RB(lot + 0x75); RB(lot + 0x75) = 0;
-  g_step = "lot object save (vtable +0x28)";
-  DWORD slot = VT(lot, 0x28);
-  if (slot != aLotSave) Log("p1 out: lot vtable +0x28 is 0x%08X, not 0x%08X (another module's hook; called as it is)", slot, aLotSave);
-  DWORD r = T3(slot, lot, g.ctx, g.table, g.set);
-  RB(lot + 0x75) = had75;
-  bool cycleOpen = RB(g.script + 0x41) != 0;
-  g_step = "resource table save"; T5(aTableSave, g.table, g.ctx, kTableGroup, (DWORD)g.lotId, (DWORD)(g.lotId >> 32), 0);
-  BYTE ctxOk = g.ctx[0x14];
-  g_step = "out teardown";
-  T0(aTableDtor, g.table); T0(aCtxDtor, g.ctx); T0(aSetDtor, g.set); T0(aWriterDtor, g.rw);
-  ClosePackage(g.pkg, true);
+  DWORD lot = g.lot, r = 0;
+  BYTE had75 = RB(lot + 0x75), ctxOk = 0;
+  bool cycleOpen = true, wrote = false;
+  __try {
+    // no group record in a page (docs/016 §6.4): EA writes it only when lot+0x75 is set
+    RB(lot + 0x75) = 0;
+    g_step = "lot object save (vtable +0x28)";
+    DWORD slot = VT(lot, 0x28);
+    if (slot != aLotSave) Log("p1 out: lot vtable +0x28 is 0x%08X, not 0x%08X (another module's hook; called as it is)", slot, aLotSave);
+    r = T3(slot, lot, g.ctx, g.table, g.set);
+    RB(lot + 0x75) = had75;
+    cycleOpen = RB(g.script + 0x41) != 0;
+    g_step = "resource table save"; T5(aTableSave, g.table, g.ctx, kTableGroup, (DWORD)g.lotId, (DWORD)(g.lotId >> 32), 0);
+    ctxOk = g.ctx[0x14];
+    wrote = true;
+  } __finally { // also when a fault or a script exception unwinds through here
+    RB(lot + 0x75) = had75;
+    Quiet("resource table", aTableDtor, g.table); Quiet("stream context", aCtxDtor, g.ctx); Quiet("io set", aSetDtor, g.set); Quiet("writer", aWriterDtor, g.rw);
+    CloseQuiet(g.pkg, wrote);
+    if (!wrote) DeleteFileW(g.temp);
+  }
   Log("p1 out: lot save returned 0x%X, stream context ok %d, lot+0x75 was %d, script cycle %s", r & 0xFF, ctxOk, had75, cycleOpen ? "STILL OPEN" : "ended");
-  if (cycleOpen) { Log("p1 out: FAIL EA's script save cycle did not end; the managed writer statics are still set, do not save this session"); DeleteFileW(g.temp); return -20; }
+  if (cycleOpen) { Log("p1 out: FAIL EA's script save cycle did not end; the managed writer statics are still set"); DeleteFileW(g.temp); return -20; }
   g_step = "page check";
   DWORD len = 0; BYTE* p = ReadAll(g.temp, &len);
   DWORD objs = 0, script = 0;
   int entries = p ? Dbpf(p, len, kTypeObjects, g.lotId, &objs, LogEntry) : -1;
   if (p) Dbpf(p, len, kTypeScript, 1, &script, NULL);
   DWORD crc = p ? Crc32(p, len) : 0; free(p);
-  if (entries < 0 || !objs || !script) { Log("p1 out: FAIL page is not a complete package (%d resources, object list %lu bytes, script stream %lu bytes), kept as %S", entries, objs, script, g.temp); return -21; }
-  if (!MoveFileExW(g.temp, g.page, MOVEFILE_WRITE_THROUGH)) { Log("p1 out: FAIL rename to %S (%lu)", g.page, GetLastError()); return -22; }
+  if (entries < 0 || !objs || !script) { Log("p1 out: FAIL page is not a complete package (%d resources, object list %lu bytes, script stream %lu bytes), kept as %S", entries, objs, script, Rel(g.temp)); return -21; }
+  if (!MoveFileExW(g.temp, g.page, MOVEFILE_WRITE_THROUGH)) { Log("p1 out: FAIL rename to %S (%lu)", Rel(g.page), GetLastError()); return -22; }
   PageHeader h; memset(&h, 0, sizeof h);
   h.lotId = g.lotId; h.generation = g.gen; h.worldHash = g.worldHash; h.gameGuid = g.guid; h.simTicks = g.ticks; h.linkStamp = g_stamp;
   h.pkgLength = len; h.pkgCrc = crc; h.objectCount = count; h.censusHash = census;
@@ -449,7 +491,7 @@ static int OutWrite(DWORD count, DWORD census) {
   wchar_t hdr[MAX_PATH], last[MAX_PATH];
   if (_snwprintf(hdr, MAX_PATH, L"%s.hdr", g.page) < 0 || _snwprintf(last, MAX_PATH, L"%sp1-last.txt", g_root) < 0) return -23;
   if (!WriteAll(hdr, &h, sizeof h) || !WriteAll(last, hdr, (DWORD)((wcslen(hdr) + 1) * sizeof(wchar_t)))) { Log("p1 out: FAIL header not written (%lu)", GetLastError()); return -23; }
-  Log("p1 out: page %S, %lu bytes, crc 0x%08X, generation %lu, object list %lu bytes, script stream %lu bytes, %d resources", g.page, len, crc, g.gen, objs, script, entries);
+  Log("p1 out: page %S, %lu bytes, crc 0x%08X, generation %lu, object list %lu bytes, script stream %lu bytes, %d resources", Rel(g.page), len, crc, g.gen, objs, script, entries);
   return 0;
 }
 
@@ -478,50 +520,115 @@ static const char* LastPage(PageHeader* h, wchar_t* page) {
   return why;
 }
 
-static int In() {
+// the page on disk in full (header, length, CRC, index), and that it is the page of this lot: 0 = good
+static int PageOk(u64 lotId) {
+  PageHeader h; wchar_t page[MAX_PATH];
+  const char* why = LastPage(&h, page);
+  if (why) { Log("p1 page: not good: %s", why); return 1; }
+  if (h.lotId != lotId) { Log("p1 page: the last page is of lot 0x%016I64X, not 0x%016I64X", h.lotId, lotId); return 2; }
+  return 0;
+}
+
+// Return codes: -1..-6 and -10..-12 = refused, nothing loaded; -20 / -21 = the load ran and did not give the page's
+// objects (the lot may be partly created).
+static int In(u64 guid, const char* world) {
   if (g.stage) return -1;
   const char* busy = Busy(); if (busy) { Log("p1 in: REFUSED %s", busy); return -2; }
   PageHeader h; wchar_t page[MAX_PATH];
   const char* why = LastPage(&h, page);
   if (why) { Log("p1 in: REFUSED page: %s", why); return -3; }
+  char wk[128]; Key(world, "world", wk, sizeof wk);
+  if (h.gameGuid != guid || h.worldHash != Fnv(wk)) { Log("p1 in: REFUSED the page was written by another game or world (guid %s, world %s)", h.gameGuid == guid ? "same" : "differs", h.worldHash == Fnv(wk) ? "same" : "differs"); return -6; }
   DWORD lot = FindLot(h.lotId);
   if (!lot || !RD(lot + 0x2D0)) { Log("p1 in: REFUSED lot 0x%016I64X not found or without object layer", h.lotId); return -4; }
   int before = LotObjects(lot, NULL);
   DWORD pkg = OpenPackage(page, false);
-  if (!pkg) { Log("p1 in: FAIL package not opened: %S", page); return -5; }
-  g_step = "stream context"; T2(aCtxCtor, g.ctx, pkg, 1);
-  g_step = "io set";
-  memset(g.set, 0, sizeof g.set);                            // 0x936EB0 leaves set+0x19 alone
-  T0(aSetInit, g.set);
-  T0(aReaderCtor, g.rw);
-  T2(aSetFill, g.set, g.rw, 0);
-  int idx = -1, n = 0; DWORD script = ScriptCtx(g.set, &idx, &n);
-  int err = !script ? -10 : RB(script + 0x42) ? -11 : RB(script + 0x41) || RB(script + 0x40) ? -12 : 0;
+  if (!pkg) { Log("p1 in: FAIL package not opened: %S", Rel(page)); return -5; }
+  CRITICAL_SECTION* cs = (CRITICAL_SECTION*)(DWORD_PTR)(lot + 0xD0);
+  int idx = -1, n = 0, err = 0;
   DWORD r = 0; BYTE flag = 1, ctxOk = 0;
-  if (!err) {
-    g_step = "resource table load"; T1(aTableCtor, g.table, 0);
-    T5(aTableLoad, g.table, g.ctx, kTableGroup, (DWORD)h.lotId, (DWORD)(h.lotId >> 32), 0);
-    EnterCriticalSection((CRITICAL_SECTION*)(DWORD_PTR)(lot + 0xD0)); // as Lot_FinishLoad
-    g_step = "lot object load (vtable +0x24)";
-    DWORD slot = VT(lot, 0x24);
-    if (slot != aLotLoad) Log("p1 in: lot vtable +0x24 is 0x%08X, not 0x%08X (another module's hook; called as it is)", slot, aLotLoad);
-    r = T4(slot, lot, g.ctx, g.table, g.set, &flag);
-    ctxOk = g.ctx[0x14];
-    // the scene part of Lot_LoadObjectLayer 0xACE0D0; 0xAB5130 runs only when the flag stays set (old record versions)
-    if (flag) Log("p1 in: load left the transform flag set (record version <= 0x11), 0xAB5130 not called");
-    g_step = "object names (0xC71740)"; if (ctxOk) T3(aLotNames, lot, g.ctx, (DWORD)h.lotId, (DWORD)(h.lotId >> 32));
-    g_step = "scene add (0xAC1130)"; T2(aLotToScene, lot, 1, RB(lot + 0xC1) == 0);
-    LeaveCriticalSection((CRITICAL_SECTION*)(DWORD_PTR)(lot + 0xD0));
-    g_step = "in teardown"; T0(aTableDtor, g.table);
+  bool locked = false, table = false;
+  __try {
+    g_step = "stream context"; T2(aCtxCtor, g.ctx, pkg, 1);
+    g_step = "io set";
+    memset(g.set, 0, sizeof g.set);                          // 0x936EB0 leaves set+0x19 alone
+    T0(aSetInit, g.set);
+    T0(aReaderCtor, g.rw);
+    T2(aSetFill, g.set, g.rw, 0);
+    DWORD script = ScriptCtx(g.set, &idx, &n);
+    err = !script ? -10 : RB(script + 0x42) ? -11 : RB(script + 0x41) || RB(script + 0x40) ? -12 : 0;
+    if (!err) {
+      g_step = "resource table load"; T1(aTableCtor, g.table, 0); table = true;
+      T5(aTableLoad, g.table, g.ctx, kTableGroup, (DWORD)h.lotId, (DWORD)(h.lotId >> 32), 0);
+      EnterCriticalSection(cs); locked = true;               // as Lot_FinishLoad
+      g_step = "lot object load (vtable +0x24)";
+      DWORD slot = VT(lot, 0x24);
+      if (slot != aLotLoad) Log("p1 in: lot vtable +0x24 is 0x%08X, not 0x%08X (another module's hook; called as it is)", slot, aLotLoad);
+      r = T4(slot, lot, g.ctx, g.table, g.set, &flag);
+      ctxOk = g.ctx[0x14];
+      // the scene part of Lot_LoadObjectLayer 0xACE0D0; 0xAB5130 runs only when the flag stays set (old record versions)
+      if (flag) Log("p1 in: load left the transform flag set (record version <= 0x11), 0xAB5130 not called");
+      g_step = "object names (0xC71740)"; if (ctxOk) T3(aLotNames, lot, g.ctx, (DWORD)h.lotId, (DWORD)(h.lotId >> 32));
+      g_step = "scene add (0xAC1130)"; T2(aLotToScene, lot, 1, RB(lot + 0xC1) == 0);
+    }
+  } __finally { // also when a fault or a script exception unwinds through here
+    if (locked) LeaveCriticalSection(cs);
+    if (table) Quiet("resource table", aTableDtor, g.table);
+    Quiet("stream context", aCtxDtor, g.ctx); Quiet("io set", aSetDtor, g.set); Quiet("reader", aReaderDtor, g.rw);
+    CloseQuiet(pkg, false);
   }
-  T0(aCtxDtor, g.ctx); T0(aSetDtor, g.set); T0(aReaderDtor, g.rw);
-  ClosePackage(pkg, false);
   int after = LotObjects(lot, NULL);
   Log("p1 in: io set %d contexts, script index %d (%d); load returned 0x%X, stream context ok %d, objects in the lot vector %d -> %d (page %lu)",
       n, idx, err, r & 0xFF, ctxOk, before, after, h.objectCount);
   if (err) return err;
   if (!(r & 1) || !ctxOk) return -20;
   return after - before == (int)h.objectCount ? 0 : -21;
+}
+
+static bool PageName(const wchar_t* n) { // <16 hex>-<8 hex>.page[...]
+  for (int i = 0; i < 25; i++) {
+    wchar_t c = n[i];
+    if (i == 16 ? c != L'-' : !((c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'f'))) return false;
+  }
+  return !wcsncmp(n + 25, L".page", 5);
+}
+
+// Removes what the probe wrote: every page file of every generation and the last-page pointer; folders only when
+// empty. Returns the number of files removed.
+static int Clean() {
+  if (g.stage) return -1;
+  if (!Root()) return -2;
+  int removed = 0;
+  wchar_t p[MAX_PATH], q[MAX_PATH], f[MAX_PATH];
+  if (_snwprintf(p, MAX_PATH, L"%sp1-last.txt", g_root) > 0 && DeleteFileW(p)) removed++;
+  WIN32_FIND_DATAW dk, dw, df;
+  if (_snwprintf(p, MAX_PATH, L"%s*", g_root) < 0) return removed;
+  HANDLE hk = FindFirstFileW(p, &dk);
+  if (hk == INVALID_HANDLE_VALUE) return removed;
+  do {
+    if (!(dk.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || dk.cFileName[0] == L'.') continue;
+    if (_snwprintf(q, MAX_PATH, L"%s%s\\*", g_root, dk.cFileName) < 0) continue;
+    HANDLE hw = FindFirstFileW(q, &dw);
+    if (hw == INVALID_HANDLE_VALUE) continue;
+    do {
+      if (!(dw.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || dw.cFileName[0] == L'.') continue;
+      if (_snwprintf(f, MAX_PATH, L"%s%s\\%s\\*.page*", g_root, dk.cFileName, dw.cFileName) < 0) continue;
+      HANDLE hf = FindFirstFileW(f, &df);
+      if (hf != INVALID_HANDLE_VALUE) {
+        do {
+          if (!PageName(df.cFileName) || _snwprintf(f, MAX_PATH, L"%s%s\\%s\\%s", g_root, dk.cFileName, dw.cFileName, df.cFileName) < 0) continue;
+          if (DeleteFileW(f)) removed++;
+        } while (FindNextFileW(hf, &df));
+        FindClose(hf);
+      }
+      if (_snwprintf(f, MAX_PATH, L"%s%s\\%s", g_root, dk.cFileName, dw.cFileName) > 0) RemoveDirectoryW(f); // only when empty
+    } while (FindNextFileW(hw, &dw));
+    FindClose(hw);
+    if (_snwprintf(q, MAX_PATH, L"%s%s", g_root, dk.cFileName) > 0) RemoveDirectoryW(q);
+  } while (FindNextFileW(hk, &dk));
+  FindClose(hk);
+  Log("p1 clean: %d files removed under the page root", removed);
+  return removed;
 }
 
 // docs/016 §8, the part a running game can answer: read only, except for one I/O set made and destroyed.
@@ -559,16 +666,64 @@ static int Inspect() {
   return s && !RB(s + 0x42) ? 0 : 2;
 }
 
+
+// docs/021 §3: EA rebuilds a lot's imposter at save only when lot+0xBA (dirty) is set (gate 0xAD9730); a rebuild
+// while the lot is paged out would bake an empty lot. The probe notes the byte before page-out and puts it back
+// after the drop and after page-in, so its own destroys and creates leave the gate as it was [inferred that this is
+// enough; World.RegenImposter from script is not blocked here]. op 0 = note, 1 = after drop, 2 = after page-in.
+static BYTE g_dirtyWas;
+static DWORD g_dirtyLot;
+static int Imposter(u64 lotId, int op) {
+  DWORD lot = FindLot(lotId);
+  if (!lot) return -1;
+  BYTE now = RB(lot + 0xBA);
+  if (op == 0) { g_dirtyWas = now; g_dirtyLot = lot; Log("p1 imposter: lot+0xBA (imposter dirty) is %d before page-out", now); return now; }
+  if (lot != g_dirtyLot) return -1;
+  if (now != g_dirtyWas) RB(lot + 0xBA) = g_dirtyWas;
+  Log("p1 imposter: lot+0xBA %d %s, %s %d", now, op == 1 ? "after drop" : "after page-in", now != g_dirtyWas ? "put back to" : "unchanged from", g_dirtyWas);
+  return now;
+}
+
+// Address-space state of the process at a probe step. shortcut: process level only (private committed bytes, free
+// space, largest free run); the main heap's own core list (core count, free bytes inside cores) is not read here:
+// that needs a static read of the heap at [0x11CB864] first. Reuse note: Rodney's rule is that cores EA does not
+// return are fine as long as the freed space is used again, so the second cycle is compared with the first.
+static double g_inCommit[2];
+static int g_inCount;
+static int Mem(const char* tag) {
+  MEMORY_BASIC_INFORMATION m;
+  unsigned __int64 priv = 0, freeAll = 0, largest = 0;
+  DWORD regions = 0;
+  for (DWORD_PTR a = 0x10000; a < 0xFFFE0000 && VirtualQuery((void*)a, &m, sizeof m); a = (DWORD_PTR)m.BaseAddress + m.RegionSize) {
+    if (m.State == MEM_FREE) { freeAll += m.RegionSize; if (m.RegionSize > largest) largest = m.RegionSize; }
+    else if (m.State == MEM_COMMIT && m.Type == MEM_PRIVATE) { priv += m.RegionSize; regions++; }
+    if ((DWORD_PTR)m.BaseAddress + m.RegionSize < a) break; // wrapped
+  }
+  const double MB = 1048576.0;
+  Log("p1 mem %s: private committed %.1f MB in %lu regions, free %.1f MB, largest free run %.1f MB", tag, priv / MB, regions, freeAll / MB, largest / MB);
+  if (!strcmp(tag, "after in")) {
+    if (g_inCount < 2) g_inCommit[g_inCount] = priv / MB;
+    if (++g_inCount == 2) {
+      double pct = g_inCommit[0] > 0 ? (g_inCommit[1] - g_inCommit[0]) * 100.0 / g_inCommit[0] : 0;
+      Log("p1 mem reuse: private committed after page-in %.1f MB (cycle 1) -> %.1f MB (cycle 2), %+.2f%%: %s (recorded, not a gate; main-heap core count not read)",
+          g_inCommit[0], g_inCommit[1], pct, pct <= 5.0 ? "within 5%" : "ABOVE 5%");
+    }
+  }
+  return (int)(priv / MB);
+}
+
 // ---- internal calls (cdecl; u64 as low, high) ----
 
-static int Fault(const char* what, DWORD code, void* at) {
-  Log("p1: RESULT FAIL native fault 0x%08X at 0x%p in %s, step '%s'. The world may be damaged: do not save.", code, at, what, g_step);
+// -99 to the script half, which then marks the session damaged and refuses every later command
+static int Fault(const char* what, const EXCEPTION_POINTERS* x) {
+  if (!OurFault(x)) return EXCEPTION_CONTINUE_SEARCH;
+  Log("p1: native fault 0x%08X at 0x%p in %s, step '%s'. The world may be damaged: do not save.", x->ExceptionRecord->ExceptionCode, x->ExceptionRecord->ExceptionAddress, what, g_step);
   g.stage = 0;
   return EXCEPTION_EXECUTE_HANDLER;
 }
 #define GUARDED(name, expr) \
   int r = -99; g_step = ""; \
-  __try { r = (expr); } __except (Fault(name, GetExceptionCode(), GetExceptionInformation()->ExceptionRecord->ExceptionAddress)) { r = -99; } \
+  __try { r = (expr); } __except (Fault(name, GetExceptionInformation())) { r = -99; } \
   return r;
 
 static int __cdecl IcVersion() { return P1_VERSION; }
@@ -596,7 +751,7 @@ static u64 __cdecl IcLotObject(DWORD lo, DWORD hi, int index) {
     int n = lot ? LotObjects(lot, &b) : 0;
     DWORD obj = index >= 0 && index < n ? RD(b + (DWORD)index * 4) : 0;
     if (obj && Readable(obj, 0x10)) id = RD(obj + 8) | (u64)RD(obj + 0xC) << 32;
-  } __except (EXCEPTION_EXECUTE_HANDLER) { id = 0; }
+  } __except (OurFault(GetExceptionInformation()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) { id = 0; }
   return id;
 }
 static int __cdecl IcInspect() { GUARDED("Inspect", Inspect()) }
@@ -608,7 +763,12 @@ static int __cdecl IcOutBegin(DWORD lo, DWORD hi, const void* saveId, const void
   GUARDED("OutBegin", OutBeginImpl(lo, hi, saveId, world, gLo | (u64)gHi << 32, tLo | (u64)tHi << 32))
 }
 static int __cdecl IcOutWrite(int count, DWORD census) { GUARDED("OutWrite", OutWrite((DWORD)count, census)) }
-static int __cdecl IcIn() { GUARDED("In", In()) }
+static int __cdecl IcPageOk(DWORD lo, DWORD hi) { return PageOk(lo | (u64)hi << 32); }
+static int InImpl(u64 guid, const void* world) { char w[128]; Str(world, w, sizeof w); return In(guid, w); }
+static int __cdecl IcIn(DWORD gLo, DWORD gHi, const void* world) { GUARDED("In", InImpl(gLo | (u64)gHi << 32, world)) }
+static int __cdecl IcClean() { return Clean(); }
+static int __cdecl IcImposter(DWORD lo, DWORD hi, int op) { int r = -1; __try { r = Imposter(lo | (u64)hi << 32, op); } __except (OurFault(GetExceptionInformation()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) { r = -1; } return r; }
+static int __cdecl IcMem(const void* tag) { char t[64]; Str(tag, t, sizeof t); return Mem(t); }
 static DWORD __cdecl IcLast(int what) {
   PageHeader h;
   if (LastPage(&h, NULL)) return 0;
@@ -618,11 +778,12 @@ static DWORD __cdecl IcLast(int what) {
 static DWORD WINAPI Boot(LPVOID) {
   wchar_t ini[MAX_PATH]; _snwprintf(ini, MAX_PATH, L"%satlas.ini", g_dir); ini[MAX_PATH - 1] = 0;
   int probe = (int)GetPrivateProfileIntW(L"PagedLots", L"Probe", 0, ini);
-  g_farM = (int)GetPrivateProfileIntW(L"PagedLots", L"FarM", 150, ini);
-  if (g_farM < 50) g_farM = 50;                              // never a lot beside the household
+  g_farM = (int)GetPrivateProfileIntW(L"PagedLots", L"FarM", 250, ini);
+  if (g_farM < 150) g_farM = 150;                            // measured to the lot centre: stays well past a lot's half diagonal
   if (probe != 1) { Log("paged lots: off (Probe=%d)", probe); return 0; }
   const BYTE* img = (const BYTE*)GetModuleHandleA(NULL);
   const BYTE* nt = img + *(const LONG*)(img + 0x3C);
+  g_img = (DWORD_PTR)img;
   g_stamp = *(const DWORD*)(nt + 8);
   DWORD size = *(const DWORD*)(nt + 0x50);
   if (g_stamp != kHostStamp || size != kHostSize) { Log("paged lots: SKIP not TS3W.exe Steam 1.67 (link stamp 0x%08X, image size 0x%08X); EA 1.69 is not mapped", g_stamp, size); return 0; }
@@ -637,9 +798,11 @@ static DWORD WINAPI Boot(LPVOID) {
     { "Atlas.Native::Version", (const void*)IcVersion }, { "Atlas.Native::Log", (const void*)IcLog }, { "Atlas.Native::Poll", (const void*)IcPoll },
     { "Atlas.Native::PollArg", (const void*)IcPollArg }, { "Atlas.Native::LotCount", (const void*)IcLotCount }, { "Atlas.Native::LotObject", (const void*)IcLotObject },
     { "Atlas.Native::Inspect", (const void*)IcInspect }, { "Atlas.Native::OutBegin", (const void*)IcOutBegin }, { "Atlas.Native::OutWrite", (const void*)IcOutWrite },
-    { "Atlas.Native::In", (const void*)IcIn }, { "Atlas.Native::Last", (const void*)IcLast }, { "Atlas.Native::FarM", (const void*)IcFarM } };
+    { "Atlas.Native::PageOk", (const void*)IcPageOk }, { "Atlas.Native::In", (const void*)IcIn }, { "Atlas.Native::Last", (const void*)IcLast },
+    { "Atlas.Native::FarM", (const void*)IcFarM }, { "Atlas.Native::Clean", (const void*)IcClean },
+    { "Atlas.Native::Imposter", (const void*)IcImposter }, { "Atlas.Native::Mem", (const void*)IcMem } };
   for (int i = 0; i < (int)(sizeof kIcs / sizeof kIcs[0]); i++) ((void(__cdecl*)(const char*, const void*))(DWORD_PTR)aAddIcall)(kIcs[i].name, kIcs[i].fn);
-  Log("paged lots: probe on (Probe=1, FarM=%d), %d internal calls registered, command file %Satlas-cmd.txt", g_farM, (int)(sizeof kIcs / sizeof kIcs[0]), g_dir);
+  Log("paged lots: probe on (Probe=1, FarM=%d), %d internal calls registered, command file atlas-cmd.txt next to the asi", g_farM, (int)(sizeof kIcs / sizeof kIcs[0]));
   return 0;
 }
 
@@ -648,6 +811,8 @@ static struct Starter {
   Starter() {
     HMODULE self = NULL;
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)(void*)&Boot, &self)) return;
+    const BYTE* me = (const BYTE*)self;
+    g_self = (DWORD_PTR)me; g_selfSize = *(const DWORD*)(me + *(const LONG*)(me + 0x3C) + 0x50);
     DWORD n = GetModuleFileNameW(self, g_dir, MAX_PATH);
     while (n && g_dir[n - 1] != L'\\') n--;
     if (!n) return;
