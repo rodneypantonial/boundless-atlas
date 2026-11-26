@@ -659,3 +659,77 @@ smaller or not part of a page-in.
 
 Added claim: I-023-12 with our own cursor reader no page-in piece is larger than one object's init or one record
 [inferred, build A plus the reader].
+
+### 9.10 Build A: built, self-checked, not run (2026-11-26)
+
+Branch `feature/loader-a-1126`. Code: `native/atlas/loadera.inl` (included by `pagedlots.cpp`, so `build.cmd` and
+`atlas.cpp` are unchanged), the `loadA` command in `mods/atlas/src/PagedLots.cs`. Switch `[PagedLots] LoaderA=0`
+(default off), `BudgetMs=3`; needs `Probe=1`; Steam 1.67 only (the probe's gate; EA 1.69 not mapped). With the
+switch off `loadA` is the probe's `in`.
+
+What build A is, against §9.2: the sim-thread half is **L0 plus parked binds** (§3.1 L1b with parking), not the own
+create loop. The worker does W1 only; the managed read (step 4) stays inside EA's call. Stages, at most one per
+script tick:
+
+| Stage | Thread | Does |
+|---|---|---|
+| W1 | worker | the probe's `LastPage`: read, length, CRC-32, DBPF index, header. The sim thread keeps ticking |
+| call | sim | package open, resource table, lot vtable `+0x24` under `lot+0xD0`, names (`In` mode 1); right after the call every new pending node at state 0 gets state 4 |
+| release | sim | N parked nodes per tick back to 0, in bind order; `0xD80BC0` and `0xD7FE80` init them in the same simulate pass. N halves when the tick's excess over the 20-tick base passes `BudgetMs`, doubles under a quarter of it, +1 under half (1..256) |
+| publish | sim | when no released node is at state 0 any more: scene add `0xAC1130` under `lot+0xD0` |
+
+Until publish: no scene add (the imposter stays), `lot+0xBA` held at its value from the begin, and if `lot+0xC1`
+turns on or `Busy()` reports a save or no world, every parked node is released at once (§3.3 rules 3 and 4).
+Dispatch: the script half sends only the paged lot (`loadA` refuses any other lot id: main-world lots keep EA's
+load); the native side takes EA's path (`In` mode 0) when the switch is off, a shape check failed at start, the
+pending list does not read as a sane ring, the worker does not start, or W1 refuses the page. After the call there
+is no way back: a failure releases everything parked. Household: the script half re-checks the lot (active
+household unknown, active lot, a household lives there, household property: refused); household lots are never
+paged in the first place.
+
+**Hook points, verified with capstone on `game-copy/bin/TS3W.exe` (Steam 1.67, link stamp `0x52DEC247`):**
+
+| Site | Bytes / reading | Used for | Tag |
+|---|---|---|---|
+| `0xD7F35D` | `lea ecx,[eax+8]; mov [0x11EE514],eax`: the global holds the host **object**, the interface is `+8` | `H = [0x11EE514]` | [verified] |
+| `0xD7EE2B` | `lea ecx,[esi+0xBD0]; call 0xD78130` (esi = interface): bind appends to `H+0xBD8` | list base | [verified] |
+| `0xD78153` | append: `node+0` = sentinel, `node+4` = old tail, old tail `+0` = node, `H+0xBDC` = node | ring layout, tail = `[H+0xBDC]` | [verified] |
+| `0xD80BD7..0xD80C26` | `ebx = [H+0xBD8]`, loop until `ebx == H+0xBD8`, state `[node+0x20]` | walk, state offset | [verified] |
+| `0xD80C60` | `mov dword [node+0x20], 1` on the state-0 branch, then insert into `H+0x1708` | state 0 -> 1 | [verified] |
+| `0xD80F3D`, `0xD810F1`, `0xD811EB` | `cmp eax,1/2/3`; the last `jne 0xD80C7A`, which is the next-node step | **state 4 is skipped** (closes the "from the decompile" part of §9.8.2) | [verified] |
+| `0xD81CF5`, `0xD81D14` | `call 0xD80BC0`, then (one `mov ecx,ebx` later) `call 0xD7FE80`; the in-between `0xD81CFA..0xD81D0D` only runs two calls when `[esi+0xA2C] <= 0` | release and init in the same pass | [verified] |
+| `0xC70320` | `55 8B EC 83 E4 F0 81 EC 34 03 00 00`; callers: only the three vtables `0x10641D4`, `0x106528C`, `0x1079D8C` | the call, unchanged | [verified] |
+
+The ten shape rows are checked byte for byte at start (`loader A: on ..., shape 10/10`); any mismatch sends every
+`loadA` to EA's path. No byte of the game is written, no detour; S3PP's entry detour on `0xD80BC0` and s3
+`[HostMapIterFix]` (`0xD814B6`) do not touch the checked bytes, and sims3-modernization has no patch at any of them
+[verified grep of its native and mod sources].
+
+**Self-check (synthetic, `rundll32 atlas.asi,AtlasLoaderASelfCheck`, and at start with `Probe=1`): PASS, 16 checks.**
+A fake host with EA's ring layout and a fake tick (0 -> init and 1, 1 -> 3, 3 erased, other states skipped): only
+the nodes appended after the old tail and at state 0 are parked; a tick inits only unparked nodes; release goes in
+bind order; pending clears after the tick; a node someone took off the list is not written; a tail no longer in the
+list parks nothing; an empty list parks from the sentinel; a broken ring is refused; batch control; byte compare.
+The probe's own self-check passes with the new `loadA same` parse (30 checks).
+
+**Timer lines** (`atlas.log`): the probe's `p1 time in:` line for the call (`file` = W1 on the worker), then
+`p1 time loadA: w1 .. wait .. call .. park .. ms (N nodes), release K ticks, last batch .., init excess .. ms
+(largest tick .., budget 3), scene .. ms, lost .., imposter byte put back .. times, total .. ms`, and the script
+half's `p1 loadA: native 0, path A, K ticks, ...`. `status` adds a `loadA status:` line.
+
+**Gaps:**
+
+1. Not run. The first job shows whether a parked node is read in a way that fails (kill criterion 4).
+2. The call is still one piece (steps 1-7 of the lot, 12-45 ms ordinary, 55-245 ms dense, §4). Build A slices only
+   the init (step 8). The own create loop of §9.2 A1/A2 is not built.
+3. W1 checks the page; EA's package code then reads the file again on the sim thread (warm file cache). Feeding the
+   W1 buffer to the call (memory stream) is not built.
+4. Save with parked nodes: no save hook. The pager releases everything when `Busy()` sees a save, but our task does
+   not run during a save, so a save that starts inside the release window meets state-4 nodes. The host's save and
+   teardown walks over the list are not read (§9.8.2 open). The window is a few ticks per lot; the queue does not
+   save while a `loadA` is running.
+5. One lot at a time (the probe has one page); "between lots" is a design rule here, not exercised.
+6. No guard detour on `0xC70320` (§9.4 second bullet): build A never leaves a lot half-created across ticks, only
+   parked inits, so nothing of ours is in flight inside EA's function.
+7. `BudgetMs` governs the release batch only; the budget does not cover the call.
+8. The batch time is the whole tick minus the 20-tick base: other work in the tick counts as init cost.

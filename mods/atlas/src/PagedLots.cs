@@ -63,6 +63,16 @@ namespace Atlas
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int Mem(string tag);
         // performance counter in microseconds (the game's class library has no Stopwatch)
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern ulong Micros();
+        // loader A (native/atlas/loadera.inl, Atlas docs/023 §9): Begin returns 1 when our path is in flight (then
+        // Step once per tick until it returns something else), else the final code of EA's path or a refusal
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int LoadABegin(ulong gameGuid, string world, int tickBaseUs);
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int LoadAStep();
+        // releases every parked proxy and resets; returns the state it was in
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int LoadAAbort();
+        // path of the last loadA: 0 none, 1 EA's, 2 loader A
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int LoadAPath();
+        // logs the "loadA status" line, returns the state (0 idle)
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int LoadAStatus();
     }
 
     public class Instantiator
@@ -188,8 +198,8 @@ namespace Atlas
 
     public static class PagedLots
     {
-        public const int kCmdInspect = 1, kCmdOut = 2, kCmdDrop = 3, kCmdIn = 4, kCmdVerify = 5, kCmdRun = 6, kCmdStatus = 7, kCmdClean = 8;
-        static readonly string[] kWords = { "", "inspect", "out", "drop", "in", "verify", "run", "status", "clean" };
+        public const int kCmdInspect = 1, kCmdOut = 2, kCmdDrop = 3, kCmdIn = 4, kCmdVerify = 5, kCmdRun = 6, kCmdStatus = 7, kCmdClean = 8, kCmdLoadA = 9;
+        static readonly string[] kWords = { "", "inspect", "out", "drop", "in", "verify", "run", "status", "clean", "loadA" };
         static readonly string[] kPicks = { "same", "small", "median", "dense" };
         static readonly string[] kGameplay = { "Sims3GameplaySystems", "Sims3GameplayObjects", "Sims3StoreObjects" };
         // stages: 0 none, 1 page written, 2 lot dropped, 3 paged in, 4 paged in and the world was left since
@@ -215,6 +225,7 @@ namespace Atlas
         // against the page header after a reload (stage 4); a page that was out when the world closed is abandoned.
         public static void WorldQuit()
         {
+            try { if (Native.LoadAAbort() != 0) Say("p1: world quit with loader A in flight; parked proxies released"); } catch (Exception) { }
             if (sStage == kWritten || sStage == kDropped) { Say("p1: world quit with a page out (stage " + sStage + "); the page is abandoned"); sStage = kNone; sLot = 0; }
             else if (sStage == kIn) sStage = kInReloaded;
             sBefore = null; sQueued = null; sBusy = false;
@@ -223,7 +234,7 @@ namespace Atlas
         // ---- entry points ----
 
         // For people: runs now, returns the result line, throws when the result is not PASS.
-        // "inspect", "out <lot|auto>", "drop", "in", "verify", "run <lot|auto>", "status", "clean"; lot id decimal, 0x hex, or "same" (the last paged lot).
+        // "inspect", "out <lot|auto>", "drop", "in", "verify", "run <lot|auto>", "status", "clean", "loadA [same|<lot>]"; lot id decimal, 0x hex, or "same" (the last paged lot).
         public static string Command(string text)
         {
             string r = Parse(text);
@@ -294,7 +305,8 @@ namespace Atlas
                     case kCmdIn: r = In(); break;
                     case kCmdVerify: r = Verify(); break;
                     case kCmdClean: r = Clean(); break;
-                    case kCmdStatus: r = (sDamaged ? "FAIL" : "PASS") + " status stage " + sStage + " lot 0x" + sLot.ToString("X16") + (sDamaged ? " damaged" : ""); break;
+                    case kCmdStatus: r = (sDamaged ? "FAIL" : "PASS") + " status stage " + sStage + " lot 0x" + sLot.ToString("X16") + (sDamaged ? " damaged" : "") + " loadA state " + Native.LoadAStatus() + " path " + Native.LoadAPath(); break;
+                    case kCmdLoadA: r = LoadA(arg); break;
                     case kCmdRun:
                         r = Out(arg);
                         if (r.StartsWith("PASS")) r = Drop();
@@ -831,6 +843,61 @@ namespace Atlas
             Native.Mem("after in");
             if (PageMarshaler.sUnresolved != 0) { Damage("unresolved tokens: paged-in objects hold null where they held an object"); return "FAIL in unresolved tokens " + PageMarshaler.sUnresolved; }
             return "PASS in";
+        }
+
+        // ---- loader A (Atlas docs/023 §9, build A) ----
+
+        // Household rule of loader A: the probe never pages a household lot, so one never gets here; checked again,
+        // and an unknown active household refuses.
+        static string HouseholdRefusal(Lot lot)
+        {
+            if (lot == null) return "lot not found";
+            Sim active = Sim.ActiveActor; Household hh = Household.ActiveHousehold;
+            if (active == null || hh == null) return "active household unknown";
+            if (lot == LotManager.ActiveLot || lot == LotManager.ActiveLotPending) return "active lot";
+            if (lot.Household != null || hh.LotHome == lot) return "a household lives here";
+            foreach (Sims3.UI.IPropertyData p in hh.RealEstateManager.AllProperties) if (p.LotId == lot.LotId) return "household property";
+            return null;
+        }
+
+        // Page-in of the dropped lot through the dispatch: loader A when atlas.ini has LoaderA=1, else EA's path (the
+        // same as "in"). Only the paged lot is accepted; a main-world lot keeps EA's load and has no page to load.
+        static string LoadA(ulong lotId)
+        {
+            if (sStage != kDropped) return "REFUSED nothing dropped (stage " + sStage + ")";
+            if (lotId != 0 && lotId != sLot) return "REFUSED lot 0x" + lotId.ToString("X16") + " is not a paged lot (EA's load path owns it)";
+            string why;
+            try { why = HouseholdRefusal(Find(sLot)); } catch (Exception e) { why = "check threw " + e.GetType().Name + " (unknown scope)"; }
+            if (why != null) return "REFUSED household rule: " + why + " (the lot stays dropped)";
+            double tickBase = 0;
+            for (int i = 0; i < 20; i++) tickBase += Tick();
+            tickBase /= 20;
+            if (sStage != kDropped) return "REFUSED the world changed while the base ticks were timed (stage " + sStage + ")";
+            int clash = 0;
+            foreach (string line in sBefore)
+                if (Simulator.GetProxy(new ObjectGuid(ulong.Parse(line.Substring(0, 16), System.Globalization.NumberStyles.HexNumber))) != null) clash++;
+            if (clash != 0) return "REFUSED " + clash + " page ids are live (left by drop or reissued); the lot stays dropped";
+            PageMarshaler.sRead = PageMarshaler.sUnresolved = 0; PageMarshaler.sFirstUnresolved = null;
+            int gc0 = GC.CollectionCount(0), steps = 0;
+            ulong t0 = Native.Micros();
+            sCritical = true;
+            int rc = Native.LoadABegin(LoadSaveManager.GetCurrentGameGuid(), GameUtils.GetCurrentWorld().ToString(), (int)(tickBase * 1000));
+            try
+            {
+                while (rc == 1) { Simulator.Sleep(0); rc = Native.LoadAStep(); steps++; }
+            }
+            finally { if (rc == 1) Native.LoadAAbort(); } // a script exception out of a step: release what is parked
+            sCritical = false;
+            int path = Native.LoadAPath();
+            Say("p1 loadA: native " + rc + ", path " + (path == 2 ? "A" : path == 1 ? "EA" : "none") + ", " + steps + " ticks, " + ((Native.Micros() - t0) / 1000.0).ToString("F2") + " ms wall, base tick " + tickBase.ToString("F2")
+                + " ms, gc " + gc0 + " / " + GC.CollectionCount(0) + ", tokens read " + PageMarshaler.sRead + ", unresolved " + PageMarshaler.sUnresolved + (PageMarshaler.sFirstUnresolved == null ? "" : " first " + PageMarshaler.sFirstUnresolved));
+            if (rc == -20 || rc == -21 || rc == -31 || rc == -99) { Damage("loadA " + rc + ": the lot may be partly created or not initialised"); return "FAIL loadA " + rc; }
+            if (rc != 0) return "REFUSED loadA " + rc + " (nothing loaded, the lot stays dropped; 'loadA' can be retried)";
+            sStage = kIn;
+            Native.Imposter(sLot, 2);
+            Native.Mem("after in");
+            if (PageMarshaler.sUnresolved != 0) { Damage("unresolved tokens: paged-in objects hold null where they held an object"); return "FAIL loadA unresolved tokens " + PageMarshaler.sUnresolved; }
+            return "PASS loadA path " + (path == 2 ? "A" : "EA");
         }
 
         // ---- verify ----
