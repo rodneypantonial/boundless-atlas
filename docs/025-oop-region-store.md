@@ -383,6 +383,23 @@ Kill criteria:
    the page core is wrong; no object is destroyed on its word until the two agree on 1,000 pages.
 8. Not a kill: a measured gain at the low end of §5. The store is not built for megabytes.
 
+### 9.1 A0 result (2026-11-26) [measured]
+
+Fork `77c39812` (`feature/oop-helper-1120`), scratch worktree, the host test's own build (x86 client = the game's side, x64 host = `oop_host.cpp`, MSVC `/O2`, no game, no game files). New `bench.cpp` beside `check.cpp`, not committed in the fork. Synthetic pages, echo service, one client thread, one slot at a time, request and answer both carry the whole page (the echo moves every byte in and back out), chunks of 256 KB, 200 warm-up calls, byte compare of every page. Quiet machine (i7-11800H), caches warm.
+
+| Page | Chunks | Pages | Median | p99 | p99.9 | Max | Page GB/s at median | Mismatches / failed calls |
+|---|---|---|---|---|---|---|---|---|
+| 116 KB | 1 | 100,000 | 16.6 us | 91 us | 435 us | 13.7 ms | 7.2 | 0 / 0 |
+| 256 KB | 1 | 50,000 | 25.3 us | 117 us | 579 us | 2.8 ms | 10.4 | 0 / 0 |
+| 1 MB | 4 | 20,000 | 115 us | 384 us | 1.19 ms | 4.3 ms | 9.1 | 0 / 0 |
+| 2 MB | 8 | 10,000 | 236 us | 735 us | 1.69 ms | 4.0 ms | 8.9 | 0 / 0 |
+
+- **K1 passes:** 0 byte differences, 0 failed calls in 180,000 pages; 0.115 ms per MB at the median (limit 2 ms), 0.37 ms per MB at p99.
+- **Better than I-025-2:** 116 KB takes 17 us, not 30-60; 1 MB takes 0.12 ms, not 0.3-0.5; 9-10 GB/s of page data (18-20 GB/s counting both directions) against the inferred 2-3.5. The echo has no handler work and the buffers stay in cache, so a real service (file read, decode, check) adds its own time on top; a `Fetch` (small request, 256 KB answer) copies half as much as this echo.
+- **Driving need met with wide margin:** 1-2 lots/s at 116 KB to 2 MB is 0.1-4 MB/s and 0.03-0.5 ms of channel time per second at the median (0.1-1.5 ms at p99), under 0.2% of one core. K6 (call wait above 5 ms at p99) holds for the channel: p99 is 0.74 ms at 2 MB. A page-in burst of 8 lots at once is 1-2 ms of channel time.
+- **Limits found:** (1) one request or answer is 256 KB at most; a bigger page is a loop of calls, and each call frees its slot, so no slot is held between chunks. (2) One thread drives one slot, so 1 of 8 slots and 1 of 2 host workers; parallel slots were not measured and nothing here needs them. (3) The wait is a 20 us spin, then an event wait; the long tail (p99.9 0.4-1.7 ms, max 3-14 ms) is thread scheduling on the test machine, not the channel; a caller should treat about 15 ms as the ceiling and use the 2 s timeout only as the death signal. (4) A timeout or dead host leaves the slot claimed for good (by design, `OopCall`), so the latch to `HostLost` is the only exit. (5) Not measured: cold source buffers, the game running alongside, handler cost.
+- Build and run: `pwsh run-bench.ps1 -OutDir <dir>` (this scratch copy uses a fixed Visual Studio 2022 path; the fork's `run.ps1` finds it through `vswhere`).
+
 ## 10. Claims
 
 | # | Claim | Tag | Check |
@@ -390,9 +407,9 @@ Kill criteria:
 | V-025-1 | `ts3wrap.exe` is 64-bit, one per game pid, started by the Apex ASI with `[ui] restart_host`, holds query and synchronize rights only, exits after one relaunch decision | verified (fork source) | - |
 | V-025-2 | The helper channel: one section, 8 slots x 256 KB, 2 MB view in the game, two host workers, 2 s timeout, fixed service table of 3 | verified (fork `77c39812`) | - |
 | V-025-3 | The channel is not on Apex's default branch and has no upstream PR | verified (GitHub, 2026-11-26) | - |
-| V-025-4 | Round trip 6-14 us | measured (s3 handoff, docs/305), not re-run | A0 |
+| V-025-4 | Round trip 6-14 us | measured (s3 handoff, docs/305); A0 re-run: 16.6 us median for a 116 KB page in one call (§9.1) | - |
 | I-025-1 | The store removes 1-30 MB from the game, up to about 55 in a dense burst | inferred | probe memory lines with and without a queue; A6 |
-| I-025-2 | 30-60 us per ordinary page, 0.3-0.5 ms per 1 MB page, 2-3.5 GB/s | inferred | A0 |
+| I-025-2 | 30-60 us per ordinary page, 0.3-0.5 ms per 1 MB page, 2-3.5 GB/s | measured better by A0 (§9.1): 17 us, 0.12 ms, 9-10 GB/s on an echo with warm caches; handler cost not included | A4 with the real service |
 | I-025-3 | No large region owner is movable by a store: all are pointer-read or already out | inferred from 012, 015, 021, s3 215, 305 | IP-M (docs/021) for the imposter share |
 | I-025-4 | A same-name save after a host loss loses nothing | inferred from the verify-before-destroy order | A7 save matrix rows |
 | I-025-5 | The plugin host is about 120 lines plus header and test | inferred | A3 |
