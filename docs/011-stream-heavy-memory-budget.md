@@ -18,6 +18,10 @@ to stream and costs little stays instantiated (resident). Rank by memory saved a
 > table of §2 and the rule "stream only what is heavy" stand. The 8192 m bullet, §3.2 and the docs/007 and
 > docs/008 lines of §5 are kept as written and no longer hold for 8192 m.
 
+> **M1 result 2026-11-26 (s3 docs/344 §9):** target (1) below has no mechanism. `0x5C32E2` is the untagged main-heap
+> `Malloc` helper, not an imposter cache: nothing to cap or evict. The 150-300 MB (4096 m) and 750-1,500 MB (sixteen
+> towns) counted for S1 are not available; see the added rows of §3.1. Row 1 keeps its size estimate.
+
 - **Filled 4096 m world (four towns' worth): two targets are enough.** (1) keep the lot imposter and unnamed EA
   cores at their 2048 m level, (2) keep far residents as `SimDescription` only. Together 220-473 MB of 510-1,247 MB
   steady growth [inferred]. **All objects stay resident at 4096 m**, so the paged-lot save path of docs/007 is not
@@ -57,7 +61,7 @@ does not fit; §3.2 gives the capped case). MB are totals, not growth.
 
 | # | Consumer | 2048 m | 4096 m | 8192 m | Tag and source | Difficulty | Mechanism |
 |---|---|---|---|---|---|---|---|
-| 1 | Lot imposters and unnamed EA cores (`0x5C32E2`, caller in the imposter block `0xAE00C5`; EASTL `0x626C9A`) | 80-112 | 230-412 | 830-1,612 | [measured] 2048, s3 docs/215 #3c; growth [inferred] s3 docs/320 §4.3 (+150-300 per 4x) | **medium, not read yet**: likely a cache that can be rebuilt from lot data (s3 docs/215 gap G3); whether it is bound by lots shown or by lots loaded is unknown | **cap** by distance or LRU; if it is already bound by lots shown, nothing to build |
+| 1 | Main EA heap cores charged to untagged callers (`0x5C32E2` = return address in the main-heap `Malloc` helper `0x5C32D0`, **not imposters**; EASTL `0x626C9A`). Measured owner behind the helper: the lot message pool, 20-26 MB, 99% free after the load | 80-112 | 230-412 | 830-1,612 | [measured] 2048, s3 docs/215 #3c; site read 2026-11-26 [verified], s3 docs/344 §9; growth [inferred] s3 docs/320 §4.3; pool part 80-104 at four towns, 320-415 at sixteen [inferred] | **read (M1): no imposter cache at this address.** The row is 3-5 cores of 16 MB that the main heap adds at world load; it follows content loaded, not lots shown | **no cap to build.** `[LotPool] Trim` (s3 docs/541, built, off) hands the pool's free cores back to the heap: 78-102 MB at four towns, 315-410 at sixteen [inferred], reused by later requests, no address space back at once; the rest of the row has no mechanism |
 | 2 | Animation clip cores | 48-112 | 78-212 | 198-612 | [measured] 2048, s3 docs/215 #3b; growth [inferred] s3 docs/320 §4.3 | medium: follows the Sims that exist | **lazy** through row 3 |
 | 3 | Sim objects (0.15 MB each) | 10-15 | 40-58 | 160-233 | [measured] per Sim, s3 docs/66 M11; counts [measured]; scaling [inferred] | medium: EA already runs residents without a Sim object (`Sim.Placeholder`, s3 docs/349, eight rules); household and selected Sims exempt | **lazy**: far residents as `SimDescription` only (s3 docs/344 L2 Sims, docs/324 T4), not created at load |
 | 4 | CAS geometry and outfit data bound to Sims | 26-50 | 36-80 | 76-200 | [measured] 2048, s3 docs/215 #12; growth [inferred] | medium: released with the Sim object [inferred] | **lazy** through row 3 |
@@ -94,7 +98,7 @@ Ranked by MB saved at four towns' worth against difficulty:
 
 | Rank | Target | Rows | Saved, 4096 m filled | Saved, 8192 m filled | Difficulty | In the set |
 |---|---|---|---|---|---|---|
-| S1 | Imposter and unnamed-core cap | 1 | 150-300 | 750-1,500 | medium (unread) | **yes** |
+| S1 | ~~Imposter and unnamed-core cap~~ **not a build** (M1, s3 docs/344 §9). What is left of it: `[LotPool] Trim`, already built | 1 | 0 from a cap; 78-102 reusable inside the heap [inferred] | 0 from a cap; 315-410 reusable [inferred] | none (exists, off by default) | **no**; pool peak measured at M2 |
 | S2 | Far residents as `SimDescription` only, from load | 2, 3, 4 | 70-173 | 350-868 | medium (EA path exists) | **yes** |
 | S3 | Content budget in the world check: lots, objects, residents | 5-13, 23 | - | about 900-2,600 (16 towns down to 2-3) | easy (a rule, no hook) | **yes, 8192 m** |
 | S4 | Paint layer cap, three full layers | 17 | - | 64-320 | easy (a rule) | **yes, 8192 m** |
@@ -114,10 +118,15 @@ worth, which is the 2048 m column [inferred].
 | Nothing streamed | +510-1,247 MB | 250-1,190 MB |
 | S1 + S2 | **+290-774 MB** | **730-1,410 MB** |
 | S1 + S2 + R1 | +235-649 MB | 850-1,465 MB |
+| S2 only (S1 is not a build, M1) | +440-1,074 MB | 430-1,260 MB |
+| S2 + R1 (same) | +385-949 MB | 550-1,315 MB |
 
 S1 + S2 meets the +700 MB line except at the very top of the range (774). The save adds 80-250 MB for its
 duration; worst case 480 MB free at the save low point, above the 400 MB line. R1 is built only if the first
 filled 4096 m run measures under 800 MB free with S1 and S2 on.
+
+After M1 the S1 rows above do not hold. S2 alone meets the +700 MB line only in the lower half of the range, so R1
+is likely needed if row 1 grows as estimated; M2 on the first filled 4096 m load decides [inferred].
 
 ### 3.2 8192 m
 
@@ -139,7 +148,7 @@ and thin: about one eighth as dense as an EA town. Density, not area, is what th
 
 | # | What | How | Cost |
 |---|---|---|---|
-| M1 | Row 1: what `0x5C32E2` allocates for, who frees it, whether it is bound by lots shown or lots loaded | static read of its callers in sims3-modernization (gap G3 of s3 docs/215) | ~1 h, no game |
+| M1 | Row 1: what `0x5C32E2` allocates for, who frees it, whether it is bound by lots shown or lots loaded. **Done 2026-11-26, s3 docs/344 §9:** untagged main-heap `Malloc` helper; pool cores and heap cores are never freed before exit; bound by content loaded | static read of its callers in sims3-modernization (gap G3 of s3 docs/215) | done |
 | M2 | Rows 1, 13, 19 by owner on a large world | `[MemDiag] AllocSitesOwners` (s3 docs/190 §5.6) on the first filled 4096 m load | 1 job, waits for the test world |
 | M3 | Rows 5-8 per class: bytes, clean-cut share, inbound holders | docs/007 P0 census, offline over existing saves | 2-3 h, no game |
 | M4 | Rows 2-4: what a far resident without a Sim object frees | sims3-modernization far-Sim memory A/B (its docs/340 FS / LZ-8 rows) | part of that plan |
@@ -166,7 +175,7 @@ and thin: about one eighth as dense as an EA town. Density, not area, is what th
 | Id | Claim | Tag | Check |
 |---|---|---|---|
 | C-011-1 | A filled 4096 m world grows 510-1,247 MB steady over a 2048 m EA world | inferred (row sum; cross-check s3 docs/320 §4.3) | M2 |
-| C-011-2 | The imposter and unnamed cores grow with lots loaded and can be capped | inferred; "grows with lots shown / Buy cycles" is the only measurement | M1, M2 |
+| C-011-2 | The imposter and unnamed cores grow with lots loaded and can be capped | **half disproved by M1**: no imposter cache and no cap site (s3 docs/344 §9, verified); growth with content loaded stays inferred | M2 |
 | C-011-3 | Far residents as descriptions only save 70-173 MB at four towns | inferred | M4 |
 | C-011-4 | Object bytes split about 45 / 40 / 9 / 6% over furniture, leaf decor, portals, special | inferred, unmeasured | M3 |
 | C-011-5 | Per-lot routing data is about the size of our clone of it (20-33 MB per town) | inferred | M2 |
@@ -175,7 +184,7 @@ and thin: about one eighth as dense as an EA town. Density, not area, is what th
 
 ## 7. Open
 
-1. M1 decides whether S1 is a build at all.
+1. M1 is done: S1 is not a build (s3 docs/344 §9). Open instead: the lot message pool peak on a filled 4096 m world (M2).
 2. Paint layer count of real worlds is assumed (4-8); read it from the four stitched worlds (docs/004).
 3. Physics and scene rows have no measurement at any size.
 4. Whether furniture can join the R1 allow-list (C-011-6) or only leaf decor: M3.
