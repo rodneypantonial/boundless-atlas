@@ -376,6 +376,12 @@ static class FarDescTest
         g = ok; g.Live = false; Check(FarDescCore.MoveGate(g) == FarDescCore.kGNotLive, "gate: menus (not live)");
         g = ok; g.Paused = true; Check(FarDescCore.MoveGate(g) == FarDescCore.kGPaused, "gate: paused");
         g = ok; g.StoreOk = false; Check(FarDescCore.MoveGate(g) == FarDescCore.kGStore, "gate: store failed");
+        g = ok; g.Paused = true; g.Saving = true; Check(FarDescCore.LookupGate(g) == FarDescCore.kOk, "lookup gate: paused mid-save loads inline");
+        g = ok; g.Cas = true; g.Live = false; Check(FarDescCore.LookupGate(g) == FarDescCore.kOk, "lookup gate: CAS loads inline");
+        g = ok; g.Build = true; Check(FarDescCore.LookupGate(g) == FarDescCore.kOk, "lookup gate: build loads inline");
+        g = ok; g.Live = false; Check(FarDescCore.LookupGate(g) == FarDescCore.kGNotLive, "lookup gate: menus still refuse");
+        g = ok; g.Loading = true; Check(FarDescCore.LookupGate(g) == FarDescCore.kGLoading, "lookup gate: a load still refuses");
+        g = ok; g.SimThread = false; Check(FarDescCore.LookupGate(g) == FarDescCore.kGNotSimThread, "lookup gate: another thread refuses");
     }
 
     static void Closed()

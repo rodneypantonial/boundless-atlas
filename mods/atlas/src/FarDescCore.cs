@@ -86,6 +86,17 @@ namespace Atlas
             return kOk;
         }
 
+        // Load-back inside a by-id lookup (Rodney, docs/045 §8 item 1): paused, CAS, build and a save in progress do not
+        // stop it. It only restores EA's own object so the lookup answers as vanilla, and no sim time passes. Moving out
+        // stays on MoveGate; off, stood down, another thread, a load, travel and menus still refuse.
+        public static int LookupGate(GateInput g)
+        {
+            bool modal = g.Cas || g.Build;
+            g.Saving = false; g.Cas = false; g.Build = false; g.Paused = false;
+            if (modal) g.Live = true;
+            return MoveGate(g);
+        }
+
         // ---- facet row (64 bytes = 8 words, docs/045 §3.4 item 1) ----
         //   w0 Sim id            w1 home lot id        w2 traits 0-63       w3 traits 64-127
         //   w4 age|gender|species flags (EA's CASAgeGenderFlags, low 32) | occult bits (high 32)
@@ -504,7 +515,7 @@ namespace Atlas
             "mhCensus", "mhStep", "mhRSize", "mhFarSims", "mhFarGroups", "mhPinned", "mhGroupTooBig", "mhShadowPasses",
             "mhEvict", "mhEvictSims", "mhEvictRefused", "mhEvictLeft", "mhMaterialise", "mhMaterialiseSims", "mhMaterialiseFail",
             "mhRollback", "mhStorePut", "mhStoreGet", "mhStoreFail", "mhStoreBytes", "mhStoreRecords", "mhFindMiss", "mhFindLoad",
-            "mhFindGated", "mhMiniFind", "mhPick", "mhPickFar", "mhPickFarRejected", "mhPickFallback", "mhUnhookedPick",
+            "mhFindGated", "mhMiniFind", "mhMiniMade", "mhPick", "mhPickFar", "mhPickFarRejected", "mhPickFallback", "mhUnhookedPick",
             "mhUpkeepDays", "mhUpkeepPairs", "mhUpkeepCareer", "mhSaveWrites", "mhSaveFail", "mhMinis", "mhErrors", "mhFidelityFail", "mhHookRefused", "mhLeakDropped",
             "mhQuitReset" };
     }

@@ -15,14 +15,16 @@
 // export (DownloadContent.ExportManagedContent over Household.ExportContent, plus the pairs between its households),
 // with a fidelity census stored in the record (compared after the import at materialise: mhFidelityFail, an ERROR line),
 // written to the store and read back byte for byte, and only then removed as EA's
-// emigration removes a household (Remove, Dispose with EA's own events; no mini added; existing minis stay so
-// MiniSimDescription.Find answers as before). Any failed step before the removal leaves the game untouched
+// emigration removes a household (Remove, Dispose with EA's own events and EA's AddMiniSim: every stored Sim keeps a
+// current mini that reads Instantiated, so cross-world and travel code sees it; MiniSimDescription.Find is swapped
+// too, and a stored Sim whose mini EA dropped loads back). Any failed step before the removal leaves the game untouched
 // (rollback = drop the record); a fault during the removal marks the store damaged and it stands down.
 // Materialise: the record is read back, CRC checked, imported with EA's travel-import id rule (ids kept), household
 // ids restored, the closed forms applied (MH-7: aging days, pair decay), added to the household list in one step.
 // Moves run on the sim thread only, between ticks (the evictor task) or inside a by-id lookup (synchronous, no
 // yield), never while paused, in CAS, build, menus, travel, a load or a save (FarDescCore.MoveGate). A lookup that
-// hits a far Sim while the gate is closed returns EA's own answer (null) and counts mhFindGated (must stay 0).
+// hits a far Sim while paused, in CAS, build or mid-save loads it inline (FarDescCore.LookupGate; mhFindGated counts
+// those inline loads): it only restores EA's own object, no sim time passes. Moving out stays gated.
 //
 // Household rule: household Sims, the selected Sim and unknown-scope Sims (no active household known: everything is
 // resident) are never far; nor anyone related to them, anyone with a Sim object, a home lot in the world, a shared
@@ -253,6 +255,7 @@ namespace Atlas
         {
             Hook(typeof(SimDescription), "Find", new Type[] { typeof(ulong) }, typeof(FdHooks), "FindHook", "FindOrig");
             Hook(typeof(Household), "Find", new Type[] { typeof(ulong) }, typeof(FdHooks), "HouseholdFindHook", "HouseholdFindOrig");
+            Hook(typeof(MiniSimDescription), "Find", new Type[] { typeof(ulong) }, typeof(FdHooks), "MiniFindHook", "MiniFindOrig");
             FarDescSites.Apply();
             sHooksIn = sHooksOk == sHooksAll;
         }
@@ -263,11 +266,21 @@ namespace Atlas
             ulong g;
             if (sInMove || !sSimGroup.TryGetValue(id, out g)) return null;
             Inc("mhFindMiss");
-            int gate = Gate(true);
-            if (gate != FarDescCore.kOk) { Inc("mhFindGated"); Refuse("find", gate, "sim " + id.ToString("x16")); return null; }
+            int gate = Gate(true, true);
+            if (gate != FarDescCore.kOk) { Refuse("find", gate, "sim " + id.ToString("x16")); return null; }
+            if (Gate(true) != FarDescCore.kOk) Inc("mhFindGated");  // an inline load: paused, CAS, build or mid-save
             if (Materialise(g, "find") != FarDescCore.kOk) return null;
             Inc("mhFindLoad");
             return FdHooks.FindOrig(id);  // only reached with the swap in
+        }
+
+        // MiniSimDescription.Find miss path: a stored Sim whose mini EA dropped (RemoveMSD, a travel clear) loads back;
+        // EA's answer for the resident Sim is returned (its mini, or null as for any resident without one)
+        internal static MiniSimDescription MiniFindMiss(ulong id)
+        {
+            if (sInMove || !sSimGroup.ContainsKey(id)) return null;
+            Inc("mhMiniFind");
+            return FindMiss(id) != null ? FdHooks.MiniFindOrig(id) : null;
         }
 
         internal static Household HouseholdFindMiss(ulong householdId)
@@ -275,8 +288,9 @@ namespace Atlas
             ulong g;
             if (sInMove || !sHhGroup.TryGetValue(HhKey(householdId), out g)) return null;
             Inc("mhFindMiss");
-            int gate = Gate(true);
-            if (gate != FarDescCore.kOk) { Inc("mhFindGated"); Refuse("household-find", gate, "household " + householdId.ToString("x16")); return null; }
+            int gate = Gate(true, true);
+            if (gate != FarDescCore.kOk) { Refuse("household-find", gate, "household " + householdId.ToString("x16")); return null; }
+            if (Gate(true) != FarDescCore.kOk) Inc("mhFindGated");  // an inline load
             if (Materialise(g, "household-find") != FarDescCore.kOk) return null;
             Inc("mhFindLoad");
             return FdHooks.HouseholdFindOrig(householdId);
@@ -285,7 +299,8 @@ namespace Atlas
         // ---- gate ----
 
         // restore: loading back (Materialise) is allowed while stood down or in shadow mode; moving out (Evict) is not
-        static int Gate(bool restore)
+        // lookup: a load-back inside a by-id lookup or a pick (FarDescCore.LookupGate: also paused, CAS, build, mid-save)
+        static int Gate(bool restore, bool lookup = false)
         {
             FarDescCore.GateInput g = new FarDescCore.GateInput();
             g.On = restore ? sEnable >= 1 && sEnable <= 3 : sEnable == 1 || sEnable == 3;
@@ -299,7 +314,7 @@ namespace Atlas
             }
             catch (Exception) { g.Live = false; }
             g.StoreOk = true;
-            return FarDescCore.MoveGate(g);
+            return lookup ? FarDescCore.LookupGate(g) : FarDescCore.MoveGate(g);
         }
 
         // ---- MH-0: census and D0 commands ----
@@ -636,7 +651,16 @@ namespace Atlas
                 {
                     SimDescription d = h.AllSimDescriptions[0];
                     h.Remove(d);  // EA's emigration step; the last Remove moves out and destroys the household (dispose next tick)
-                    d.Dispose(listed, false, false);  // no mini added; an existing mini stays (MiniSimDescription.Find unchanged)
+                    // evict (listed): EA's own AddMiniSim inside Dispose makes or refreshes the Sim's mini (Rodney, docs/045 §8
+                    // item 2: cross-world and travel code sees every stored Sim), then the mini reads Instantiated as in
+                    // vanilla, where the Sim is still in this world. A rollback (not listed) adds none.
+                    ulong id = d.SimDescriptionId;
+                    d.Dispose(listed, false, listed);
+                    if (listed)
+                    {
+                        MiniSimDescription m = MiniSimDescription.Find(id);
+                        if (m != null) { m.Instantiated = true; Inc("mhMiniMade"); }
+                    }
                 }
                 if (listed) QuietList(Household.sHouseholdList, h, false);  // now, not at the deferred dispose (docs/361 C6: a save in between)
                 else { try { h.Destroy(); } catch (Exception) { } }
@@ -855,10 +879,11 @@ namespace Atlas
         static FieldInfo fHhId, fHhCounter;
 
         // Loads one group back. kOk or why not; on a failure nothing stays half-imported and the record is kept.
-        // Gate(true): loading back is allowed while stood down or in shadow mode (the way out), never while paused etc.
+        // Gate(true): loading back is allowed while stood down or in shadow mode (the way out); a lookup or pick loads
+        // inline also while paused, in CAS, build or mid-save (LookupGate), the evictor's own load-back does not.
         static int Materialise(ulong gid, string why)
         {
-            int gate = Gate(true);
+            int gate = Gate(true, why == "find" || why == "household-find" || why == "pick");
             if (gate != FarDescCore.kOk) return gate;
             bool wasInMove = sInMove;
             RelGuard guard = RelGuard.Take();  // EA walks over the relationship dictionaries do not throw after our changes
@@ -1363,5 +1388,7 @@ namespace Atlas
         public static SimDescription FindOrig(ulong id) { return null; }  // stub: receives EA's body
         public static Household HouseholdFindHook(ulong id) { return HouseholdFindOrig(id) ?? FarDesc.HouseholdFindMiss(id); }
         public static Household HouseholdFindOrig(ulong id) { return null; }  // stub: receives EA's body
+        public static MiniSimDescription MiniFindHook(ulong id) { return MiniFindOrig(id) ?? FarDesc.MiniFindMiss(id); }
+        public static MiniSimDescription MiniFindOrig(ulong id) { return null; }  // stub: receives EA's body
     }
 }
