@@ -426,3 +426,22 @@ the routing world pointer, which is set from app init on (docs/025 §9.6). Leak 
 (per-lot Release / Forget, quit reset, `cachePages`), `g_seen` complies (closed key set, quit reset, cap). Start line
 `atlas 0.3.9 p1=2 loadA=4 w8192=1 rings=2 fz=1 rebase=2 oop=1 seed=1`. Staged: s3 `game-copy/atlas-main3/` and
 `game-copy/mod-sets/atlas-main3/`.
+
+### 11.3 Physics tree rebuild at the gate (2026-11-26, still 0.3.9)
+
+Rodney chose a rebuild at the gate over a DllMain write (docs/039 §8.5, merged from `research/hard-stops-oop-1126`).
+`native/atlas/physrebuild.cpp`, switch `[WorldSize] PhysicsRebuild` (default 0). `PhysicsRoot` calls it only when the
+tree is already built, the switch is 1 and the registry was released on the sim thread (`Oop=1`, world load start);
+otherwise, and when the rebuild is refused, it logs `SKIP tree already built` with the reason. Checks before any write:
+link stamp and image size, 21 code sites (reset `0x681A70`, insert `0x6818F0`, drop count, entry `+0x48`, ret sizes,
+tree ctor vtable and inline levels, realm offsets, dispatcher, thread id, frame counter), sim thread, tree vtable
+`0xFEFB8C`, root 4096, level vector inline with 11 levels, route worker park state and Mono worker idle (read only).
+Body: `[tree+0x1C] = [tree+0x18]`, `0x681A70(tree, R)`, `0x6818F0` for every realm shape not in the tree. It runs as a
+remote call on the main thread (`0x7D98C0`, async, our own call object as in rebase.cpp) while the sim thread waits;
+main frame frozen 200 ms with the job not taken = the sim thread runs it [inferred, as rebase]; no taker in 5 s =
+refused, nothing written. Log line `physics rebuild: root 4096 -> 8192 on <thread> ...: shapes N, in the tree A before,
+B after; inserted I, rejected J, past 4096 m re-inserted K; drops, levels`. A shape that was in the tree and is lost,
+or levels != 11, rolls back to the old root with exactly the old set (verified, logged). Self-check
+`rundll32 atlas.asi,AtlasSelfCheckPhysics` on fake memory: 14 PASS. The start line did not change (still 0.3.9): the
+queues tell this build from 7c27eee by sha256. Staged: s3 `game-copy/atlas-main4/` and `game-copy/mod-sets/atlas-main4/`.
+Game proof: T4 in s3 queue `atlas-oop-1126` (G-442, G-447).
