@@ -12,6 +12,9 @@
 // it 10 times) from 4096 to 65536. Household Sims: not affected, the write changes no Sim behaviour and with the
 // switch off nothing is written.
 //
+// [World8192] PhysicsRoot=1 (docs/026) is the same write with 8192; PhysicsRootM wins when both are set. The other
+// [World8192] switches (Routing, PaintIndex) are in world8192.cpp.
+//
 // B5 read-back (docs/015 §5, read only): the renderer's scene quadtree is sized from the config key SceneQuadTree when
 // the scene manager is made (0xEC9CD0). A helper thread waits for the scene manager pointer at 0x11D1860, follows
 // [+8] -> [+0x2C] to the quadtree and logs its size (f32 at +0x30 / +0x34 / +0x38) and depth (int at +0x60) once. It
@@ -19,20 +22,26 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <stdio.h>
+#include <stdarg.h>
 #include <string.h>
 
-#define ATLAS_VERSION "0.1.1-p0"
+#define ATLAS_VERSION "0.2.0-w8192"
+
+void World8192Install(const char* ini, DWORD stamp);  // world8192.cpp
 
 static const DWORD kRootAddr = 0x00FEFBCC, kRootReader = 0x00682337; // reader: 2 opcode bytes, then the address
 static const DWORD kSceneMgrPtr = 0x011D1860, kSceneMgrSetter = 0x006E8340; // setter: 4 bytes, opcode A1, then the address
 static FILE* g_log;
 static char g_logPath[MAX_PATH];
 
-static void Log(const char* fmt, ...) {
-  if (!g_log) return;
-  va_list a; va_start(a, fmt); vfprintf(g_log, fmt, a); va_end(a);
-  fputc('\n', g_log); fflush(g_log);
+// During start the file is open (g_log); later lines are appended with an open and close per line.
+void AtlasLogV(const char* fmt, va_list a) {
+  FILE* f = g_log ? g_log : g_logPath[0] ? fopen(g_logPath, "a") : NULL;
+  if (!f) return;
+  vfprintf(f, fmt, a); fputc('\n', f);
+  if (f == g_log) fflush(f); else fclose(f);
 }
+static void Log(const char* fmt, ...) { va_list a; va_start(a, fmt); AtlasLogV(fmt, a); va_end(a); }
 
 static bool Readable(DWORD addr, SIZE_T n) {
   MEMORY_BASIC_INFORMATION m;
@@ -42,6 +51,8 @@ static bool Readable(DWORD addr, SIZE_T n) {
 
 static void PhysicsRoot(const char* ini) {
   int want = (int)GetPrivateProfileIntA("WorldSize", "PhysicsRootM", 0, ini);
+  const char* by = "";
+  if (!want && GetPrivateProfileIntA("World8192", "PhysicsRoot", 0, ini)) { want = 8192; by = ", [World8192] PhysicsRoot=1"; }
   DWORD ref = 0; float have = 0;
   if (!Readable(kRootReader + 2, 4) || !Readable(kRootAddr, 4)) { Log("physics root: SKIP address not mapped (PhysicsRootM=%d)", want); return; }
   memcpy(&ref, (void*)(DWORD_PTR)(kRootReader + 2), 4); memcpy(&have, (void*)(DWORD_PTR)kRootAddr, 4);
@@ -53,7 +64,8 @@ static void PhysicsRoot(const char* ini) {
   memcpy((void*)(DWORD_PTR)kRootAddr, &v, 4);
   VirtualProtect((void*)(DWORD_PTR)kRootAddr, 4, old, &old);
   memcpy(&bits, (void*)(DWORD_PTR)kRootAddr, 4);
-  Log("physics root: %g -> %d m at 0x%08X, read back 0x%08X", have, want, kRootAddr, bits);
+  DWORD put = 0; memcpy(&put, &v, 4);
+  Log("physics root: %g -> %d m at 0x%08X, read back 0x%08X%s%s", have, want, kRootAddr, bits, bits == put ? "" : " (READ-BACK DIFFERS)", by);
 }
 
 static bool Rd(DWORD addr, void* out) { if (!Readable(addr, 4)) return false; memcpy(out, (void*)(DWORD_PTR)addr, 4); return true; }
@@ -70,10 +82,8 @@ static DWORD WINAPI SceneQuadTree(LPVOID) {
     ok = Rd(tree + 0x30, &sz[0]) && Rd(tree + 0x34, &sz[1]) && Rd(tree + 0x38, &sz[2]) && Rd(tree + 0x60, &depth) && sz[0] > 0 && depth > 0;
     if (!ok) why = "quadtree fields not readable";
   }
-  g_log = fopen(g_logPath, "a");
-  if (ok) Log("scene quadtree: root %g x %g x %g m, depth %d", sz[0], sz[1], sz[2], depth);
+  if (ok) Log("scene quadtree: root %g x %g x %g m, depth %d", sz[0], sz[1], sz[2], depth);  // appended
   else Log("scene quadtree: SKIP %s", why);
-  if (g_log) { fclose(g_log); g_log = NULL; }
   return 0;
 }
 
@@ -92,6 +102,7 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD why, LPVOID) {
   Log("atlas " ATLAS_VERSION " built " __DATE__ " " __TIME__ ", %s link stamp 0x%08X", name ? name + 1 : exe, stamp);
   strcpy(path + n - 3, "ini");
   PhysicsRoot(path);
+  World8192Install(path, stamp);
   if (g_log) { fclose(g_log); g_log = NULL; }
   strcpy(path + n - 3, "log"); strcpy(g_logPath, path);
   HANDLE t = CreateThread(NULL, 0, SceneQuadTree, NULL, 0, NULL); // runs once the loader lock is released; read only

@@ -1,5 +1,7 @@
 # 008. 8192 m worlds: patch plan for the game and CAW (2026-11-26)
 
+**Status 2026-11-26: B1, B2 (game side) and B3 are built into `atlas.asi` behind `[World8192] PhysicsRoot`, `PaintIndex`, `Routing`, each off by default, not run in the game yet: docs/026.** B4 stays a world file check, B5 an ini line, B7 (CAW) is open. docs/026 also corrects B2: the index is joined at two reader sites (`0xC23BD4`, `0xC23F4A`), the second reader branches on the version, and the wide format is defined there (two extra index bytes after the flag byte).
+
 Static design only: no game run, no CAW run, no code. Follow-up to docs/006 (game limits) and docs/005 (CAW side).
 New reading for this doc: capstone disassembly of our Steam 1.67 `TS3W.exe` copy (image base `0x400000`); CAW
 addresses are taken from docs/002 and docs/005 and were not re-read. EA 1.69 not checked. No decompiled code or EA
@@ -232,3 +234,9 @@ save matrix run on the budgeted world.
   the check's upper bound `0xC21A85`. Second reader `0xC23CB0` still unread.
 - P1 items left: physics slot 4 timing, CAW routing rebuild, camera and minimap.
 
+## 8. Build (docs/026)
+
+- B1: `[World8192] PhysicsRoot=1` (or `[WorldSize] PhysicsRootM`).
+- B2: `[World8192] PaintIndex=1`, seven sites: two reader index sites, the header bound `0xC21A85`, the two tag pushes `0xC22A9B` / `0xC22C54`, the two flag-byte calls `0xC228DC` / `0xC22905` in `0xC22770`. CAW mirror and a version-4 writer in the generator are open.
+- B3: `[World8192] Routing=1`, the seven reader sites of §7, installed at start and inert on graphs of 16,384 chunks or fewer; R7 left to the mod while its `PortalFlagRefs` is on.
+- Queue: `atlas-8192-patches-1126` on the mod branch `feature/atlas-8192-patches-1126`, after `feature/atlas-p0-load-1126`.
