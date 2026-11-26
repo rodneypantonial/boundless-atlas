@@ -202,7 +202,7 @@ namespace Atlas
 
     public static class PagedLots
     {
-        public const string kScriptBuild = "loadA-2"; // read back by the harness (atlas.log "script half ready")
+        public const string kScriptBuild = "loadA-3"; // read back by the harness (atlas.log "script half ready")
         public const int kCmdInspect = 1, kCmdOut = 2, kCmdDrop = 3, kCmdIn = 4, kCmdVerify = 5, kCmdRun = 6, kCmdStatus = 7, kCmdClean = 8, kCmdLoadA = 9;
         static readonly string[] kWords = { "", "inspect", "out", "drop", "in", "verify", "run", "status", "clean", "loadA" };
         static readonly string[] kPicks = { "same", "small", "median", "dense" };
@@ -230,7 +230,7 @@ namespace Atlas
         // against the page header after a reload (stage 4); a page that was out when the world closed is abandoned.
         public static void WorldQuit()
         {
-            try { if (Native.LoadAAbort() != 0) Say("p1: world quit with loader A in flight; parked proxies released"); } catch (Exception) { }
+            try { if (Native.LoadAAbort() != 0) Say("atlas:loadA world-quit lot=0x" + sLot.ToString("X16") + " loader A was in flight; parked proxies released"); } catch (Exception) { }
             if (sStage == kWritten || sStage == kDropped) { Say("p1: world quit with a page out (stage " + sStage + "); the page is abandoned"); sStage = kNone; sLot = 0; }
             else if (sStage == kIn) sStage = kInReloaded;
             sBefore = null; sQueued = null; sBusy = false;
@@ -880,7 +880,7 @@ namespace Atlas
         {
             if (sSaveHook) return;
             try { LoadSaveManager.ObjectGroupSaving += OnGroupSaving; sSaveHook = true; }
-            catch (Exception e) { Say("p1 loadA: save hook not set: " + e.GetType().Name); }
+            catch (Exception e) { Say("atlas:loadA save-hook-failed lot=0x0000000000000000 LoadSaveManager.ObjectGroupSaving not hooked: " + e.GetType().Name); }
         }
 
         static void OnGroupSaving(IScriptObjectGroup group)
@@ -913,9 +913,9 @@ namespace Atlas
                 if (sim == null || sim.HasBeenDestroyed) continue;
                 bool watched = sim == selected || sim.SimDescription == null || sim.Household == null || sim.Household == hh;
                 if (!watched) continue;
-                if (Dist(sim.Position, lot) < far) return "household or unknown Sim within " + far + " m";
+                if (Dist(sim.Position, lot) < far) return "household or unknown Sim 0x" + sim.ObjectId.Value.ToString("X16") + " within " + far + " m";
                 string why = SimRefers(sim, lot);
-                if (why != null) return "household or unknown Sim: " + why;
+                if (why != null) return "household or unknown Sim 0x" + sim.ObjectId.Value.ToString("X16") + ": " + why;
             }
             return null;
         }
@@ -944,6 +944,7 @@ namespace Atlas
             sCritical = true;
             int rc = Native.LoadABegin(LoadSaveManager.GetCurrentGameGuid(), GameUtils.GetCurrentWorld().ToString(), (int)(tickBase * 1000), sPace);
             int saveTries = 0, hurried = 0;
+            string firstHurry = null;
             bool saving = false;
             Lot lot = Find(sLot);
             float far = Native.FarM();
@@ -959,15 +960,15 @@ namespace Atlas
                     string hurry;
                     if (now) hurry = "a save is starting";
                     else try { hurry = HurryReason(lot, far); } catch (Exception e) { hurry = "check threw " + e.GetType().Name + " (unknown scope)"; }
-                    if (hurry != null && Native.LoadAHurry(hurry) == 1) hurried++;
+                    if (hurry != null && Native.LoadAHurry(hurry) == 1) { hurried++; if (firstHurry == null) firstHurry = hurry; }
                     rc = Native.LoadAStep(); steps++;
                 }
             }
             finally { if (rc == 1) Native.LoadAAbort(); } // a script exception out of a step: release what is parked
-            Say("p1 loadA: " + saveTries + " saves started during the page-in, hurry " + hurried);
+            Say("atlas:loadA script-summary lot=0x" + sLot.ToString("X16") + " " + saveTries + " saves started during the page-in, hurry " + hurried + (firstHurry != null ? " (first: " + firstHurry + ")" : ""));
             sCritical = false;
             int path = Native.LoadAPath();
-            Say("p1 loadA: native " + rc + ", path " + (path == 2 ? "A" : path == 1 ? "EA" : "none") + ", " + steps + " ticks, " + ((Native.Micros() - t0) / 1000.0).ToString("F2") + " ms wall, base tick " + tickBase.ToString("F2")
+            Say("atlas:loadA script-result lot=0x" + sLot.ToString("X16") + " native " + rc + ", path " + (path == 2 ? "A" : path == 1 ? "EA" : "none") + ", " + steps + " ticks, " + ((Native.Micros() - t0) / 1000.0).ToString("F2") + " ms wall, base tick " + tickBase.ToString("F2")
                 + " ms, gc " + gc0 + " / " + GC.CollectionCount(0) + ", tokens read " + PageMarshaler.sRead + ", unresolved " + PageMarshaler.sUnresolved + (PageMarshaler.sFirstUnresolved == null ? "" : " first " + PageMarshaler.sFirstUnresolved));
             if (rc == -20 || rc == -21 || rc == -31 || rc == -99) { Damage("loadA " + rc + ": the lot may be partly created or not initialised"); return "FAIL loadA " + rc; }
             if (rc != 0) return "REFUSED loadA " + rc + " (nothing loaded, the lot stays dropped; 'loadA' can be retried)";

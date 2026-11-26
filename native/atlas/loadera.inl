@@ -37,7 +37,25 @@
 // Household Sims: household lots are never paged (the probe's refusal list), so they never reach this file; the
 // script half refuses a loadA when the active household is unknown. [Experimental] HouseholdToo has no effect.
 
-static int g_loaderA, g_budgetMs = 3;
+static int g_loaderA, g_budgetMs = 3, g_laVerbose;
+static const int kLaVersion = 3;              // read back by the start line
+
+// Logging (docs/023 §9.9 "Log lines"): one line per stage change, decision, refusal, fallback or fault, as
+// "atlas:loadA <code> lot=0x<id> <text>". Each code prints its first kLaRepeat lines per session, then is counted
+// (the summary and status lines print the suppressed count). Per-tick detail only with [PagedLots] Verbose=1.
+static const int kLaRepeat = 5, kLaRepeatVerbose = 2000;
+static u64 la_lotId();
+static struct { const char* code; int n; } g_laCodes[32];
+static int g_laSuppressed;
+static void LaLog(const char* code, const char* fmt, ...) {
+  int i = 0, cap = strncmp(code, "trace-", 6) ? kLaRepeat : kLaRepeatVerbose;
+  for (; i < 32 && g_laCodes[i].code; i++) if (!strcmp(g_laCodes[i].code, code)) break;
+  if (i < 32) { if (!g_laCodes[i].code) g_laCodes[i].code = code; if (++g_laCodes[i].n > cap) { g_laSuppressed++; return; } }
+  char m[600]; va_list a; va_start(a, fmt); _vsnprintf(m, sizeof m, fmt, a); va_end(a); m[sizeof m - 1] = 0;
+  Log("atlas:loadA %s lot=0x%016I64X %s", code, la_lotId(), m);
+}
+// session counters (status line): runs, paths, refusals, hurries, faults, worst init excess
+static struct { int runs, pathA, pathEA, refused, hurries, faults, stuck; double worstExcess, worstTotal; } lac;
 static bool g_laShape;                       // code shape checks passed at start
 static const DWORD kListNext = 0xBD8, kListPrev = 0xBDC, kNodeIdLo = 0x18, kNodeIdHi = 0x1C, kNodeState = 0x20;
 static const DWORD kParked = 4;
@@ -55,7 +73,9 @@ static struct {
   double w1Ms, waitMs, callMs, parkMs, sceneMs, excessMs, maxExcessMs, baseTick, lastStep, begun;
   LaNode* nodes; DWORD* byAddr; int count, next, released, perTick, maxPerTick, every, stepNo, ticks, waitTicks, lost, unparked, foreign;
   BYTE dirty, eaDirty; int dirtyFixes; bool hurry, releasedLast;
+  DWORD foreignIdLo, foreignIdHi;            // the first node left to EA (logged)
 } la;
+static u64 la_lotId() { return la.h.lotId; }
 
 // ---- the host's pending list (H = the host object; the self-check passes a fake one) ----
 
@@ -104,7 +124,7 @@ static int ParkNew(DWORD H, DWORD oldTail, const u64* ids, int nIds) {
   la.foreign = 0;
   for (DWORD p = start; p != s; p = RD(p)) {
     if (RD(p + kNodeState) != 0) continue;
-    if (HasId(ids, nIds, RD(p + kNodeIdLo) | (u64)RD(p + kNodeIdHi) << 32)) n++; else la.foreign++;
+    if (HasId(ids, nIds, RD(p + kNodeIdLo) | (u64)RD(p + kNodeIdHi) << 32)) n++; else if (!la.foreign++) { la.foreignIdLo = RD(p + kNodeIdLo); la.foreignIdHi = RD(p + kNodeIdHi); }
   }
   free(la.nodes); free(la.byAddr); la.nodes = NULL; la.byAddr = NULL; la.count = la.next = 0;
   if (!n) return 0;
@@ -199,8 +219,8 @@ static void LoaderAAfter(DWORD lot) {
   int n = nIds > 0 ? ParkNew(la.host, la.oldTail, ids, nIds) : -1;
   free(ids);
   la.parkMs = Now() - t;
-  if (la.foreign) Log("loadA: %d new pending nodes are not objects of this page; left to EA", la.foreign);
-  if (n < 0) { la.unparked = 1; Log("loadA: no park (the list tail moved or the list is not sane); EA inits the lot on the next tick"); }
+  if (la.foreign) LaLog("foreign", "%d new pending nodes are not objects of this page, left to EA; first node id 0x%08X%08X", la.foreign, la.foreignIdHi, la.foreignIdLo);
+  if (n < 0) { la.unparked = 1; LaLog("no-park", "the list tail moved or the list is not sane (lot ids %d); EA inits the lot on the next tick", nIds); }
 }
 
 // ---- stages ----
@@ -217,15 +237,15 @@ static void ReleaseAll(const char* why) {
   if (la.next >= la.count) return;             // also before state 3: a fault after the park leaves state 2
   int r = 0;
   __try { r = Release(la.host, la.count); }
-  __except (OurFault(GetExceptionInformation()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) { Log("loadA: fault while releasing"); }
-  Log("loadA: %s: %d parked nodes released at once (%d lost)", why, r, la.lost);
+  __except (OurFault(GetExceptionInformation()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) { lac.faults++; LaLog("fault", "in step 'release all (%s)' at node %d of %d", why, la.next, la.count); }
+  LaLog("release-all", "%s: %d parked nodes released at once (%d lost)", why, r, la.lost);
 }
 
 // From the script half: a household, selected or unknown Sim near the lot or referring to it, or the lot about to
 // be active. Releases every parked node now; the stages go on (inits, then publish).
 static int LoadAHurry(const char* why) {
   if (la.state < 2 || la.hurry) return 0;
-  la.hurry = true;
+  la.hurry = true; lac.hurries++;
   char m[200]; _snprintf(m, sizeof m, "hurry (%s)", why); m[sizeof m - 1] = 0;
   ReleaseAll(m);
   return 1;
@@ -241,13 +261,14 @@ static bool WorkerGone() {
 
 static void Finish(int path) {
   la.path = path; la.state = 0;
-  if (la.worker && WaitForSingleObject(la.worker, 5000) == WAIT_TIMEOUT) Log("loadA: W1 worker still running; its handle stays open and the next loadA is refused until it ends");
+  if (la.worker && WaitForSingleObject(la.worker, 5000) == WAIT_TIMEOUT) LaLog("worker-busy", "W1 worker still running; its handle stays open and the next loadA is refused until it ends");
+  if (path == 2) lac.pathA++; else if (path == 1) lac.pathEA++;
   WorkerGone();
   free(la.nodes); free(la.byAddr); la.nodes = NULL; la.byAddr = NULL; la.count = la.next = 0;
 }
 
 static int EaPath(const char* why) {
-  Log("loadA dispatch: EA's path (%s)", why);
+  LaLog("dispatch-ea", "EA's path (%s)", why);
   la.state = 0;
   int r = In(la.guid, la.world, 0);
   Finish(1);
@@ -257,17 +278,18 @@ static int EaPath(const char* why) {
 // 1 = loader A in flight (call LoadAStep each tick); anything else is the final code (EA's path ran, or refused).
 static int LoadABegin(u64 guid, const char* world, int tickBaseUs, int maxPerTick) {
   if (la.state) return -1;
-  if (!WorkerGone()) { Log("loadA: REFUSED the W1 worker of the last loadA is still running"); return -1; }
+  lac.runs++;
+  if (!WorkerGone()) { lac.refused++; LaLog("refused", "the W1 worker of the last loadA is still running"); return -1; }
   la.guid = guid; strncpy(la.world, world, sizeof la.world - 1); la.world[sizeof la.world - 1] = 0;
   la.path = 0;
   if (!g_loaderA) return EaPath("LoaderA=0");
   if (!g_laShape) return EaPath("code shape check failed at start");
-  const char* busy = Busy(); if (busy) { Log("loadA: REFUSED %s", busy); return -2; }
-  if (!Root()) { Log("loadA: REFUSED page root not available"); return -3; }
+  const char* busy = Busy(); if (busy) { lac.refused++; LaLog("refused", "%s", busy); return -2; }
+  if (!Root()) { lac.refused++; LaLog("refused", "page root not available"); return -3; }
   la.host = RD(kScriptHostPP);
   if (!la.host || ListWalk(la.host, NULL, 0) < 0) return EaPath("script host pending list not sane");
   la.w1Done = 0; la.w1Why = NULL; la.w1Ms = la.waitMs = la.callMs = la.parkMs = la.sceneMs = la.excessMs = la.maxExcessMs = 0;
-  la.released = la.ticks = la.waitTicks = la.lost = la.unparked = la.foreign = la.dirtyFixes = 0; la.hurry = la.releasedLast = false;
+  la.released = la.ticks = la.waitTicks = la.lost = la.unparked = la.foreign = la.dirtyFixes = 0; la.foreignIdLo = la.foreignIdHi = 0; la.hurry = la.releasedLast = false;
   int cap = maxPerTick & 0xFF; la.every = (maxPerTick >> 8) & 0xFF; la.stepNo = 0; // harness pace: cap | every << 8
   la.eaDirty = 0; la.maxPerTick = cap > 0 && cap < kMaxPerTick ? cap : kMaxPerTick;
   la.perTick = la.maxPerTick < 4 ? la.maxPerTick : 4; la.count = la.next = 0; la.baseTick = tickBaseUs / 1000.0; la.lot = 0;
@@ -275,7 +297,7 @@ static int LoadABegin(u64 guid, const char* world, int tickBaseUs, int maxPerTic
   la.state = 1;
   la.worker = CreateThread(NULL, 0, W1, NULL, 0, NULL);
   if (!la.worker) return EaPath("worker thread not started");
-  Log("loadA dispatch: loader A, W1 on a worker, budget %d ms, base tick %.2f ms, at most %d per tick%s", g_budgetMs, la.baseTick, la.maxPerTick, la.every > 1 ? " (harness pace: one batch every few ticks)" : "");
+  LaLog("dispatch-a", "loader A, W1 on a worker, budget %d ms, base tick %.2f ms, at most %d per tick%s", g_budgetMs, la.baseTick, la.maxPerTick, la.every > 1 ? " (harness pace: one batch every few ticks)" : "");
   return 1;
 }
 
@@ -287,12 +309,13 @@ static int LoadAStep() {
   if (la.state == 1) {
     if (!la.w1Done) return 1;
     la.waitMs = now - la.begun;
-    if (la.w1Why) { Log("loadA: W1 page check: %s", la.w1Why); return EaPath("W1 refused the page"); }
+    if (la.w1Why) { LaLog("w1-refused", "page check: %s", la.w1Why); return EaPath("W1 refused the page"); }
+    LaLog("w1-ok", "page %u bytes crc 0x%08X, %u objects, gen %u, w1 %.2f ms on the worker, waited %.2f ms", la.h.pkgLength, la.h.pkgCrc, la.h.objectCount, la.h.generation, la.w1Ms, la.waitMs);
     la.state = 2;
     return 1;                                // the call goes on the next tick: a stage per tick
   }
   if (la.state == 2) {
-    const char* busy = Busy(); if (busy) { Finish(0); Log("loadA: REFUSED %s", busy); return -2; }
+    const char* busy = Busy(); if (busy) { Finish(0); lac.refused++; LaLog("refused", "%s (before the call)", busy); return -2; }
     if (ListWalk(la.host, NULL, 0) < 0) return EaPath("pending list not sane before the call");
     la.lot = FindLot(la.h.lotId);
     if (la.lot) la.dirty = RB(la.lot + 0xBA);
@@ -303,7 +326,7 @@ static int LoadAStep() {
     if (r != 0) { ReleaseAll("the lot load did not give the page"); Finish(r > -20 ? 0 : 2); return r; } // > -20: refused before EA's call
 
     la.lot = FindLot(la.h.lotId);
-    Log("loadA: call %.2f ms, %d bound proxies parked in %.2f ms, %d other new nodes left to EA", la.callMs, la.count, la.parkMs, la.foreign);
+    LaLog("call", "call %.2f ms, %d bound proxies parked in %.2f ms, %d other new nodes left to EA", la.callMs, la.count, la.parkMs, la.foreign);
     return 1;
   }
   // states 3 and 4: the lot keeps its imposter until the last init
@@ -318,17 +341,21 @@ static int LoadAStep() {
   la.releasedLast = false;
   if (la.perTick > la.maxPerTick) la.perTick = la.maxPerTick;
   if (la.state == 3) {
-    if (la.next < la.count && (la.every <= 1 || la.stepNo++ % la.every == 0)) { la.releasedLast = Release(la.host, la.perTick) > 0; la.ticks++; }
-    if (la.next >= la.count) la.state = 4;
+    if (la.next < la.count && (la.every <= 1 || la.stepNo++ % la.every == 0)) {
+      int r = Release(la.host, la.perTick);
+      la.releasedLast = r > 0; la.ticks++;
+      if (g_laVerbose) LaLog("trace-batch", "tick %.2f ms, released %d, next %d of %d, per tick %d", tick, r, la.next, la.count, la.perTick);
+    }
+    if (la.next >= la.count) { la.state = 4; LaLog("released", "all %d parked nodes back to EA in %d ticks, waiting for their inits", la.count, la.ticks); }
     return 1;
   }
   int pending = Pending(la.host);
   if (pending && ++la.waitTicks < kMaxWaitTicks) return 1;
-  if (pending) Log("loadA: %d released nodes still at state 0 after %d ticks; finishing anyway", pending, la.waitTicks);
+  if (pending) { lac.stuck++; LaLog("stuck", "%d released nodes still at state 0 after %d ticks; finishing anyway", pending, la.waitTicks); }
   if (la.lot) {                              // the lot is whole now: what EA marked while we held the byte counts
     BYTE held = RB(la.lot + 0xBA), put = (BYTE)(held | la.eaDirty);
     RB(la.lot + 0xBA) = put;
-    Log("loadA imposter: lot+0xBA held %d, EA left %d, published %d", held, la.eaDirty, put);
+    LaLog("imposter", "lot+0xBA held %d, EA left %d, published %d", held, la.eaDirty, put);
   }
   if (la.lot) {                              // publish: the scene half of Lot_LoadObjectLayer, as the probe's `in`
     CRITICAL_SECTION* cs = (CRITICAL_SECTION*)(DWORD_PTR)(la.lot + 0xD0);
@@ -338,8 +365,12 @@ static int LoadAStep() {
     __try { T2(aLotToScene, la.lot, 1, RB(la.lot + 0xC1) == 0); } __finally { LeaveCriticalSection(cs); }
     la.sceneMs = Now() - t;
   }
-  Log("p1 time loadA: w1 %.2f (worker) wait %.2f call %.2f park %.2f ms (%d nodes%s), release %d ticks, last batch %d, init excess %.2f ms (largest tick %.2f, budget %d), scene %.2f ms, lost %d, imposter byte put back %d times, total %.2f ms",
-      la.w1Ms, la.waitMs, la.callMs, la.parkMs, la.count, la.unparked ? ", not parked" : "", la.ticks, la.perTick, la.excessMs, la.maxExcessMs, g_budgetMs, la.sceneMs, la.lost, la.dirtyFixes, Now() - la.begun);
+  double total = Now() - la.begun;
+  if (la.maxExcessMs > lac.worstExcess) lac.worstExcess = la.maxExcessMs;
+  if (total > lac.worstTotal) lac.worstTotal = total;
+  // the summary of the operation; timer names as the P1 probe's "p1 time in" (w1, wait, call, park, scene)
+  LaLog("summary", "w1 %.2f (worker) wait %.2f call %.2f park %.2f ms (%d nodes%s), release %d ticks, last batch %d, init excess %.2f ms (largest tick %.2f, budget %d), scene %.2f ms, lost %d, other %d, imposter byte put back %d times, total %.2f ms, lines suppressed %d",
+      la.w1Ms, la.waitMs, la.callMs, la.parkMs, la.count, la.unparked ? ", not parked" : "", la.ticks, la.perTick, la.excessMs, la.maxExcessMs, g_budgetMs, la.sceneMs, la.lost, la.foreign, la.dirtyFixes, total, g_laSuppressed);
   Finish(2);
   return pending ? -31 : 0;
 }
@@ -347,15 +378,17 @@ static int LoadAStep() {
 static int LoadAAbort() {
   int was = la.state;
   if (was) ReleaseAll("abort");
-  if (was) { Finish(la.path); Log("loadA: aborted at state %d", was); }
+  if (was) { Finish(la.path); LaLog("abort", "aborted at state %d", was); }
   return was;
 }
 
 static int LoadAStatus() {
   int pending = 0;
   if (la.state >= 3) { __try { pending = Pending(la.host); } __except (OurFault(GetExceptionInformation()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) { pending = -1; } }
-  Log("loadA status: LoaderA=%d shape %s, state %d, last path %s, lot 0x%016I64X, parked %d, released %d, pending %d, lost %d, other %d, per tick %d, budget %d ms",
-      g_loaderA, g_laShape ? "ok" : "FAIL", la.state, la.path == 2 ? "A" : la.path == 1 ? "EA" : "none", la.h.lotId, la.count, la.released, pending, la.lost, la.foreign, la.perTick, g_budgetMs);
+  // status is asked for, so it is never rate-limited
+  Log("atlas:loadA status lot=0x%016I64X LoaderA=%d shape %s, state %d, last path %s, parked %d, released %d, pending %d, lost %d, other %d, per tick %d, budget %d ms; session: runs %d, path A %d, path EA %d, refused %d, hurry %d, faults %d, stuck %d, worst init excess %.2f ms, worst total %.2f ms, lines suppressed %d",
+      la.h.lotId, g_loaderA, g_laShape ? "ok" : "FAIL", la.state, la.path == 2 ? "A" : la.path == 1 ? "EA" : "none", la.count, la.released, pending, la.lost, la.foreign, la.perTick, g_budgetMs,
+      lac.runs, lac.pathA, lac.pathEA, lac.refused, lac.hurries, lac.faults, lac.stuck, lac.worstExcess, lac.worstTotal, g_laSuppressed);
   return la.state;
 }
 
@@ -371,6 +404,7 @@ static void LoaderAInit(const wchar_t* ini) {
   g_loaderA = (int)GetPrivateProfileIntW(L"PagedLots", L"LoaderA", 0, ini);
   g_budgetMs = (int)GetPrivateProfileIntW(L"PagedLots", L"BudgetMs", 3, ini);
   if (g_budgetMs < 1) g_budgetMs = 1; if (g_budgetMs > 50) g_budgetMs = 50;
+  g_laVerbose = (int)GetPrivateProfileIntW(L"PagedLots", L"Verbose", 0, ini) ? 1 : 0;
   static const struct { DWORD a; const char* hex; } kShape[] = {
     { 0x00D80C26, "8B 43 20 85 C0" },                    // ScriptTick: state = node+0x20
     { 0x00D80C60, "C7 47 18 01 00 00 00" },              // state 0 -> 1
@@ -388,10 +422,9 @@ static void LoaderAInit(const wchar_t* ini) {
   g_laShape = ok == n;
   int self = LaSelfCheck();
   if (!self) g_laShape = false;
-  if (!g_loaderA) Log("loader A: off (LoaderA=0), loadA takes EA's path; shape %d/%d", ok, n);
-  else Log("loader A: %s (LoaderA=1, BudgetMs=%d), shape %d/%d%s", g_laShape ? "on" : "SKIP, loadA takes EA's path", g_budgetMs, ok, n,
-           bad ? ", first mismatch at a listed site" : !self ? ", self-check failed" : "");
-  if (bad) Log("loader A: shape mismatch at 0x%08X", bad);
+  Log("atlas:loadA start version %d LoaderA=%d BudgetMs=%d Verbose=%d shape %d/%d self-check %s: %s", kLaVersion, g_loaderA, g_budgetMs, g_laVerbose, ok, n, self ? "PASS" : "FAIL",
+      !g_loaderA ? "off, loadA takes EA's path" : g_laShape ? "on" : "SKIP, loadA takes EA's path");
+  if (bad) Log("atlas:loadA shape-mismatch at 0x%08X (first of %d)", bad, n - ok);
 }
 
 // ---- synthetic self-check: a fake host with EA's list layout ----
@@ -454,7 +487,7 @@ static int LaSelfCheck() {
   Chk(HasId(kPage, 5, 6) && !HasId(kPage, 5, 9) && !HasId(kPage, 0, 2), "loadA: id lookup");
   Chk(Bytes((DWORD)(DWORD_PTR)"\x8B\x43\x20", "8B 43 20") && !Bytes((DWORD)(DWORD_PTR)"\x8B\x43\x21", "8B 43 20"), "loadA: byte shape compare");
   int checks = g_checks - c0, fails = g_fails - f0;
-  Log("loadA self-check: %s (%d checks, %d failed)", fails ? "FAIL" : "PASS", checks, fails);
+  Log("atlas:loadA self-check %s (%d checks, %d failed)", fails ? "FAIL" : "PASS", checks, fails);
   return !fails;
 }
 

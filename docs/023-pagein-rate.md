@@ -680,15 +680,15 @@ script tick:
 
 Until publish: no scene add (the imposter stays), `lot+0xBA` held at its value from the begin, and if `lot+0xC1`
 turns on or `Busy()` reports a save or no world, every parked node is released at once (§3.3 rules 3 and 4). At
-publish the byte gets the held value OR what EA wrote meanwhile (`loadA imposter: lot+0xBA held .., EA left ..,
-published ..`): the lot is whole by then, so EA's mark stands.
+publish the byte gets the held value OR what EA wrote meanwhile (`atlas:loadA imposter lot=.. lot+0xBA held .., EA left
+.., published ..`): the lot is whole by then, so EA's mark stands.
 
 Rule review fixes (2026-11-26, same day):
 
 - **Household and selected Sims (script half, before every step):** everything parked is released at once when a
   household, selected or unknown-scope Sim (no description or no household) is within `FarM` of the lot or refers to
   it (on it, home, exit slot, posture container, queued interaction target), when the lot is the active or pending
-  active lot, or when the active household is unknown (`loadA: hurry (<reason>): N parked nodes released at once`).
+  active lot, or when the active household is unknown (`atlas:loadA release-all lot=.. hurry (<reason with the Sim id>): N parked nodes released at once`).
 - **Save:** EA's `Gameflow.DisableSave` cannot hold a save for us: its lock is a running interaction of a Sim (an
   instance without an actor is dropped on the next check). Instead: `loadA` refuses while a save is in progress; each
   tick, `OptionsModel.SaveGameInProgress` releases everything (EA's save task sets it and yields a tick before it
@@ -721,8 +721,8 @@ paged in the first place.
 | `0xD77BDC` | find-by-id in `0xD77BA0` (slot `0x108B83C`): walks the ring comparing `+0x18` / `+0x1C`, no state test | lookups by id find parked nodes | [verified] |
 | `0xD781D0` | list free, called once from `0xD7CDC6` (`lea ecx,[esi+0xBD8]`, host reset): frees every node whatever its state | a parked node at teardown is freed, never initialised | [verified] |
 
-The eleven shape rows (the ten above it plus `0xD7F82C`) are checked byte for byte at start (`loader A: on ...,
-shape 11/11`); any mismatch sends every
+The eleven shape rows (the ten above it plus `0xD7F82C`) are checked byte for byte at start (`atlas:loadA start version 3
+LoaderA=1 BudgetMs=3 Verbose=0 shape 11/11 self-check PASS: on`); any mismatch sends every
 `loadA` to EA's path. No byte of the game is written, no detour; S3PP's entry detour on `0xD80BC0` and s3
 `[HostMapIterFix]` (`0xD814B6`) do not touch the checked bytes, and sims3-modernization has no patch at any of them
 [verified grep of its native and mod sources].
@@ -736,10 +736,34 @@ bind order; pending clears after the tick; a node someone took off the list is n
 list parks nothing; an empty list parks from the sentinel; a broken ring is refused; batch control; byte compare.
 The probe's own self-check passes with the new `loadA same` parse (30 checks).
 
-**Timer lines** (`atlas.log`): the probe's `p1 time in:` line for the call (`file` = W1 on the worker), then
-`p1 time loadA: w1 .. wait .. call .. park .. ms (N nodes), release K ticks, last batch .., init excess .. ms
-(largest tick .., budget 3), scene .. ms, lost .., imposter byte put back .. times, total .. ms`, and the script
-half's `p1 loadA: native 0, path A, K ticks, ...`. `status` adds a `loadA status:` line.
+**Log lines** (`atlas.log`, Rodney's logging rule of 2026-11-26): every loader A line is `atlas:loadA <code>
+lot=0x<lot id> <text>`. One line per stage change, decision, refusal, fallback or fault; nothing per tick or per
+object unless `[PagedLots] Verbose=1`; each code prints its first 5 lines per session, then is only counted
+(`lines suppressed N` in the summary and status lines). Codes:
+
+| code | when | ids and values |
+|---|---|---|
+| `start` | boot | version, `LoaderA`, `BudgetMs`, `Verbose` read back, shape N/11, self-check PASS/FAIL, on / off / SKIP |
+| `shape-mismatch` | boot, a shape row differs | first address, count |
+| `self-check` | boot and rundll | checks, failed |
+| `dispatch-a` / `dispatch-ea` | begin: our path / EA's path with the reason | budget, base tick, batch cap |
+| `refused` | begin or before the call: worker still running, save or world change, no page root | reason |
+| `w1-ok` / `w1-refused` | W1 done: page bytes, CRC, objects, generation, ms / the check that failed | |
+| `call` | after the lot load call | call ms, parked count, park ms, other new nodes |
+| `foreign` / `no-park` | new nodes not of the page (first node id) / park not possible | node id, count |
+| `released` | last parked node back to EA (stage 3 -> 4) | count, ticks |
+| `release-all` | hurry (script half reason with the Sim id: household, selected or unknown Sim near or referring, active lot, save starting or writing), lot made active, save or world change, abort, the call did not give the page | count, lost |
+| `fault` | a fault while releasing, with the step | node index |
+| `stuck` | released nodes still at state 0 after 600 ticks | count |
+| `imposter` | publish | `lot+0xBA` held, EA's, published |
+| `summary` | end of each loader A run: the P1 probe's timer names | w1, wait, call, park, release ticks, last batch, init excess (sum, worst tick), scene, lost, other, total, suppressed |
+| `status` | `status` command (never limited) | state, counters of this run, and session counters: runs, path A / EA, refused, hurry, faults, stuck, worst init excess, worst total |
+| `trace-batch` | `Verbose=1` only, one per release tick | tick ms, released, next, per tick |
+| `script-result` / `script-summary` | script half after each `loadA` | native code, path, ticks, wall ms / saves started, hurries, first hurry reason |
+| `world-quit` / `save-hook-failed` | script half | |
+
+Faults inside the call keep the probe's `p1: native fault .. in LoadA, step '..'` line. The call itself still logs the
+probe's `p1 time in:` line (`file` = W1 on the worker).
 
 **Gaps:**
 
