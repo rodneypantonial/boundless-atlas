@@ -596,3 +596,20 @@ are taken, the next new group is 11; the next version is 0.3.14):
   (as main) plus a new handler `rebase` 30 (free on main: handlers 10, 15, 20, 35, 40).
 - `feature/caw-region-path-1126` (31ed9ec, on d0be788): `PLAN.md` and `docs/index.md` only; no native or script
   overlap.
+
+## 16. Merge window 2026-11-27 (0.3.13 to 0.3.16)
+
+Five merges, one at a time, each with `git merge --no-ff` (or a commit) in the temporary worktree `ba-merge-1127` on
+main, built and self-checked before main was fast-forwarded. No game run.
+
+### 16.1 Shared readable check (still 0.3.13)
+
+Merged `bugfix/readable-multi-region-1127` (7c25f8e) on 953ffc8 as 1c901ce, no conflicts: `native/atlas/atlas_mem.h`
+`AtlasReadable` walks every region a range spans; the nine file-local `Readable` helpers forward to it. No version bump
+(the start line still says 0.3.13; queues tell it from atlas-main8 by sha256). Self-checks: P1 30/30, physics 14/14,
+loader A 20/20, born 22/22, reader 13/13, rings 41/41, rebase 195/195, W8192 212/212 (rundll32, `/W4 /WX`), readable
+9/9; script build PASS (package byte-identical to atlas-main8); freeze 444/444, park 64/64, savebracket 18/18, seedsims
+53333/53333; `stream-reader-check` 76/76, `ctor-census` 11/11; world-empty, world-pack, world-stitch, lot-census,
+atlas-oop-install, caw-run, caw-setup, caw-b7. Staged: s3 `game-copy/atlas-main9/` (`atlas.asi` `3d6545bf...`,
+`atlas-oop.dll` `db70f9aa...` = atlas-main8) and `game-copy/mod-sets/atlas-main9/` (`atlas.package` `a067380d...` =
+atlas-main8).
