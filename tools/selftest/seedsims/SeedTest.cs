@@ -18,6 +18,7 @@ static class SeedTest
         bool print = args.Length > 0 && args[0] == "--print";
         Mix();
         Golden(print);
+        Culture();
         Determinism();
         TimeForm();
         Sidecar();
@@ -66,6 +67,24 @@ static class SeedTest
         if (print) Console.WriteLine("    const string kGoldenPop = \"" + pop + "\";");
         else Check(pop == kGoldenPop, "golden population 200 lots: " + pop);
         if (print) Console.WriteLine("    sample: " + SeedCore.Generate(WS, 3, 13 * D, 1).ToLine());
+    }
+
+    // numbers are written invariant: a locale with another minus sign changes nothing (GenStart is negative)
+    static void Culture()
+    {
+        System.Globalization.CultureInfo was = System.Threading.Thread.CurrentThread.CurrentCulture;
+        System.Globalization.CultureInfo c = (System.Globalization.CultureInfo)System.Globalization.CultureInfo.InvariantCulture.Clone();
+        c.NumberFormat.NegativeSign = "~";
+        string a = SeedCore.Generate(WS, 3, 13 * D, 1).ToLine();
+        System.Threading.Thread.CurrentThread.CurrentCulture = c;
+        try
+        {
+            Check(SeedCore.Generate(WS, 3, 13 * D, 1).ToLine() == a && a.Contains("start=-"), "spec line independent of the locale");
+            Check(SeedCore.SelfCheck() == null, "golden vector under a foreign locale");
+            List<SeedCore.World> ws = new List<SeedCore.World>(); ws.Add(W("SunsetValley", -5, 3, WS, 1));
+            Check(SeedCore.Format("w", "k", ws).Contains("\"ticks\":\"-5\""), "sidecar numbers invariant");
+        }
+        finally { System.Threading.Thread.CurrentThread.CurrentCulture = was; }
     }
 
     static void Determinism()
@@ -160,8 +179,11 @@ static class SeedTest
         // stamp
         SeedCore.World st;
         Check(SeedCore.Resolve(f, "SunsetValley", 1834200, 212, 77, out st) == "ok" && st.Seed == WS && st.Pg == 1, "stamp equal: seed kept");
-        Check(SeedCore.Resolve(f, "SunsetValley", 1834201, 212, 77, out st) == "stale" && st.Seed == 77, "ticks differ: stale, new seed");
-        Check(SeedCore.Resolve(f, "SunsetValley", 1834200, 211, 77, out st) == "stale" && st.Seed == 77, "description count differs: stale, new seed");
+        Check(SeedCore.Resolve(f, "SunsetValley", 1834201, 212, 77, out st) == "stale" && st.Seed == WS && st.Pg == 1 && st.Hash == 0, "ticks differ: stale, seed and pg kept, no hash to compare");
+        Check(SeedCore.Resolve(f, "SunsetValley", 1834200, 211, 77, out st) == "stale" && st.Seed == WS && st.Hash == 0, "description count differs: stale, seed kept");
+        // travel and return: the home block was written at the departure save; back home the clock and the count moved
+        Check(SeedCore.Resolve(f, "SunsetValley", 1834200 + 3 * D, 214, 77, out st) == "stale" && st.Seed == WS, "travel return: same game and world, seed kept");
+        Check(SeedCore.Resolve(f, "Bridgeport", 5, 5, 77, out st) == "stale" && st.Seed == 0xFFFFFFFFFFFFFFFFUL, "each world keeps its own seed");
         Check(SeedCore.Resolve(f, "Riverview", 5, 5, 77, out st) == "missing" && st.Seed == 77 && st.Pg == SeedCore.kPgNewest, "no block for this world: missing, new seed, newest pg");
         Check(SeedCore.Resolve(null, "SunsetValley", 1, 1, 77, out st) == "missing", "no file: missing");
         // merge at a save keeps the other worlds
@@ -222,11 +244,12 @@ static class SeedTest
             foreach (SeedCore.Member m in SeedCore.Generate(WS, lot, 25 * D, 1).Members) Check(ids.Contains(m.Id), "planned ids hold member " + m.Id);
         }
         // the no-mod round: load without the mod and no save leaves the file and the stamp as they were (ok, same
-        // seed); a save made without the mod moves the stamp: stale, a new seed, strangers the player never met change
+        // seed); a save made without the mod moves the stamp: stale, the seed is kept (the strangers stay the same)
         List<SeedCore.World> ws = new List<SeedCore.World> { W("SunsetValley", 5000, 150, WS, 1) };
         string f = SeedCore.Format("w", "k", ws);
         SeedCore.World st;
         Check(SeedCore.Resolve(f, "SunsetValley", 5000, 150, 77, out st) == "ok" && st.Seed == WS, "no-mod load without save: seed kept");
-        Check(SeedCore.Resolve(f, "SunsetValley", 9000, 150, 77, out st) == "stale" && st.Seed == 77, "no-mod save: stale, new seed");
+        Check(SeedCore.Resolve(f, "SunsetValley", 9000, 150, 77, out st) == "stale" && st.Seed == WS, "no-mod save: stale, seed kept");
+        Check(SeedCore.Resolve("garbage\n", "SunsetValley", 9000, 150, 77, out st) == "bad" && st.Seed == 77, "only a lost or broken file draws a new seed");
     }
 }

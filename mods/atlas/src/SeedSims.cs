@@ -7,7 +7,8 @@
 // lot is (unknown = household). A lot with an EA household, or whose planned ids meet an EA Sim, is left to EA.
 // No mod data in the .sims3: the only file is <Documents>\Electronic Arts\The Sims 3\ts3native\atlas\<game guid>.seed.jsonl.
 // Without the mod the save is a plain EA save (nothing of ours is in it); the next modded load reads the stamp: equal ->
-// same seed, a save made without the mod -> stale -> new seed (docs/361 §2.3).
+// same seed and a hash compare; a stamp that moved (travel return, older save, save without the mod) -> stale, same seed,
+// no compare (docs/361 §6.6). A save under a new game id is written under that id.
 //
 // Needs atlas.asi with seedsims.cpp (internal calls Atlas.SeedNative::*, registered only with SeedSims=1); without them
 // the first call throws and the feature stays off. Booted from Atlas.Instantiator (SeedSims.Boot). The sidecar is written
@@ -39,6 +40,8 @@ namespace Atlas
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int Write(string key, string text);
         // 64 bits from the OS random source (a new world seed; never EA's random streams)
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern ulong NewSeed();
+        // test use: deletes every <16 hex>.seed.jsonl in the sidecar folder; count, -1 folder missing
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int Clean();
     }
 
     public static class SeedSims
@@ -51,6 +54,8 @@ namespace Atlas
         static SeedCore.World sCur;  // this world's seed and pg; null = stand down for this world
         static int sLots = -1, sMembers = -1;  // last generation of this world; -1 none
         static ulong sHash;
+        static readonly Dictionary<string, ulong> sSeen = new Dictionary<string, ulong>();  // key|world -> seed at its first load this session
+        static int cReseed, cKeyChanged;
         static int cLoads, cGens, cWrites, cWriteFail, cMissing, cStale, cBad, cVersion, cPgNew, cCollide, cEa, cHousehold, cMatch, cMismatch, cErrors, cLotLines;
 
         // hook-in point (Instantiator): event handlers only, no internal call yet (no race with the native registration)
@@ -107,6 +112,12 @@ namespace Atlas
                     + " ticks=" + ticks + " sims=" + sims);
                 if (sStatus == "pgnew") { Say("atlas:seed SKIP pgnew world=" + sWorld + ": generator " + st.Pg + " is newer than this build (" + SeedCore.kPgNewest + "); nothing generated, sidecar left as it is"); return; }
                 sCur = st;
+                ulong first;
+                if (sSeen.TryGetValue(sKey + "|" + sWorld, out first))
+                {
+                    if (first != st.Seed) { cReseed++; Say("atlas:seed RESEED world=" + sWorld + " key=" + sKey + " status=" + sStatus + ": seed " + SeedCore.Hex16(first) + " -> " + SeedCore.Hex16(st.Seed)); }
+                }
+                else sSeen[sKey + "|" + sWorld] = st.Seed;
                 Census c = Run(st.Seed, st.Pg, ticks);
                 cGens++; sLots = c.Refused == null ? c.Lots.Count : -1; sMembers = c.Members; sHash = c.Hash;
                 Say("atlas:seed gen world=" + sWorld + " pg=" + st.Pg + " t=" + ticks + " lots=" + c.Lots.Count + " members=" + c.Members
@@ -128,7 +139,20 @@ namespace Atlas
             r["on"] = sState == 1; r["status"] = sStatus ?? ""; r["world"] = sWorld ?? ""; r["lots"] = sLots; r["members"] = sMembers;
             r["hash"] = SeedCore.Hex16(sHash); r["loads"] = cLoads; r["match"] = cMatch; r["mismatch"] = cMismatch; r["writes"] = cWrites;
             r["writeFail"] = cWriteFail; r["collide"] = cCollide; r["errors"] = cErrors;
+            r["seed"] = sCur != null ? SeedCore.Hex16(sCur.Seed) : ""; r["reseed"] = cReseed; r["keyChanged"] = cKeyChanged; r["stale"] = cStale;
             return r;
+        }
+
+        // for the harness only (first step of the gen job): delete every seed sidecar, forget this session's seeds and
+        // resolve the loaded world again, so it starts from status missing. Returns State().
+        public static Dictionary<string, object> CleanAndReload()
+        {
+            if (!On()) return State();
+            int n = SeedNative.Clean();
+            Say("atlas:seed clean-reload: " + n + " sidecar(s) deleted, resolving the loaded world again");
+            sSeen.Clear();
+            OnLoad();
+            return State();
         }
 
         static void Count(string status)
@@ -142,7 +166,7 @@ namespace Atlas
             if (sState != 1) return;
             Say("atlas:seed counters loads=" + cLoads + " gens=" + cGens + " writes=" + cWrites + " writeFail=" + cWriteFail + " missing=" + cMissing
                 + " stale=" + cStale + " bad=" + cBad + " version=" + cVersion + " pgnew=" + cPgNew + " household=" + cHousehold + " ea=" + cEa
-                + " collide=" + cCollide + " match=" + cMatch + " mismatch=" + cMismatch + " errors=" + cErrors);
+                + " collide=" + cCollide + " reseed=" + cReseed + " keyChanged=" + cKeyChanged + " match=" + cMatch + " mismatch=" + cMismatch + " errors=" + cErrors);
             sCur = null;
         }
 
@@ -218,7 +242,16 @@ namespace Atlas
                 SeedCore.World w = new SeedCore.World();
                 w.Name = sWorld; w.Ticks = ticks; w.Sims = DescriptionCount(); w.Seed = sCur.Seed; w.Pg = sCur.Pg;
                 w.Hash = c.Refused == null ? c.Hash : 0; w.Lots = c.Refused == null ? c.Lots.Count : 0;
-                string text = SeedCore.Format(kVersion, sKey, SeedCore.Merge(ReadFile(sKey), w));
+                // a save under a new name may carry a new game id: write under the id EA has now, from this play's file,
+                // so the new save keeps its seed and the original save's file keeps its stamp
+                string now = LoadSaveManager.GetCurrentGameGuid().ToString("x16"), from = sKey;
+                if (now != sKey)
+                {
+                    cKeyChanged++;
+                    Say("atlas:seed key changed " + kind + ": load key=" + sKey + " save key=" + now + "; writing under the save key, the load key's file is left as it is");
+                    sKey = now;
+                }
+                string text = SeedCore.Format(kVersion, sKey, SeedCore.Merge(ReadFile(from), w));
                 int rc = SeedNative.Write(sKey, text);
                 if (rc == 0) cWrites++; else cWriteFail++;
                 Say("atlas:seed write " + kind + " world=" + sWorld + " ticks=" + ticks + " sims=" + w.Sims + " lots=" + w.Lots + " hash=" + SeedCore.Hex16(w.Hash) + " rc=" + rc);

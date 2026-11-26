@@ -7,6 +7,8 @@
 //   Atlas.SeedNative::ReadChar(int i)       -> byte i of that buffer, -1 out of range
 //   Atlas.SeedNative::Write(string, string) -> the same file through <name>.tmp and a rename: 0 ok, else a step code
 //   Atlas.SeedNative::NewSeed()             -> 64 bits from the OS random source (rand_s), never EA's streams
+//   Atlas.SeedNative::Clean()               -> test use: deletes every <16 hex>.seed.jsonl in that folder, nothing else;
+//                                              the number deleted, -1 folder missing
 // The file holds a world seed and a stamp, nothing per Sim and nothing of the .sims3 (docs/361 §1.4). With the switch
 // off nothing is registered, the script half's first call throws and it stays off. Steam 1.67 only (addresses as
 // pagedlots.cpp / freeze.cpp).
@@ -130,6 +132,25 @@ static unsigned long long __cdecl IcSdNewSeed() {
   return ((unsigned long long)a << 32) | b;
 }
 
+static int __cdecl IcSdClean() {
+  if (!SdRoot()) return -1;
+  wchar_t pat[MAX_PATH], f[MAX_PATH];
+  if (_snwprintf(pat, MAX_PATH, L"%s*.seed.jsonl", g_sdRoot) < 0) return -1;
+  pat[MAX_PATH - 1] = 0;
+  WIN32_FIND_DATAW d; HANDLE h = FindFirstFileW(pat, &d);
+  if (h == INVALID_HANDLE_VALUE) return 0;
+  int n = 0;
+  do {
+    // exactly 16 lower-case hex digits + ".seed.jsonl" (27 characters), a plain file
+    const wchar_t* c = d.cFileName; bool ok = wcslen(c) == 27 && !wcscmp(c + 16, L".seed.jsonl") && !(d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY);
+    for (int i = 0; ok && i < 16; i++) ok = (c[i] >= L'0' && c[i] <= L'9') || (c[i] >= L'a' && c[i] <= L'f');
+    if (ok && _snwprintf(f, MAX_PATH, L"%s%s", g_sdRoot, c) > 0 && DeleteFileW(f)) n++;
+  } while (FindNextFileW(h, &d));
+  FindClose(h);
+  SdLog("atlas:seed clean: %d seed sidecar(s) deleted", n);
+  return n;
+}
+
 static DWORD WINAPI SdBoot(LPVOID) {
   wchar_t ini[MAX_PATH]; _snwprintf(ini, MAX_PATH, L"%satlas.ini", g_sdDir); ini[MAX_PATH - 1] = 0;
   g_sdOn = (int)GetPrivateProfileIntW(L"Regions", L"SeedSims", 0, ini);
@@ -153,7 +174,8 @@ static DWORD WINAPI SdBoot(LPVOID) {
   add("Atlas.SeedNative::ReadChar", (const void*)IcSdReadChar);
   add("Atlas.SeedNative::Write", (const void*)IcSdWrite);
   add("Atlas.SeedNative::NewSeed", (const void*)IcSdNewSeed);
-  SdLog("atlas:seed native %d on (SeedSims=1, Verbose=%d), 6 internal calls registered, folder %s", SD_VERSION, g_sdVerbose, SdRoot() ? "ok" : "MISSING");
+  add("Atlas.SeedNative::Clean", (const void*)IcSdClean);
+  SdLog("atlas:seed native %d on (SeedSims=1, Verbose=%d), 7 internal calls registered, folder %s", SD_VERSION, g_sdVerbose, SdRoot() ? "ok" : "MISSING");
   return 0;
 }
 

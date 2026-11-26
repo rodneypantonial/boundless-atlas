@@ -13,6 +13,7 @@
 //   is never regenerated or removed. Nothing here creates or removes anything in the game.
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Text;
 
 namespace Atlas
@@ -111,15 +112,15 @@ namespace Atlas
             public string ToLine()
             {
                 StringBuilder b = new StringBuilder();
-                b.Append("lot=").Append(LotId).Append(" pg=").Append(Pg).Append(" gen=").Append(Gen).Append(" start=").Append(GenStart)
-                 .Append(" last=").Append(Last).Append(" funds=").Append(Funds);
+                b.Append("lot=").Append(N(LotId)).Append(" pg=").Append(N(Pg)).Append(" gen=").Append(N(Gen)).Append(" start=").Append(N(GenStart))
+                 .Append(" last=").Append(N(Last)).Append(" funds=").Append(N(Funds));
                 foreach (Member m in Members)
                 {
-                    b.Append(" [").Append(m.Slot).Append(' ').Append(kRel[m.Rel]).Append(' ').Append(m.Id).Append(' ').Append(m.Gender == 0 ? 'M' : 'F')
-                     .Append(' ').Append(kStage[m.Stage]).Append(' ').Append(m.AgeDays).Append("d first=").Append(m.First).Append(" looks=").Append(m.Looks)
+                    b.Append(" [").Append(N(m.Slot)).Append(' ').Append(kRel[m.Rel]).Append(' ').Append(N(m.Id)).Append(' ').Append(m.Gender == 0 ? 'M' : 'F')
+                     .Append(' ').Append(kStage[m.Stage]).Append(' ').Append(N(m.AgeDays)).Append("d first=").Append(N(m.First)).Append(" looks=").Append(N(m.Looks))
                      .Append(" traits=");
-                    for (int i = 0; i < m.Traits.Length; i++) b.Append(i == 0 ? "" : ",").Append(m.Traits[i]);
-                    b.Append(" career=").Append(kCareers[m.Career]).Append(':').Append(m.Level).Append(']');
+                    for (int i = 0; i < m.Traits.Length; i++) b.Append(i == 0 ? "" : ",").Append(N(m.Traits[i]));
+                    b.Append(" career=").Append(kCareers[m.Career]).Append(':').Append(N(m.Level)).Append(']');
                 }
                 return b.ToString();
             }
@@ -270,7 +271,10 @@ namespace Atlas
             return c ^ 0xFFFFFFFFU;
         }
 
-        public static string Hex16(ulong v) { return v.ToString("x16"); }
+        public static string Hex16(ulong v) { return v.ToString("x16", CultureInfo.InvariantCulture); }
+        // every number in the spec line and the sidecar: invariant, whatever the player's locale
+        public static string N(long v) { return v.ToString(CultureInfo.InvariantCulture); }
+        public static string N(ulong v) { return v.ToString(CultureInfo.InvariantCulture); }
 
         // ---- load-time decision per lot (the repair rules of P1) ----
 
@@ -306,14 +310,14 @@ namespace Atlas
             List<World> w = new List<World>(worlds);
             w.Sort(delegate(World p, World q) { return string.CompareOrdinal(p.Name, q.Name); });
             StringBuilder b = new StringBuilder();
-            b.Append("{\"atlasSeed\":").Append(kFileVersion).Append(",\"min\":").Append(kFileMin).Append(",\"writer\":\"").Append(Clean(writer))
-             .Append("\",\"key\":\"").Append(Clean(key)).Append("\",\"worlds\":").Append(w.Count).Append("}\n");
+            b.Append("{\"atlasSeed\":").Append(N(kFileVersion)).Append(",\"min\":").Append(N(kFileMin)).Append(",\"writer\":\"").Append(Clean(writer))
+             .Append("\",\"key\":\"").Append(Clean(key)).Append("\",\"worlds\":").Append(N(w.Count)).Append("}\n");
             foreach (World x in w)
-                b.Append("{\"t\":\"W\",\"w\":\"").Append(Clean(x.Name)).Append("\",\"ticks\":\"").Append(x.Ticks).Append("\",\"sims\":").Append(x.Sims)
-                 .Append(",\"seed\":\"").Append(Hex16(x.Seed)).Append("\",\"mv\":{\"pg\":").Append(x.Pg).Append("},\"h\":\"").Append(Hex16(x.Hash))
-                 .Append("\",\"lots\":").Append(x.Lots).Append(",\"n\":0}\n");
+                b.Append("{\"t\":\"W\",\"w\":\"").Append(Clean(x.Name)).Append("\",\"ticks\":\"").Append(N(x.Ticks)).Append("\",\"sims\":").Append(N(x.Sims))
+                 .Append(",\"seed\":\"").Append(Hex16(x.Seed)).Append("\",\"mv\":{\"pg\":").Append(N(x.Pg)).Append("},\"h\":\"").Append(Hex16(x.Hash))
+                 .Append("\",\"lots\":").Append(N(x.Lots)).Append(",\"n\":0}\n");
             string body = b.ToString();
-            return body + "{\"t\":\"Z\",\"lines\":" + (1 + w.Count) + ",\"crc\":\"" + Crc32(body).ToString("x8") + "\"}\n";
+            return body + "{\"t\":\"Z\",\"lines\":" + N(1 + w.Count) + ",\"crc\":\"" + Crc32(body).ToString("x8", CultureInfo.InvariantCulture) + "\"}\n";
         }
 
         // printable ASCII without quote or backslash; anything else becomes '_'
@@ -339,12 +343,12 @@ namespace Atlas
             return j == i ? null : line.Substring(i, j - i);
         }
 
-        static bool Int(string s, out int v) { v = 0; return s != null && int.TryParse(s, System.Globalization.NumberStyles.AllowLeadingSign, System.Globalization.CultureInfo.InvariantCulture, out v); }
-        static bool Long(string s, out long v) { v = 0; return s != null && long.TryParse(s, System.Globalization.NumberStyles.AllowLeadingSign, System.Globalization.CultureInfo.InvariantCulture, out v); }
-        static bool Hex(string s, out ulong v) { v = 0; return s != null && s.Length == 16 && ulong.TryParse(s, System.Globalization.NumberStyles.AllowHexSpecifier, System.Globalization.CultureInfo.InvariantCulture, out v); }
+        static bool Int(string s, out int v) { v = 0; return s != null && int.TryParse(s, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out v); }
+        static bool Long(string s, out long v) { v = 0; return s != null && long.TryParse(s, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out v); }
+        static bool Hex(string s, out ulong v) { v = 0; return s != null && s.Length == 16 && ulong.TryParse(s, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out v); }
 
         // statuses: ok, missing (no file or no block for this world), bad (integrity), version (min above this reader),
-        // stale (stamp differs: an older save restored, or a save made without the mod), pgnew (the world's pg is newer
+        // stale (stamp differs: a travel return, an older save restored, a save made without the mod), pgnew (the world's pg is newer
         // than this build: stand down, leave the file alone)
         public static string Parse(string text, out List<World> worlds)
         {
@@ -357,7 +361,7 @@ namespace Atlas
             int zl; uint crc;
             if (Field(z, "t") != "Z" || !Int(Field(z, "lines"), out zl) || zl != lines.Length - 1) return "bad";
             string body = text.Substring(0, text.Length - z.Length - 1);
-            if (!uint.TryParse(Field(z, "crc") ?? "", System.Globalization.NumberStyles.AllowHexSpecifier, System.Globalization.CultureInfo.InvariantCulture, out crc) || crc != Crc32(body)) return "bad";
+            if (!uint.TryParse(Field(z, "crc") ?? "", NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out crc) || crc != Crc32(body)) return "bad";
             int ver, min, count;
             if (!Int(Field(lines[0], "atlasSeed"), out ver) || !Int(Field(lines[0], "min"), out min) || !Int(Field(lines[0], "worlds"), out count)) return "bad";
             if (min > kFileVersion) return "version";
@@ -382,8 +386,12 @@ namespace Atlas
             return "ok";
         }
 
-        // The world's state at load. ok: the seed and pg of the file; pgnew: stand down (seed 0); every other status:
-        // a new seed (newSeed, drawn by the caller from the OS source) with the newest pg. The .sims3 is never touched.
+        // The world's state at load. ok: the seed, pg and hash of the file. stale (block of this game and world, stamp
+        // differs: a travel return, an older save of the same game, a save made without the mod): the seed and pg are KEPT,
+        // only the hash is not comparable (0). The seed is the world's identity, not state: G is memoryless and everything
+        // that changed in between is EA state, which the slot rules read at every load (docs/361 §6.6). pgnew: stand
+        // down. missing / bad / version: a new seed (newSeed, drawn by the caller from the OS source), newest pg. The
+        // .sims3 is never touched.
         public static string Resolve(string text, string world, long ticks, int sims, ulong newSeed, out World state)
         {
             List<World> ws;
@@ -396,6 +404,7 @@ namespace Atlas
             state = new World();
             state.Name = Clean(world);
             if (st == "ok") { state.Seed = hit.Seed; state.Pg = hit.Pg; state.Hash = hit.Hash; state.Lots = hit.Lots; state.Ticks = hit.Ticks; state.Sims = hit.Sims; }
+            else if (st == "stale") { state.Seed = hit.Seed; state.Pg = hit.Pg; }
             else { state.Seed = newSeed; state.Pg = kPgNewest; }
             return st;
         }
