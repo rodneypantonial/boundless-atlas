@@ -46,8 +46,12 @@ here; **[measured NNN]**; **[inferred]**.
 - **First step: static check S1** (§7), the display path of stored lot imposters: does a lot shell draw its
   stored imposter when its objects are not loaded, and what one shown imposter costs. It decides how the
   imposter ring, map view and paged regions look.
-- **Two questions for Rodney** (§8): Q1, at level 2 EA's travel freezes the household Sims left behind; is a
-  whole-household crossing rule acceptable there. Q7, what to do when a widely spread household does not fit.
+- **Rodney's answers (2026-11-26).** Q1: a split household is allowed at the world-switch level; the Sims left
+  behind are frozen as in EA's travel, exact and never faked (§4.3). Q7, the hard limit for a spread household
+  (§H): EA allows 10 members (8 humans, 6 pets at most). One own square each is 96-270 MB, less than the 16
+  squares a vanilla town holds, so the full spread **fits at the minimum**; four squares each fits on 4096 m and
+  in the lower half of the ranges on 8192 m; a full 3 x 3 each does not fit. Under the square there is a harder
+  floor (the Sim's lot and targets, 10-50 MB for ten Sims) that always fits.
 
 ## T. Target model: 512 m squares, detail rings, progressive preload
 
@@ -163,10 +167,81 @@ tied to camera distance; it never lowers the simulation level of a square (§T.5
 | Camera jump (map view click on a far lot, follow, Tab camera) | Jump rule of s3 docs/355 §2.7. The target lot's square goes to the head of the queue at TTV 0 and is raised straight through the levels, target lot first (under 1 s for the lot [inferred]); the 3 x 3 follows at 1-2 lots per second, 40-80 s to complete [inferred]. No loading screen: the camera arrives over imposters and lots fill in, as EA's own lot streaming fills a lot (floors and walls first). NPC restores at the target use the out-of-view rule. |
 | Household Sim sent far (taxi, teleport, a route across the map) | Destination 3 x 3 is raised to D3 before the route is planned; the wait is before the plan, the route is vanilla. Squares along the way rise by the Sim's lead segment. |
 | Travel (EA's world switch, vacation, university) | No step during travel. Before EA's travel save: pending steps are dropped, D2 and D3 lots are saved or paged by the rule of §8 item 9, far machines flush their snapshots (s3 docs/345 §9.4). After the return load every square starts at D0 or D1 and the rings are rebuilt, viewer points first. |
-| Household Sims in two (or eight) distant squares | Each household Sim is a viewer point: its ring 0-1 is D3, always. **A square holding a household, selected or unknown-scope Sim, its lot, or a target of its route or alarms is never below D3 and is never a shrink candidate.** Fog is by camera distance and is only drawn; the camera looking at a far household Sim sees its squares in full because the camera is then a viewer point there too. Memory: eight Sims in eight distant places is 72 squares at D3, 4.5 towns, which does not fit. The shrink order of §T.1 ends at "squares within the live radius of each such Sim" (1-4 squares each, 0.5-2 towns in the worst case). Below that there is no step that leaves a household Sim untouched, so there is none: logged, and Q7. |
+| Household Sims in two (or eight) distant squares | Each household Sim is a viewer point: its ring 0-1 is D3, always. **A square holding a household, selected or unknown-scope Sim, its lot, or a target of its route or alarms is never below D3 and is never a shrink candidate.** Fog is by camera distance and is only drawn; the camera looking at a far household Sim sees its squares in full because the camera is then a viewer point there too. Memory: eight Sims in eight distant places is 72 squares at D3, 4.5 towns, which does not fit. The rule per Sim and the numbers are §H: own square (1-4 near an edge) fits for all ten members, and the hard floor under it (the Sim's lot and targets) is never dropped. |
 | Save during a preload | The sim-thread part of a step is one lot and returns before a save can start (the save runs on the same thread), so a save never sees half a lot [inferred]. Queue entries and worker buffers are not state: they are dropped and rebuilt. The save holds the lots that are resident at that moment; the write-ahead manifest (docs/007 §6) records level and stamp per lot, so a load restores resident lots from the `.sims3` and everything else from pages. No step runs between the manifest write and the end of EA's save. |
 | Pause, CAS, Build / Buy, menus | No D2 to D3 step and no machine work (s3 docs/345 §11). D0 to D2 steps may go on while paused only if they change no sim state; first build: they stop too. |
 | Mod missing, or pages missing | As docs/007: far lots load unfurnished; logged; clean-up on load. |
+
+## H. Hard limit: a household spread over distant squares (Rodney's Q7, answered 2026-11-26)
+
+Question: with one 512 m square per Sim, what is the hard limit for a household whose Sims all stand far apart?
+
+### H.1 Inputs
+
+- **Household cap** [verified, decompiled `Household.CanAddSpeciesToHousehold`]: 10 members in all, at most 8
+  humans and at most 6 pets. Pets are household Sims for our rule, so the worst case is **10 viewer points**
+  (8 humans + 2 pets), or 11 when the camera looks at a place with none of them. Mods that lift the cap (NRaas)
+  lift this number with it.
+- **Content per square at even density** (§T.1) [inferred]: D3 12-27 MB (low and high rate), D2 7-16 MB. One lot
+  with its share of everything: 0.8-1.7 MB (115-253 MB per town of about 150 lots).
+- **Free address space today** [measured, s3 docs/320 §4.2]: largest free block 1,531-1,676 MB after 10 minutes
+  on EA worlds, Apex + bridge, our mods on. That number already contains one town of content, i.e. 16 squares at
+  D3 (192-432 MB by the rates above).
+- **Line to hold:** 800 MB largest free block (docs/012), so +700 MB of growth over today.
+- **Floor of the bigger world** [inferred]: 8192 m +233-607 MB (docs/012 §3.1; s3 docs/360 may lower it);
+  4096 m about +24-92 MB (docs/011 rows 12, 14, 16, 18, 19, heights not counted). Page manager +10-30 MB.
+
+Content budget for D3 squares: **B = 700 - floor - page manager + the town already counted.**
+
+| World | B low | B middle | B high | In average squares (19.5 MB) at the middle |
+|---|---|---|---|---|
+| 4096 m | 770 | 934 | 1,098 | 48 |
+| 8192 m | 255 | 572 | 1,089 | 29 |
+
+### H.2 The three cases
+
+MB of D3 content, low rate - high rate. "8" = eight humans, "10" = the EA maximum with pets.
+
+| Case | Squares (8 / 10) | MB, 8 points | MB, 10 points | 4096 m (B 770-1,098) | 8192 m (B 255-1,089) |
+|---|---|---|---|---|---|
+| 1. Minimum: own square only | 8 / 10 | 96-216 | 120-270 | fits everywhere | fits, except in the worst corner (floor at its high end **and** dense squares: 270 against 255) |
+| 2. Every Sim on a corner: 4 squares each | 32 / 40 | 384-864 | 480-1,080 | fits at the middle (780 against 934); fails only at high rate with a high floor | fits only in the lower half: 780 at the middle rate against 572 at the middle floor |
+| 3. Full ring 0-1: 9 squares each | 72 / 90 | 864-1,944 | 1,080-2,430 | does not fit past the low end | **does not fit** |
+
+For comparison, the game today holds 16 squares at D3 on every EA world. Case 1 is **less** content than a
+vanilla town.
+
+### H.3 Answers
+
+- **Does a full spread fit at the minimum?** Yes. 8 or 10 own squares are 96-270 MB, under what one town holds
+  today. On 4096 m there is room for about 4 squares per Sim at the middle; on 8192 m for 2-3.
+- **At what density does it break?** Per viewer point the allowance is B / points. With 10 points: 8192 m
+  26 / 57 / 109 MB (low / middle / high B), 4096 m 77 / 93 / 110 MB. An average square is 12-27 MB, so at the
+  middle the own square may be **2-4 times the average density** on 8192 m and 3-7 times on 4096 m before case 1
+  breaks. It breaks at average density only when the 8192 m floor sits at its high end (+607 MB).
+- **Is there a harder floor under the square?** Yes, and it is what the household rule really needs: the lot the
+  Sim is on, the lots it routes to or has alarms on, and the pinned lots (docs/012 §4). That is 1-3 lots,
+  1-5 MB per Sim, 10-50 MB for ten. It always fits. The 512 m square is a quality level above it (live
+  neighbours within sight), not the rule. So **there is no spread that forces us to touch a household Sim**; the
+  worst outcome is a household Sim whose street is at D2 (objects there, parked) instead of D3.
+- **Rule per Sim, grow and shrink in this order** (the scheduler recomputes B from the largest free block at
+  load and when it changes by more than 50 MB):
+  1. Hard floor for every household, selected and unknown-scope Sim: its lot, route and alarm targets, pinned
+     lots. Never dropped, not counted against B.
+  2. Own square at D3 for each, plus the neighbour squares within 64 m of the Sim (the largest lot is 64 m,
+     docs/002), so the lots at hand are whole: 1-4 squares.
+  3. Ring 0-1 (3 x 3) for the selected Sim and the camera.
+  4. Ring 0-1 for the other household Sims, nearest to the camera first.
+  5. D2 ring for the camera, then for the Sims; D1 rings last (paint only, cheap).
+  Shrinking runs 5 to 2. A step below 2 is taken only when the block is under the line anyway; it is logged
+  (`ringFloor` counter) and the squares come back first.
+- **To measure before these numbers are trusted:** (a) the largest free block after load on the big world itself
+  with one town resident (docs/008 P0 gives the floor; docs/012 F1 the filled case); (b) MB per lot and per
+  square from a real page-out (docs/007 P1 memory line, docs/012 M2), split dense against suburban, because the
+  12-27 MB rate is an even-density estimate from docs/011; (c) the lot pool and main-heap core behaviour when
+  squares are raised in bursts (s3 docs/344 §9: cores are never returned, so ten scattered squares raised one
+  after another may hold more than their sum). None of these needs a new tool: `[MemDiag]` largest-free lines
+  and the P1 probe cover them.
 
 ## 1. The three options
 
@@ -337,10 +412,36 @@ with imposters standing in longer. Walking Sims are never the problem.
   machines to run from sidecar records with no `SimDescription` in memory, which they do not do today (§8 Q3).
 - Not seamless. A thin 2048 m world loads in 43 s [measured 014]; a filled one is longer [inferred, unmeasured on
   the Apex baseline]. Kill line 90 s (docs/012 O8).
-- EA's travel leaves the rest of the household frozen in the home world. That is vanilla behaviour for travel,
-  but it is not what a continuous world suggests. Rule proposed: the whole household present in the world
-  crosses together, or the crossing is refused (§8 Q1).
 - Objects cross only in an inventory (EA's travel rule).
+
+### 4.3 Split household at the world switch (Rodney 2026-11-26: allowed)
+
+Household Sims may be in different region worlds. The ones not in the loaded world are frozen as EA's travel
+freezes the Sims at home.
+
+- **What freezes.** The whole world they stand in, not only the Sims: its `.nhd` is written by EA's travel save
+  and nothing in it advances while it is not loaded. Clock, needs, queues, alarms, relationships, the lots and
+  the NPCs around the frozen Sims all stay as saved. This is the only form that keeps a frozen household Sim
+  exact: if the far machines advanced that world's NPCs and lots, the household Sim would wake in a world that
+  moved without it.
+- **So a world is in one of three states:** loaded; frozen (it holds at least one household, selected or
+  unknown-scope Sim: EA's save is the whole truth, **no far machine runs on it**, no catch-up at return); far
+  (no such Sim in it: the machines evaluate it at the next load, §4.2).
+- **Household rules.** A frozen household Sim has no far record and sits in `Excluded` (s3 docs/345 §10); no
+  model, no drift, no motive curve, no computed place. `[Experimental] HouseholdToo` does not apply. On load EA
+  restores it from its own save, bit for bit what a vanilla travel return gives.
+- **Clocks.** Each world keeps its own clock, as EA's travel does [community]. A Sim that spends three days in
+  world B returns to a world A that stands where it was left. That is vanilla travel behaviour and is kept; a
+  shared clock would need the frozen Sims to age without being simulated, which is a fake.
+- **What the player sees.** Frozen household Sims stay in the household panel, greyed and not selectable, with
+  the name of their region. Choosing one offers "switch to this region": a world switch (loading screen) that
+  freezes the current world and loads theirs. From a neighbour's proxy they are not drawn.
+- **New against EA's travel** [inferred, RG-3 must show both]: (1) a switch that carries no Sim, to take control
+  of the ones already there; EA's return always brings the travellers home; (2) leaving a traveller in a world
+  that is then frozen with it; EA keeps travellers in the travel save, not in the destination's `.nhd`
+  [inferred from the `TravelDB.package` role, s3 docs/15]. If EA's path cannot do either, the fallback is
+  Rodney's earlier option: the household present crosses together.
+- **Sidecar.** One line per world: state (frozen or far), leave time, household Sim ids in it. No Sim data.
 
 ## 5. Caps beaten, per option
 
@@ -391,17 +492,16 @@ Order: S1 now (no game, no dependency), RG-F's static half beside it. RG-1 and R
 
 ## 8. Open
 
-1. **Q1 for Rodney:** at level 2, may a crossing require the whole household present in the world to cross
-   together (EA's travel otherwise freezes the Sims left behind)? Not needed for level 1.
+1. ~~Q1~~ answered 2026-11-26: split allowed, frozen as in EA's travel; design in §4.3. Left for RG-3: whether
+   EA's travel path can switch with no Sim and can leave a traveller in a frozen world.
 2. S1 (above).
 3. Whether the far machines can evaluate from a sidecar snapshot alone, with no `SimDescription` or lot shell in
    memory (level 2 only; EA holds Sims of other worlds as `MiniSimDescription`, s3 docs/324 §5.1).
 4. The camera clamp routine is still not found (docs/006 Open 2). Level 2 needs it to look across an edge.
 5. Lots per second at page-in (RG-2) and the load time of a filled region world (RG-3).
 6. The imposter model format, if RG-4 is to reuse EA's imposters instead of boxes.
-7. **Q7 for Rodney:** with household Sims spread over many distant squares the rings shrink to each Sim's own
-   squares (§T.5). If even that does not fit, nothing is taken from a household Sim: the mod logs it and free
-   memory drops under the 800 MB line. Accept, or cap such worlds in the world check?
+7. ~~Q7~~ answered in §H: the full spread fits at the minimum and a harder floor (lot and targets) always fits;
+   the three measurements of §H.3 replace the estimates.
 8. Edit Town and map view on a world that is not resident (§T.3): which Edit Town actions may wait for a page-in.
 9. D2 lots at save time: saved as parked lots with their park stamp, or written back as pages (docs/007 P4 with
    s3 docs/350 §9.4, where `FlushAtSave=0` is reserved for this).
@@ -423,6 +523,9 @@ Order: S1 now (no game, no dependency), RG-F's static half beside it. RG-1 and R
 | I-019-8 | One viewer cluster (9 squares D3, 16 squares D2) holds 220-499 MB of content, +28-67 MB over a resident town | inferred from docs/011 rows 2-8, 10, 13 and docs/012 §3.1, even density assumed | docs/012 M2, F1 |
 | I-019-9 | A step from D1 to D2 stalls the sim thread 20-100 ms per ordinary lot | inferred, nothing measured | RG-2 |
 | I-019-10 | EA's distance fog is not drawn by the path-traced bridge | inferred | RG-F |
+| V-019-3 | A household holds at most 10 members, at most 8 humans and at most 6 pets | verified (decompiled `Household.CanAddSpeciesToHousehold`) | - |
+| I-019-11 | Ten own squares at D3 are 120-270 MB and fit on 4096 m and 8192 m, except at the high floor with dense squares on 8192 m | inferred (rates of docs/011, floor of docs/012, free block measured in s3 docs/320 §4.2) | §H.3 measurements |
+| I-019-12 | A world holding a frozen household Sim must be frozen as a whole for that Sim to stay exact | inferred | RG-3 |
 
 ## 10. Method
 
