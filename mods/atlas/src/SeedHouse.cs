@@ -48,7 +48,7 @@ namespace Atlas
         static readonly List<Household> sPending = new List<Household>();                 // evicted, dispose not yet run
         static readonly List<WeakReference> sGone = new List<WeakReference>();            // evicted descriptions and households
         static readonly Dictionary<string, int> sPromoted = new Dictionary<string, int>();
-        static int cCreated, cCreateFail, cIdClash, cEvicted, cTraitMiss, cCareerMiss, cPasses, cSaveOutside, cRelStripped, cGateRefused, cSavePromoted;
+        static int cCreated, cCreateFail, cIdClash, cEvicted, cTraitMiss, cCareerMiss, cPasses, cSaveOutside, cRelStripped, cGateRefused, cSavePromoted, cEvictLeft = -1;
 
         public static int LiveCount { get { return sLive.Count; } }
         public static bool IsTransient(Household h) { return h != null && sLive.ContainsKey(h.HouseholdId); }
@@ -335,6 +335,7 @@ namespace Atlas
             GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
             int n = 0;
             foreach (WeakReference w in sGone) if (w.IsAlive) n++;
+            cEvictLeft = n;
             return n;
         }
 
@@ -393,7 +394,7 @@ namespace Atlas
 
         public static void Quit()
         {
-            sLive.Clear(); sPending.Clear(); sGone.Clear();
+            sLive.Clear(); sPending.Clear(); sGone.Clear(); cEvictLeft = -1;
         }
 
         public static string Counters()
@@ -413,6 +414,9 @@ namespace Atlas
             r["pending"] = sPending.Count; r["traitMiss"] = cTraitMiss; r["careerMiss"] = cCareerMiss; r["relStripped"] = cRelStripped;
             r["saveOutside"] = cSaveOutside; r["savePromoted"] = cSavePromoted; r["gateRefused"] = cGateRefused;
             int t = 0; foreach (int v in sPromoted.Values) t += v; r["promoted"] = t;
+            r["evictLeft"] = cEvictLeft;  // -1 = no leak check yet
+            foreach (string k in SeedRules.kVerdicts) { int n; r["promote." + k] = sPromoted.TryGetValue(k, out n) ? n : 0; }
+            int sv; r["promote.save"] = sPromoted.TryGetValue("save", out sv) ? sv : 0;
         }
     }
 }
