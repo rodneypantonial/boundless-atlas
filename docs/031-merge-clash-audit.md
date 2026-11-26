@@ -526,3 +526,35 @@ W8192 212/212 (rundll32 on the merged `atlas.asi`); script build PASS; freeze 44
 store unit and round trip (`atlas-oop` and `oop.cpp` unchanged; they need an Apex PR #158 checkout). No game run. Staged:
 s3 `game-copy/atlas-main6/` (`atlas.asi` sha256 `65cea354...`, `atlas-oop.dll` `db70f9aa...` = atlas-main5) and
 `game-copy/mod-sets/atlas-main6/` (`atlas.package` `19490a39...`); s3 queue `atlas-born-paged-1126` repinned to it.
+
+## 14. Own script stream reader and constructor census on main (2026-11-27, 0.3.12)
+
+Merged `feature/stream-reader-1126` (b840469, docs/035 §1-8, with its rule-review fixes) as f3d9348, then
+`feature/ctor-census-1126` (769fbbe, built on it, docs/035 §9-10) as b2992a5, each with `git merge --no-ff` in a
+temporary worktree on 88a440c; main fast-forwarded. Start line `atlas 0.3.12 p1=2 loadA=4 w8192=1 rings=2 fz=1 rebase=2
+oop=1 seed=1 born=2` (the reader has no field of its own; its start line is `atlas:reader start ... sr 2`).
+
+Text conflicts: `pagedlots.cpp` (Boot: the branch's direct `mono_add_internal_call` loop against main's `AtlasIcallsAdd`;
+both `#include`s of `born.inl` and `streamreader.inl`; `LoaderAInstall` also runs `StreamReaderInit`), `PagedLots.cs`
+(born and reader declarations; `WorldQuit` keeps main's `Has(kP1)` guard plus the branch's `OwnReader.End`),
+`docs/index.md` (the ctor-census branch's docs/035 line).
+
+Merge fixes:
+- **Group 9 `reader`.** `OwnReader`, `LoadAState`, `ScriptStream` and `ClassInited` are their own group
+  (`kIcGroupReader`, `AtlasNative.kReader`), registered through `AtlasIcallsAdd` after P1 and born with `Probe=1`
+  whatever `OwnReader` says (`OwnReader(5)` stays 0 until loader A's install read the switches). P1 keeps its 24 calls
+  and its `probe on` line. Log line `atlas:icalls reader: 4 registered ...`. `AtlasNative.Groups()` answers `reader`.
+- **`ReaderGame.cs` asks `Has(kReader)`** in `Install`, `Tick`, `End` and `Inited` (the `ClassInited` callback, -1 =
+  unknown without the group). The branch's `Install` probed by calling `OwnReader(5)` inside a catch and retried at
+  startup-app and world-load start: the second-call crash of §12 on any build without the calls.
+
+Self-checks of the merged build (b2992a5): P1 30/30, physics 14/14, loader A 20/20, born 22/22, reader 13/13, rings
+41/41, rebase 195/195, W8192 212/212 (rundll32 on the merged `atlas.asi`, `/W4 /WX`); script build PASS; freeze
+440/440, savebracket 17/17, seedsims 53333/53333; `stream-reader-check` 76/76 (synthetic), `ctor-census` 11/11
+(self-test); world-empty, world-pack, world-stitch, lot-census, atlas-oop-install, caw-run, caw-setup, caw-b7. Not
+rerun: recorded-save stream checks (`--save`), store unit and round trip (`atlas-oop` unchanged). No game run. Staged:
+s3 `game-copy/atlas-main7/` (`atlas.asi` sha256 `048d509e...`, `atlas-oop.dll` `db70f9aa...` = atlas-main6) and
+`game-copy/mod-sets/atlas-main7/` (`atlas.package` `cfbca586...`); s3 queue `atlas-ctor-rules-1126` (branch
+`feature/atlas-ctor-rules-1126` c9fb368b7) repinned to it: version regex `0\.3\.12`, `atlas:icalls reader` required,
+`atlas:icalls ... SKIP` forbidden, and the repro waits for the `p1` and `reader` flags instead of `OwnReader.sLines`.
+Dry-run 5/5. The older s3 queue `atlas-stream-reader-1126` is not repinned.
