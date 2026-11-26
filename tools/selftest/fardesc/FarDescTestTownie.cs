@@ -10,7 +10,7 @@ static partial class FarDescTest
         Check(FarDescCore.CompareStoreOrder(5, 9, 3, 6, 1, 0) < 0 && FarDescCore.CompareStoreOrder(5, 2, 9, 5, 3, 0) < 0
             && FarDescCore.CompareStoreOrder(5, 2, 1, 5, 2, 4) < 0 && FarDescCore.CompareStoreOrder(5, 2, 4, 5, 2, 4) == 0
             && FarDescCore.CompareStoreOrder(7, 1, 0, 5, 9, 9) > 0, "store order: eviction stamp, then group, then place in the group");
-        TownieFilters(); TownieWord(); TownieWindow(); TownieZombie(); TownieScan();
+        TownieFilters(); TownieWord(); TownieWindow(); TownieZombie(); TownieScan(); TownieStoreSort(); TownieWedding(); TownieOneShot();
     }
 
     static FarDescCore.Facets Row(uint ageGenderSpecies, int flags)
@@ -120,5 +120,49 @@ static partial class FarDescTest
         int[] hits = new int[5];
         for (int st = 0; st < 5; st++) { drop.Clear(); hits[FarDescRulesTownie.Scan(5, st, s, drop)]++; }
         Check(hits[1] == 2 && hits[4] == 3, "gap rule: index 1 from starts 0-1, index 4 from starts 2-4");
+    }
+
+
+    // the store order as FarDesc.FarSimIds sorts it: (eviction stamp, group, place); members of one group keep their place order
+    static void TownieStoreSort()
+    {
+        long[] stamp = { 9, 5, 5, 5, 5, 7 }; ulong[] grp = { 1, 8, 3, 3, 3, 2 }; int[] place = { 0, 0, 2, 0, 1, 0 };
+        List<int> ids = new List<int>(new int[] { 0, 1, 2, 3, 4, 5 });
+        ids.Sort(delegate(int a, int b) { return FarDescCore.CompareStoreOrder(stamp[a], grp[a], place[a], stamp[b], grp[b], place[b]); });
+        Check(string.Join(",", ids.ConvertAll(delegate(int i) { return i.ToString(); }).ToArray()) == "3,4,2,1,5,0",
+            "store sort: tick 5 first (group 3 by place 0,1,2, then group 8), tick 7, tick 9");
+    }
+
+    // the wedding's read plan: draw at the first can-wed read, relatives at the first related read, empty at the second,
+    // fallback guests at every young-adult read after that; anything else runs EA's read unchanged
+    static void TownieWedding()
+    {
+        int R = FarDescRulesTownie.kReadRelated, C = FarDescRulesTownie.kReadCanWed, Y = FarDescRulesTownie.kReadYoung, O = FarDescRulesTownie.kReadOther;
+        int step = 0; List<int> got = new List<int>();
+        foreach (int read in new int[] { O, Y, R, C, O, C, R, Y, R, R, Y, Y }) got.Add(FarDescRulesTownie.WeddingStep(ref step, read));
+        int N = FarDescRulesTownie.kWedNone;
+        int[] want = { N, N, N, FarDescRulesTownie.kWedDraw, N, N, FarDescRulesTownie.kWedRelatives, FarDescRulesTownie.kWedFallback,
+            FarDescRulesTownie.kWedEmpty, N, FarDescRulesTownie.kWedFallback, FarDescRulesTownie.kWedFallback };
+        bool ok = got.Count == want.Length;
+        for (int i = 0; ok && i < want.Length; i++) ok = got[i] == want[i];
+        Check(ok && step == 3, "wedding reads: draw once, relatives once, then empty once, fallback per young read; early or repeated reads untouched");
+        step = 0;
+        Check(FarDescRulesTownie.WeddingStep(ref step, Y) == N && FarDescRulesTownie.WeddingStep(ref step, R) == N && step == 0,
+            "wedding reads: no young or related narrowing before the first can-wed read");
+    }
+
+    // a narrowed read is served once, and an unserved one is reported at the end of the wrapped body
+    static void TownieOneShot()
+    {
+        FarDescRulesTownie.OneShot<int> s = new FarDescRulesTownie.OneShot<int>();
+        int v;
+        Check(!s.Take(out v) && !s.Disarm(), "one-shot: nothing armed, nothing taken, nothing unused");
+        s.Arm(3);
+        Check(s.Take(out v) && v == 3 && !s.Take(out v) && v == 0 && !s.Disarm(), "one-shot: armed value taken once, the next read gets EA's list");
+        s.Arm(1);
+        Check(s.Armed && s.Disarm() && !s.Armed && !s.Take(out v), "one-shot: an untaken read reports unused at disarm and is gone after");
+        FarDescRulesTownie.OneShot<string> h = new FarDescRulesTownie.OneShot<string>();
+        h.Arm("site"); string w;
+        Check(h.Take(out w) && w == "site" && !h.Disarm(), "one-shot: household narrowing taken by the one read");
     }
 }

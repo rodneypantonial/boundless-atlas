@@ -14,6 +14,7 @@ static partial class FarDescTest
         CareerDrawN();
         CareerInterleave();
         CareerStage();
+        CareerProfessors();
     }
 
     static bool HumanAge(FarDescCore.Facets f, uint ages)
@@ -157,5 +158,22 @@ static partial class FarDescTest
         FarDescRulesCareer.Call n = new FarDescRulesCareer.Call { Self = y, Prev = c };
         Check(FarDescRulesCareer.Stage(n, x, 3) == null && c.N == 3 && FarDescRulesCareer.Stage(n, y, 0) == n, "Stage: a nested site call on another object neither matches nor counts for the outer one");
         Check(FarDescRulesCareer.Stage(null, x, 0) == null, "Stage: no site call, EA's draw method");
+    }
+
+
+    // professor refresh: vacant degrees up front; per degree the first tier that yields wins, a stop ends the search
+    static void CareerProfessors()
+    {
+        List<int> v = FarDescRulesCareer.Vacant(1, 6, delegate(int d) { return d == 2 || d == 5; });
+        Check(v.Count == 4 && v[0] == 1 && v[1] == 3 && v[2] == 4 && v[3] == 6, "professors: vacant degrees in degree order, held ones skipped");
+        List<int> asked = new List<int>();
+        object r = FarDescRulesCareer.FirstTier(3, delegate(int t, out bool stop) { asked.Add(t); stop = false; return t == 1 ? "free adult" : null; });
+        Check((string)r == "free adult" && asked.Count == 2, "professors: tier 1 wins after tier 0 is empty, tier 2 (new household) never asked");
+        asked.Clear();
+        r = FarDescRulesCareer.FirstTier(3, delegate(int t, out bool stop) { asked.Add(t); stop = t == 1; return null; });
+        Check(r == null && asked.Count == 2, "professors: a lost load at tier 1 stops before the created household");
+        asked.Clear();
+        r = FarDescRulesCareer.FirstTier(3, delegate(int t, out bool stop) { asked.Add(t); stop = false; return t == 2 ? "made" : null; });
+        Check((string)r == "made" && asked.Count == 3, "professors: created household only when tiers 0 and 1 are empty");
     }
 }

@@ -191,53 +191,70 @@ namespace Atlas
     // Swapped bodies. Instance hooks: `this` is the game object (AcademicCareer is static); stubs receive EA's bodies.
     public class FdCareerHook
     {
-        // ---- AcademicCareer.RefreshProfessors (static), spec rewrite: for each degree without a valid living
-        // professor, the pick is uniform over the first non-empty pool of (1) professors of that degree, (2) adults and
-        // elders with no occupation, (3) the young adults and up of a created household whose young adults were made
-        // adults; pools come from households that are not special, active or travelling. The pick leaves its job and is
-        // enrolled as that degree's professor (EA's own EnrollSimInAcademicCareer), promoted when enrolled. ----
+        // ---- AcademicCareer.RefreshProfessors (static), spec rewrite (docs/045 §8.2). What it does: every degree whose
+        // recorded professor is missing, invalid or dead gets a new one. Who: uniform over the first pool tier that has
+        // anyone: (0) Sims already working as professors of that degree, (1) adults and elders with no occupation,
+        // (2) the young adults and up of a newly created household (its young adults made adults). Pools hold humans of
+        // households that are not special, active or travelling; stored Sims join tiers 0 and 1 (rejection draw, only
+        // drawn ones load). The new professor leaves any job and is enrolled for the degree by EA's own
+        // EnrollSimInAcademicCareer, then promoted. If a drawn stored Sim could not come back, the degree waits (no
+        // household is created for it this time). ----
+        static bool sProfChanged;  // EA state changed in this refresh: EA's body must not run after an error
         public static void RefreshProfessorsHook()
         {
             if (!FarDescSitesCareer.Active()) { RefreshProfessorsOrig(); return; }
-            bool side = false;
-            try { RefreshProfessorsStored(ref side); }
-            catch (Exception e) { FarDescSitesCareer.SiteError("AcademicCareer.RefreshProfessors", e); if (!side) RefreshProfessorsOrig(); }
+            sProfChanged = false;
+            try { RefreshProfessorsStored(); }
+            catch (Exception e) { FarDescSitesCareer.SiteError("AcademicCareer.RefreshProfessors", e); if (!sProfChanged) RefreshProfessorsOrig(); }
         }
 
-        static void RefreshProfessorsStored(ref bool side)
+        static void RefreshProfessorsStored()
         {
             FarDesc.Count("mhSiteCareer");
-            Dictionary<AcademicDegreeNames, ulong> prof = FarDescSitesCareer.Professors();
-            int site = FarDescSitesCareer.Key("AcademicCareer.RefreshProfessors");
-            for (int i = 1; i < 7; i++)
-            {
-                AcademicDegreeNames deg = (AcademicDegreeNames)i;
-                ulong id; prof.TryGetValue(deg, out id);
+            Dictionary<AcademicDegreeNames, ulong> record = FarDescSitesCareer.Professors();
+            List<int> vacant = FarDescRulesCareer.Vacant(1, 6, delegate(int d) {
+                ulong id; record.TryGetValue((AcademicDegreeNames)d, out id);
                 SimDescription cur = SimDescription.Find(id);
-                if (cur != null && cur.IsValidDescription && !cur.IsDead) continue;
-                Predicate<Household> walk = delegate(Household h) { return !h.IsSpecialHousehold && h != Household.ActiveHousehold && !h.IsTravelHousehold; };
-                Predicate<SimDescription> isProf = delegate(SimDescription d) {
+                return cur != null && cur.IsValidDescription && !cur.IsDead;
+            });
+            foreach (int d in vacant)
+            {
+                AcademicDegreeNames deg = (AcademicDegreeNames)d;
+                SimDescription pro = (SimDescription)FarDescRulesCareer.FirstTier(3, delegate(int tier, out bool stop) { return ProfessorTier(deg, tier, out stop); });
+                if (pro == null) continue;
+                sProfChanged = true;
+                if (pro.Occupation != null) pro.Occupation.LeaveJob(false, Career.LeaveJobReason.kTransfered);
+                if (AcademicCareer.EnrollSimInAcademicCareer(pro, deg, (uint)FarDescSitesCareer.CourseCount())) pro.Occupation.PromoteSim();
+            }
+        }
+
+        static int sProfLoadFails;  // FarDesc.LoadFailures when the degree's search began
+        static SimDescription ProfessorTier(AcademicDegreeNames deg, int tier, out bool stop)
+        {
+            stop = false;
+            int site = FarDescSitesCareer.Key("AcademicCareer.RefreshProfessors");
+            Predicate<Household> eligible = delegate(Household h) { return !h.IsSpecialHousehold && h != Household.ActiveHousehold && !h.IsTravelHousehold; };
+            if (tier == 0)
+            {
+                sProfLoadFails = FarDesc.LoadFailures;
+                Predicate<SimDescription> teaches = delegate(SimDescription d) {
                     AcademicCareer ac = d != null ? d.OccupationAsAcademicCareer : null;
                     return ac != null && ac.IsProfessor && ac.DegreeInformation != null && ac.DegreeInformation.AcademicDegreeName == deg;
                 };
-                Predicate<SimDescription> isFree = delegate(SimDescription d) { return (d.Adult || d.Elder) && d.CareerManager.Occupation == null; };
-                int lf = FarDesc.LoadFailures;
-                SimDescription pick = FarDesc.Pick(site, FarDescSitesCareer.Walk(walk, isProf), FarDescRulesCareer.InCareer(FarDescCore.Key32(OccupationNames.AcademicCareer.ToString())),
-                    delegate(SimDescription d) { return FarDescSitesCareer.HumanOf(d) && walk(d.Household) && isProf(d); });
-                if (pick == null)
-                    pick = FarDesc.Pick(site, FarDescSitesCareer.Walk(walk, isFree), FarDescRulesCareer.AdultElderFree(),
-                        delegate(SimDescription d) { return FarDescSitesCareer.HumanOf(d) && walk(d.Household) && isFree(d); });
-                if (pick == null && FarDescSitesCareer.LostLoad(lf)) continue;
-                side = true;  // from here EA's state changes (household made, job left, enrolled)
-                if (pick == null)
-                {
-                    List<SimDescription> made = FarDescSitesCareer.YoungAdultUp(FarDescSitesCareer.CreateFallbackHousehold(true));
-                    if (made.Count > 0) pick = RandomUtil.GetRandomObjectFromList(made);
-                }
-                if (pick == null) continue;
-                if (pick.Occupation != null) pick.Occupation.LeaveJob(false, Career.LeaveJobReason.kTransfered);
-                if (AcademicCareer.EnrollSimInAcademicCareer(pick, deg, (uint)FarDescSitesCareer.CourseCount())) pick.Occupation.PromoteSim();
+                return FarDesc.Pick(site, FarDescSitesCareer.Walk(eligible, teaches), FarDescRulesCareer.InCareer(FarDescCore.Key32(OccupationNames.AcademicCareer.ToString())),
+                    delegate(SimDescription d) { return FarDescSitesCareer.HumanOf(d) && eligible(d.Household) && teaches(d); });
             }
+            if (tier == 1)
+            {
+                Predicate<SimDescription> idle = delegate(SimDescription d) { return (d.Adult || d.Elder) && d.CareerManager.Occupation == null; };
+                SimDescription d1 = FarDesc.Pick(site, FarDescSitesCareer.Walk(eligible, idle), FarDescRulesCareer.AdultElderFree(),
+                    delegate(SimDescription d) { return FarDescSitesCareer.HumanOf(d) && eligible(d.Household) && idle(d); });
+                stop = d1 == null && FarDescSitesCareer.LostLoad(sProfLoadFails);
+                return d1;
+            }
+            sProfChanged = true;  // a household is made from here on
+            List<SimDescription> made = FarDescSitesCareer.YoungAdultUp(FarDescSitesCareer.CreateFallbackHousehold(true));
+            return made.Count > 0 ? RandomUtil.GetRandomObjectFromList(made) : null;
         }
         public static void RefreshProfessorsOrig() { }
 

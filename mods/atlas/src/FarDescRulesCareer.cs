@@ -86,5 +86,28 @@ namespace Atlas
             if (top == null || top.Self != self) return null;
             return top.N++ == stage ? top : null;
         }
+
+        // ---- professor refresh (spec: docs/045 §8.2). A degree needs a professor when the one on record is missing,
+        // invalid or dead; filling one degree never changes another's record, so the vacant set is taken up front.
+        // Each vacant degree then takes the first pool tier that yields a Sim; a tier may also end the search
+        // (stop: a drawn stored Sim could not come back, so the later tiers must not run). ----
+        public delegate bool HeldFn(int degree);
+        public static List<int> Vacant(int first, int last, HeldFn held)
+        {
+            List<int> l = new List<int>();
+            for (int d = first; d <= last; d++) if (!held(d)) l.Add(d);
+            return l;
+        }
+        public delegate object TierFn(int tier, out bool stop);
+        public static object FirstTier(int tiers, TierFn tier)
+        {
+            for (int t = 0; t < tiers; t++)
+            {
+                bool stop;
+                object r = tier(t, out stop);
+                if (r != null || stop) return r;
+            }
+            return null;
+        }
     }
 }

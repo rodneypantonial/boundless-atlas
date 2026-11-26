@@ -108,5 +108,30 @@ namespace Atlas
             }
             return -1;
         }
+
+        // ---- the wedding's narrowed reads (FarDescSitesTownie.WeddingRead): which part of the pre-drawn wedding a townie
+        // read gets, by the read's predicate and how far the wedding got. Reads the plan does not expect get kNone (EA's
+        // read then runs unchanged). ----
+        public const int kReadCanWed = 0, kReadRelated = 1, kReadYoung = 2, kReadOther = -1;
+        public const int kWedNone = 0, kWedDraw = 1, kWedRelatives = 2, kWedEmpty = 3, kWedFallback = 4;
+        public static int WeddingStep(ref int step, int read)
+        {
+            if (read == kReadCanWed && step == 0) { step = 1; return kWedDraw; }
+            if (read == kReadRelated && step == 1) { step = 2; return kWedRelatives; }
+            if (read == kReadRelated && step == 2) { step = 3; return kWedEmpty; }
+            if (read == kReadYoung && step >= 2) return kWedFallback;
+            return kWedNone;
+        }
+
+        // A narrowed read armed for one call: the first Take gets the value and clears it; Disarm at the end of the
+        // wrapped body clears it and says whether it was never taken (counted mhNarrowUnused).
+        public sealed class OneShot<T>
+        {
+            T mValue; bool mArmed;
+            public void Arm(T v) { mValue = v; mArmed = true; }
+            public bool Take(out T v) { v = mValue; bool was = mArmed; mArmed = false; mValue = default(T); return was; }
+            public bool Disarm() { bool unused = mArmed; mArmed = false; mValue = default(T); return unused; }
+            public bool Armed { get { return mArmed; } }
+        }
     }
 }

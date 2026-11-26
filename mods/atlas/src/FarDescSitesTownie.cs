@@ -332,23 +332,24 @@ namespace Atlas
         internal static List<SimDescription> WeddingRead(Wed w, Predicate<SimDescription> pred)
         {
             IntPtr m = pred.Method.MethodHandle.Value;
-            if (m == sCanWed && w.Step == 0)
+            int read = m == sCanWed ? FarDescRulesTownie.kReadCanWed : m == sRelated ? FarDescRulesTownie.kReadRelated
+                : m == sYoung ? FarDescRulesTownie.kReadYoung : FarDescRulesTownie.kReadOther;
+            int act = FarDescRulesTownie.WeddingStep(ref w.Step, read);
+            if (act == FarDescRulesTownie.kWedDraw)
             {
-                w.Step = 1;
                 List<SimDescription> pool = FdTownieHooks.WhereOrig(pred);
                 try { WeddingDraw(w, pred, pool); }
                 catch (Exception e) { w.Off = true; Fail("ResortManager.TryHaveWedding", e); return pool; }  // EA's body over the residents
                 w.First = One(w.A);
                 return w.First;
             }
-            if (m == sRelated && w.Step == 1)
+            if (act == FarDescRulesTownie.kWedRelatives)
             {
-                w.Step = 2;
                 if (w.A != null && w.A.Partner == null && w.B != null) w.First.Add(w.B);
                 return new List<SimDescription>(w.Rel);
             }
-            if (m == sRelated && w.Step == 2) { w.Step = 3; return new List<SimDescription>(); }
-            if (m == sYoung && w.Step >= 2)
+            if (act == FarDescRulesTownie.kWedEmpty) return new List<SimDescription>();
+            if (act == FarDescRulesTownie.kWedFallback)
             {
                 List<SimDescription> l = new List<SimDescription>();
                 if (w.FallAt < w.Fall.Count) l.Add(w.Fall[w.FallAt++]);
@@ -577,12 +578,12 @@ namespace Atlas
 
     public static class FdTownieHooks
     {
-        static int sMode;                 // narrows the next AllTownieSimDescriptions() call once: 1 show NPC, 2 zombie, 3 chef
+        static readonly FarDescRulesTownie.OneShot<int> sMode = new FarDescRulesTownie.OneShot<int>();                 // narrows the next AllTownieSimDescriptions() call once: 1 show NPC, 2 zombie, 3 chef
         static SimDescription sChef;      // mode 3: the drawn chef (null: [])
-        static string sHhSite;            // narrows the next GetTownieHouseholds() call once to the household drawn for it
+        static readonly FarDescRulesTownie.OneShot<string> sHhSite = new FarDescRulesTownie.OneShot<string>();            // narrows the next GetTownieHouseholds() call once to the household drawn for it
         static FarDescSitesTownie.Wed sWed;  // set while EA's TryHaveWedding runs
 
-        internal static void Clear() { sMode = 0; sChef = null; sHhSite = null; sWed = null; }
+        internal static void Clear() { sMode.Disarm(); sChef = null; sHhSite.Disarm(); sWed = null; }
 
         public static List<SimDescription> WhereHook(Predicate<SimDescription> pred)
         {
@@ -601,8 +602,8 @@ namespace Atlas
 
         public static List<SimDescription> AllHook()
         {
-            int mode = sMode; sMode = 0;
-            if (mode == 0 || !FarDesc.FarActive) return AllOrig();
+            int mode;
+            if (!sMode.Take(out mode) || !FarDesc.FarActive) return AllOrig();
             if (mode == 3) { SimDescription c = sChef; sChef = null; return FarDescSitesTownie.One(c); }
             try { return mode == 1 ? FarDescSitesTownie.ShowNpc(AllOrig()) : FarDescSitesTownie.Zombie(AllOrig()); }
             catch (Exception e) { FarDescSitesTownie.Fail(mode == 1 ? "NPCShowManager.GetRandomNPC" : "LunarCycleManager.PossiblySpawnZombie", e); return AllOrig(); }
@@ -611,8 +612,8 @@ namespace Atlas
 
         public static List<Household> TownHook()
         {
-            string site = sHhSite; sHhSite = null;
-            if (site == null || !FarDesc.FarActive) return TownOrig();
+            string site;
+            if (!sHhSite.Take(out site) || site == null || !FarDesc.FarActive) return TownOrig();
             try { return FarDescSitesTownie.OneHousehold(site, TownOrig()); }
             catch (Exception e) { FarDescSitesTownie.Fail(site, e); return TownOrig(); }
         }
@@ -622,7 +623,7 @@ namespace Atlas
         public static void ShowNpcHook(ref Sim npc, ref Lot lot, bool tips, bool careerLow)
         {
             if (!FarDesc.FarActive) { ShowNpcOrig(ref npc, ref lot, tips, careerLow); return; }
-            sMode = 1;
+            sMode.Arm(1);
             try { ShowNpcOrig(ref npc, ref lot, tips, careerLow); } finally { Disarm(); }
         }
         public static void ShowNpcOrig(ref Sim npc, ref Lot lot, bool tips, bool careerLow) { }
@@ -630,21 +631,22 @@ namespace Atlas
         public static void ZombieHook()
         {
             if (!FarDesc.FarActive) { ZombieOrig(); return; }
-            sMode = 2;
+            sMode.Arm(2);
             try { ZombieOrig(); } finally { Disarm(); }
         }
         public static void ZombieOrig() { }
 
         internal static void Wedding(FarDescSitesTownie.Wed w) { sWed = w; }
-        internal static void Chef(SimDescription d) { sChef = d; sMode = 3; }
-        internal static void ClearMode() { sMode = 0; sChef = null; }
-        internal static void HouseholdFor(string site) { sHhSite = site; }
+        internal static void Chef(SimDescription d) { sChef = d; sMode.Arm(3); }
+                internal static void HouseholdFor(string site) { sHhSite.Arm(site); }
         // end of the wrapped body: a narrowed read EA never asked for is counted (a mod or callee off the expected
         // path took the read first, or EA gave up before it), then every flag clears
         internal static void Disarm()
         {
-            if (sMode != 0 || sHhSite != null) FarDesc.Count("mhNarrowUnused");
-            sMode = 0; sChef = null; sHhSite = null;
+            bool unused = sMode.Disarm();
+            if (sHhSite.Disarm()) unused = true;
+            if (unused) FarDesc.Count("mhNarrowUnused");
+            sChef = null;
         }
     }
 

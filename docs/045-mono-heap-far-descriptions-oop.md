@@ -287,7 +287,7 @@ exemptions and leak counters (memory rule "no leaks in new builds").
 | MH-3 | File store in `atlas.asi` (`ts3native\atlas\fd\<guid>\work\`, `save\`); the store now lives in the docs/025 64-bit host by default (`Host=1`, protocol 5, §3.8); the file store is the fallback | native self-test 27 checks; host store `native/atlas-oop/test/fd.ps1` |
 | MH-4 | Evict (EA export, fidelity census stored in the record and compared after the real import, put + read back, EA emigration removal with EA's `AddMiniSim`) and materialise (travel-import id rule, household ids restored) | compiles; never run |
 | MH-5 | `SimDescription.Find`, `Household.Find` and `MiniSimDescription.Find` swapped; a miss loads the group, inline also while paused, in CAS, build or a save | gate self-test; never run |
-| MH-6 | Pick engine (superset filter + rejection draw, exact odds self-tested, C-045-6); all 64 sites covered (35 proven, 29 swapped, §8.2) | offline self-test 127 checks; never run |
+| MH-6 | Pick engine (superset filter + rejection draw, exact odds self-tested, C-045-6); all 64 sites covered (35 proven, 29 swapped, §8.2) | offline self-test 138 checks; never run |
 | MH-7 | Aging day adds, daily pair decay, career catch-up (no pay, no bills, `DemotionChecker` once) at materialise | offline closed-form tests |
 | MH-8 | Store commit before EA writes the `.sims3` (gate, order 40; failure refuses the save); with the host the commit flushes `host\` and the game side promotes it to `save\` (a commit past `HostWaitMs` refuses the save); Save As moves the store; resident wins at load | native self-test; never run |
 | MH-9 | NRaas StoryProgression at boot, load or later = stand down, every group loads back | never run |
@@ -406,7 +406,9 @@ Sim is a townie.
 Careers and StoryAction constructors (7, `FarDescSitesCareer.cs`). A pool is empty only when every resident candidate
 and every stored Sim the filter lets through was drawn and refused, so the create-a-household fallbacks never run
 while a stored Sim would qualify; when a drawn stored Sim fails to load, the fallback is skipped (`mhLoadFailSkip`).
-- AcademicCareer.RefreshProfessors (spec rewrite): per degree, uniform over the first non-empty pool (professors of
+- AcademicCareer.RefreshProfessors (spec rewrite, structured from the spec: vacant degrees taken up front, since filling
+  one degree never changes another's record; then a pool-tier ladder, `FarDescRulesCareer.Vacant` / `FirstTier`): per
+  degree, uniform over the first non-empty pool (professors of
   that degree, then free adults and elders, then a created household's young adults made adults); the pick goes through
   EA's `EnrollSimInAcademicCareer`.
 - Daycare.UpdateDaycareChildren: stored households with a toddler or child take uniform places in EA's shuffled walk
@@ -469,7 +471,7 @@ the last sim hour is not evicted again (Prom's teens).
 | I-045-15 | `Lot.VirtualMoveIn` always adds one slot entry and `SetVirtualLot` moves nothing out, so the lot whose count grew is the chosen virtual home | verified (decompile) |
 | I-045-16 | Store order (eviction tick, group id, place) is the order a load-back of every stored group now would append them in | inferred |
 
-**Tests.** `node tools/selftest/fardesc/run.ts` (127 checks, plus the pin-rule fingerprint: `FarDescSites.kPinRulesHash`
+**Tests.** `node tools/selftest/fardesc/run.ts` (138 checks, plus the pin-rule fingerprint: `FarDescSites.kPinRulesHash`
 over the "pin-rules" regions of FarDesc.cs and FarDescCore.cs; a changed pin rule fails until kProven and the swaps are
 re-reviewed), `tools/selftest/fardesc/store.cmd` (27 checks), `native/atlas-oop/test/fd.ps1` (host store, 153 + 42 checks). Game queue: s3
 `tools/harness/queues/atlas-far-desc-1126.json` on branch `feature/atlas-fardesc-queues-1126` (`b3fe13896`, pinned to 0344fc3; OFF, shadow, test moves,
