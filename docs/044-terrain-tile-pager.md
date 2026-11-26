@@ -224,7 +224,7 @@ agent resumes from §5.
   4..256, budgets 10..2^30, caps 50 / 15000 / 35000; every slot and every field) [verified]. Mutation check: one
   flipped diagonal sign fails 20 / 96 [verified]. Run: `tools/selftest/terrainopt/build.cmd`, then
   `python oracle.py <TS3W.exe> out\driver.exe` (about 10 s). Chunk size the game passes: 256 at all four callers
-  (`0xC242C5`, `0xC2431C`, `0xC2435E`, `0xC24F33`), caps 15000 / 35000 [verified] (G-488 closed). Not covered:
+  (`0xC242C5`, `0xC2431C`, `0xC2435E`, `0xC24F33`), per-chunk caps 15000 / 35000 [verified] (G-488 closed). Not covered:
   sizes above 513 (same code path, levels only deeper) [inferred exact]. Next: TP-2.
 - 2026-11-26: **TP-2 built.** Protocol 3 (`atlas_oop.h`): ops 9-15 `TerBegin`, `TerPut`, `TerBuild`, `TerStatus`,
   `TerTiles` (up to 16 tiles of 64 x 64 x 4 bytes per call, zeros past the grid edge), `TerThreshold`, `TerEnd`;
@@ -237,6 +237,73 @@ agent resumes from §5.
   the Apex-host round trip of `run.ps1` needs an Apex checkout and was not run]. Host timing, synthetic rolling
   terrain, Release x64, this machine with a game chain running: N 2049 build 52 ms + threshold 57 ms; **N 8193
   build 879 ms + threshold 1,026 ms** [measured, noisy] (`driver.exe --bench <count>`). Next: TP-3 (game side).
+- 2026-11-26: **stopped at the TP-2 / TP-3 boundary** (clean: TP-1 and TP-2 are committed, checked offline, and
+  change nothing in the game; `atlas.asi` is untouched apart from the shared protocol header). TP-3 handoff below.
+
+#### TP-3 handoff (game side, `native/atlas/terrainpager.cpp`, new; built into `atlas.asi`)
+
+Start here: this section, §1.1, §2.3-2.4, `native/atlas/terrainopt.h`, `native/atlas-oop/terrain.inl`
+(the ops), `native/atlas/oop.cpp` (`Call`, `HostLost`, the gate), `native/atlas/world8192.cpp` near line 364 (the
+expected-bytes patch helper), `native/atlas/atlas.cpp` (`AtlasPatchesApply`: patches held until the store arms).
+
+1. **Switch and gate.** `[Terrain] TilePager=0` in `atlas.ini`. It needs the region store armed (`[PagedLots]
+   Oop=1`, docs/025 §6.1, no fallback): with the store off or stood down, one line `terrain pager: off (needs the
+   region store)` and nothing is patched. Patches go in from `AtlasPatchesApply` (sim thread, world load start).
+   Before writing, check s3 `node tools/hook-sites.ts --check` and Apex `origin/main` for the five sites (docs/040
+   §3 found none in Apex 4.1.2; s3 360 §6 none in docs/68).
+2. **Sites, expected bytes [verified this pass, Steam 1.67]:**
+   - O1 `0xC883E0` `f3 0f 10 44 24 10` (`movss xmm0,[esp+0x10]`, 6 bytes) -> `jmp` to our replacement, 1 `nop`;
+     trampoline for the stand-down = those 6 bytes + `jmp 0xC883E6`.
+   - O9 `0xC88B30` `8b 44 24 08 81 ec d0 00 00 00` (10 bytes) -> `jmp`; trampoline 10 bytes + `jmp 0xC88B3A`.
+   - O10 `0xC87C30` `53 56 8b f1 8b 06` (6 bytes) -> `jmp`; trampoline + `jmp 0xC87C36`. EA's version frees
+     `[[esi]]` and `[esi]`, then zeroes `[+0x00]`, `[+0x14]`, `[+0x10]`, byte `[+0x34]`, `[+0x08]`; ours does the
+     same field writes for our sentinel.
+   - O4 `0xC885B9` `8b 16 8b 0a 66 8b 54 b9 02` (9 bytes) -> `call stubE` + 4 `nop`.
+   - O5 `0xC88806` `8b 08 8b 11 0f b7 0c 9a` (8 bytes) -> `call stubH` + 3 `nop`.
+3. **O1 replacement** (`__thiscall`, 4 args, `ret 0x10`): arg1 height pointer, arg2 row stride in bytes, arg3 =
+   samples - 1, arg4 float scale. Do exactly EA's field writes: `[+0x30]` = scale, `[+0x0C]` = k (from
+   `topt::size_for(arg3)`), count = arg3 + 1; if N changed, release the old copy (EA's or ours) and set `[+0x08]` = N.
+   Shape check (`topt::shape_ok`, store armed, not host-lost), else jump to the trampoline (vanilla). Then: new
+   generation; `TerBegin`; `TerPut` the rows (`count * 2` bytes each, from arg1 + z * arg2, 15 rows per call at
+   8193); `TerBuild`; poll `TerStatus` every 5 ms until ready (host time about 0.9 s at 8192 m, TP-2; vanilla does
+   the same work on this thread). `[+0x00]` = our sentinel row table: a 4-byte table whose entry 0 points at a
+   `PAGE_NOACCESS` page, so a reader we missed faults at a known address instead of reading garbage (log it with
+   the faulting EIP). Failure or timeout at any step: `TerEnd`, then the trampoline (EA's own allocation, from the
+   still-loaded height map), and the stubs read the vanilla row 0 for this copy (counter `tpStandDown`).
+4. **O9 replacement** (`__thiscall`, 3 args, `ret 0xC`, float in `st(0)`): vanilla object -> trampoline. The four
+   callers push `edx` (15000 or 35000), then `0x100`, then `eax`, so arg1 = triangle budget (`eax`), arg2 = chunk
+   size 256, arg3 = per-chunk cap 15000 / 35000 [verified `0xC242C1..0xC242CB` and the three others]. Ours:
+   `TerThreshold` with a new seq, poll `TerStatus` until `thrSeq` matches (about 1 s at 8192 m), write `[+0x04]`
+   (word), `[+0x10]`, `[+0x18]`, `[+0x1C]`, `[+0x20]`, `[+0x24]`, `[+0x28]`, `[+0x2C]` from `AoTerThr`, return
+   `(float)thr`.
+5. **Stubs** (naked asm). stubE: in `edi` index, `esi` this; out `dx`; keep `eax`, `ebx`, `ebp`, `esi`, `edi`;
+   `ecx`, `edx`, flags free. stubH: in `ebx` index, `eax` this; out `ecx` zero-extended; keep `eax`, `ebx`, `esi`,
+   `edi`, `ebp` and **every XMM register**; `edx` free. Vanilla object (row table not our sentinel): the original
+   three loads. Ours: `z = idx / N`, `x = idx - z * N`, `slot = tbl[(z >> 6) * tw + (x >> 6)]`, read, re-check the
+   slot tag; miss or tag change -> slow path (save all GPRs and XMM, call C).
+6. **Cache** (§2.4): 1,024 slots x 16 KB = 16 MB (`[Terrain] TileBudgetMb=16`), `VirtualAlloc` in 1 MB pieces,
+   tags in the seqlock order of §2.4, clock eviction on the reader's thread only. Lookup table `tw * tw` entries.
+7. **Fetch.** Apex's channel has 8 slots claimed atomically; any thread may call, `Busy` only when all 8 are taken
+   (`oop_channel.h` `OopCall`) [verified in the s3 Apex fork copy]. So the sync miss calls `TerTiles` directly on
+   the reader's thread (one call, 16-256 KB, tens of us; counter `tpMiss`, latency histogram). A call over 500 ms
+   is a host loss for every Apex service, which is why builds and searches are polled jobs. On the first miss in a
+   chunk, fetch the whole chunk box (`[+0x28]` / `[+0x2C]` + 256 vertices = 5 x 5 tiles, two calls).
+8. **Prefetch worker** (own thread): every 100 ms while a copy is live, the chunks around the camera and the
+   selected / household Sims (positions read on the main thread into a small ring; rings.cpp reads the camera) ->
+   tiles not resident -> `TerTiles` in batches of 16. Household Sims are prefetch sources, never skipped (§2.5).
+9. **Leaks and reset:** O10, world quit (`OopWorldQuit`) and host loss drop the cache, the table and the sentinel
+   and send `TerEnd` (the plugin also frees on Forget-all). Counters `tpTiles`, `tpMiss`, `tpHit` (sampled),
+   `tpFetchUs` p50 / p99, `tpBuildMs`, `tpThrMs`, `tpStandDown`; light-key lines: on, build, threshold,
+   stand-down, sentinel fault, quit.
+10. **Offline self-check** (x86 test exe, like `native/atlas-oop/test`): synthetic maps -> `topt::build` as the
+    fake host -> the cache with a budget smaller than the map -> stubE / stubH called through inline asm with the
+    registers set, for every index of every chunk box, compared with the flat array; kept registers and XMM checked
+    after each call; a second thread evicting meanwhile.
+11. **Install:** protocol 3 means `atlas.asi` and `atlas-oop.dll` must come from the same build (Hello refuses a
+    mismatch, D4); `tools/atlas-oop-install.ts` already installs both. Any other branch that touches
+    `atlas_oop.h` must rebase onto the protocol 3 header.
+
+Effort for TP-3: 1.5-2 h build plus the self-check; the TP-4 queue 30-45 min after it (§3).
 
 ## 6. Claims
 
@@ -249,7 +316,9 @@ agent resumes from §5.
 | V-044-5 | `0xC83D70` / `0xC8035E` are per-cell resource loads (type `0xAE39399F`), not array readers | `0xC83D50..0xC83DA2`, `0xC80330..0xC80364` | verified |
 | I-044-1 | Neither the height map nor the copy exists in plain live play | s3 360 §2 (load mode 1) | verified there, not re-read |
 | I-044-2 | The stub costs less per access than vanilla's cache misses | stride-N reads into a 268 MB array | inferred, T-1 |
-| I-044-3 | The host build plus upload takes about as long as EA's in-process build | 025 §9.1 bandwidth; error pass size | inferred, T-1 |
+| I-044-3 | The host build plus upload takes about as long as EA's in-process build | host build 879 ms and threshold 1,026 ms at N 8193 [measured, noisy]; upload about 0.1 s from 025 §9.1; EA's in-process time not measured | inferred, T-1 |
+| V-044-6 | Our copy, error pass and threshold search equal EA's bit for bit on 108 synthetic cases up to N 513 | TP-1 oracle (EA bytes in Unicorn) | verified offline; sizes above 513 inferred |
+| V-044-7 | Apex's channel lets any thread call; `Busy` only when all 8 slots are claimed; a timeout latches host loss | s3 Apex fork `oop_channel.h` `OopCall`, Atlas `oop.cpp` `Call` | verified (fork copy, not Apex `origin/main`) |
 
 ## 7. Open
 
