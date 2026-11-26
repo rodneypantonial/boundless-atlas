@@ -42,15 +42,40 @@ namespace Atlas
         const BindingFlags kStat = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
         internal static readonly string[] kOccult = { "Vampire", "Mermaid", "ServoBot", "Werewolf", "Fairy", "Witch" };
 
+        // every reflected member is bound here, before its swap; a missing one leaves that site unhooked (Enable=1 then
+        // stands down), never a body that half works
         internal static void Apply()
         {
             Type dm = typeof(Demographics), hk = typeof(FdDemoHook);
+            fService = typeof(StoryProgressionService).GetField("sService", kStat); fDemographics = typeof(StoryProgressionService).GetField("mDemographics", kInst);
+            fPushOneShot = typeof(PromSituation).GetField("mPushNpcsOneShot", kInst);
+            mLocalize = typeof(Secrets).GetMethod("LocalizeString", kStat, null, new Type[] { typeof(bool[]), typeof(string), typeof(object[]) }, null);
+            if (fService == null || fDemographics == null) { FarDesc.Say("atlas:fd ERROR step site: StoryProgressionService demographics not found (no demographic swap)"); return; }
             FarDesc.Site("Demographics.Collect", dm, "Collect", Type.EmptyTypes, hk, "CollectHook", "CollectOrig");
             FarDesc.Site("Demographics.ElderDensityDemographic.Value", dm.GetNestedType("ElderDensityDemographic", kStat), "get_Value", Type.EmptyTypes, hk, "ElderHook", "ElderOrig");
             foreach (string o in kOccult)
-                FarDesc.Site("Demographics." + o + "PopulationDemographic.Value", dm.GetNestedType(o + "PopulationDemographic", kStat), "get_Value", Type.EmptyTypes, hk, o + "Hook", o + "Orig");
-            FarDesc.Site("PromSituation.PushAllNpcTeensToLocationOneShot", typeof(PromSituation), "PushAllNpcTeensToLocation", Type.EmptyTypes, hk, "PromHook", "PromOrig");
-            FarDesc.Site("Secrets.GetFormatedString", typeof(Secrets), "GetFormatedString", new Type[] { typeof(Sim), typeof(Sim), typeof(string) }, typeof(FdSecretsHook), "SecretsHook", "SecretsOrig");
+            {
+                Type t = dm.GetNestedType(o + "PopulationDemographic", kStat);
+                FieldInfo c = t != null ? CounterOf(t) : null;
+                if (c == null) { FarDesc.Say("atlas:fd ERROR step site: " + o + "PopulationDemographic counter not found (site stays open)"); continue; }
+                sCounter[t] = c;
+                FarDesc.Site("Demographics." + o + "PopulationDemographic.Value", t, "get_Value", Type.EmptyTypes, hk, o + "Hook", o + "Orig");
+            }
+            if (fPushOneShot != null) FarDesc.Site("PromSituation.PushAllNpcTeensToLocationOneShot", typeof(PromSituation), "PushAllNpcTeensToLocation", Type.EmptyTypes, hk, "PromHook", "PromOrig");
+            else FarDesc.Say("atlas:fd ERROR step site: PromSituation.mPushNpcsOneShot not found (site stays open)");
+            if (mLocalize != null) FarDesc.Site("Secrets.GetFormatedString", typeof(Secrets), "GetFormatedString", new Type[] { typeof(Sim), typeof(Sim), typeof(string) }, typeof(FdSecretsHook), "SecretsHook", "SecretsOrig");
+            else FarDesc.Say("atlas:fd ERROR step site: Secrets.LocalizeString not found (site stays open)");
+        }
+
+        // an exception in a hook's own path: counted (mhSiteError), logged once per site; the hook then gives EA's answer
+        static readonly Dictionary<string, bool> sErrSaid = new Dictionary<string, bool>();
+        internal static void SiteError(string site, Exception e)
+        {
+            FarDesc.Count("mhSiteError");
+            if (sErrSaid.ContainsKey(site)) return;
+            sErrSaid[site] = true;
+            Exception x = e is TargetInvocationException && e.InnerException != null ? e.InnerException : e;
+            FarDesc.Say("atlas:fd ERROR step site " + site + ": " + x.GetType().Name + ": " + x.Message);
         }
 
         // ---- shares (index: group id -> share; dropped at load-back and quit) ----
@@ -115,7 +140,6 @@ namespace Atlas
         static FieldInfo fService, fDemographics;
         internal static Demographics Live()
         {
-            if (fService == null) { fService = typeof(StoryProgressionService).GetField("sService", kStat); fDemographics = typeof(StoryProgressionService).GetField("mDemographics", kInst); }
             object svc = fService != null ? fService.GetValue(null) : null;
             return svc != null && fDemographics != null ? fDemographics.GetValue(svc) as Demographics : null;
         }
@@ -199,18 +223,18 @@ namespace Atlas
             return FarDescDemo.ElderDensity(elders, s.Elders, res.Count, s.Humans);
         }
 
-        static readonly Dictionary<Type, FieldInfo> sCounter = new Dictionary<Type, FieldInfo>();
-        // EA's occult counter of this demographic (its only uint field: m<Occult>sInWorld) over residents plus stored humans
+        static readonly Dictionary<Type, FieldInfo> sCounter = new Dictionary<Type, FieldInfo>();  // bound in Apply
+        // EA's occult counter of a demographic type: its only uint field named m<Occult>sInWorld
+        static FieldInfo CounterOf(Type t)
+        {
+            FieldInfo f = null;
+            foreach (FieldInfo x in t.GetFields(kInst | BindingFlags.DeclaredOnly)) if (x.FieldType == typeof(uint) && x.Name.EndsWith("InWorld")) f = x;
+            return f;
+        }
+        // that counter over residents plus stored humans
         internal static float Occult(object self)
         {
-            FieldInfo f;
-            Type t = self.GetType();
-            if (!sCounter.TryGetValue(t, out f))
-            {
-                foreach (FieldInfo x in t.GetFields(kInst | BindingFlags.DeclaredOnly)) if (x.FieldType == typeof(uint) && x.Name.EndsWith("InWorld")) f = x;
-                sCounter[t] = f;
-            }
-            uint n = f != null ? (uint)f.GetValue(self) : 0u;
+            uint n = (uint)sCounter[self.GetType()].GetValue(self);
             FarDesc.Count("mhDemoShared");
             return FarDescDemo.Ratio(n, Household.EveryHumanSimDescription().Count, Stored().Humans);
         }
@@ -220,8 +244,7 @@ namespace Atlas
         static FieldInfo fPushOneShot;
         internal static void LoadTeens(object prom)
         {
-            if (fPushOneShot == null) fPushOneShot = typeof(PromSituation).GetField("mPushNpcsOneShot", kInst);
-            if (fPushOneShot == null || fPushOneShot.GetValue(prom) != null) return;  // EA starts no second one-shot
+            if (fPushOneShot.GetValue(prom) != null) return;  // EA starts no second one-shot
             List<ulong> teens = new List<ulong>();
             FarDescCore.Facets f;
             foreach (ulong id in FarDesc.FarSimIds())
@@ -232,7 +255,9 @@ namespace Atlas
             if (teens.Count > 0) FarDesc.Say("atlas:fd prom: " + loaded + " of " + teens.Count + " stored teen(s) loaded back");
         }
 
-        // ---- Secrets: five age-bucket draws over residents and stored Sims ----
+        // ---- Secrets: five age-bucket draws over residents and stored Sims. A stored Sim's bucket is its age at evict:
+        // aging while stored applies only after the load-back (MH-7), so a Sim that would have aged counts in its old
+        // bucket. ----
 
         static MethodInfo mLocalize;
         internal static string Secrets(Sim sim1, Sim sim2, string key)
@@ -259,15 +284,23 @@ namespace Atlas
                 if (k >= 0) { bucket[k].Add(id); all.Add(id); }
             }
             ulong[] picks = new ulong[5];
-            if (!FarDescDemo.SecretsPick(bucket[0], bucket[1], bucket[2], all, delegate(int lo, int hi) { return RandomUtil.GetInt(lo, hi); }, picks)) return null;
             SimDescription[] p = new SimDescription[5];
-            for (int i = 0; i < 5; i++)
+            // a drawn stored Sim that cannot come back now (counted mhPickFallback) leaves the pool and the draws are made
+            // again over the rest: EA's rule over the pool without it, never a null EA would not give for a full pool
+            for (bool done = false; !done;)
             {
-                if (!res.TryGetValue(picks[i], out p[i])) { p[i] = FarDesc.LoadFar(picks[i]); FarDesc.Count("mhPickFar"); }
-                if (p[i] == null) return null;  // could not load back now (counted mhPickFallback): no secret text this time
+                if (!FarDescDemo.SecretsPick(bucket[0], bucket[1], bucket[2], all, delegate(int lo, int hi) { return RandomUtil.GetInt(lo, hi); }, picks)) return null;
+                done = true;
+                for (int i = 0; i < 5 && done; i++)
+                {
+                    if (res.TryGetValue(picks[i], out p[i])) continue;
+                    p[i] = FarDesc.LoadFar(picks[i]); FarDesc.Count("mhPickFar");
+                    if (p[i] != null) { res[picks[i]] = p[i]; continue; }
+                    foreach (List<ulong> l in bucket) l.Remove(picks[i]);
+                    all.Remove(picks[i]);
+                    done = false;
+                }
             }
-            if (mLocalize == null) mLocalize = typeof(Secrets).GetMethod("LocalizeString", kStat, null, new Type[] { typeof(bool[]), typeof(string), typeof(object[]) }, null);
-            if (mLocalize == null) return null;
             bool[] fem = { p[0].IsFemale, p[1].IsFemale, p[2].IsFemale, p[3].IsFemale, p[4].IsFemale, false, a.IsFemale, b.IsFemale };
             FarDesc.Count("mhDemoShared");
             return mLocalize.Invoke(null, new object[] { fem, key, new object[] { p[0], p[1], p[2], p[3], p[4], hole.CatalogName } }) as string;
@@ -286,25 +319,26 @@ namespace Atlas
         }
         public void CollectOrig() { }
 
-        public float ElderHook() { if (!FarDesc.FarActive) return ElderOrig(); return FarDescSitesDemo.Elder(); }
+        public float ElderHook() { if (!FarDesc.FarActive) return ElderOrig(); try { return FarDescSitesDemo.Elder(); } catch (Exception e) { FarDescSitesDemo.SiteError("Demographics.ElderDensityDemographic.Value", e); return ElderOrig(); } }
         public float ElderOrig() { return 0f; }
-        public float VampireHook() { if (!FarDesc.FarActive) return VampireOrig(); return FarDescSitesDemo.Occult(this); }
+        public float VampireHook() { if (!FarDesc.FarActive) return VampireOrig(); try { return FarDescSitesDemo.Occult(this); } catch (Exception e) { FarDescSitesDemo.SiteError("Demographics.VampirePopulationDemographic.Value", e); return VampireOrig(); } }
         public float VampireOrig() { return 0f; }
-        public float MermaidHook() { if (!FarDesc.FarActive) return MermaidOrig(); return FarDescSitesDemo.Occult(this); }
+        public float MermaidHook() { if (!FarDesc.FarActive) return MermaidOrig(); try { return FarDescSitesDemo.Occult(this); } catch (Exception e) { FarDescSitesDemo.SiteError("Demographics.MermaidPopulationDemographic.Value", e); return MermaidOrig(); } }
         public float MermaidOrig() { return 0f; }
-        public float ServoBotHook() { if (!FarDesc.FarActive) return ServoBotOrig(); return FarDescSitesDemo.Occult(this); }
+        public float ServoBotHook() { if (!FarDesc.FarActive) return ServoBotOrig(); try { return FarDescSitesDemo.Occult(this); } catch (Exception e) { FarDescSitesDemo.SiteError("Demographics.ServoBotPopulationDemographic.Value", e); return ServoBotOrig(); } }
         public float ServoBotOrig() { return 0f; }
-        public float WerewolfHook() { if (!FarDesc.FarActive) return WerewolfOrig(); return FarDescSitesDemo.Occult(this); }
+        public float WerewolfHook() { if (!FarDesc.FarActive) return WerewolfOrig(); try { return FarDescSitesDemo.Occult(this); } catch (Exception e) { FarDescSitesDemo.SiteError("Demographics.WerewolfPopulationDemographic.Value", e); return WerewolfOrig(); } }
         public float WerewolfOrig() { return 0f; }
-        public float FairyHook() { if (!FarDesc.FarActive) return FairyOrig(); return FarDescSitesDemo.Occult(this); }
+        public float FairyHook() { if (!FarDesc.FarActive) return FairyOrig(); try { return FarDescSitesDemo.Occult(this); } catch (Exception e) { FarDescSitesDemo.SiteError("Demographics.FairyPopulationDemographic.Value", e); return FairyOrig(); } }
         public float FairyOrig() { return 0f; }
-        public float WitchHook() { if (!FarDesc.FarActive) return WitchOrig(); return FarDescSitesDemo.Occult(this); }
+        public float WitchHook() { if (!FarDesc.FarActive) return WitchOrig(); try { return FarDescSitesDemo.Occult(this); } catch (Exception e) { FarDescSitesDemo.SiteError("Demographics.WitchPopulationDemographic.Value", e); return WitchOrig(); } }
         public float WitchOrig() { return 0f; }
 
         public void PromHook()
         {
             if (!FarDesc.FarActive) { PromOrig(); return; }
-            FarDescSitesDemo.LoadTeens(this);
+            try { FarDescSitesDemo.LoadTeens(this); }
+            catch (Exception e) { FarDescSitesDemo.SiteError("PromSituation.PushAllNpcTeensToLocationOneShot", e); }  // loads only restore EA objects
             PromOrig();
         }
         public void PromOrig() { }
@@ -312,7 +346,12 @@ namespace Atlas
 
     public static class FdSecretsHook
     {
-        public static string SecretsHook(Sim sim1, Sim sim2, string key) { if (!FarDesc.FarActive) return SecretsOrig(sim1, sim2, key); return FarDescSitesDemo.Secrets(sim1, sim2, key); }
+        public static string SecretsHook(Sim sim1, Sim sim2, string key)
+        {
+            if (!FarDesc.FarActive) return SecretsOrig(sim1, sim2, key);
+            try { return FarDescSitesDemo.Secrets(sim1, sim2, key); }
+            catch (Exception e) { FarDescSitesDemo.SiteError("Secrets.GetFormatedString", e); return SecretsOrig(sim1, sim2, key); }  // only loads and draws happened
+        }
         public static string SecretsOrig(Sim sim1, Sim sim2, string key) { return null; }  // stub: receives EA's body
     }
 }

@@ -43,25 +43,77 @@ namespace Atlas
         const BindingFlags kAll = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
         const uint kAgeSpecies = 0x7F | 0xCF00;  // CASAgeGenderFlags AgeMask | SpeciesMask [verified, decompiled enum]
 
+        // Every reflected member a swapped body needs is bound here, before its swap; a missing one leaves that site (and
+        // any site sharing its swap) unhooked, so Enable=1 stands down instead of a body throwing mid-site.
         internal static void Apply()
         {
             Type hh = typeof(Household);
-            FarDesc.Site("ShowStage.CreateAnNPCPerformer", hh, "AllTownieSimDescriptions", new Type[] { typeof(Predicate<SimDescription>) }, typeof(FdTownieHooks), "WhereHook", "WhereOrig");
-            if (FarDesc.SiteHooked("ShowStage.CreateAnNPCPerformer")) FarDesc.Proven("RoommateManager.RoommateValidation");  // same swap
-            if (FarDesc.Swap(hh, "AllTownieSimDescriptions", Type.EmptyTypes, typeof(FdTownieHooks), "AllHook", "AllOrig"))
+            if (BindWhere())
             {
-                FarDesc.Site("NPCShowManager.GetRandomNPC", typeof(NPCShowManager), "GetRandomNPC",
-                    new Type[] { typeof(Sim).MakeByRefType(), typeof(Lot).MakeByRefType(), typeof(bool), typeof(bool) }, typeof(FdTownieHooks), "ShowNpcHook", "ShowNpcOrig");
-                FarDesc.Site("LunarCycleManager.PossiblySpawnZombie", typeof(LunarCycleManager), "PossiblySpawnZombie", Type.EmptyTypes, typeof(FdTownieHooks), "ZombieHook", "ZombieOrig");
+                FarDesc.Site("ShowStage.CreateAnNPCPerformer", hh, "AllTownieSimDescriptions", new Type[] { typeof(Predicate<SimDescription>) }, typeof(FdTownieHooks), "WhereHook", "WhereOrig");
+                if (FarDesc.SiteHooked("ShowStage.CreateAnNPCPerformer")) FarDesc.Proven("RoommateManager.RoommateValidation");  // same swap
             }
-            FarDesc.Site("ResortManager.TryHaveWedding", typeof(ResortManager), "TryHaveWedding", Type.EmptyTypes, typeof(FdWeddingHook), "TryHook", "TryOrig");
-            FarDesc.Site("IndustrialOven.HireNewChef", typeof(IndustrialOven), "HireNewChef", Type.EmptyTypes, typeof(FdChefHook), "HireHook", "HireOrig");
-            FarDesc.Site("Household.FindSuitableVirtualHome", hh, "FindSuitableVirtualHome", new Type[] { typeof(List<Lot>), typeof(int), typeof(int) }, typeof(FdVirtualHomeHook), "HomeHook", "HomeOrig");
-            FarDesc.Site("WishingWell.WishForLove.CreateRomanticInterest", typeof(WishingWell).GetNestedType("WishForLove", BindingFlags.Public | BindingFlags.NonPublic),
-                "CreateRomanticInterest", new Type[] { typeof(Sim) }, typeof(FdWishHook), "CreateHook", "CreateOrig");
-            FarDesc.Site("RoleManagerTask.Simulate", typeof(RoleManagerTask), "FillInWorldRole",
-                new Type[] { typeof(Role.RoleType), typeof(IRoleGiver), typeof(List<SimDescription>), typeof(List<SimDescription>) }, typeof(FdRoleHook), "FillHook", "FillOrig");
-            World.OnWorldQuitEventHandler += delegate { sPassList = null; sPart.Clear(); };
+            mBasicNpc = typeof(NPCShowManager).GetMethod("BasicNPCTest", kAll);
+            mZombifiable = typeof(LunarCycleManager).GetMethod("IsZombifiable", kAll);
+            if ((mBasicNpc != null || mZombifiable != null) && FarDesc.Swap(hh, "AllTownieSimDescriptions", Type.EmptyTypes, typeof(FdTownieHooks), "AllHook", "AllOrig"))
+            {
+                if (mBasicNpc != null) FarDesc.Site("NPCShowManager.GetRandomNPC", typeof(NPCShowManager), "GetRandomNPC",
+                    new Type[] { typeof(Sim).MakeByRefType(), typeof(Lot).MakeByRefType(), typeof(bool), typeof(bool) }, typeof(FdTownieHooks), "ShowNpcHook", "ShowNpcOrig");
+                if (mZombifiable != null) FarDesc.Site("LunarCycleManager.PossiblySpawnZombie", typeof(LunarCycleManager), "PossiblySpawnZombie", Type.EmptyTypes, typeof(FdTownieHooks), "ZombieHook", "ZombieOrig");
+            }
+            if (BindWedding()) FarDesc.Site("ResortManager.TryHaveWedding", typeof(ResortManager), "TryHaveWedding", Type.EmptyTypes, typeof(FdWeddingHook), "TryHook", "TryOrig");
+            if (BindChef()) FarDesc.Site("IndustrialOven.HireNewChef", typeof(IndustrialOven), "HireNewChef", Type.EmptyTypes, typeof(FdChefHook), "HireHook", "HireOrig");
+            fPerSlot = hh.GetField("kVirtualHomeAssignmentWeightPenaltyPerSlotFilled", kAll);
+            fPerOrder = hh.GetField("kVirtualHomeAssignmentWeightPenaltyPerOrderOffofFamilyFundsOrder", kAll);
+            if (fPerSlot != null && fPerOrder != null)
+                FarDesc.Site("Household.FindSuitableVirtualHome", hh, "FindSuitableVirtualHome", new Type[] { typeof(List<Lot>), typeof(int), typeof(int) }, typeof(FdVirtualHomeHook), "HomeHook", "HomeOrig");
+            Type wish = typeof(WishingWell).GetNestedType("WishForLove", BindingFlags.Public | BindingFlags.NonPublic);
+            if (wish != null) FarDesc.Site("WishingWell.WishForLove.CreateRomanticInterest", wish, "CreateRomanticInterest", new Type[] { typeof(Sim) }, typeof(FdWishHook), "CreateHook", "CreateOrig");
+            mCreateRole = typeof(Role).GetMethod("CreateRole", kAll, null, new Type[] { typeof(RoleData), typeof(SimDescription), typeof(IRoleGiver) }, null);
+            if (mCreateRole != null)
+                FarDesc.Site("RoleManagerTask.Simulate", typeof(RoleManagerTask), "FillInWorldRole",
+                    new Type[] { typeof(Role.RoleType), typeof(IRoleGiver), typeof(List<SimDescription>), typeof(List<SimDescription>) }, typeof(FdRoleHook), "FillHook", "FillOrig");
+            fParents = typeof(Genealogy).GetField("mNaturalParents", kAll);  // RootBits: null gives every root bit (superset)
+            World.OnWorldQuitEventHandler += delegate { Reset(); };
+        }
+
+        static bool BindWhere()
+        {
+            MethodInfo p = typeof(ShowStage).GetMethod("ValidPerformer", kAll, null, new Type[] { typeof(SimDescription) }, null);
+            MethodInfo r = typeof(RoommateManager).GetMethod("CanBeRoommate", kAll, null, new Type[] { typeof(SimDescription) }, null);
+            if (p == null || r == null) return false;
+            sPerformer = p.MethodHandle.Value; sRoommate = r.MethodHandle.Value;
+            return true;
+        }
+
+        static bool BindWedding()
+        {
+            Type t = typeof(ResortManager);
+            fOwnerLot = t.GetField("mOwnerLot", kAll); fPartySize = t.GetField("kNPCWeddingPartySize", kAll);
+            mNotInUse = t.GetMethod("IsNotInUse", kAll); mCanWed = t.GetMethod("CanBeWedAtResort", kAll, null, new Type[] { typeof(SimDescription) }, null);
+            mFormal = t.GetMethod("InstantiateWithFormalwear", kAll);
+            Type h = t.GetNestedType("StartWeddingHelper", BindingFlags.Public | BindingFlags.NonPublic);
+            cHelper = h != null ? h.GetConstructor(kAll, null, new Type[] { typeof(Sim), typeof(Sim), typeof(List<Sim>), typeof(Lot), typeof(IWeddingArch) }, null) : null;
+            mSetAlarm = h != null ? h.GetMethod("SetWeddingAlarm", kAll) : null;
+            return fOwnerLot != null && fPartySize != null && mNotInUse != null && mCanWed != null && mFormal != null && cHelper != null && mSetAlarm != null;
+        }
+
+        static bool BindChef()
+        {
+            Type t = typeof(IndustrialOven);
+            fLastPaid = t.GetField("mLastPaid", kAll); fQuit = t.GetField("mDailyQuitChance", kAll);
+            fPref = t.GetField("mPreferredChef", kAll); fFired = t.GetField("mRecentlyFired", kAll); mCanChef = t.GetMethod("CanBeActiveChef", kAll);
+            return fLastPaid != null && fQuit != null && fPref != null && fFired != null && mCanChef != null;
+        }
+
+        // a swapped body threw: counted, one line per site, EA's body (or EA's give-up) answers the call
+        static readonly Dictionary<string, bool> sFailed = new Dictionary<string, bool>();
+        internal static void Fail(string site, Exception e)
+        {
+            FarDesc.Count("mhSiteError");
+            if (sFailed.ContainsKey(site)) return;
+            sFailed[site] = true;
+            FarDesc.Say("atlas:fd ERROR step site " + site + ": " + e.GetType().Name + ": " + e.Message + " (EA's body answers)");
         }
 
         // ---- shared ----
@@ -88,7 +140,6 @@ namespace Atlas
             {
                 Genealogy g = d.Genealogy;
                 if (g == null) return FarDescRulesTownie.kAllRoots;
-                if (fParents == null) fParents = typeof(Genealogy).GetField("mNaturalParents", kAll);
                 List<ulong> roots = new List<ulong>();
                 List<Genealogy> todo = new List<Genealogy>(), seen = new List<Genealogy>();
                 todo.Add(g);
@@ -113,6 +164,9 @@ namespace Atlas
         static IntPtr sPerformer, sRoommate;
         static MethodInfo mBasicNpc, mZombifiable;
 
+        // Load failures: the list is [] only when every resident and every stored candidate was refused or could not
+        // come back. CreateAnNPCPerformer then gives up (EA's own empty path). RoommateValidation has no give-up: on []
+        // it makes a new Sim, as EA does with an empty pool; a lost stored candidate (mhPickFallback) can lead there.
         internal static List<SimDescription> Where(Predicate<SimDescription> pred, List<SimDescription> residents)
         {
             IntPtr m = pred.Method.MethodHandle.Value;
@@ -124,11 +178,6 @@ namespace Atlas
 
         internal static bool Narrowed(Predicate<SimDescription> pred)
         {
-            if (sPerformer == IntPtr.Zero)
-            {
-                sPerformer = typeof(ShowStage).GetMethod("ValidPerformer", kAll, null, new Type[] { typeof(SimDescription) }, null).MethodHandle.Value;
-                sRoommate = typeof(RoommateManager).GetMethod("CanBeRoommate", kAll, null, new Type[] { typeof(SimDescription) }, null).MethodHandle.Value;
-            }
             IntPtr m = pred.Method.MethodHandle.Value;
             return m == sPerformer || m == sRoommate;
         }
@@ -137,7 +186,6 @@ namespace Atlas
         // EA's basic NPC test
         internal static List<SimDescription> ShowNpc(List<SimDescription> residents)
         {
-            if (mBasicNpc == null) mBasicNpc = typeof(NPCShowManager).GetMethod("BasicNPCTest", kAll);
             Predicate<SimDescription> basic = (Predicate<SimDescription>)Delegate.CreateDelegate(typeof(Predicate<SimDescription>), mBasicNpc);
             return One(FarDesc.Pick(Site("NPCShowManager.GetRandomNPC"), residents, FarDescRulesTownie.TeenUpHuman(), delegate(SimDescription d) { return d.CreatedSim == null && basic(d); }));
         }
@@ -166,7 +214,6 @@ namespace Atlas
         // LunarCycleManager.PossiblySpawnZombie: EA's draw with replacement over every townie, stored ones included
         internal static List<SimDescription> Zombie(List<SimDescription> residents)
         {
-            if (mZombifiable == null) mZombifiable = typeof(LunarCycleManager).GetMethod("IsZombifiable", kAll);
             ZombieSource src = new ZombieSource();
             src.Res = residents; src.Far = FarDesc.FarSimIds();
             src.Ok = (Predicate<SimDescription>)Delegate.CreateDelegate(typeof(Predicate<SimDescription>), mZombifiable);
@@ -235,57 +282,61 @@ namespace Atlas
             }
         }
 
-        internal static bool Wedding(ResortManager rm)
+        internal sealed class Prep { public Lot Lot; public IResortTower[] Towers; public IWeddingArch Arch; public SimDescription A, B; public List<SimDescription> Guests; }
+
+        // the wedding's draws (loads only, no other side effect); null = EA gives up (returns false)
+        internal static Prep WeddingDraw(ResortManager rm)
         {
-            Type t = typeof(ResortManager);
-            if (fOwnerLot == null)
-            {
-                fOwnerLot = t.GetField("mOwnerLot", kAll); fPartySize = t.GetField("kNPCWeddingPartySize", kAll);
-                mNotInUse = t.GetMethod("IsNotInUse", kAll); mCanWed = t.GetMethod("CanBeWedAtResort", kAll, null, new Type[] { typeof(SimDescription) }, null);
-                mFormal = t.GetMethod("InstantiateWithFormalwear", kAll);
-                Type h = t.GetNestedType("StartWeddingHelper", BindingFlags.Public | BindingFlags.NonPublic);
-                cHelper = h.GetConstructor(kAll, null, new Type[] { typeof(Sim), typeof(Sim), typeof(List<Sim>), typeof(Lot), typeof(IWeddingArch) }, null);
-                mSetAlarm = h.GetMethod("SetWeddingAlarm", kAll);
-            }
-            Lot lot = (Lot)fOwnerLot.GetValue(rm);
+            Prep w = new Prep();
+            Lot lot = w.Lot = (Lot)fOwnerLot.GetValue(rm);
             List<IWeddingArch> arches = lot.GetObjects<IWeddingArch>((Predicate<IWeddingArch>)Delegate.CreateDelegate(typeof(Predicate<IWeddingArch>), mNotInUse));
-            if (arches.Count == 0) return false;
-            IResortTower[] towers = lot.GetObjects<IResortTower>();
-            if (towers == null) return false;
-            IWeddingArch arch = RandomUtil.GetRandomObjectFromList(arches);
+            if (arches.Count == 0) return null;
+            w.Towers = lot.GetObjects<IResortTower>();
+            if (w.Towers == null) return null;
+            w.Arch = RandomUtil.GetRandomObjectFromList(arches);
             Predicate<SimDescription> canWed = (Predicate<SimDescription>)Delegate.CreateDelegate(typeof(Predicate<SimDescription>), mCanWed);
             int site = Site("ResortManager.TryHaveWedding");
             FarDesc.Count("mhTowniePick");
-            SimDescription a = FarDesc.Pick(site, Household.AllTownieSimDescriptions(canWed), FarDescRulesTownie.Wedding(), canWed);
-            if (a == null) return false;
+            SimDescription a = w.A = FarDesc.Pick(site, Household.AllTownieSimDescriptions(canWed), FarDescRulesTownie.Wedding(), canWed);
+            if (a == null) return null;
             SimDescription b = a.Partner;
             if (b == null)
             {
                 b = FarDesc.Pick(site, Household.AllTownieSimDescriptions(canWed), FarDescRulesTownie.Wedding(),
                     delegate(SimDescription d) { return d != a && canWed(d) && !Related(a, d); });
-                if (b == null) return false;
+                if (b == null) return null;
             }
+            w.B = b;
             GuestSource guests = new GuestSource();
             List<ulong> far = FarDesc.FarSimIds();
             guests.AddFor(a, far);
             guests.AddFor(b, far);
-            Sim sa = Formal(rm, a), sb = Formal(rm, b);
-            List<Sim> party = new List<Sim>();
+            // every draw first (loads only), the instantiations after: a fault in the draws leaves EA's body to answer
+            List<SimDescription> chosen = new List<SimDescription>();
             int size = (int)fPartySize.GetValue(null);
-            while (party.Count < size)
+            while (chosen.Count < size)
             {
                 SimDescription g = guests.Draw(site);
                 if (g == null)
                 {
                     g = FarDesc.Pick(site, Household.AllTownieSimDescriptions(), FarDescRulesTownie.YoungAdultUp(), delegate(SimDescription d) {
-                        if (!d.YoungAdultOrAbove || d == sa.SimDescription || d == sb.SimDescription) return false;
-                        foreach (Sim s in party) if (s.SimDescription == d) return false;
-                        return true;
+                        return d.YoungAdultOrAbove && d != a && d != b && !chosen.Contains(d);
                     });
                 }
                 if (g == null) break;
-                party.Add(Formal(rm, g));
+                chosen.Add(g);
             }
+            w.Guests = chosen;
+            return w;
+        }
+
+        // the wedding's side effects (EA's order: couple and guests in formalwear, partner state, tower exits, alarm)
+        internal static bool Wedding(ResortManager rm, Prep w)
+        {
+            Lot lot = w.Lot; IResortTower[] towers = w.Towers; IWeddingArch arch = w.Arch; SimDescription a = w.A, b = w.B;
+            Sim sa = Formal(rm, a), sb = Formal(rm, b);
+            List<Sim> party = new List<Sim>();
+            foreach (SimDescription g in w.Guests) party.Add(Formal(rm, g));
             Relationship rel = a.GetRelationship(b, true);
             if (a.Partner != b)
             {
@@ -315,7 +366,14 @@ namespace Atlas
         // EA: a uniform draw over the townie households, the new Sim joins it; else the NPC household
         static void PlaceInTownie(string site, SimDescription d)
         {
-            Household h = FarDesc.PickHousehold(site, Household.GetTownieHouseholds(), delegate(Household x) { return true; });
+            Household h;
+            try { h = FarDesc.PickHousehold(site, Household.GetTownieHouseholds(), delegate(Household x) { return true; }); }
+            catch (Exception e)
+            {
+                Fail(site, e);
+                List<Household> res = Household.GetTownieHouseholds();  // EA's draw over the resident townie households
+                h = res.Count > 0 ? RandomUtil.GetRandomObjectFromList(res) : null;
+            }
             if (h != null) h.Add(d);
             if (d.Household == null) Household.NpcHousehold.Add(d);
         }
@@ -325,12 +383,10 @@ namespace Atlas
 
         internal static SimDescription Chef(IndustrialOven oven)
         {
-            Type t = typeof(IndustrialOven);
-            if (fLastPaid == null)
+            object paid0 = fLastPaid.GetValue(oven), quit0 = fQuit.GetValue(oven);
+            string site = "IndustrialOven.HireNewChef";
+            try
             {
-                fLastPaid = t.GetField("mLastPaid", kAll); fQuit = t.GetField("mDailyQuitChance", kAll);
-                fPref = t.GetField("mPreferredChef", kAll); fFired = t.GetField("mRecentlyFired", kAll); mCanChef = t.GetMethod("CanBeActiveChef", kAll);
-            }
             fLastPaid.SetValue(oven, DateAndTime.Invalid);
             fQuit.SetValue(oven, 0f);
             List<ulong> taken = new List<ulong>();
@@ -342,10 +398,11 @@ namespace Atlas
             }
             ulong fired = (ulong)fFired.GetValue(oven);
             Predicate<SimDescription> can = (Predicate<SimDescription>)Delegate.CreateDelegate(typeof(Predicate<SimDescription>), oven, mCanChef);
-            string site = "IndustrialOven.HireNewChef";
             FarDesc.Count("mhTowniePick");
             SimDescription d = FarDesc.Pick(Site(site), Household.AllTownieSimDescriptions(), FarDescRulesTownie.Chef(),
                 delegate(SimDescription x) { return can(x) && x.SimDescriptionId != fired && !taken.Contains(x.SimDescriptionId); });
+            // EA creates a chef when no townie qualifies and has no give-up (both callers use the answer), so a lost
+            // stored candidate (mhPickFallback) can lead to a new chef here too
             if (d == null)
             {
                 CASAgeGenderFlags age = RandomUtil.CoinFlip() ? CASAgeGenderFlags.YoungAdult : CASAgeGenderFlags.Adult;
@@ -359,6 +416,8 @@ namespace Atlas
             }
             fPref.SetValue(oven, d.SimDescriptionId);
             return d;
+            }
+            catch (Exception e) { fLastPaid.SetValue(oven, paid0); fQuit.SetValue(oven, quit0); Fail(site, e); return null; }  // null: EA's body answers
         }
 
         internal static SimDescription RomanticInterest(Sim actor)
@@ -384,12 +443,17 @@ namespace Atlas
         sealed class Slot { public Household H; public int Funds; }
         static FieldInfo fPerSlot, fPerOrder;
 
-        internal static void VirtualHome(Household me)
+        // false: a fault before the move, EA's body answers. Note: List.Sort is unstable, so households with tied funds may
+        // rank in another order than in EA's sort of the resident list alone (harmless: either order is one EA could give).
+        internal static bool VirtualHome(Household me)
         {
-            List<Lot> lots = LotManager.AllHabitableShellLots;
-            if (lots.Count == 0) return;
+            List<Lot> lots; int k;
+            try
+            {
+            lots = LotManager.AllHabitableShellLots;
+            if (lots.Count == 0) return true;
             List<Household> towns = Household.GetTownieHouseholds();
-            if (!towns.Contains(me)) return;
+            if (!towns.Contains(me)) return true;
             List<Slot> slots = new List<Slot>();
             foreach (Household h in towns) { Slot s = new Slot(); s.H = h; s.Funds = h.FamilyFunds; slots.Add(s); }
             Dictionary<uint, bool> seen = new Dictionary<uint, bool>();
@@ -405,27 +469,31 @@ namespace Atlas
             while (slots[rank].H != me) rank++;
             int min, max;
             FarDescRulesTownie.OptimalWindow(rank, slots.Count, lots.Count, out min, out max);
-            if (fPerSlot == null)
-            {
-                fPerSlot = typeof(Household).GetField("kVirtualHomeAssignmentWeightPenaltyPerSlotFilled", kAll);
-                fPerOrder = typeof(Household).GetField("kVirtualHomeAssignmentWeightPenaltyPerOrderOffofFamilyFundsOrder", kAll);
-            }
             int[] filled = new int[lots.Count];
             for (int i = 0; i < filled.Length; i++) filled[i] = lots[i].VirtualSlotsFilled;
             float[] w = FarDescRulesTownie.VirtualWeights(filled, min, max, (float)fPerSlot.GetValue(null), (float)fPerOrder.GetValue(null));
             FarDesc.Count("mhTowniePick");
-            int k = RandomUtil.GetWeightedIndex(w);
+            k = RandomUtil.GetWeightedIndex(w);
+            }
+            catch (Exception e) { Fail("Household.FindSuitableVirtualHome", e); return false; }
             if (k < lots.Count) { lots[k].VirtualMoveIn(me); lots[k].PlaceInNPCDoor(me); }
+            return true;
         }
 
         // ---- RoleManagerTask.FillInWorldRole: EA scans the townie list from a random start and takes the first good
         // Sim; the list is shared by every call of one Simulate pass and loses the Sims EA drops. The stored part of the
-        // list (stored Sims at the pass's first call, in store order) is kept beside it for that pass. ----
+        // list (stored Sims at the pass's first call, in store order) is kept beside it for that pass. Odds: EA's scan
+        // over the townie list with the stored part appended. The scan is order-sensitive (a Sim is taken from the starts
+        // in the gap before it), so this is approximate: once groups move, the vanilla list order is not defined (loaded
+        // groups are appended to the household list), and appending is the order EA itself walks after a load. ----
 
         internal sealed class Entry { public ulong Id; public SimDescription D; }
         static WeakReference sPassList;
         static readonly List<Entry> sPart = new List<Entry>();
         static MethodInfo mCreateRole;
+
+        // world quit and FarDesc.IndexReset (a reload without a quit): the pass state holds descriptions
+        internal static void Reset() { sPassList = null; sPart.Clear(); sFailed.Clear(); }
 
         internal static List<Entry> StoredPart(List<SimDescription> townies)
         {
@@ -483,11 +551,12 @@ namespace Atlas
             }
         }
 
+        internal static bool sMutated;  // FillRole changed EA state (pref list, a role, the pass lists): a fault then gives up
+
         static void Drop(List<Entry> part, SimDescription d) { for (int i = part.Count - 1; i >= 0; i--) if (part[i].D == d || part[i].Id == d.SimDescriptionId) part.RemoveAt(i); }
 
         static Role CreateRole(RoleData data, SimDescription d, IRoleGiver giver)
         {
-            if (mCreateRole == null) mCreateRole = typeof(Role).GetMethod("CreateRole", kAll, null, new Type[] { typeof(RoleData), typeof(SimDescription), typeof(IRoleGiver) }, null);
             return (Role)mCreateRole.Invoke(null, new object[] { data, d, giver });
         }
 
@@ -501,9 +570,10 @@ namespace Atlas
             {
                 ulong id = RandomUtil.GetRandomObjectFromList(pref);
                 SimDescription d = SimDescription.Find(id);
-                if (d == null) pref.Remove(id);
+                if (d == null) { sMutated = true; pref.Remove(id); }
                 else if (d.AssignedRole == null && Role.IsSimValidForAnyRole(d) && Role.IsSimGoodForRole(d, data, giver))
                 {
+                    sMutated = true;
                     made = CreateRole(data, d, giver);
                     residents.Remove(d); townies.Remove(d); Drop(part, d);
                 }
@@ -516,6 +586,7 @@ namespace Atlas
             int start = RandomUtil.GetInt(n - 1);
             List<int> drop = new List<int>();
             int took = FarDescRulesTownie.Scan(n, start, scan, drop);
+            sMutated = true;  // the scan may have replaced reloaded entries in the pass list
             if (took >= 0)
             {
                 SimDescription d = took < scan.List.Count ? scan.List[took] : scan.Part[took - scan.List.Count].D;
@@ -539,7 +610,8 @@ namespace Atlas
         public static List<SimDescription> WhereHook(Predicate<SimDescription> pred)
         {
             if (!FarDesc.FarActive || pred == null || !FarDescSitesTownie.Narrowed(pred)) return WhereOrig(pred);
-            return FarDescSitesTownie.Where(pred, WhereOrig(pred));
+            try { return FarDescSitesTownie.Where(pred, WhereOrig(pred)); }
+            catch (Exception e) { FarDescSitesTownie.Fail("AllTownieSimDescriptions(predicate)", e); return WhereOrig(pred); }
         }
         public static List<SimDescription> WhereOrig(Predicate<SimDescription> pred) { return null; }
 
@@ -547,7 +619,8 @@ namespace Atlas
         {
             int mode = sMode; sMode = 0;
             if (mode == 0 || !FarDesc.FarActive) return AllOrig();
-            return mode == 1 ? FarDescSitesTownie.ShowNpc(AllOrig()) : FarDescSitesTownie.Zombie(AllOrig());
+            try { return mode == 1 ? FarDescSitesTownie.ShowNpc(AllOrig()) : FarDescSitesTownie.Zombie(AllOrig()); }
+            catch (Exception e) { FarDescSitesTownie.Fail(mode == 1 ? "NPCShowManager.GetRandomNPC" : "LunarCycleManager.PossiblySpawnZombie", e); return AllOrig(); }
         }
         public static List<SimDescription> AllOrig() { return null; }
 
@@ -571,13 +644,23 @@ namespace Atlas
 
     public class FdWeddingHook
     {
-        public bool TryHook() { if (!FarDesc.FarActive) return TryOrig(); return FarDescSitesTownie.Wedding((ResortManager)(object)this); }
+        public bool TryHook()
+        {
+            if (!FarDesc.FarActive) return TryOrig();
+            ResortManager rm = (ResortManager)(object)this;
+            FarDescSitesTownie.Prep w;
+            try { w = FarDescSitesTownie.WeddingDraw(rm); }
+            catch (Exception e) { FarDescSitesTownie.Fail("ResortManager.TryHaveWedding", e); return TryOrig(); }  // draws only so far
+            if (w == null) return false;
+            try { return FarDescSitesTownie.Wedding(rm, w); }
+            catch (Exception e) { FarDescSitesTownie.Fail("ResortManager.TryHaveWedding", e); return false; }  // EA's give-up value
+        }
         public bool TryOrig() { return false; }
     }
 
     public class FdChefHook
     {
-        public SimDescription HireHook() { if (!FarDesc.FarActive) return HireOrig(); return FarDescSitesTownie.Chef((IndustrialOven)(object)this); }
+        public SimDescription HireHook() { if (!FarDesc.FarActive) return HireOrig(); return FarDescSitesTownie.Chef((IndustrialOven)(object)this) ?? HireOrig(); }
         public SimDescription HireOrig() { return null; }
     }
 
@@ -592,7 +675,7 @@ namespace Atlas
         public void HomeHook(List<Lot> lots, int min, int max)
         {
             if (!FarDesc.FarActive || lots != null) { HomeOrig(lots, min, max); return; }  // a given lot list: no townie rank
-            FarDescSitesTownie.VirtualHome((Household)(object)this);
+            if (!FarDescSitesTownie.VirtualHome((Household)(object)this)) HomeOrig(lots, min, max);
         }
         public void HomeOrig(List<Lot> lots, int min, int max) { }
     }
@@ -605,7 +688,14 @@ namespace Atlas
             if (FarDescSitesTownie.StoredPart(townies).Count == 0) return FillOrig(role, giver, residents, townies);
             RoleData data = RoleData.GetDataForCurrentWorld(role, true);
             if (GameUtils.IsFutureWorld() && data.UseServobot) return FillOrig(role, giver, residents, townies);  // servobots only
-            return FarDescSitesTownie.FillRole(role, data, giver, residents, townies, FarDescSitesTownie.StoredPart(townies));
+            // no FarActive guard on purpose: a pass that began with stored Sims keeps scanning its loaded part
+            FarDescSitesTownie.sMutated = false;
+            try { return FarDescSitesTownie.FillRole(role, data, giver, residents, townies, FarDescSitesTownie.StoredPart(townies)); }
+            catch (Exception e)
+            {
+                FarDescSitesTownie.Fail("RoleManagerTask.Simulate", e);
+                return FarDescSitesTownie.sMutated ? null : FillOrig(role, giver, residents, townies);  // null: EA's give-up (FillRoles stops)
+            }
         }
         public Role FillOrig(Role.RoleType role, IRoleGiver giver, List<SimDescription> residents, List<SimDescription> townies) { return null; }
     }

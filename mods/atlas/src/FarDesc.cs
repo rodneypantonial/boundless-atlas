@@ -799,6 +799,8 @@ namespace Atlas
                 }
             }
             // pin-rules end
+            if (sEnable == 1)  // automatic moves only: a group loaded back within the last sim hour stays (more resident never opens a site)
+                foreach (ulong id in simIds) { long at; if (sLoadedAt.TryGetValue(id, out at) && SimClock.CurrentTicks - at < FarDescCore.kTicksPerHour) return FarDescCore.kRPinned; }
             bool wasInMove = sInMove;
             RelGuard guard = RelGuard.Take();  // EA walks over the relationship dictionaries do not throw after our changes
             sInMove = true;
@@ -956,6 +958,7 @@ namespace Atlas
                     foreach (SimDescription d in h.AllSimDescriptions)
                     {
                         sims++;
+                        sLoadedAt[d.SimDescriptionId] = SimClock.CurrentTicks;
                         sKept[d.SimDescriptionId] = gid;  // the record stays in work\ (DropKept, LoadIndex)
                         MiniSimDescription m = MiniSimDescription.Find(d.SimDescriptionId);
                         if (m != null) m.Instantiated = true;  // evict cleared it as EA's emigration does
@@ -1084,9 +1087,9 @@ namespace Atlas
             public bool AcceptFar(ulong id)
             {
                 ulong g;
-                if (sSimGroup.TryGetValue(id, out g) && Materialise(g, "pick") != FarDescCore.kOk) { Inc("mhPickFallback"); return false; }  // not stored: loaded with an earlier draw's group
+                if (sSimGroup.TryGetValue(id, out g) && Materialise(g, "pick") != FarDescCore.kOk) { PickFail(); return false; }  // not stored: loaded with an earlier draw's group
                 SimDescription d = ResidentFind(id);
-                if (d == null) { Inc("mhPickFallback"); return false; }
+                if (d == null) { PickFail(); return false; }
                 bool ok = d != null && Test(d);
                 if (ok) Chosen = d;
                 return ok;
@@ -1124,10 +1127,10 @@ namespace Atlas
             public bool AcceptFar(ulong key)
             {
                 ulong g;
-                if (sHhGroup.TryGetValue(key, out g) && Materialise(g, "pick") != FarDescCore.kOk) { Inc("mhPickFallback"); return false; }
+                if (sHhGroup.TryGetValue(key, out g) && Materialise(g, "pick") != FarDescCore.kOk) { PickFail(); return false; }
                 Household h = null;
                 foreach (Household x in Household.sHouseholdList) if (HhKey(x.HouseholdId) == key) { h = x; break; }
-                if (h == null) { Inc("mhPickFallback"); return false; }
+                if (h == null) { PickFail(); return false; }
                 bool ok = Test(h);
                 if (ok) Chosen = h;
                 return ok;
@@ -1179,12 +1182,17 @@ namespace Atlas
         internal static bool Swap(Type target, string method, Type[] args, Type hook, string repl, string stub) { int before = sHooksOk; Hook(target, method, args, hook, repl, stub); return sHooksOk > before; }
 
         // Loads the stored Sim's group if needed; the Sim, or null when it cannot come back now
+        // a drawn stored Sim that could not come back (gate, import): counted; LoadFailures lets a site tell an empty pool
+        // from a pool whose draw lost a candidate (then it must not run a create-a-household fallback)
+        internal static int LoadFailures;
+        static void PickFail() { Inc("mhPickFallback"); LoadFailures++; }
+
         internal static SimDescription LoadFar(ulong id)
         {
             ulong g;
-            if (sSimGroup.TryGetValue(id, out g) && Materialise(g, "pick") != FarDescCore.kOk) { Inc("mhPickFallback"); return null; }
+            if (sSimGroup.TryGetValue(id, out g) && Materialise(g, "pick") != FarDescCore.kOk) { PickFail(); return null; }
             SimDescription d = ResidentFind(id);
-            if (d == null) Inc("mhPickFallback");
+            if (d == null) PickFail();
             return d;
         }
         // ---- the evictor task, load, save, quit ----
@@ -1257,7 +1265,9 @@ namespace Atlas
                 for (int s = 0; s < sims; s++) { ulong k = facets[s * 8 + 6] >> 32; if (!hh.Contains(k)) hh.Add(k); }
                 IndexAdd(gid, ids, hh, facets);
                 Dictionary<uint, double> share = FarDescDemo.DecodeRows(shareRows);
-                if (share == null || share.Count == 0) { Inc("mhDemoNoShare"); Verbose("demo", "group " + gid.ToString("x16") + " has no demographic share (older record): Collect leaves it out"); }
+                // a record without share rows is older than the share rows and the extended facets (funds, root bits,
+                // role flag in w1 and flag 15): its rows would make site filters refuse what EA takes, so it loads back
+                if (share == null || !FarDescDemo.HasShareRow(shareRows)) { Inc("mhDemoNoShare"); sLegacy.Add(gid); Verbose("demo", "group " + gid.ToString("x16") + " is an older record: it loads back"); }
                 else FarDescSitesDemo.ShareSet(gid, share);
                 stampOf[gid] = stamp;
                 loaded++;
@@ -1314,9 +1324,25 @@ namespace Atlas
         }
         static readonly Dictionary<ulong, bool> sRestoreFailed = new Dictionary<ulong, bool>();
 
+        // older records found at load (LoadIndex): one group back per pass; a closed gate waits, a failure is logged once
+        static readonly List<ulong> sLegacy = new List<ulong>();
+        static void LegacyStep()
+        {
+            ulong g = sLegacy[0];
+            if (!sSimGroup.ContainsValue(g)) { sLegacy.RemoveAt(0); return; }
+            int rc = Materialise(g, "legacy");
+            if (rc == FarDescCore.kOk) { sLegacy.RemoveAt(0); Inc("mhLegacyLoad"); }
+            else if (!(rc >= FarDescCore.kGOff && rc < FarDescCore.kMExport)) { sLegacy.RemoveAt(0); Refuse("legacy", rc, "group " + g.ToString("x16") + " stays in the store"); }
+        }
+
+        // Sim id -> sim ticks of its last load-back: AutoEvict leaves a group loaded within the last sim hour (a site that
+        // just loaded it, Prom's teens, a role pass may still hold it in a list across EA's sleeps)
+        static readonly Dictionary<ulong, long> sLoadedAt = new Dictionary<ulong, long>();
+
         static void IndexReset()
         {
             sSimGroup.Clear(); sHhGroup.Clear(); sFacetRow.Clear(); sFacetWords.Clear(); sFreeRows.Clear(); sEvicted.Clear(); sKept.Clear(); sRestoreFailed.Clear();
+            sLegacy.Clear(); sLoadedAt.Clear(); FarDescSitesTownie.Reset();
             FarDescSitesDemo.ShareReset(); IndexVersion++;
             sC["mhStoreRecords"] = 0;
         }
@@ -1349,6 +1375,7 @@ namespace Atlas
                     try
                     {
                         if (sSimGroup.Count > 0 && (sRestore || sStandDown != null || sEnable == 2)) RestoreStep();
+                        else if (sLegacy.Count > 0) LegacyStep();
                         long now = SimClock.CurrentTicks;
                         if (now >= nextHour)
                         {

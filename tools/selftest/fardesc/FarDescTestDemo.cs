@@ -32,7 +32,9 @@ static partial class FarDescTest
         Check(FarDescDemo.DecodeRows(broken) == null, "a share row without the magic is refused");
         broken = new List<ulong>(rows); broken[1] = (ulong)FarDescDemo.kShareMagic << 32 | 4;
         Check(FarDescDemo.DecodeRows(broken) == null, "a share row with too many entries is refused");
-        Check(FarDescDemo.DecodeRows(FarDescDemo.EncodeRows(new Dictionary<uint, double>())).Count == 0, "empty share: no rows");
+        List<ulong> er = FarDescDemo.EncodeRows(new Dictionary<uint, double>());
+        Check(er.Count == 8 && FarDescDemo.HasShareRow(er) && FarDescDemo.DecodeRows(er).Count == 0, "empty share: one marker row, decodes empty");
+        Check(!FarDescDemo.HasShareRow(new List<ulong>(row)), "Sim rows only: no share row (an older record)");
 
         // through the record frame: the facet section keeps 64-byte rows (the native FacetLoad needs len % 64 == 0)
         FarDescCore.Record r = new FarDescCore.Record(); r.GroupId = 9; r.Add(FarDescCore.kSecFacets, FarDescCore.U64s(section));

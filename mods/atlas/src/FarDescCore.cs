@@ -197,7 +197,8 @@ namespace Atlas
                     if ((a & GenderMask) != 0 && (r & a & GenderMask) == 0) return false;
                     if ((a & SpeciesMask) != 0 && (r & a & SpeciesMask) == 0) return false;  // superset only: species shares bits
                 }
-                if (SpeciesIs != 0 && (f.AgeGenderSpecies & SpeciesMask) != SpeciesIs) return false;
+                // species 0 (None) passes: EA's IsHuman takes Human or None, so a species test may not refuse it
+                if (SpeciesIs != 0 && (f.AgeGenderSpecies & SpeciesMask) != SpeciesIs && (f.AgeGenderSpecies & SpeciesMask) != 0) return false;
                 if (OccultAny != 0 && (f.Occult & OccultAny) == 0) return false;
                 if (OccultNone != 0 && (f.Occult & OccultNone) != 0) return false;
                 if (CareerKey != 0 && f.CareerKey != CareerKey) return false;
@@ -522,6 +523,6 @@ namespace Atlas
             "mhFindGated", "mhMiniFind", "mhMiniMade", "mhPick", "mhPickFar", "mhPickFarRejected", "mhPickFallback", "mhUnhookedPick",
             "mhUpkeepDays", "mhUpkeepPairs", "mhUpkeepCareer", "mhSaveWrites", "mhSaveFail", "mhMinis", "mhErrors", "mhFidelityFail", "mhHookRefused", "mhLeakDropped",
             "mhDemoShared", "mhDemoUnshared", "mhDemoNoShare", "mhDemoPromLoads",
-            "mhQuitReset", "mhTowniePick", "mhTownieFacetSkip", "mhSiteCareer", "mhCareerCreate" };
+            "mhQuitReset", "mhTowniePick", "mhTownieFacetSkip", "mhSiteCareer", "mhCareerCreate", "mhLegacyLoad", "mhLoadFailSkip", "mhSiteError" };
     }
 }

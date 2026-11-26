@@ -38,13 +38,15 @@ namespace Atlas
             return d;
         }
 
-        // rows of 8 words: w0 = 0, w1 = magic << 32 | entries in this row, then (key, double bits) pairs; keys sorted
+        // rows of 8 words: w0 = 0, w1 = magic << 32 | entries in this row, then (key, double bits) pairs; keys sorted.
+        // An empty share still writes one row with 0 entries: a record without any share row is older than the share
+        // rows (FarDesc.LoadIndex loads such groups back).
         public static List<ulong> EncodeRows(Dictionary<uint, double> share)
         {
             List<uint> keys = new List<uint>(share.Keys);
             keys.Sort();
             List<ulong> w = new List<ulong>();
-            for (int i = 0; i < keys.Count; i += kEntriesPerRow)
+            for (int i = 0; i < keys.Count || (i == 0 && keys.Count == 0); i += kEntriesPerRow)
             {
                 int n = Math.Min(kEntriesPerRow, keys.Count - i);
                 w.Add(0); w.Add((ulong)kShareMagic << 32 | (uint)n);
@@ -57,6 +59,9 @@ namespace Atlas
             return w;
         }
 
+        // true when the words hold at least one share row (records of this build always do)
+        public static bool HasShareRow(IList<ulong> words) { for (int r = 0; r * 8 + 7 < words.Count; r++) if (IsShareRow(words, r)) return true; return false; }
+
         public static bool IsShareRow(IList<ulong> words, int row) { return words[row * 8] == 0 && (uint)(words[row * 8 + 1] >> 32) == kShareMagic; }
 
         // the share from its rows (rows whose word 0 is not 0 are skipped: Sim rows); null when a share row is malformed
@@ -68,7 +73,7 @@ namespace Atlas
                 if (words[r * 8] != 0) continue;
                 if (!IsShareRow(words, r)) return null;
                 int n = (int)(uint)words[r * 8 + 1];
-                if (n < 1 || n > kEntriesPerRow) return null;
+                if (n < 0 || n > kEntriesPerRow) return null;
                 for (int e = 0; e < n; e++) d[(uint)words[r * 8 + 2 + e * 2]] = BitConverter.Int64BitsToDouble((long)words[r * 8 + 3 + e * 2]);
             }
             return d;

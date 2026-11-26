@@ -208,6 +208,22 @@ namespace Atlas
         }
 
         internal static int Key(string site) { return FarDesc.SiteIndex(site); }
+
+        // an exception in a stored path: counted (mhSiteError), logged once per site; the hook then runs EA's body only
+        // when nothing had changed yet (side = false)
+        static readonly Dictionary<string, bool> sErrSaid = new Dictionary<string, bool>();
+        internal static void SiteError(string site, Exception e)
+        {
+            FarDesc.Count("mhSiteError");
+            if (sErrSaid.ContainsKey(site)) return;
+            sErrSaid[site] = true;
+            Exception x = e is TargetInvocationException && e.InnerException != null ? e.InnerException : e;
+            FarDesc.Say("atlas:fd ERROR step site " + site + ": " + x.GetType().Name + ": " + x.Message);
+        }
+
+        // a pick that found nothing because a drawn stored Sim could not come back (FarDesc.LoadFailures moved): the pool
+        // was not empty, so EA's create-a-household fallback must not run; the slot stays unfilled this time
+        internal static bool LostLoad(int before) { if (FarDesc.LoadFailures == before) return false; FarDesc.Count("mhLoadFailSkip"); return true; }
     }
 
     // Swapped bodies. Instance hooks: `this` is the game object (AcademicCareer is static); stubs receive EA's bodies.
@@ -218,6 +234,13 @@ namespace Atlas
         public static void RefreshProfessorsHook()
         {
             if (!FarDescSitesCareer.Active()) { RefreshProfessorsOrig(); return; }
+            bool side = false;
+            try { RefreshProfessorsStored(ref side); }
+            catch (Exception e) { FarDescSitesCareer.SiteError("AcademicCareer.RefreshProfessors", e); if (!side) RefreshProfessorsOrig(); }
+        }
+
+        static void RefreshProfessorsStored(ref bool side)
+        {
             FarDesc.Count("mhSiteCareer");
             Dictionary<AcademicDegreeNames, ulong> prof = FarDescSitesCareer.Professors();
             int site = FarDescSitesCareer.Key("AcademicCareer.RefreshProfessors");
@@ -233,11 +256,14 @@ namespace Atlas
                     return ac != null && ac.IsProfessor && ac.DegreeInformation != null && ac.DegreeInformation.AcademicDegreeName == deg;
                 };
                 Predicate<SimDescription> isFree = delegate(SimDescription d) { return (d.Adult || d.Elder) && d.CareerManager.Occupation == null; };
+                int lf = FarDesc.LoadFailures;
                 SimDescription pick = FarDesc.Pick(site, FarDescSitesCareer.Walk(walk, isProf), FarDescRulesCareer.InCareer(FarDescCore.Key32(OccupationNames.AcademicCareer.ToString())),
                     delegate(SimDescription d) { return FarDescSitesCareer.HumanOf(d) && walk(d.Household) && isProf(d); });
                 if (pick == null)
                     pick = FarDesc.Pick(site, FarDescSitesCareer.Walk(walk, isFree), FarDescRulesCareer.AdultElderFree(),
                         delegate(SimDescription d) { return FarDescSitesCareer.HumanOf(d) && walk(d.Household) && isFree(d); });
+                if (pick == null && FarDescSitesCareer.LostLoad(lf)) continue;
+                side = true;  // from here EA's state changes (household made, job left, enrolled)
                 if (pick == null)
                 {
                     List<SimDescription> made = FarDescSitesCareer.YoungAdultUp(FarDescSitesCareer.CreateFallbackHousehold(true));
@@ -260,6 +286,13 @@ namespace Atlas
         {
             if (!allowTownies || !FarDescSitesCareer.Active()) { DaycareOrig(households, ref nToddlers, ref nChildren, allowTownies); return; }
             if (nToddlers + nChildren == 0) return;
+            bool side = false;
+            try { DaycareStored(households, ref nToddlers, ref nChildren, ref side); }
+            catch (Exception e) { FarDescSitesCareer.SiteError("Daycare.UpdateDaycareChildren", e); if (!side) DaycareOrig(households, ref nToddlers, ref nChildren, allowTownies); }
+        }
+
+        void DaycareStored(List<Household> households, ref uint nToddlers, ref uint nChildren, ref bool side)
+        {
             FarDesc.Count("mhSiteCareer");
             Daycare self = (Daycare)(object)this;
             Sim owner = self.OwnerSim;
@@ -282,10 +315,12 @@ namespace Atlas
                     FarDesc.Count("mhPickFar");
                     Household sh = d != null ? d.Household : null;
                     if (sh == null || sh == owner.Household || sh.IsSpecialHousehold) continue;
+                    side = true;
                     if (FarDescSitesCareer.DaycareOne(self, sh, ref nToddlers, ref nChildren)) break;
                     continue;
                 }
                 Household h = households[num];
+                side = true;  // the caller's list shrinks from here
                 households.RemoveAt(num);
                 num--;
                 if (h == owner.Household || h.IsSpecialHousehold) continue;
@@ -300,18 +335,31 @@ namespace Atlas
         public bool PrivateEyeHook(CareerLocation location, int numToAdd)
         {
             if (!FarDescSitesCareer.Active()) return PrivateEyeOrig(location, numToAdd);
+            bool side = false;
+            try { return PrivateEyeStored(location, numToAdd, ref side); }
+            catch (Exception e) { FarDescSitesCareer.SiteError("PrivateEye.FindAndAddFirstCoworker", e); return side ? false : PrivateEyeOrig(location, numToAdd); }
+        }
+
+        bool PrivateEyeStored(CareerLocation location, int numToAdd, ref bool side)
+        {
             FarDesc.Count("mhSiteCareer");
             PrivateEye self = (PrivateEye)(object)this;
             Predicate<Household> walk = delegate(Household h) { return !h.IsSpecialHousehold && !h.IsActive; };
             Predicate<SimDescription> free = delegate(SimDescription d) { return d.YoungAdultOrAbove && d.CareerManager.Occupation == null; };
             List<SimDescription> res = FarDescSitesCareer.Walk(walk, free);
             List<ulong> far = FarDesc.FarMatching(FarDescRulesCareer.YoungAdultUpFree());
+            bool sideFlag = false;
             FarDescSitesCareer.DrawSource src = new FarDescSitesCareer.DrawSource { Residents = res, Test = delegate(SimDescription d) {
                 if (!FarDescSitesCareer.HumanOf(d) || !walk(d.Household) || !free(d) || !FarDescSitesCareer.Consider(location.Career, d)) return false;
+                sideFlag = true;
                 return d.AcquireOccupation(new AcquireOccupationParameters(location, false, true));
             } };
-            numToAdd = FarDescRulesCareer.DrawN(res.Count, far, src, numToAdd, new int[res.Count + far.Count]);
+            int lf = FarDesc.LoadFailures;
+            try { numToAdd = FarDescRulesCareer.DrawN(res.Count, far, src, numToAdd, new int[res.Count + far.Count]); }
+            finally { side |= sideFlag; }
             if (numToAdd == 0) return true;
+            if (FarDescSitesCareer.LostLoad(lf)) return false;  // not all filled this time
+            side = true;
             Household made = FarDescSitesCareer.CreateFallbackHousehold(false);
             if (made == null) return false;
             return FarDescSitesCareer.AddN(self, FarDescSitesCareer.YoungAdultUp(made), location, numToAdd) == 0;
@@ -325,16 +373,24 @@ namespace Atlas
         public void ChooseBossHook()
         {
             if (!FarDescSitesCareer.Active()) { ChooseBossOrig(); return; }
+            bool side = false;
+            try { ChooseBossStored(ref side); }
+            catch (Exception e) { FarDescSitesCareer.SiteError("Career.ChooseBoss", e); if (!side) ChooseBossOrig(); }
+        }
+
+        void ChooseBossStored(ref bool side)
+        {
             FarDesc.Count("mhSiteCareer");
             Career c = (Career)(object)this;
             SimDescription former = c.FormerBoss;
             if (former != null && former.IsValidDescription && (!former.IsGhost || former.IsPlayableGhost) && former.CareerManager != null && former.CareerManager.Occupation != null)
             {
                 Career fc = former.CareerManager.OccupationAsCareer;
-                if (fc != null && fc.CareerLoc == c.CareerLoc) { c.SetBoss(former); return; }
+                if (fc != null && fc.CareerLoc == c.CareerLoc) { side = true; c.SetBoss(former); return; }
             }
             Household own = c.OwnerDescription.Household;
             Dictionary<SimDescription, bool> set = new Dictionary<SimDescription, bool>();
+            side = true;  // EA's own clean-up of the coworker and worker lists changes state from here
             FarDescSitesCareer.RemoveInvalidCoworkers(c);
             c.CareerLoc.CheckWorkers();
             foreach (SimDescription w in c.CareerLoc.Workers) if (w.IsValidDescription && w.Household != own) set.Add(w, true);
@@ -358,11 +414,13 @@ namespace Atlas
             }
             Predicate<Household> walk = delegate(Household h) { return !h.IsSpecialHousehold && h != own; };
             Predicate<SimDescription> free = delegate(SimDescription d) { return (d.Adult || d.Elder) && d.CareerManager.Occupation == null; };
+            int lf = FarDesc.LoadFailures;
             SimDescription pick = FarDesc.Pick(FarDescSitesCareer.Key("Career.ChooseBoss"), FarDescSitesCareer.Walk(walk, free), FarDescRulesCareer.AdultElderFree(), delegate(SimDescription d) {
                 if (!FarDescSitesCareer.HumanOf(d) || !walk(d.Household) || !free(d)) return false;
                 return d.AcquireOccupation(new AcquireOccupationParameters(c.CareerLoc, false, true));
             });
             if (pick != null) { c.SetBoss(pick); return; }
+            if (FarDescSitesCareer.LostLoad(lf)) return;  // no boss this time; EA asks again later
             Household made = FarDescSitesCareer.CreateFallbackHousehold(true);
             if (made != null) FarDescSitesCareer.ChooseBossFromSet(c, FarDescSitesCareer.Set(FarDescSitesCareer.YoungAdultUp(made)));
         }
@@ -374,16 +432,29 @@ namespace Atlas
         public bool AddCoworkerHook()
         {
             if (!FarDescSitesCareer.Active()) return AddCoworkerOrig();
+            bool side = false;
+            try { return AddCoworkerStored(ref side); }
+            catch (Exception e) { FarDescSitesCareer.SiteError("Occupation.AddCoworker", e); return side ? false : AddCoworkerOrig(); }
+        }
+
+        bool AddCoworkerStored(ref bool side)
+        {
             FarDesc.Count("mhSiteCareer");
             Occupation o = (Occupation)(object)this;
             Household own = o.OwnerDescription.Household;
             Predicate<Household> walk = delegate(Household h) { return !h.IsSpecialHousehold && h != own; };
             Predicate<SimDescription> free = delegate(SimDescription d) { return d.YoungAdultOrAbove && d.CareerManager.Occupation == null; };
-            SimDescription pick = FarDesc.Pick(FarDescSitesCareer.Key("Occupation.AddCoworker"), FarDescSitesCareer.Walk(walk, free), FarDescRulesCareer.YoungAdultUpFree(), delegate(SimDescription d) {
+            int lf = FarDesc.LoadFailures; bool sideFlag = false;
+            SimDescription pick = null;
+            try { pick = FarDesc.Pick(FarDescSitesCareer.Key("Occupation.AddCoworker"), FarDescSitesCareer.Walk(walk, free), FarDescRulesCareer.YoungAdultUpFree(), delegate(SimDescription d) {
                 if (!FarDescSitesCareer.HumanOf(d) || !walk(d.Household) || !free(d) || !FarDescSitesCareer.Consider(o, d)) return false;
+                sideFlag = true;
                 return d.AcquireOccupation(FarDescSitesCareer.CoworkerParams(o));
-            });
+            }); }
+            finally { side |= sideFlag; }
             if (pick != null) { o.AddCoworker(pick); return true; }
+            if (FarDescSitesCareer.LostLoad(lf)) return false;  // none added this time
+            side = true;
             Household made = FarDescSitesCareer.CreateFallbackHousehold(false);
             return made != null && FarDescSitesCareer.ChooseCoworkerFromSet(o, FarDescSitesCareer.Set(FarDescSitesCareer.YoungAdultUp(made)));
         }
@@ -397,8 +468,12 @@ namespace Atlas
             foreach (Household h in Household.sHouseholdList) if (FarDescSitesCareer.ActionHousehold(h)) res.Add(h);
             StoryAction a = AddSimFactoryOrig(p, tuning);  // EA's constructor: its own uniform pick over res
             if (a == null) return null;
-            Household win = StoredWin("AddSim.AddSim", res, delegate(Household h) { return FarDescSitesCareer.ActionHousehold(h); });
-            if (win != null) FarDescSitesCareer.AddSimFor(a, win, p.ActionKey == "Have Baby");
+            try
+            {
+                Household win = StoredWin("AddSim.AddSim", res, delegate(Household h) { return FarDescSitesCareer.ActionHousehold(h); });
+                if (win != null) FarDescSitesCareer.AddSimFor(a, win, p.ActionKey == "Have Baby");
+            }
+            catch (Exception e) { FarDescSitesCareer.SiteError("AddSim.AddSim", e); }  // EA's constructed action stands
             return a;
         }
         public StoryAction AddSimFactoryOrig(StoryProgressionService.StoryActionCreationParams p, ActionTuning tuning) { return null; }
@@ -418,8 +493,12 @@ namespace Atlas
             StoryAction a = AddServoBotFactoryOrig(p, tuning);
             if (a == null) return null;
             // a stored household has no home lot: EA takes it without the bot-bed test
-            Household win = StoredWin("AddServoBot.AddServoBot", res, delegate(Household h) { return FarDescSitesCareer.ActionHousehold(h) && h.LotHome == null; });
-            if (win != null) FarDescSitesCareer.AddServoBotFor(a, win);
+            try
+            {
+                Household win = StoredWin("AddServoBot.AddServoBot", res, delegate(Household h) { return FarDescSitesCareer.ActionHousehold(h) && h.LotHome == null; });
+                if (win != null) FarDescSitesCareer.AddServoBotFor(a, win);
+            }
+            catch (Exception e) { FarDescSitesCareer.SiteError("AddServoBot.AddServoBot", e); }  // EA's constructed action stands
             return a;
         }
         public StoryAction AddServoBotFactoryOrig(StoryProgressionService.StoryActionCreationParams p, ActionTuning tuning) { return null; }
