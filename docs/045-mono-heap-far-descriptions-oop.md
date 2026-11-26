@@ -287,7 +287,7 @@ exemptions and leak counters (memory rule "no leaks in new builds").
 | MH-3 | File store in `atlas.asi` (`ts3native\atlas\fd\<guid>\work\`, `save\`); the store now lives in the docs/025 64-bit host by default (`Host=1`, protocol 5, §3.8); the file store is the fallback | native self-test 27 checks; host store `native/atlas-oop/test/fd.ps1` |
 | MH-4 | Evict (EA export, fidelity census stored in the record and compared after the real import, put + read back, EA emigration removal with EA's `AddMiniSim`) and materialise (travel-import id rule, household ids restored) | compiles; never run |
 | MH-5 | `SimDescription.Find`, `Household.Find` and `MiniSimDescription.Find` swapped; a miss loads the group, inline also while paused, in CAS, build or a save | gate self-test; never run |
-| MH-6 | Pick engine (superset filter + rejection draw, exact odds self-tested, C-045-6); all 64 sites covered (35 proven, 29 swapped, §8.2) | offline self-test 124 checks; never run |
+| MH-6 | Pick engine (superset filter + rejection draw, exact odds self-tested, C-045-6); all 64 sites covered (35 proven, 29 swapped, §8.2) | offline self-test 125 checks; never run |
 | MH-7 | Aging day adds, daily pair decay, career catch-up (no pay, no bills, `DemotionChecker` once) at materialise | offline closed-form tests |
 | MH-8 | Store commit before EA writes the `.sims3` (gate, order 40; failure refuses the save); with the host the commit flushes `host\` and the game side promotes it to `save\` (a commit past `HostWaitMs` refuses the save); Save As moves the store; resident wins at load | native self-test; never run |
 | MH-9 | NRaas StoryProgression at boot, load or later = stand down, every group loads back | never run |
@@ -419,8 +419,8 @@ Open limits [inferred]: facets are taken at eviction; ages and jobs do not chang
 applies only after the load-back (MH-7), so an age filter can miss a Sim that would have aged into it by now. The role
 pass and Prom hold EA lists across sleeps; the role scan reloads a Sim stored mid-pass, Prom does not re-check.
 
-**Tests.** `node tools/selftest/fardesc/run.ts` (124 checks, plus the pin-rule fingerprint: `FarDescSites.kPinRulesHash`
+**Tests.** `node tools/selftest/fardesc/run.ts` (125 checks, plus the pin-rule fingerprint: `FarDescSites.kPinRulesHash`
 over the "pin-rules" regions of FarDesc.cs and FarDescCore.cs; a changed pin rule fails until kProven and the swaps are
-re-reviewed), `tools/selftest/fardesc/store.cmd` (27 checks), `native/atlas-oop/test/fd.ps1` (host store). Game queue: s3
-`tools/harness/queues/atlas-far-desc-1126.json` on branch `feature/atlas-fardesc-queues-1126` (OFF, shadow, test moves,
+re-reviewed), `tools/selftest/fardesc/store.cmd` (27 checks), `native/atlas-oop/test/fd.ps1` (host store, 153 + 42 checks). Game queue: s3
+`tools/harness/queues/atlas-far-desc-1126.json` on branch `feature/atlas-fardesc-queues-1126` (`56f8a046f`, pinned to aa9095d; OFF, shadow, test moves,
 D0), dry-run only.
