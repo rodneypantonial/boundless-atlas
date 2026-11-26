@@ -252,3 +252,7 @@ Changes to §6: the harness needs neither route A nor route B (its host calls th
 route B exists as `tools/caw/caw-setup.ts patch` for lab use on the copy; the form for players is a proxy DLL that
 writes the same four bytes in the mapped image at RVA `0x17E70` (docs/009 §7), by Rodney's direction not to edit
 `CAW.exe`. Still open from §8: the paint read-back in the last tile row (item 1 rest), items 2-5 and 7.
+
+Note on §11 (2026-11-26, later): the numbers here are measurements inside CAW, not picture readings. CAW's exit can
+hang when a game runs beside it (the engine's launcher pipe, docs/009 §10); the harness now frees that exit and
+refuses to start beside a game.

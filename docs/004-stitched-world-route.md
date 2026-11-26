@@ -420,3 +420,10 @@ the heightmap in the saved world instead: they equal the stitcher's own report (
 the PNG unchanged. Under water at 29 m by the same file measure, old save -> new save: Setra 14.0 -> 15.1%, Great
 Sunset Valley 28.0 -> 28.3%, Isla Paradiso 64.0 -> 65.2%, Champs Les Sims 10.2 -> 10.3% (the harness measured
 14.5 / 27.4 / 64.4 / 9.9% on the old save).
+
+Note on §8 (2026-11-26, later): the percentages and seam steps above are terrain heights sampled inside CAW, not
+readings of pictures. The pictures of that first run were checked again (seven distinct files, CAW's viewport) and
+the visual readings stand. A later rerun folder (`stitched-4096-20261126-164503`) has six identical pictures of
+another window and must not be used. The re-emitted PNG of step 2 was rerun (docs/009 §10.4, PASS): Setra 15.9%
+under water and still with channels, hill seams down to 24.5 m and 28.0 m largest step, the Setra / Isla Paradiso
+line 95.3% under water.

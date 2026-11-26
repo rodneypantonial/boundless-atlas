@@ -38,6 +38,9 @@ static class AtlasCawHost
     static volatile bool sReady;
     static volatile IntPtr sMain = IntPtr.Zero;
     static uint sUiThread;
+    static Thread sUiManaged;
+    static DateTime sCloseAt = DateTime.MinValue;   // when the close step told CAW to stop its loop
+    static int sCloseTimeoutS = 60;
     static Regex sDismiss;
     static Assembly sCaw;
     static Type sFormT;
@@ -72,9 +75,15 @@ static class AtlasCawHost
             sCaw = Assembly.LoadFrom(Path.Combine(dir, "CAW.exe"));
             sFormT = sCaw.GetType("WorldBuilderCS.WorldBuilderMainForm", true);
             sUiThread = GetCurrentThreadId();
+            sUiManaged = Thread.CurrentThread;
+            int ct;
+            if (int.TryParse(System.Environment.GetEnvironmentVariable("ATLAS_CAW_CLOSE_TIMEOUT_S"), out ct) && ct > 0) sCloseTimeoutS = ct;
             sVeh = OnNativeException;
             AddVectoredExceptionHandler(1, sVeh);
             if (sGameDir != null) HookInstallDir(dir);
+            HookD3D(dir);
+            string testPipe = System.Environment.GetEnvironmentVariable("ATLAS_CAW_TEST_PIPE");
+            if (!string.IsNullOrEmpty(testPipe)) StartTestPipe(testPipe);
             AppDomain.CurrentDomain.UnhandledException += delegate(object s, UnhandledExceptionEventArgs e) { Log("exception", "unhandled", "text", Short(e.ExceptionObject)); };
             Thread dog = new Thread(Watchdog);
             dog.IsBackground = true;
@@ -106,6 +115,7 @@ static class AtlasCawHost
             sMain = f.Handle;
             sReady = true;
             Log("host", "ready", "ms", (long)(DateTime.Now - sStart).TotalMilliseconds, "title", f.Text);
+            Log("host", "pipes", "names", EnginePipes());
         }
         if (sNext >= sSteps.Length || DateTime.Now < sWaitUntil) return;
         string[] parts = sSteps[sNext].Split('\t');
@@ -205,30 +215,56 @@ static class AtlasCawHost
             case "wait":
                 sWaitUntil = DateTime.Now.AddSeconds(Num(a, "s", 1f));
                 return true;
-            case "screenshot":
-            {
-                Form f = (Form)sForm;
-                Rectangle b = f.Bounds;   // screen copy: the 3D panel is not drawn by DrawToBitmap; CAW must be visible
-                using (Bitmap bmp = new Bitmap(b.Width, b.Height))
-                {
-                    using (Graphics g = Graphics.FromImage(bmp)) g.CopyFromScreen(b.Location, Point.Empty, b.Size);
-                    bmp.Save(a["path"], ImageFormat.Png);
-                }
-                detail = "path=" + a["path"] + " size=" + b.Width + "x" + b.Height;
-                return true;
-            }
+            case "screenshot": return Screenshot(a, out detail);
             case "close":
-                Close();
+                // testHang=1 (harness test only): start the close clock but leave CAW running, to exercise the close-hang path
+                if (a.ContainsKey("testHang")) sCloseAt = DateTime.Now; else Close();
                 return true;
         }
         detail = "unknown op";
         return false;
     }
 
+    // Pictures come from the 3D viewport's own render target (the Direct3D back buffer, read through the device the engine
+    // created), so they do not depend on what is on the screen: CAW may be covered or on another desktop, and nothing on the
+    // user's screen moves. Tried and dropped (2026-11-26): PrintWindow and BitBlt of the window or the panel give the 3D
+    // panel as one flat colour once CAW is covered, and a plain screen copy once produced six pictures of a browser.
+    // method=screen is the old way, kept for a picture with CAW's panels around the viewport: it lifts the window above the
+    // others for the copy without taking the focus and fails when CAW is still not what the screen shows.
+    static bool Screenshot(Dictionary<string, string> a, out string detail)
+    {
+        string method = a.ContainsKey("method") ? a["method"] : "target";
+        if (method == "target")
+        {
+            string why = SaveBackBuffer(a["path"]);
+            detail = "path=" + a["path"] + " method=target " + why;
+            return why.StartsWith("size=");
+        }
+        Form f = (Form)sForm;
+        Rectangle b = f.Bounds;
+        bool top;
+        SetWindowPos(f.Handle, (IntPtr)(-1) /* HWND_TOPMOST */, 0, 0, 0, 0, 0x13 /* NOSIZE | NOMOVE | NOACTIVATE */);
+        try
+        {
+            Thread.Sleep(300);
+            POINT c; c.x = b.Left + b.Width * 2 / 3; c.y = b.Top + b.Height / 2;
+            top = GetAncestor(WindowFromPoint(c), 2 /* GA_ROOT */) == f.Handle;
+            using (Bitmap bmp = new Bitmap(b.Width, b.Height))
+            {
+                using (Graphics g = Graphics.FromImage(bmp)) g.CopyFromScreen(b.Location, Point.Empty, b.Size);
+                bmp.Save(a["path"], ImageFormat.Png);
+            }
+        }
+        finally { SetWindowPos(f.Handle, (IntPtr)(-2) /* HWND_NOTOPMOST */, 0, 0, 0, 0, 0x13); }
+        detail = "path=" + a["path"] + " method=screen size=" + b.Width + "x" + b.Height + " onTop=" + (top ? 1 : 0);
+        return top;
+    }
+
     static void Close()
     {
         SetF(sForm, "mbPromptSaveWorld", false);   // no "save changes?" prompt on the way out
         SetF(sForm, "mbRunning", false);
+        sCloseAt = DateTime.Now;
     }
 
     // What File > New World does after its dialog returns OK, without the dialog (so without its size list).
@@ -547,6 +583,32 @@ static class AtlasCawHost
                     Log("dialog", "open", "class", ClassOf(h), "title", title, "text", text.ToString(), "action", close ? "closed" : "none", "step", sBusy ? (int)sStepNo : 0);
                     if (close) PostMessage(h, 0x0010 /* WM_CLOSE */, IntPtr.Zero, IntPtr.Zero);
                 }
+                // Close hang: CAW left its loop but its shutdown never returned (seen 2026-11-26, 4.5 min "not responding" after a
+                // good save). Log where the UI thread sits, write a dump, and end the process ourselves: everything the job
+                // asked for is done and saved by now, and the runner still starts the next run (the reopen).
+                if (sCloseAt != DateTime.MinValue && !hangLogged && (DateTime.Now - sCloseAt).TotalSeconds > 5 && tick % 2 == 0) CloseHelp();
+                if (sCloseAt != DateTime.MinValue && !hangLogged && (DateTime.Now - sCloseAt).TotalSeconds > sCloseTimeoutS)
+                {
+                    hangLogged = true;
+                    string stack = "";
+                    try
+                    {
+#pragma warning disable 618
+                        sUiManaged.Suspend();
+                        try { stack = new StackTrace(sUiManaged, false).ToString(); } finally { sUiManaged.Resume(); }
+#pragma warning restore 618
+                    }
+                    catch (Exception e) { stack = "no managed stack: " + e.Message; }
+                    string cdump = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(((FileStream)sLog.BaseStream).Name)), "hang-close.dmp");
+                    bool cwrote = false;
+                    using (FileStream fs = new FileStream(cdump, FileMode.Create, FileAccess.ReadWrite))
+                        cwrote = MiniDumpWriteDump(me.Handle, (uint)me.Id, fs.SafeFileHandle.DangerousGetHandle(), 0x1000 /* WithThreadInfo */, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+                    int game = 0;
+                    try { game = Process.GetProcessesByName("TS3W").Length + Process.GetProcessesByName("TS3").Length; } catch { }
+                    Log("hang", "close", "afterS", sCloseTimeoutS, "uiThread", sUiThread, "game", game, "dump", cwrote ? cdump : "", "stack", Short(stack));
+                    lock (sLogLock) sLog.Flush();
+                    me.Kill();
+                }
                 if (sBusy && !hangLogged && sStepTimeoutS > 0 && (DateTime.Now - sStepStart).TotalSeconds > sStepTimeoutS)
                 {
                     hangLogged = true;
@@ -596,28 +658,156 @@ static class AtlasCawHost
         if (sStaleDir != null && Directory.Exists(Path.Combine(sStaleDir, "GameData"))) sStaleDir = null;   // registry folder is fine: only ExePath may need help
         IntPtr mod = LoadLibrary(Path.Combine(dir, "Sims3Common.dll"));
         if (mod == IntPtr.Zero) { Log("gamedir", "nohook", "why", "LoadLibrary Sims3Common.dll failed " + Marshal.GetLastWin32Error()); return; }
+        sRegHook = RegHook;
+        IntPtr was;
+        int slots = PatchImport(mod, "ADVAPI32.dll", "RegQueryValueExW", Marshal.GetFunctionPointerForDelegate(sRegHook), out was);
+        Log("gamedir", slots > 0 ? "hook" : "nohook", "staleRegistry", sStaleDir ?? "", "gameDir", sGameDir, "slots", slots);
+    }
+
+    // Points one import slot of a loaded module at another function (in memory, this process only). Returns the slots changed.
+    static int PatchImport(IntPtr mod, string dll, string func, IntPtr to, out IntPtr was)
+    {
+        was = IntPtr.Zero;
         long b = mod.ToInt64();
         int nt = Marshal.ReadInt32(mod, 0x3C), imp = Marshal.ReadInt32(mod, nt + 0x80);   // PE32 import directory RVA
         int slots = 0;
         for (int d = imp; Marshal.ReadInt32(mod, d + 12) != 0; d += 20)
         {
-            if (!Marshal.PtrToStringAnsi((IntPtr)(b + Marshal.ReadInt32(mod, d + 12))).Equals("ADVAPI32.dll", StringComparison.OrdinalIgnoreCase)) continue;
+            if (!Marshal.PtrToStringAnsi((IntPtr)(b + Marshal.ReadInt32(mod, d + 12))).Equals(dll, StringComparison.OrdinalIgnoreCase)) continue;
             int names = Marshal.ReadInt32(mod, d), iat = Marshal.ReadInt32(mod, d + 16);
             for (int i = 0; ; i++)
             {
                 int n = Marshal.ReadInt32(mod, names + i * 4);
                 if (n == 0) break;
-                if (n < 0 || Marshal.PtrToStringAnsi((IntPtr)(b + n + 2)) != "RegQueryValueExW") continue;
+                if (n < 0 || Marshal.PtrToStringAnsi((IntPtr)(b + n + 2)) != func) continue;
                 IntPtr slot = (IntPtr)(b + iat + i * 4);
-                uint old;
-                sRegHook = RegHook;
-                VirtualProtect(slot, (UIntPtr)4, 0x04 /* PAGE_READWRITE */, out old);
-                Marshal.WriteIntPtr(slot, Marshal.GetFunctionPointerForDelegate(sRegHook));
-                VirtualProtect(slot, (UIntPtr)4, old, out old);
+                was = Marshal.ReadIntPtr(slot);
+                WritePtr(slot, to);
                 slots++;
             }
         }
-        Log("gamedir", slots > 0 ? "hook" : "nohook", "staleRegistry", sStaleDir ?? "", "gameDir", sGameDir, "slots", slots);
+        return slots;
+    }
+
+    static void WritePtr(IntPtr slot, IntPtr value)
+    {
+        uint old;
+        VirtualProtect(slot, (UIntPtr)4, 0x04 /* PAGE_READWRITE */, out old);
+        Marshal.WriteIntPtr(slot, value);
+        VirtualProtect(slot, (UIntPtr)4, old, out old);
+    }
+
+    // ---- the engine's Direct3D device, for viewport pictures ----
+    // The engine DLL imports Direct3DCreate9 by name. Its import slot goes through D3DCreate, which swaps the CreateDevice
+    // entry of the returned object's method table for OnCreateDevice; that one remembers the device. Nothing is drawn or
+    // changed: the device is only read when a screenshot step asks.
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate IntPtr D3DCreateDelegate(uint sdk);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int CreateDeviceDelegate(IntPtr self, uint adapter, int type, IntPtr hwnd, uint flags, IntPtr pp, IntPtr ppDevice);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int GetSurfaceDelegate(IntPtr self, uint a, uint b, int type, out IntPtr surface);       // GetBackBuffer
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int GetTargetDelegate(IntPtr self, uint index, out IntPtr surface);                     // GetRenderTarget
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int GetDescDelegate(IntPtr self, [Out] int[] desc);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int CreateTargetDelegate(IntPtr self, int w, int h, int format, int ms, int quality, int lockable, out IntPtr surface, IntPtr shared);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int CreatePlainDelegate(IntPtr self, int w, int h, int format, int pool, out IntPtr surface, IntPtr shared);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int StretchDelegate(IntPtr self, IntPtr src, IntPtr srcRect, IntPtr dst, IntPtr dstRect, int filter);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int CopyDelegate(IntPtr self, IntPtr target, IntPtr dest);                              // GetRenderTargetData
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int LockDelegate(IntPtr self, [Out] int[] locked, IntPtr rect, int flags);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int SelfDelegate(IntPtr self);                                                          // UnlockRect, Release
+    static D3DCreateDelegate sD3DCreateHook, sD3DCreateReal;
+    static CreateDeviceDelegate sCreateDeviceHook, sCreateDeviceReal;
+    static IntPtr sDevice = IntPtr.Zero;
+
+    static void HookD3D(string dir)
+    {
+        IntPtr mod = LoadLibrary(Path.Combine(dir, "Sims3Common.dll"));
+        if (mod == IntPtr.Zero) { Log("d3d", "nohook", "why", "LoadLibrary Sims3Common.dll failed " + Marshal.GetLastWin32Error()); return; }
+        sD3DCreateHook = D3DCreate;
+        IntPtr was;
+        int slots = PatchImport(mod, "d3d9.dll", "Direct3DCreate9", Marshal.GetFunctionPointerForDelegate(sD3DCreateHook), out was);
+        if (slots > 0) sD3DCreateReal = (D3DCreateDelegate)Marshal.GetDelegateForFunctionPointer(was, typeof(D3DCreateDelegate));
+        Log("d3d", slots > 0 ? "hook" : "nohook", "slots", slots);
+    }
+
+    static IntPtr D3DCreate(uint sdk)
+    {
+        IntPtr d3d = sD3DCreateReal(sdk);
+        try
+        {
+            if (d3d != IntPtr.Zero && sCreateDeviceReal == null)
+            {
+                IntPtr slot = (IntPtr)(Marshal.ReadIntPtr(d3d).ToInt64() + 16 * 4);   // IDirect3D9::CreateDevice
+                sCreateDeviceReal = (CreateDeviceDelegate)Marshal.GetDelegateForFunctionPointer(Marshal.ReadIntPtr(slot), typeof(CreateDeviceDelegate));
+                sCreateDeviceHook = OnCreateDevice;
+                WritePtr(slot, Marshal.GetFunctionPointerForDelegate(sCreateDeviceHook));
+            }
+        }
+        catch (Exception e) { Log("exception", "d3dcreate", "text", Short(e)); }
+        return d3d;
+    }
+
+    static int OnCreateDevice(IntPtr self, uint adapter, int type, IntPtr hwnd, uint flags, IntPtr pp, IntPtr ppDevice)
+    {
+        int hr = sCreateDeviceReal(self, adapter, type, hwnd, flags, pp, ppDevice);
+        try
+        {
+            if (hr == 0 && ppDevice != IntPtr.Zero)
+            {
+                sDevice = Marshal.ReadIntPtr(ppDevice);
+                Log("d3d", "device", "w", Marshal.ReadInt32(pp), "h", Marshal.ReadInt32(pp, 4), "format", Marshal.ReadInt32(pp, 8), "multisample", Marshal.ReadInt32(pp, 16), "windowed", Marshal.ReadInt32(pp, 32));
+            }
+            else Log("d3d", "nodevice", "hr", "0x" + hr.ToString("X8"));
+        }
+        catch (Exception e) { Log("exception", "createdevice", "text", Short(e)); }
+        return hr;
+    }
+
+    static Delegate Vt(IntPtr obj, int index, Type t) { return Marshal.GetDelegateForFunctionPointer(Marshal.ReadIntPtr(Marshal.ReadIntPtr(obj), index * 4), t); }
+    static void Release(IntPtr obj) { if (obj != IntPtr.Zero) ((SelfDelegate)Vt(obj, 2, typeof(SelfDelegate)))(obj); }
+
+    // Saves the current render target (else the back buffer) as a PNG. Returns "size=WxH ..." or the reason it failed.
+    static string SaveBackBuffer(string path)
+    {
+        if (sDevice == IntPtr.Zero) return "no Direct3D device seen (hook missed)";
+        IntPtr src = IntPtr.Zero, resolved = IntPtr.Zero, mem = IntPtr.Zero;
+        try
+        {
+            string from = "target";
+            int hr = ((GetTargetDelegate)Vt(sDevice, 38, typeof(GetTargetDelegate)))(sDevice, 0, out src);
+            if (hr != 0 || src == IntPtr.Zero)
+            {
+                from = "backbuffer";
+                hr = ((GetSurfaceDelegate)Vt(sDevice, 18, typeof(GetSurfaceDelegate)))(sDevice, 0, 0, 0, out src);
+                if (hr != 0) return "GetBackBuffer hr=0x" + hr.ToString("X8");
+            }
+            int[] desc = new int[8];   // Format, Type, Usage, Pool, MultiSampleType, MultiSampleQuality, Width, Height
+            ((GetDescDelegate)Vt(src, 12, typeof(GetDescDelegate)))(src, desc);
+            int w = desc[6], h = desc[7], format = desc[0];
+            if (format != 21 && format != 22) return "surface format " + format + " is not 32-bit RGB";
+            IntPtr read = src;
+            if (desc[4] != 0)
+            {
+                // multisampled: resolve into a plain target first
+                hr = ((CreateTargetDelegate)Vt(sDevice, 28, typeof(CreateTargetDelegate)))(sDevice, w, h, format, 0, 0, 0, out resolved, IntPtr.Zero);
+                if (hr != 0) return "CreateRenderTarget hr=0x" + hr.ToString("X8");
+                hr = ((StretchDelegate)Vt(sDevice, 34, typeof(StretchDelegate)))(sDevice, src, IntPtr.Zero, resolved, IntPtr.Zero, 0);
+                if (hr != 0) return "StretchRect hr=0x" + hr.ToString("X8");
+                read = resolved;
+            }
+            hr = ((CreatePlainDelegate)Vt(sDevice, 36, typeof(CreatePlainDelegate)))(sDevice, w, h, format, 2 /* system memory */, out mem, IntPtr.Zero);
+            if (hr != 0) return "CreateOffscreenPlainSurface hr=0x" + hr.ToString("X8");
+            hr = ((CopyDelegate)Vt(sDevice, 32, typeof(CopyDelegate)))(sDevice, read, mem);
+            if (hr != 0) return "GetRenderTargetData hr=0x" + hr.ToString("X8");
+            int[] locked = new int[2];   // Pitch, pBits
+            hr = ((LockDelegate)Vt(mem, 13, typeof(LockDelegate)))(mem, locked, IntPtr.Zero, 0x10 /* read only */);
+            if (hr != 0) return "LockRect hr=0x" + hr.ToString("X8");
+            try
+            {
+                using (Bitmap bmp = new Bitmap(w, h, locked[0], PixelFormat.Format32bppRgb, (IntPtr)locked[1])) bmp.Save(path, ImageFormat.Png);
+            }
+            finally { ((SelfDelegate)Vt(mem, 14, typeof(SelfDelegate)))(mem); }
+            return "size=" + w + "x" + h + " from=" + from + " multisample=" + desc[4];
+        }
+        catch (Exception e) { return "exception " + e.Message; }
+        finally { Release(mem); Release(resolved); Release(src); }
     }
 
     static int RegHook(IntPtr key, string name, IntPtr reserved, IntPtr type, IntPtr data, IntPtr size)
@@ -673,6 +863,78 @@ static class AtlasCawHost
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr LoadLibrary(string path);
     [DllImport("kernel32.dll")] static extern bool VirtualProtect(IntPtr addr, UIntPtr size, uint prot, out uint old);
 
+    // ---- close hang: the engine's pipe listener ----
+    // Cause of the close hang (dump of 2026-11-26, docs/009 §10): the engine runs a named-pipe server for the launcher
+    // ("gameserver" / "launcherserver" under \\.\pipe, the same names in the game and in CAW). Its listener thread sits in a
+    // blocking ConnectNamedPipe; the engine's shutdown wakes it by connecting to the pipe name as a client and then waits
+    // for the thread to end. When another process holds an instance of the same pipe name (a running game), that
+    // wake-up connect can land on the other process's instance; CAW's listener is never woken and the shutdown waits
+    // forever. Help: once the close has been pending for 5 s, cancel the pending blocking I/O of our own threads
+    // (CancelSynchronousIo; only threads that have one are affected). The listener's ConnectNamedPipe returns, it sees
+    // the stop flag and ends, and CAW exits normally. Nothing is sent to the pipe, so a running game is not touched.
+    static int sCloseHelps;
+
+    static void CloseHelp()
+    {
+        int cancelled = 0;
+        uint self = GetCurrentThreadId();
+        foreach (ProcessThread t in Process.GetCurrentProcess().Threads)
+        {
+            if ((uint)t.Id == self || (uint)t.Id == sUiThread) continue;
+            IntPtr h = OpenThread(0x0001 /* THREAD_TERMINATE, what CancelSynchronousIo asks for */, false, (uint)t.Id);
+            if (h == IntPtr.Zero) continue;
+            if (CancelSynchronousIo(h)) cancelled++;
+            CloseHandle(h);
+        }
+        sCloseHelps++;
+        Log("closehelp", "cancel", "try", sCloseHelps, "threads", cancelled, "pendingS", (int)(DateTime.Now - sCloseAt).TotalSeconds, "pipes", EnginePipes());
+    }
+
+    // The engine's pipe names for this user and whether an instance exists (WaitNamedPipe: listening, busy or absent).
+    static string EnginePipes()
+    {
+        StringBuilder sb = new StringBuilder();
+        foreach (string leaf in new string[] { "gameserver", "launcherserver" })
+        {
+            string name = "\\\\.\\pipe\\" + System.Environment.UserName + "\\" + leaf;
+            bool up = WaitNamedPipeW(name, 1);
+            int err = Marshal.GetLastWin32Error();
+            sb.Append(leaf).Append('=').Append(up ? "listening" : err == 2 ? "absent" : err == 121 ? "busy" : "error" + err).Append(' ');
+        }
+        return sb.ToString().Trim();
+    }
+
+    // Harness test only (ATLAS_CAW_TEST_PIPE=gameserver): hold an older instance of the engine's pipe name, as a running game
+    // does, so the engine's own wake-up connect lands here and its shutdown hangs. Made with the engine's parameters.
+    static void StartTestPipe(string name)
+    {
+        name = "\\\\.\\pipe\\" + System.Environment.UserName + "\\" + name;
+        IntPtr pipe = CreateNamedPipeW(name, 1, 6, 0xff, 0x400, 0x400, 200, IntPtr.Zero);
+        Log("testpipe", pipe == (IntPtr)(-1) ? "failed" : "listening", "name", name, "error", pipe == (IntPtr)(-1) ? Marshal.GetLastWin32Error() : 0);
+        if (pipe == (IntPtr)(-1)) return;
+        Thread t = new Thread(delegate()
+        {
+            for (int n = 1; ; n++)
+            {
+                bool ok = ConnectNamedPipe(pipe, IntPtr.Zero);
+                Log("testpipe", "connected", "n", n, "ok", ok ? 1 : 0, "closing", sCloseAt != DateTime.MinValue ? 1 : 0);
+                Thread.Sleep(200);
+                DisconnectNamedPipe(pipe);
+                if (n > 50) return;
+            }
+        });
+        t.IsBackground = true;
+        t.Start();
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenThread(uint access, bool inherit, uint tid);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool CancelSynchronousIo(IntPtr thread);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr CreateNamedPipeW(string name, uint open, uint mode, uint max, uint outSize, uint inSize, uint timeout, IntPtr sa);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool ConnectNamedPipe(IntPtr pipe, IntPtr overlapped);
+    [DllImport("kernel32.dll")] static extern bool DisconnectNamedPipe(IntPtr pipe);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool WaitNamedPipeW(string name, uint ms);
+
     // ---- crash capture: first-chance access violations ----
     // CLR 2 turns a native access violation into an exception that CAW's Main catches and shows as "has crashed" with the
     // message only. This handler runs first, on the faulting thread, and logs where it happened (module + offset, the
@@ -726,6 +988,10 @@ static class AtlasCawHost
     [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr h, uint cmd);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder sb, int max);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessageTimeout(IntPtr h, uint msg, IntPtr w, StringBuilder l, uint flags, uint ms, out IntPtr res);
+    struct POINT { public int x, y; }
+    [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(POINT p);
+    [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr h, uint flags);
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
     [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
     [DllImport("dbghelp.dll", SetLastError = true)] static extern bool MiniDumpWriteDump(IntPtr process, uint pid, IntPtr file, uint type, IntPtr ex, IntPtr user, IntPtr cb);
 }

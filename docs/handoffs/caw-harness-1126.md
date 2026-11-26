@@ -21,7 +21,8 @@ Package: Boundless Atlas PLAN task 2 (CAW agent and test harness). Result doc: `
   `node tools/caw/caw-run.ts tools/caw/jobs/stitched-4096.json` (about 4 min; needs the stitcher output in the
   sims3-modernization checkout beside this repo, or `--var modernization=<path>`).
 - Self-checks: `node tools/caw/caw-setup.ts --self-check`, `node tools/caw/caw-run.ts --self-check`.
-- Output: `probe-out/caw/<job>-<stamp>/` (ignored). One CAW at a time; CAW's window must be visible for screenshots.
+- Output: `probe-out/caw/<job>-<stamp>/` (ignored). One CAW at a time, and not beside a running game (docs/009 §10).
+  Screenshots come from the viewport's render target and need no visible window.
 
 ## Open, in suggested order (docs/009 §8)
 
@@ -51,3 +52,15 @@ Package: Boundless Atlas PLAN task 2 (CAW agent and test harness). Result doc: `
 
 - Only the copy was started; the install and the registry were read, never written. Nothing started by the harness
   was left running. No EA code or bytes in the repo: the host reaches CAW by reflection, the manifest holds hashes.
+
+## Update: close hang and screenshots (2026-11-26, later)
+
+- Close hang cause: the engine's launcher pipe `\\.\pipe\<user>\gameserver` is shared by name with a running game;
+  CAW's shutdown wake-up can land on the game's instance and then waits forever (docs/009 §10.1, reproduced with a
+  stand-in holder). The host cancels the blocked listener after 5 s (clean exit), ends CAW with a dump after
+  `closeTimeoutS` if that fails, and the runner still runs the reopen. The runner refuses to start beside a game.
+- Screenshots now come from the viewport's render target; no visible window needed. Identical screenshots fail a job.
+  Folder `probe-out/caw/stitched-4096-20261126-164503/` holds pictures of another window: do not use.
+- Rerun of the step 2 PNG: PASS, `probe-out/caw/stitched-4096-20261126-172217/` (docs/009 §10.4).
+- Test jobs used for this (not in git, quick to rewrite): a `close` step with `testHang: 1`, and any job run with
+  `ATLAS_CAW_TEST_PIPE=gameserver` in the environment.

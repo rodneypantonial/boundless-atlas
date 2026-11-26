@@ -42,7 +42,7 @@ Tags: **[verified]** = read in our copy's decompile or bytes, or seen in a run o
 | # | Option | For | Against | Verdict |
 |---|---|---|---|---|
 | a | **Pure headless**: our host loads the managed assemblies and calls `World` directly, no main form | no window, fastest | `InitApp` needs a window handle and the full start sequence of §1 (canvas, object factory, resource factories, scene manager); the form's save path adds settings, tree clustering and layer bookkeeping around `World.Save`; every missed step is a silent difference from what a player's CAW writes | later, as a speed option; not the reference |
-| a+b | **Hosted CAW (chosen)**: our host exe loads `CAW.exe` as an assembly, calls its `Main`, and a timer on the UI thread runs steps by reflection on the main form and `World` | CAW's own start-up and loop, unchanged; no file of CAW is edited; no injection; steps can call private handlers' building blocks, so no dialogs; a watchdog thread in the same process sees memory, dialogs and hangs; about 730 lines of C#, compiled by the .NET 3.5 `csc` that ships with Windows | reflection names are tied to this CAW build (the manifest check guards it); the process name is not `CAW.exe`; screenshots need the window on screen | **primary** |
+| a+b | **Hosted CAW (chosen)**: our host exe loads `CAW.exe` as an assembly, calls its `Main`, and a timer on the UI thread runs steps by reflection on the main form and `World` | CAW's own start-up and loop, unchanged; no file of CAW is edited; no injection; steps can call private handlers' building blocks, so no dialogs; a watchdog thread in the same process sees memory, dialogs and hangs; about 730 lines of C#, compiled by the .NET 3.5 `csc` that ships with Windows | reflection names are tied to this CAW build (the manifest check guards it); the process name is not `CAW.exe` | **primary** |
 | b | In-process plugin by injection into the real `CAW.exe` (proxy DLL, §7) | works in a player's install; same step code could run there | needs a native DLL build and a CLR bridge; more moving parts than the host | shipping method for the size gate; harness fallback when the host's process identity matters |
 | c | UI automation (UI Automation / SendInput, dialog detection) | drives exactly what a player clicks, covers the dialogs themselves | slow, needs focus and a visible desktop, brittle against layout; 3D viewport actions (lot placing, painting) need pixel coordinates | fallback for dialog-only checks (New World dialog with the size list, Export dialog). The host can carry it: it already finds and reads dialogs |
 | d | Computer use | no code | slowest, not repeatable, costs agent time | last resort, one-off looks only |
@@ -64,7 +64,7 @@ session, and each start-up failure on the way was caught and named by the harnes
 
 Steps: `new {image, heightScale}`, `open {path}`, `save {path?}`, `info`, `layer`, `lot {x, z, w, h, rot, type}`,
 `sea {level}`, `camera {x, y, z, tx, ty, tz}`, `quadrants {step}`, `seam {axis, at, from, to, d}`,
-`call {target, method, a0..}` (any simple method of the world, terrain or form), `wait {s}`, `screenshot {path}`,
+`call {target, method, a0..}` (any simple method of the world, terrain or form), `wait {s}`, `screenshot {path}` (the 3D viewport's own render target, §10),
 `close`. A run is one CAW start; a job may have several (reopen = second run). Each step has a time limit
 (`timeoutS`, default 600 s) and optional `expect` pairs checked against its result.
 
@@ -251,3 +251,87 @@ dialog by UI automation (option c) with a 4096 PNG.
 | V-009-9 | The size list sits at RVA `0x17E70` of `CAW.exe`; `Sims3Common.dll` imports `winmm.dll`, `version.dll`, `d3d9.dll`, `dsound.dll` by name | PE headers and import tables | verified |
 | I-009-1 | A proxy `winmm.dll` in CAW's folder is loaded before the New World dialog can run and can patch the mapped size list | V-009-9, search order, load order in the decompile; no run | inferred |
 | I-009-2 | The installed CAW fails on this machine the same way as the copy did | §6; the install was not started | inferred |
+
+## 10. Close hang, screenshots that were not CAW, and the fixes (2026-11-26, later the same day)
+
+**What happened.** A rerun of `stitched-4096.json` by the stitcher agent created and saved the world, then CAW sat
+"not responding" after the close step for 4.5 minutes until it was killed; the reopen never ran. A second problem
+showed up while working on it: a rerun that printed PASS had six byte-identical screenshots of a browser window that
+lay on top of CAW.
+
+### 10.1 Close hang: cause
+
+| Step | Finding | Tag |
+|---|---|---|
+| 1 | After the close step CAW freed the world (private memory 800 -> 441 MB in 2 s) and then stayed inside its own shutdown; the host never got control back | [verified] host log of the failed run |
+| 2 | With the new close-hang capture the hang reproduced once: the UI thread is in `WorldBuilderMainForm.Shutdown` -> `App.Shutdown` -> the engine's shutdown, waiting for a thread to end; that thread is the engine's pipe listener, blocked in a synchronous `ConnectNamedPipe` | [verified] managed stack + minidump thread stacks, decompile of the listener (`0x10405320`, loop at `0x10405710`) and of the shutdown code before `0x10403BF0` (string "NamedPipeServer::Shutdown") |
+| 3 | The engine runs a named-pipe server for the launcher: `\\.\pipe\<user name>\gameserver` (and `launcherserver`), created with up to 255 instances. The game and CAW use the same engine code and the same name. A running game holds that name (seen in the pipe list while a game ran); CAW alone holds it too | [verified] strings, decompile, pipe list, host "pipes" line |
+| 4 | The engine's shutdown wakes its listener by connecting to the pipe name as a client, then waits for the listener thread. With a second holder of the name the connect can land on the other holder's instance: CAW's listener is never woken and the wait never ends | [verified] by reproduction: the host test option `ATLAS_CAW_TEST_PIPE=gameserver` holds an older instance of the name; 0.6 s after the close step that stand-in received the connect, and CAW's shutdown was still pending 5 s later (normal: 0.3-0.9 s), twice in two runs |
+
+So the hang needs another process with the engine's pipe: **a game running (or starting, or closing) beside CAW**.
+It is CAW's own shutdown, not the host: a hand-started `CAW.exe` beside a game hangs the same way [inferred from the
+cause; that is the likely reason for the "not responding" seen once on a hand-started CAW]. The same collision can
+go the other way (CAW's wake-up connect is one stray, empty connection on the game's listener, which the engine's
+loop reads as nothing and drops) [inferred from the decompile, not observed].
+
+### 10.2 Fixes in the harness
+
+| Fix | What it does | Proof |
+|---|---|---|
+| Close help (host) | once a close has been pending 5 s, the watchdog cancels pending blocking I/O on the process's own threads (`CancelSynchronousIo`, every 2 s until exit). The listener's `ConnectNamedPipe` returns, it sees the engine's stop flag and ends, the shutdown goes on and CAW exits with code 0. Nothing is written to the pipe, so a running game is not touched. The log line `closehelp` and the run summary say when it was needed | stand-in test: connect went to the stand-in, `closehelp cancel threads=2` at 5 s, `host exit code=0` 0.16 s later, in both runs; job PASS |
+| Close time limit (host + runner) | `closeTimeoutS` (default 60): past it the host logs the UI thread's managed stack, writes `hang-close.dmp` and ends the process. The runner reports it as its own FAIL reason, not as a crash, **and still starts the next run**, so a reopen after a hung close still shows whether the save is good | simulated hang (`close` with `testHang`): dump, stack, run 2 ran and passed its checks, verdict FAIL with the one reason; and the real hang at 17:14 was caught this way |
+| No start beside a game (runner) | VOID when `TS3W.exe` / `TS3.exe` is running, unless `--beside-game`; a game that starts during a run is recorded in the result ("the game ran beside it") | refused four starts during this session's game jobs |
+| Screenshots from the render target (host) | the host follows the engine's `Direct3DCreate9` import and the `CreateDevice` entry of the returned object to learn the device, and a `screenshot` step copies the current render target to system memory and saves it. No window is raised, nothing on the user's screen moves, a covered or off-screen CAW gives the same picture. `method: "screen"` keeps the old screen copy for a picture with CAW's panels; it now lifts CAW above other windows for the copy without taking focus and fails when CAW still is not what the screen shows | smoke and stitched pictures are the bare viewport (679 x 649); seven distinct files per stitched run |
+| Identical screenshots (runner) | a job whose screenshot files are byte-identical gets FAIL ("not pictures of the steps") | self-check; fired on the capture comparison job |
+
+Capture methods compared with CAW covered by a black topmost window of our own [verified, run]: `PrintWindow` of
+the window or of the 3D panel (with the full-content flag) and `BitBlt` from the window's or the panel's device
+context all return the 3D panel as one flat colour; only the render target (or an uncovered screen) has the picture.
+
+### 10.3 Which earlier pictures were valid
+
+- First stitched run (`stitched-4096-20261126-155600`, §5 as first written): the seven files are distinct and the six
+  quadrant and seam pictures were looked at and show CAW's viewport with the terrain. The visual readings of §5 for
+  the first PNG stand [verified].
+- Rerun `stitched-4096-20261126-164503`: all six quadrant and seam files are the same picture of a browser. **No
+  visual reading may be taken from that folder.**
+- The under-water percentages, heights and seam steps of §5, docs/004 §8 and docs/005 §11 never came from pictures:
+  they are terrain heights sampled inside CAW (`quadrants` and `seam` steps). They are valid in every run.
+
+### 10.4 Rerun on the re-emitted PNG (stitcher step 2)
+
+`stitched-4096.json`, folder `probe-out/caw/stitched-4096-20261126-172217/`: **PASS**. Create 8.1 s, save 52 s,
+exit clean, reopen 8.9 s, sea 29, second save 75 s, exit clean; peak private 829 MB, peak address space 1,478 MB;
+no game beside it, no close help needed. `.world` 93.6 MB.
+
+| Quadrant at sea 29 | Under water | Lowest | Mean | Highest |
+|---|---:|---:|---:|---:|
+| Setra | 15.9% | 0.2 m | 69.1 m | 186.7 m |
+| Great Sunset Valley | 27.5% | 0.0 m | 76.0 m | 300.0 m |
+| Isla Paradiso | 65.3% | 7.8 m | 24.6 m | 171.1 m |
+| Champs Les Sims | 9.9% | 0.0 m | 88.0 m | 197.0 m |
+
+| Seam (step over 32 m) | Largest | Where | Mean | Height on the line | Line under water |
+|---|---:|---|---:|---|---:|
+| Setra / Isla Paradiso (z 2048, x 0-2048) | 24.5 m | x 1404 | 10.8 m | 6.5-50.9 m | 95.3% |
+| Great Sunset Valley / Champs Les Sims (z 2048, x 2048-4096) | 28.0 m | x 3868 | 9.5 m | 6.5-143.5 m | 3.5% |
+| Setra / Great Sunset Valley (x 2048, z 0-2048) | 28.1 m | z 1732 | 5.1 m | 0.0-23.9 m | 100% |
+| Isla Paradiso / Champs Les Sims (x 2048, z 2048-4096) | 13.7 m | z 2380 | 2.7 m | 7.2-24.5 m | 100% |
+
+Against the first PNG: both hill seams are milder (27.4 -> 24.5 m and 38.4 -> 28.0 m largest step), and the Setra /
+Isla Paradiso line now lies under water almost everywhere (48.8% -> 95.3%). Pictures (render target, looked at, from
+the same PNG in folder `stitched-4096-20261126-170915`, whose second run is the one that hung on close after all
+steps and saves were done): Setra still shows water in a net of channels (15.9%); the Setra / Isla Paradiso seam is
+a ridge running down into the island sea with no terraces visible any more; the Great Sunset Valley / Champs Les
+Sims seam is rolling hills with the cut-off mesa behind. The 172217 folder has the same seven pictures from a clean
+run.
+
+### 10.5 Claims
+
+| ID | Claim | Evidence | Verdict |
+|---|---|---|---|
+| V-009-10 | CAW's shutdown waits for its pipe listener, which is woken by a connect to `\\.\pipe\<user>\gameserver`; another holder of that name can take the connect and the shutdown then never ends | dump, decompile, stand-in reproduction (2 of 2) | verified |
+| V-009-11 | Cancelling the listener's blocking wait from inside the process lets CAW exit normally | stand-in test, exit code 0 | verified |
+| V-009-12 | GDI captures (`PrintWindow`, `BitBlt`) do not contain the 3D panel when CAW is covered; the render target does | comparison job with our own cover window | verified |
+| I-009-3 | A hand-started CAW beside a running game hangs on exit for the same reason | V-009-10; not tried by hand | inferred |
+| I-009-4 | CAW's stray wake-up connect is harmless to the game | decompile of the listener loop | inferred |

@@ -1,9 +1,10 @@
 // CAW test job runner (docs/009): starts the COPY of Create a World under AtlasCawHost.exe, feeds it scripted steps,
 // watches the host log (steps, memory, dialogs, hang) and prints one verdict.
-//   node tools/caw/caw-run.ts tools/caw/jobs/<job>.json [--dry-run] [--var name=value]
+//   node tools/caw/caw-run.ts tools/caw/jobs/<job>.json [--dry-run] [--var name=value] [--beside-game]
+//     (without --beside-game the runner refuses to start while TS3W.exe / TS3.exe is running)
 //   node tools/caw/caw-run.ts --self-check        log parser (real host lines), job validation, verdicts, PNG writer; no CAW
 // Job file:
-//   { id, note?, readyTimeoutS?: 300, timeoutMin?: 30 (per CAW start), dismiss?: "<regex over dialog title + text>", cawArgs?: ["-l:en-US"],
+//   { id, note?, readyTimeoutS?: 300, timeoutMin?: 30 (per CAW start), dismiss?: "<regex over dialog title + text>", cawArgs?: ["-l:en-US"], closeTimeoutS?: 60 (CAW exit after the close step; past it the host dumps and ends CAW, FAIL, later runs still run),
 //     heightmaps?: [{ file, size, level?: 10652 }]     flat 16-bit grayscale PNGs written to the job folder before the first start
 //     copyWorlds?: ["Sunset Valley_Lite"]              worlds copied from the CAW copy's UserToolData/Worlds into the job folder
 //     runs: [{ steps: [{ op, ...args, timeoutS?, expect?: { key: value } }] }]   one CAW start per run; a `close` step is added when missing
@@ -22,11 +23,11 @@ import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, wri
 import { homedir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
 import { crc32, deflateSync, inflateSync } from 'node:zlib';
-import { COPY, HOST_EXE, ROOT, buildHost, copyProblem } from './caw-setup.ts';
+import { COPY, HOST_EXE, ROOT, buildHost, copyProblem, sha256 } from './caw-setup.ts';
 
 type Step = { op: string; timeoutS?: number; expect?: Record<string, string | number>; [k: string]: unknown };
 type Job = {
-  id: string; note?: string; readyTimeoutS?: number; timeoutMin?: number; dismiss?: string; cawArgs?: string[];
+  id: string; note?: string; readyTimeoutS?: number; timeoutMin?: number; dismiss?: string; cawArgs?: string[]; closeTimeoutS?: number;
   heightmaps?: { file: string; size: number; level?: number }[]; copyWorlds?: string[];
   runs: { steps: Step[] }[]; expect?: { files?: { path: string; minBytes?: number }[]; maxPeakVirtMB?: number };
 };
@@ -36,6 +37,8 @@ type RunLog = {
   steps: { n: number; op: string; ok: boolean | null; ms: number | null; detail: string }[];
   dialogs: { title: string; text: string; action: string; step: number }[];
   hang: { n: number; dump: string } | null; exceptions: string[]; crashes: string[];
+  closeHang: { afterS: number; dump: string; at: string; game: boolean } | null;
+  closeHelped: number; // times the host had to cancel the engine's blocked pipe listener to let CAW exit (docs/009 §10) // CAW's shutdown did not return after the close step; the host ended the process
   peak: { privMB: number; virtMB: number; wsMB: number };
 };
 
@@ -62,7 +65,7 @@ export function detailKv(detail: string): Record<string, string> {
 }
 
 export function readRun(text: string): RunLog {
-  const r: RunLog = { started: false, readyMs: null, exitCode: null, steps: [], dialogs: [], hang: null, exceptions: [], crashes: [], peak: { privMB: 0, virtMB: 0, wsMB: 0 } };
+  const r: RunLog = { started: false, readyMs: null, exitCode: null, steps: [], dialogs: [], hang: null, closeHang: null, closeHelped: 0, exceptions: [], crashes: [], peak: { privMB: 0, virtMB: 0, wsMB: 0 } };
   for (const raw of text.split(/\r?\n/)) {
     const l = parseLine(raw);
     if (!l) continue;
@@ -73,6 +76,8 @@ export function readRun(text: string): RunLog {
     else if (key === 'step begin') r.steps.push({ n: Number(k.n), op: k.op, ok: null, ms: null, detail: '' });
     else if (key === 'step end') { const s = r.steps.find(x => x.n === Number(k.n)); if (s) { s.ok = k.ok === '1'; s.ms = Number(k.ms); s.detail = k.detail ?? ''; } }
     else if (l.kind === 'dialog') r.dialogs.push({ title: k.title ?? '', text: k.text ?? '', action: k.action, step: Number(k.step) });
+    else if (l.kind === 'closehelp') r.closeHelped++;
+    else if (l.kind === 'hang' && l.what === 'close') r.closeHang = { afterS: Number(k.afterS), game: Number(k.game) > 0, dump: k.dump ?? '', at: (k.stack ?? '').split('\n').map(x => x.trim().replace(/^at /, '').replace(/\(.*$/, '')).filter(Boolean).slice(0, 3).join(' < ') };
     else if (l.kind === 'hang') r.hang = { n: Number(k.n), dump: k.dump ?? '' };
     else if (l.kind === 'crash') r.crashes.push(`access violation (${k.access} ${k.target}) at ${k.module}${k.ui === '1' ? '' : ' off the UI thread'}${k.step !== '0' ? ` in step ${k.step}` : ''}${k.dump ? `, dump ${k.dump}` : ''}`);
     else if (l.kind === 'exception') r.exceptions.push(`${l.what}: ${(k.text ?? '').split('\n')[0]}`);
@@ -135,6 +140,14 @@ export function stepsTsv(steps: Step[], vars: Record<string, string>): string {
   return all.map(s => [s.op, ...Object.entries(s).filter(([k]) => k !== 'op' && k !== 'expect').map(([k, v]) => `${k}=${expand(v, vars)}`)].join('\t')).join('\n') + '\n';
 }
 
+// screenshot files that are byte-identical although they are different steps: the pictures are not of what the job did
+// (a window on top of CAW with a screen copy, or a frozen viewport). hashes: path -> content hash. Pure.
+export function sameShots(hashes: Record<string, string>): string[] {
+  const by: Record<string, string[]> = {};
+  for (const [path, h] of Object.entries(hashes)) (by[h] ??= []).push(path);
+  return Object.values(by).filter(g => g.length > 1).map(g => `${g.length} screenshots are identical (${g.map(x => x.split(/[\\/]/).pop()).join(', ')}): not pictures of the steps`);
+}
+
 export function judge(job: Job, runs: (RunLog & { stopped: string; processExit: number | null })[], files: { path: string; bytes: number | null; minBytes?: number }[]): { verdict: 'PASS' | 'FAIL' | 'VOID'; why: string[] } {
   const why: string[] = [];
   if (runs.some(r => !r.started)) return { verdict: 'VOID', why: ['the host never started (no "host start" line): harness or .NET problem, not a CAW result'] };
@@ -147,7 +160,8 @@ export function judge(job: Job, runs: (RunLog & { stopped: string; processExit: 
     for (const s of r.steps) if (s.ok === false) why.push(`${tag} step ${s.n} (${s.op}) failed: ${s.detail.slice(0, 400)}`);
     const open = r.steps.find(s => s.ok === null);
     if (open && !r.stopped) why.push(`${tag} step ${open.n} (${open.op}) never ended`);
-    if (r.exitCode === null && !r.stopped) why.push(`${tag}: CAW died without a clean exit (process exit code ${r.processExit === null ? 'unknown' : '0x' + (r.processExit >>> 0).toString(16)})`);
+    if (r.closeHang) why.push(`${tag}: CAW did not exit within ${r.closeHang.afterS} s after the close step and was ended by the host (in ${r.closeHang.at || 'unknown'}; the game was ${r.closeHang.game ? '' : 'not '}running; dump ${r.closeHang.dump || 'none'}). Steps and saves before it stand; later runs still ran`);
+    else if (r.exitCode === null && !r.stopped) why.push(`${tag}: CAW died without a clean exit (process exit code ${r.processExit === null ? 'unknown' : '0x' + (r.processExit >>> 0).toString(16)})`);
     else if (r.exitCode !== null && r.exitCode !== 0) why.push(`${tag}: CAW exit code ${r.exitCode}`);
     want.forEach((w, si) => {
       const got = r.steps.find(s => s.n === si + 1);
@@ -185,7 +199,9 @@ export function flatPng16(size: number, level = 10652): Buffer {
 
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 const stamp = () => { const d = new Date(), p = (n: number) => String(n).padStart(2, '0'); return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`; };
-const cawRunning = () => { try { return /^(CAW|AtlasCawHost)\.exe/im.test(execFileSync('tasklist', ['/FO', 'CSV', '/NH'], { timeout: 30000 }).toString().replace(/"/g, '')); } catch { return false; } };
+const running = (names: RegExp) => { try { return names.test(execFileSync('tasklist', ['/FO', 'CSV', '/NH'], { timeout: 30000 }).toString().replace(/"/g, '')); } catch { return false; } };
+const cawRunning = () => running(/^(CAW|AtlasCawHost)\.exe/im);
+const gameRunning = () => running(/^TS3W?\.exe/im);
 const killTree = (pid: number) => { try { execFileSync('taskkill', ['/T', '/F', '/PID', String(pid)], { timeout: 30000, stdio: 'ignore' }); } catch { /* already gone */ } };
 
 // top-level entries of a folder with size and mtime: the game's user folder must look the same after a CAW run
@@ -230,10 +246,10 @@ async function runOnce(job: Job, ri: number, out: string, vars: Record<string, s
   const script = join(out, `run${ri + 1}-steps.tsv`), log = join(out, `run${ri + 1}-host.log`);
   writeFileSync(script, stepsTsv(job.runs[ri].steps, vars));
   // host options go through the environment: the engine reads the command line itself (AtlasCawHost.cs Main)
-  const env = { ...process.env, ATLAS_CAW_SCRIPT: script, ATLAS_CAW_LOG: log, ATLAS_CAW_DISMISS: job.dismiss ?? '', ATLAS_CAW_GAME_DIR: gameDir };
+  const env = { ...process.env, ATLAS_CAW_CLOSE_TIMEOUT_S: String(job.closeTimeoutS ?? 60), ATLAS_CAW_SCRIPT: script, ATLAS_CAW_LOG: log, ATLAS_CAW_DISMISS: job.dismiss ?? '', ATLAS_CAW_GAME_DIR: gameDir };
   const t0 = Date.now();
   const child = spawn(join(COPY, HOST_EXE), [...(job.cawArgs ?? []), ...extraArgs], { cwd: COPY, stdio: 'ignore', env });
-  let processExit: number | null = null, alive = true, stopped = '', shown = 0;
+  let processExit: number | null = null, alive = true, stopped = '', shown = 0, gameSeen = gameRunning(), tick = 0;
   child.on('exit', code => { alive = false; processExit = code; });
   child.on('error', e => { alive = false; stopped = `could not start the host: ${e.message}`; });
   const read = () => readRun(existsSync(log) ? readFileSync(log, 'utf8') : '');
@@ -241,6 +257,7 @@ async function runOnce(job: Job, ri: number, out: string, vars: Record<string, s
   try {
     while (alive) {
       await sleep(1000);
+      if (++tick % 10 === 0 && !gameSeen) gameSeen = gameRunning(); // a game that started beside this run goes into the result
       r = read();
       for (const s of r.steps.slice(shown)) { if (s.ok === null) break; shown++; console.log(`  run ${ri + 1} step ${s.n} ${s.op}: ${s.ok ? 'ok' : 'FAILED'} ${s.ms} ms  ${s.detail.slice(0, 200)}`); }
       stopped = stopped || stopReason(r, { alive, ageS: (Date.now() - t0) / 1000, readyTimeoutS: job.readyTimeoutS ?? 300, timeoutS: (job.timeoutMin ?? 30) * 60 });
@@ -251,7 +268,7 @@ async function runOnce(job: Job, ri: number, out: string, vars: Record<string, s
   }
   await sleep(500);
   r = read();
-  return { ...r, stopped: stopped || stopReason(r, { alive: false, ageS: 0, readyTimeoutS: 0, timeoutS: 0 }), processExit, seconds: Math.round((Date.now() - t0) / 1000), log, dumps: newDumps(out, t0) };
+  return { ...r, stopped: stopped || stopReason(r, { alive: false, ageS: 0, readyTimeoutS: 0, timeoutS: 0 }), processExit, gameSeen, seconds: Math.round((Date.now() - t0) / 1000), log, dumps: newDumps(out, t0) };
 }
 
 async function main(): Promise<void> {
@@ -276,6 +293,8 @@ async function main(): Promise<void> {
   if (bad) voided(bad);
   try { console.log(buildHost()); } catch (e) { voided(`host build: ${(e as Error).message}`); }
   if (cawRunning()) voided('a CAW or AtlasCawHost process is already running (one CAW at a time)');
+  // CAW and the game share the game's user folder, and game test jobs must not get a second engine beside them
+  if (gameRunning() && !argv.includes('--beside-game')) voided('the game (TS3W.exe / TS3.exe) is running: wait for it, or pass --beside-game');
   const regOut = registryGame(), reg = regValue(regOut, 'Install Dir'), locale = localeArg(regValue(regOut, 'Locale'), job.cawArgs ?? []);
   if (locale.length) console.log(`  WARN: registry Locale ${regValue(regOut, 'Locale')} is not a name the engine knows; starting CAW with ${locale[0]}`);
   const game = gameDirOverride(reg, !!reg && existsSync(join(reg, 'GameData')), [process.env.TS3_GAME_DIR ?? '', process.env.TS3_BIN ? resolve(process.env.TS3_BIN, '..', '..') : '', 'C:\\Program Files (x86)\\Steam\\steamapps\\common\\The Sims 3'], existsSync);
@@ -294,12 +313,18 @@ async function main(): Promise<void> {
   for (let i = 0; i < job.runs.length; i++) {
     const r = await runOnce(job, i, out, vars, game.dir, locale);
     runs.push(r);
-    console.log(`  run ${i + 1}: ${r.seconds} s, ready ${r.readyMs ?? '-'} ms, peak private ${r.peak.privMB} MB, peak address space ${r.peak.virtMB} MB, dialogs ${r.dialogs.length}${r.stopped ? `, stopped: ${r.stopped}` : ''}`);
-    if (r.stopped || r.exitCode !== 0 || r.steps.some(s => !s.ok)) break; // fail fast: no reopen after a failed create
+    console.log(`  run ${i + 1}: ${r.seconds} s, ready ${r.readyMs ?? '-'} ms, peak private ${r.peak.privMB} MB, peak address space ${r.peak.virtMB} MB, dialogs ${r.dialogs.length}${r.gameSeen ? ', the game ran beside it' : ''}${r.closeHelped ? `, exit needed the pipe-listener cancel (${r.closeHelped}x)` : ''}${r.stopped ? `, stopped: ${r.stopped}` : ''}`);
+    // fail fast: no reopen after a failed create. A close hang is not that: the steps passed and the host ended CAW, so the
+    // next run (the reopen) still runs and shows whether the save is good.
+    if (r.stopped || (r.exitCode !== 0 && !r.closeHang) || r.steps.some(s => !s.ok)) break;
   }
   const files = (job.expect?.files ?? []).map(f => { const p = expand(f.path, vars); return { path: p, minBytes: f.minBytes, bytes: existsSync(p) ? statSync(p).size : null }; });
   const ran = { ...job, runs: job.runs.slice(0, runs.length) };
   const v = runs.length < job.runs.length && !judge(ran, runs, []).why.length ? { verdict: 'FAIL' as const, why: ['not every run started'] } : judge(ran, runs, files);
+  const shots: Record<string, string> = {};
+  for (const run of job.runs) for (const st of run.steps) if (st.op === 'screenshot') { const sp = expand(st.path, vars); if (existsSync(sp)) shots[sp] = sha256(readFileSync(sp)); }
+  const same = sameShots(shots);
+  if (same.length && v.verdict !== 'VOID') { v.verdict = 'FAIL'; v.why.push(...same); }
   const after = dirState(gameDir);
   const gameUserDirChanged = [...new Set([...Object.keys(before), ...Object.keys(after)])].filter(k => before[k] !== after[k]);
   writeFileSync(join(out, 'result.json'), JSON.stringify({ job: job.id, file: resolve(file), at: new Date().toString(), verdict: v.verdict, why: v.why, files, gameUserDirChanged, runs }, null, 2));
@@ -373,6 +398,19 @@ function selfCheck(): void {
   const crash = readRun(log(['host start version=1', 'host ready ms=1 title=CAW', 'step begin n=1 op=info']));
   const cj = judge({ id: 'x', runs: [{ steps: [{ op: 'info' }] }] }, run(crash, '', 0xc0000005 | 0), []);
   t('FAIL on crash', cj.verdict === 'FAIL' && cj.why.some(w => w.includes('0xc0000005')) && cj.why.some(w => w.includes('never ended')));
+  // from the stand-in pipe test, 2026-11-26: the engine's wake-up went to the other holder, the cancel freed the exit
+  const helped = readRun(['2026-11-26T17:21:33.906 step end n=3 op=close ok=1 ms=0 detail=""', '2026-11-26T17:21:34.509 testpipe connected n=1 ok=1 closing=1',
+    '2026-11-26T17:21:39.792 closehelp cancel try=1 threads=2 pendingS=5 pipes="gameserver=listening launcherserver=absent"', '2026-11-26T17:21:39.956 host exit code=0 stepsDone=3 steps=3'].join('\n'));
+  t('close help counted, exit clean', helped.closeHelped === 1 && helped.exitCode === 0 && helped.closeHang === null);
+  // from the reproduced hang, 2026-11-26 (stack shortened)
+  const realHang = readRun('2026-11-26T17:14:06.535 hang close afterS=60 uiThread=42752 game=0 dump="C:\\\\o\\\\hang-close.dmp" stack="   at Sims3.CSHost.App.App3D_ShutdownApp3D()\\n   at Sims3.CSHost.App.Shutdown()\\n   at WorldBuilderCS.WorldBuilderMainForm.Shutdown(Boolean bPromptSave)\\n"');
+  t('real close hang line', realHang.closeHang?.at === 'Sims3.CSHost.App.App3D_ShutdownApp3D < Sims3.CSHost.App.Shutdown < WorldBuilderCS.WorldBuilderMainForm.Shutdown' && realHang.closeHang.game === false);
+  const ch = readRun(log(['host start version=1', 'host ready ms=1 title=CAW', 'step begin n=1 op=close', 'step end n=1 op=close ok=1 ms=0 detail=', 'hang close afterS=60 uiThread=5 dump="C:\\\\o\\\\hang-close.dmp" stack="   at Sims3.CSHost.App.App3D_Shutdown()\\n   at Sims3.CSHost.App.Shutdown()\\n   at WorldBuilderCS.WorldBuilderMainForm.Shutdown(Boolean bPromptSave)\\n   at X.Main(String[] args)"']));
+  const chj = judge({ id: 'x', runs: [{ steps: [{ op: 'close' }] }] }, run(ch, '', 1), []);
+  t('close hang parsed', ch.closeHang?.afterS === 60 && ch.closeHang.dump === 'C:\\o\\hang-close.dmp' && ch.closeHang.at.startsWith('Sims3.CSHost.App.App3D_Shutdown < Sims3.CSHost.App.Shutdown') && ch.hang === null);
+  t('close hang is FAIL with one reason, not a crash', chj.verdict === 'FAIL' && chj.why.length === 1 && chj.why[0].includes('did not exit within 60 s'));
+  t('close hang does not stop the run early', stopReason(ch, { alive: true, ageS: 5, readyTimeoutS: 300, timeoutS: 600 }) === '');
+  t('identical screenshots', sameShots({ 'C:\\o\\q1.png': 'a', 'C:\\o\\q2.png': 'a', 'C:\\o\\q3.png': 'b' })[0] === '2 screenshots are identical (q1.png, q2.png): not pictures of the steps' && sameShots({ a: '1', b: '2' }).length === 0);
   t('VOID when the host never started', judge(job, run(readRun('')), []).verdict === 'VOID');
   t('FAIL on failed step', judge(job, run(readRun(log(['host start version=1', 'step begin n=1 op=info', 'step end n=1 op=info ok=0 ms=1 detail="world=none"', 'host exit code=0']))), []).why[0].includes('failed: world=none'));
   t('validate ok', validateJob(job).length === 0);
