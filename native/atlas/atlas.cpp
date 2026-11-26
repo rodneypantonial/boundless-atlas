@@ -1,0 +1,69 @@
+// Boundless Atlas native module (package P0, docs/008 §2.1): world-size patches for TS3W.exe, applied in memory at
+// process start. Nothing on disk is edited. Loaded as atlas.asi next to the game exe by the same ASI loader that
+// loads the sims3-modernization module; it does not depend on that module.
+//
+// Switches: atlas.ini next to the asi, every switch off by default. Log: atlas.log next to the asi, rewritten at
+// every start; the first line is the version line, then one line per patch (applied, off, or SKIP with the reason).
+//
+// B1 physics root (Steam 1.67 addresses, docs/006 row 2 [verified]): the physics loose quadtree is built with the
+// f32 at 0xFEFBCC as its root size (4096.0, one reader at 0x682337). [WorldSize] PhysicsRootM=<metres> writes that
+// float. Guards: the reader must still point at the constant and the constant must hold 4096.0 (so another game
+// version or an already patched image is skipped, not written); the value must be a power of two (the tree halves
+// it 10 times) from 4096 to 65536. Household Sims: not affected, the write changes no Sim behaviour and with the
+// switch off nothing is written.
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <stdio.h>
+#include <string.h>
+
+#define ATLAS_VERSION "0.1.0-p0"
+
+static const DWORD kRootAddr = 0x00FEFBCC, kRootReader = 0x00682337; // reader: 2 opcode bytes, then the address
+static FILE* g_log;
+
+static void Log(const char* fmt, ...) {
+  if (!g_log) return;
+  va_list a; va_start(a, fmt); vfprintf(g_log, fmt, a); va_end(a);
+  fputc('\n', g_log); fflush(g_log);
+}
+
+static bool Readable(DWORD addr, SIZE_T n) {
+  MEMORY_BASIC_INFORMATION m;
+  return VirtualQuery((void*)(DWORD_PTR)addr, &m, sizeof m) && m.State == MEM_COMMIT && !(m.Protect & (PAGE_NOACCESS | PAGE_GUARD))
+      && (DWORD_PTR)addr + n <= (DWORD_PTR)m.BaseAddress + m.RegionSize;
+}
+
+static void PhysicsRoot(const char* ini) {
+  int want = (int)GetPrivateProfileIntA("WorldSize", "PhysicsRootM", 0, ini);
+  DWORD ref = 0; float have = 0;
+  if (!Readable(kRootReader + 2, 4) || !Readable(kRootAddr, 4)) { Log("physics root: SKIP address not mapped (PhysicsRootM=%d)", want); return; }
+  memcpy(&ref, (void*)(DWORD_PTR)(kRootReader + 2), 4); memcpy(&have, (void*)(DWORD_PTR)kRootAddr, 4);
+  if (ref != kRootAddr || have != 4096.0f) { Log("physics root: SKIP not the expected game image (reader 0x%08X, value %g, PhysicsRootM=%d)", ref, have, want); return; }
+  if (want == 0) { Log("physics root: off (PhysicsRootM=0), 0x%08X holds %g", kRootAddr, have); return; }
+  if (want < 4096 || want > 65536 || (want & (want - 1))) { Log("physics root: SKIP PhysicsRootM=%d is not a power of two from 4096 to 65536", want); return; }
+  float v = (float)want; DWORD old = 0, bits = 0;
+  if (!VirtualProtect((void*)(DWORD_PTR)kRootAddr, 4, PAGE_READWRITE, &old)) { Log("physics root: SKIP VirtualProtect failed (%lu)", GetLastError()); return; }
+  memcpy((void*)(DWORD_PTR)kRootAddr, &v, 4);
+  VirtualProtect((void*)(DWORD_PTR)kRootAddr, 4, old, &old);
+  memcpy(&bits, (void*)(DWORD_PTR)kRootAddr, 4);
+  Log("physics root: %g -> %d m at 0x%08X, read back 0x%08X", have, want, kRootAddr, bits);
+}
+
+BOOL WINAPI DllMain(HINSTANCE self, DWORD why, LPVOID) {
+  if (why != DLL_PROCESS_ATTACH) return TRUE;
+  DisableThreadLibraryCalls(self);
+  char path[MAX_PATH], exe[MAX_PATH] = "";
+  DWORD n = GetModuleFileNameA(self, path, MAX_PATH);
+  if (n < 4 || n >= MAX_PATH) return TRUE;
+  GetModuleFileNameA(NULL, exe, MAX_PATH);
+  strcpy(path + n - 3, "log"); g_log = fopen(path, "w");
+  // PE link stamp of the exe: tells the game build apart without reading the version resource
+  DWORD stamp = 0; const BYTE* img = (const BYTE*)GetModuleHandleA(NULL);
+  if (img) stamp = *(const DWORD*)(img + *(const LONG*)(img + 0x3C) + 8);
+  const char* name = strrchr(exe, '\\');
+  Log("atlas " ATLAS_VERSION " built " __DATE__ " " __TIME__ ", %s link stamp 0x%08X", name ? name + 1 : exe, stamp);
+  strcpy(path + n - 3, "ini");
+  PhysicsRoot(path);
+  if (g_log) { fclose(g_log); g_log = NULL; }
+  return TRUE;
+}
