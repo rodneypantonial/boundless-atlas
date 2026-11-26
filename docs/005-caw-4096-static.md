@@ -160,7 +160,7 @@ constant exists in the managed code of `CAW.exe` or `CSHostWrap.dll` [verified, 
 | C. IL edit | rewrite the handler to accept any multiple of 256 | cleanest behaviour | needs an IL rewriter and changes method bodies; more to verify |
 
 Recommendation: **A for the first proof** (create, save, reopen, read the size fields), **B for the CAW harness
-and regular use**. B belongs in a small patcher of this repo that copies the exe, checks the 32 bytes before
+and regular use**. (corrected 2026-11-26: the harness skips the dialog, players get a proxy `winmm.dll`; docs/009 §5, §7) B belongs in a small patcher of this repo that copies the exe, checks the 32 bytes before
 writing and refuses any other build; it never writes into the install. Whether CAW runs from a copied folder is
 unread (it may look up its install path); if not, the patched copy needs a launcher design of its own.
 

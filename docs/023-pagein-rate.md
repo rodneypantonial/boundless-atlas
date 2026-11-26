@@ -59,7 +59,7 @@ Order as the game runs them when the probe calls lot vtable `+0x24` and then the
 | 1 | Open the object list: resource (`0x4D1A5589`, lot id) of the page package through the stream context | `0x7D8290` at the top of `0xC70320` | [verified 016] |
 | 2 | Version table, lot transform compare, native reference table `0x7D47B0` | `0xC70320` | [verified 016] |
 | 3 | **Script begin.** Section pass `0x937260` -> script context slot `+8` `0x950240` -> `0x94FF00`: opens (`0x06B981ED`, 1) through the package (vtable `+0x34`), takes its size, allocates a buffer (`0x405410`) and reads the **whole stream** into it, then host `+0xE8` `0x769B80` wraps it in a memory stream ("Scripting/TempMemStream") and invokes `LoadSaveManager.BeginLoadObjects` | `0x94FF00`, `0x769B80` | [verified] |
-| 4 | **Managed read.** `BeginLoadObjects` makes a `PersistReader` and calls `Load`: class table, object table, resource key table, then `ReadObjects`: two loops over **every** record (precreate, then create). One managed call, no yield (LoadSaveManager.cs:236-249, PersistReader.cs:56-108, 254-277) | script | [verified] |
+| 4 | **Managed read.** `BeginLoadObjects` makes a `PersistReader` and calls `Load`: class table, object table, resource key table, then `ReadObjects`: two loops over **every** record (precreate, then create). One managed call, no yield (LoadSaveManager.cs:236-249, PersistReader.cs:56-108, 254-277) (corrected 2026-11-26: the script read can leave the sim thread, on the s3 `[MonoThread]` second script thread; §9.1) | script | [verified] |
 | 5 | **Native create loop.** Per object: header read (`0x4DD660`), `ObjectService_CreateFromStream 0x939B60`, on failure script message `0x7E44AD3`, progress tick `0xC5FB60`. The loop keeps its state in locals and appends the created object to a local list (`0x8621C0`) | `0xC70320` (call at `0xC71067`) | [verified] |
 | 5a | Inside `0x939B60`: `ReserveId 0x9399F0`; component type list (at most 32, `0x938B10` each); spec key read; spec resolve `0x93BD50` (for an object definition: `0xC6E490`, a **synchronous** resource manager get, slot `+0xC`); `Object_Allocate 0x9361D0`; components from the stream `0x935A70`; event `0x27` (veto); event 1 or `0x935E30` (component `+0x18`, event 7); map insert and event 4 (`0x939830`) | `0x939B60` | [verified; s3 docs/50 row C agrees] |
 | 5b | The script component's part of 5a only **queues** (id, index, stack index) or (id, class name) in the script context | `0x950280` | [verified s3 50] |
@@ -280,7 +280,7 @@ Native, in `In()` of `native/atlas/pagedlots.cpp`, all with `QueryPerformanceCou
 `begin` and `end` without a hook: after `0x9375A0` and before the load, copy the nine slots of the script
 context's vtable (`0x1043F8C`, found by `ScriptCtx`) into a static table of ours, put two `__fastcall` thunks in
 slots `+8` and `+0xC` that stamp the counter, call the saved EA slot with the same arguments (`0x950240` takes
-one stack argument, `ret 4`; `0x94FB60` two, `ret 8`; both to be rechecked with capstone before the build, as
+one stack argument, `ret 4`; (corrected 2026-11-26: two stack arguments, `ret 8` [capstone]; docs/020 §10) `0x94FB60` two, `ret 8`; both to be rechecked with capstone before the build, as
 docs/020 §9 did for the others) and stamp again, write the table's address into the context's first word, and
 put the EA vtable back in the `__finally` before `0x936CE0`. The slot is called only by `0x937260` and
 `0x936DF0` [verified]; `0x937260` runs twice (the first call with a null stream), so the thunk sums.

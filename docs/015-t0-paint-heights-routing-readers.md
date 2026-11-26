@@ -17,7 +17,7 @@ files (docs/004); **[inferred]**.
 | Paint: windowed section (O9) | **Not in that form.** Paint is not one buffer: each layer is a table of one 32-bit entry per 16 m tile, and each non-uniform tile is its own 256-byte heap block [verified]. What works instead is a **tile pager** (§1.4): the blocks are read-only after load and every access goes through nine functions of one class [verified]. Worth it at 8192 m only. |
 | Paint: surface type, footsteps, routing cost | Do **not** read paint layers in play. They read a separate terrain type map built or loaded at world load (`TerrainData+0xA8` set) [verified]. Routing reads the world-builder mask (layer 0 of a second vector), which is small and stays resident [verified]. |
 | Heights behind a window (O12 / R-b) | **Feasible on paper, hard, 8192 m only.** One allocation, read through 8 raw-pointer sites, 3 accessors and one virtual sample function [verified]. About 12 hook sites; 100-125 MB at 8192 m, at most 25 MB at 4096 m [inferred]. Stays a reserve. |
-| New: second height copy | The terrain mesh optimizer keeps **its own full-map copy at 4 bytes per sample**: 67 MB at 4096 m, 268 MB at 8192 m, in one allocation [verified sizes and copy; lifetime partly inferred, §2.3]. Not in any budget table so far. Larger than the height array itself. |
+| New: second height copy | The terrain mesh optimizer keeps **its own full-map copy at 4 bytes per sample**: 67 MB at 4096 m, 268 MB at 8192 m, in one allocation [verified sizes and copy; lifetime partly inferred, §2.3]. Not in any budget table so far. Larger than the height array itself. (corrected 2026-11-26: not allocated at world load, only in edit modes, Edit Town, bulldoze and dirty saves, freed by `0xC638E0`; §7, s3 docs/360) |
 | Per-lot routing data leaves with the lot (C-012-2) | **Only if the pager asks for it.** The free path exists and frees the whole lot entry [verified], but only the bulldoze path reaches it. World-side lot removal, lot unload and lot streaming do not [verified]. |
 
 ## 1. Paint
@@ -241,7 +241,7 @@ becomes 403 MB with the optimizer copy.
 | V-015-11 | Only `0x829D50` frees a lot's routing node outside load / save, and only `0xB04AF0` and `0xA48CC0` reach it | verified: caller lists of `0x62E420`, `0x829D50`, `0xAB1EB0` |
 | I-015-1 | No code outside the paint class walks the layer vectors | inferred; check: count hook at the nine functions against a read watch on one block table |
 | I-015-2 | `TerrainData+0xA8` is set in every world before live mode | inferred from the two set paths |
-| I-015-3 | The optimizer copy stays allocated between a world init and the next terrain reload | inferred from the free sites; check: one memory line after load at 2048 m (16.8 MB block with that tag) |
+| I-015-3 | The optimizer copy stays allocated between a world init and the next terrain reload (corrected 2026-11-26: see §7 (s3 docs/360 §2-3): not allocated at world load) | inferred from the free sites; check: one memory line after load at 2048 m (16.8 MB block with that tag) |
 | I-015-4 | Nothing writes world height samples in the game | inferred; H1-H9 are reads |
 | I-015-5 | MB of §4 for 8192 m (16 x one town, layer count 46-256) | inferred |
 

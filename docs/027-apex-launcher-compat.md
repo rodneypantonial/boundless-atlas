@@ -150,7 +150,7 @@ Every rule below holds for any Atlas tool that writes a save, a world or a sidec
 9. **Each world file under 200,000 index entries and under 4 GB** (DBPF 2.0 offsets; Apex index cap
    `Core/Dbpf.cs:10`). Today's files: under 10,000 entries and 210 MB.
 10. **The main world stays v3 paint and 2048 m** (docs/022: loads unmodded). v4 paint only in region / block files
-    written by CAW edit-in-game (docs/026 §3.3); Apex never reads paint either way.
+    written by CAW edit-in-game (docs/026 §3.3); (corrected 2026-11-26: docs/026 §1, §3.3: v4 only above 65,536 tiles (over 4096 m), so the 2048 m regions of docs/022 are never v4) Apex never reads paint either way.
 11. **Manifest, proxies and set data:** put `<set>.atlas.json`, `proxies\` and `src\` under
     `Documents\...\ts3native\atlas\sets\<set>\`, never under `Mods\` (loaded as mods, scanned, listed in
     `apex-mods.txt`) and never under `Saves\`. Block files that EA must load stay in `InstalledWorlds\` top level

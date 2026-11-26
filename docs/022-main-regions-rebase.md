@@ -1615,7 +1615,7 @@ deeper callees of the H2 sites, and EA 1.69.
 | V-022-3 | EA keeps former travellers as a household of the visited world (fact 4) | verified |
 | V-022-4 | No aging in vacation and university worlds (fact 5); aging flag is a saved bit (fact 6) | verified |
 | V-022-5 | Members without a Sim object are instantiated when a household is chosen for play; one caller (fact 7); pupils age (fact 8) | verified |
-| V-022-6 | 161 of 1,932 `ScriptCore` externs carry a vector type; about 394 vector fields in the script assemblies | measured |
+| V-022-6 | 161 of 1,932 `ScriptCore` externs carry a vector type; about 394 vector fields in the script assemblies (corrected 2026-11-26: 326 fields (32 static) in 4 assemblies, 576 in all 7; fact 10a, §8.7.7 item 7) | measured |
 | V-022-7 | Adding or subtracting 2048 inside [4096, 8192) is exact in f32 | verified (format) |
 | I-022-1 | The home `.nhd` holds the travellers' Sim objects, not only descriptions | verified in script order (§11.1 row 3); the native save itself not read |
 | I-022-2 | EA's travel save can be run with one member left in the travel household | **corrected by F0:** not left *in* the travel household (EA empties it), but taken out of it and off the traveller list first; then no script step touches the Sim (§11.1 rows 1, 2, 4). Save and later load: inferred, RG-3 |

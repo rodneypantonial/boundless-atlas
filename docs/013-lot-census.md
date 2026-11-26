@@ -42,7 +42,7 @@ is verified static, the others are inferred (§4).
 | Unread parts | Saved task stacks (`TaskStateCollection`, 69-141 KB per save with the other unread formatter bodies) keep their references unseen; other unread bodies hold no references. | [verified] sizes; "no references in the others" [verified] for the classes read, see the tool |
 | Lot object list | Resource `0x4D1A5589`, instance = lot id. Object heads are found by pattern (id, version 10, component hash list), the script component by its class name, a flag byte and the script index. Checks: the class at the saved index equals the saved name for every object (11,307 of 11,307 in Sunset Valley); the head count equals the count stored before the first head in 133 of 134 resources. | [verified] |
 | Lot or layer | A resource whose instance has a lot record (`0xD063545B`) is a lot; the others (42 in Sunset Valley) are world layers and stay resident. | [verified] match; "stay resident" is the design |
-| Page set | From the lot's objects and its group record, follow references; stop at tokens. Sims are never in a page. | docs/007 §3 |
+| Page set | From the lot's objects and its group record, follow references; stop at tokens. Sims are never in a page. (corrected 2026-11-26: no group record in a page, `Lot+SavedData` stays resident; docs/016 §6 item 4) | docs/007 §3 |
 | Tokens | object (any other object with an id, and the Sim tokens EA writes itself), description (`SimDescription`, `MiniSimDescription`), household, static list. `Lot` and `WorldLot` are already written as a bare lot id by EA's formatter. | [verified] formatter |
 | Shared owned record | a page record with a referrer outside the page; strings, boxed values, types and methods do not count. | definition |
 | Inbound holder | a referrer outside the page that points at a lot object; its kind is the first owner that reaches it (lot, world layer, Sim, description, household, static variable). | definition; kind labels are first-come |
@@ -137,7 +137,7 @@ References to lot objects from outside the page, by holder kind (references / lo
 - **Global managers are almost absent** (5-10 references per world). The worry of docs/007 B3 (no choke point for
   inbound references) is small in practice: a lot's alarms and reaction broadcasters sit in its own `Lot+SavedData`
   record, which is listed in the lot's group data and therefore inside the page [verified]. Consequence for P2: the
-  page carries the lot's alarm manager; the resident lot shell must drop and re-take it.
+  page carries the lot's alarm manager; the resident lot shell must drop and re-take it. (corrected 2026-11-26: no group record in a page, `Lot+SavedData` stays resident; docs/016 §6 item 4)
 - Fresh saves have almost none: Sunset Valley 34 references, Isla Paradiso 24, Bridgeport 72.
 - Households hold no lot object directly.
 
@@ -170,7 +170,7 @@ Two corrections to the pinned and resident class lists:
 |---|---|
 | docs/007 §3 token table | add kind `static`; `null` has no user yet |
 | docs/007 finding 6 | `Lot` is not a path out of the page (EA's formatter writes the id) |
-| docs/007 P2 | page content = lot object list + group record (with `Lot+SavedData`) + inventory objects from the groups without a lot record |
+| docs/007 P2 | page content = lot object list + group record (with `Lot+SavedData`) + inventory objects from the groups without a lot record (corrected 2026-11-26: no group record in a page; docs/016 §6 item 4) |
 | docs/007 P4 selection | not pageable while a Sim object refers to a lot object; role venues and lots with spawner links need a rule (pin, or cut the spawner link with an object token on both sides) |
 | docs/012 §4 pinned lots | add role venues; drop `WorldBuilderDataObject` as a pin reason |
 | docs/012 budget | pageable share of lot content: 41-73% (fresh, static list), 68-86% with far Sims; the docs/012 row for O7 assumed all far lots [inferred there] |
@@ -196,7 +196,7 @@ Two corrections to the pinned and resident class lists:
 | V-013-5 | Inventory contents are saved in object groups without a lot record and point at their container's `Inventory` record | [verified] |
 | V-013-6 | Sims are saved in a group without a lot record, not in the lot they stand on | [verified] for the six saves |
 | V-013-7 | Clean share with the four token kinds only: 8.5-28.6% of lots | [verified] under the definitions of §1 |
-| I-013-1 | The classes on the static list are static data that a token can resolve to the live object | [inferred]; verified for `ScratchableRepairable`'s tuning |
+| I-013-1 | The classes on the static list are static data that a token can resolve to the live object (corrected 2026-11-26: a copy inside the page is what vanilla does at every load and definitions built with args are copy-safe; no class fails both, docs/016 §2, V-016-9) | [inferred]; verified for `ScratchableRepairable`'s tuning |
 | I-013-2 | Fresh saves model far lots of a large world | [inferred] |
 | I-013-3 | File-byte shares carry over to memory shares | [inferred] |
 

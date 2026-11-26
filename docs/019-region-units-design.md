@@ -96,7 +96,7 @@ in squares (ring 0 = the point's own square).
 |---|---|---|---|---|---|
 | cells 0-5 | 128 m cell | 640-768 m | D3 | 121 cells (1.98 km²) | 91-204 |
 | cells 6-7, plus up to 4 more cells along the lead segment of a moving point | 128 m cell | 896-1,024 m standing | D2 | 104 cells standing (1.70 km²) | 46-104 |
-| squares 0-4 that hold no D2 or D3 cell | 512 m square | 2,048-2,560 m | D1 | up to 81 squares less the near ones | paint about 0.6 per square, imposters 1.9-3.7 per square (docs/021) |
+| squares 0-4 that hold no D2 or D3 cell | 512 m square | 2,048-2,560 m (corrected 2026-11-26: the D1 ring ends at 2,304 m; docs/021 §8) | D1 | up to 81 squares less the near ones | paint about 0.6 per square, imposters 1.9-3.7 per square (docs/021) |
 | squares 5 and out | 512 m square | - | D0, fog complete from square ring 5 | the rest (256 squares at 8192 m) | 0 |
 
 Before docs/023 the near rings were whole squares (D3 = 9 squares, D2 = 16 squares, 220-499 MB for one viewer).
@@ -133,7 +133,7 @@ real step only at level 2 of §0.
 | Step | Off the game threads (worker) | Sim or main thread | Expected stall per step |
 |---|---|---|---|
 | D0 to D1 | read and decode the square's paint tiles; read imposter resources if S1 allows it | block-table entries set under the pager lock; terrain chunk rebuilds are EA's and happen anyway (main) | none new [inferred] |
-| D1 to D2 | read the lot page, decompress, check ids against live objects (docs/016 §4 step 6), order lots by TTV | per lot: lot vtable `+0x24` `0xC70320` (begin, create, bind, post-load, end) on the sim thread; scene add when EA's streaming asks (EA's own pump) | **the lot is the unit**: 20-100 ms of sim-thread time for an ordinary lot, 0.3-1 s for a very large one [inferred]. One lot per slice, slices spaced by a frame budget. The render thread keeps drawing; the player sees the clock stall, not a frozen camera |
+| D1 to D2 | read the lot page, decompress, check ids against live objects (docs/016 §4 step 6), order lots by TTV | per lot: lot vtable `+0x24` `0xC70320` (begin, create, bind, post-load, end) (corrected 2026-11-26: gameplay init `PostLoad` runs in the next simulate pass, not in the call; docs/023 §1) on the sim thread; scene add when EA's streaming asks (EA's own pump) | **the lot is the unit**: 20-100 ms of sim-thread time for an ordinary lot, 0.3-1 s for a very large one [inferred]. One lot per slice, slices spaced by a frame budget. The render thread keeps drawing; the player sees the clock stall, not a frozen camera |
 | D2 to D3 | evaluate the far-object model for the lot (pure function, s3 docs/350 §7.1); evaluate far Sims | apply through EA setters, release `FarHold`; Sim go-live at `GoLiveOpsPerFrame` per sim frame | a few ms per lot and per Sim [inferred]; budgeted already (contract line 7) |
 | any step down | write the page (docs/007), after the sim-thread save cycle of docs/016 §3 | per lot: `0x94ED90`, lot vtable `+0x28`, `0xAB1EB0(lot, 0)` for the routing node (docs/015 §3), object destroy through EA | as D1 to D2, never urgent |
 
@@ -172,7 +172,7 @@ tied to camera distance; it never lowers the simulation level of a square (§T.5
   whole world and turns on the imposter mode (`world+0xD8`, s3 docs/44 §6): there the fog must be off and every
   lot shows its stored imposter with no step-up. That needs S1 to hold and one shown imposter to be cheap: at
   8192 m it is about 2,400 lots. If it does not hold, map view at 8192 m shows imposters inside the D1 rings and
-  lot markers beyond. **Edit Town** works on resident squares; an action on a far lot raises its square first
+  lot markers beyond. (corrected 2026-11-26: map view sets only `WM+0xDA`; `WM+0xD8` comes only from the fly-through camera and two script calls; docs/021 §6) **Edit Town** works on resident squares; an action on a far lot raises its square first
   and waits (s3 docs/320 §7.6 "page everything in first" cannot hold at 8192 m). Which actions may wait is open
   (§8 item 8).
 
@@ -217,7 +217,7 @@ Recomputed 2026-11-26 for the 128 m near cells of docs/023 §5; the per-Sim unit
   D3 (192-432 MB by the rates above).
 - **Line to hold:** 800 MB largest free block (docs/012), so +700 MB of growth over today.
 - **Floor of the bigger world** [inferred]: 8192 m +233-607 MB (docs/012 §3.1; s3 docs/360 may lower it);
-  4096 m about +24-92 MB (docs/011 rows 12, 14, 16, 18, 19, heights not counted). Page manager +10-30 MB.
+  4096 m about +24-92 MB (docs/011 rows 12, 14, 16, 18, 19, heights not counted). Page manager +10-30 MB. (corrected 2026-11-26: with the out-of-process store about +3-7 MB; docs/025 §5)
 
 Content budget for D3 squares: **B = 700 - floor - page manager + the town already counted.**
 
@@ -328,7 +328,7 @@ household Sims' yielded tasks. The points below stand as the reasons why (c) is 
 | Water / footprint grid G | one allocation sized at load, all lot footprints rasterised in at load (s3 docs/100 [verified 320]) | resident: 17 / 67 / 268 MB at 4096 / 8192 / 16,384 m [inferred 006 §3] | per world |
 | Per-lot routing data | lot table, freed only through `0xAB1EB0` (docs/015 §3 [verified 015]) | leaves with a paged lot if the pager calls it | per world |
 | Lot manager, lot shells, lot hash grid | lists hold every `Lot`; hash key 16 + 16 bits of cells (docs/006 rows 8-9 [verified 006]) | all shells resident, contents paged (docs/012 §4) | per world; other regions' lots are unknown to the game |
-| Camera bounds | checks read `WM+0xB4..+0xC4`; clamp routine not found (docs/006 row 12) | follows the bounds | **the camera cannot fly into a neighbour**: the clamp must be found and widened, or the proxies are scenery only |
+| Camera bounds | checks read `WM+0xB4..+0xC4`; clamp routine not found (docs/006 row 12) (corrected 2026-11-26: clamp found in `0x976FC0`, bounds inset 50 m; docs/021 §8) | follows the bounds | **the camera cannot fly into a neighbour**: the clamp must be found and widened, or the proxies are scenery only |
 | Lot imposters | built by the game into the world package and the save package, per lot (s3 docs/44 §6 [verified 44]); textures are D3D resources (s3 docs/344 §9.2 [verified 344]) | EA's own, if S1 holds (§3) | of this world only; neighbours need baked proxies |
 | Save | one `<world>.nhd` per world in the save folder, `TravelDB.package` for Sims in transit (s3 docs/15 [verified 15]) | one `.nhd` with resident lots + page files in the sidecar root (docs/007) | one `.nhd` per region world: EA's own format, no sidecar for lots |
 
@@ -399,7 +399,7 @@ What EA has:
   For a lot that is not active the builder works from the lot's object id list, so **building** needs the
   objects; whether **showing** a stored imposter needs them is not read. That is S1.
 - **`AllowImpostorUnload`:** a config key, true only at the lowest draw distance; no reader found at its storage
-  offset in 1.67 (s3 docs/344 §9.4 [verified key and store, inferred dead]). Not a lever until a reader is found.
+  offset in 1.67 (s3 docs/344 §9.4 [verified key and store, inferred dead]). Not a lever until a reader is found. (corrected 2026-11-26: reader `imposter+0x26` in `0xAD9F80` / `0xADA2B0`, a load-mode switch; docs/021 §5)
 - **Distant terrain:** large scenery objects placed outside the playable area in the world layer [community].
   They are ordinary objects: no routing, no lot, drawn by the normal scene path.
 
@@ -574,17 +574,17 @@ Order: S1 now (no game, no dependency), RG-F's static half beside it. RG-1 and R
 
 | Id | Claim | Tag | Check |
 |---|---|---|---|
-| V-019-1 | The paint loader's tile index is 16-bit only in the 15 bytes at `0xC23BD4..0xC23BE2`; the compare at `0xC23BE3` and the argument to `0xC21C70` are 32-bit; `0xC238E0` has one caller, `0xC29E57` | verified | - |
+| V-019-1 | The paint loader's tile index is 16-bit only in the 15 bytes at `0xC23BD4..0xC23BE2`; the compare at `0xC23BE3` and the argument to `0xC21C70` are 32-bit; `0xC238E0` has one caller, `0xC29E57` (corrected 2026-11-26: two functions join the index: `0xC238E0` at `0xC23BD4` and `0xC23CB0` at `0xC23F4A`; docs/026 §3.2) | verified | - |
 | I-019-1 | A region-local paint index costs the same as the wide index and more table memory when layers are per region | inferred from V-019-1 and docs/015 §1.1 | - |
 | I-019-2 | One EA world cannot route past 8192 m without a second planner | inferred from docs/010 §2.3 | - |
-| I-019-3 | A live floating origin is not feasible in the closed exe | inferred | - |
+| I-019-3 | A live floating origin is not feasible in the closed exe (corrected 2026-11-26: live rebase is designed; docs/019 §1.1 correction, docs/022 §8) | inferred | - |
 | I-019-4 | A lot shell shows its stored imposter with no objects loaded | inferred | S1 |
 | I-019-5 | A proxy region costs 2-6 MB in the game process | inferred, arithmetic | RG-4 |
 | I-019-6 | The pager must hold 1-2 lots per second for a seamless car crossing | inferred (speeds not measured) | RG-2 |
 | I-019-7 | EA's world switch can serve as a region crossing in under 90 s | inferred (docs/012 C-012-7) | RG-3 |
 | V-019-2 | The exe carries fog and distance names: `FogParams`, `Terrain/FogMaterialDef`, `Renderer/mRegionalFogMap`, `terrainLightFog`, `noFog`, `CameraFarClip`, `farClip`, `lodDistances`, `ScreenFilterBlurX` / `Y`, `World_ObjectSetFogAreaEffect`, `Camera_EnableMapViewMode`, `World_SetMapViewActiveLotMode` | verified (string scan; readers not traced) | RG-F |
-| I-019-8 | One viewer cluster (9 squares D3, 16 squares D2) holds 220-499 MB of content, +28-67 MB over a resident town | inferred from docs/011 rows 2-8, 10, 13 and docs/012 §3.1, even density assumed | docs/012 M2, F1 |
-| I-019-9 | A step from D1 to D2 stalls the sim thread 20-100 ms per ordinary lot | inferred, nothing measured | RG-2 |
+| I-019-8 | One viewer cluster (9 squares D3, 16 squares D2) holds 220-499 MB of content, +28-67 MB over a resident town (corrected 2026-11-26: 137-308 MB with 128 m cells; docs/023 §5) | inferred from docs/011 rows 2-8, 10, 13 and docs/012 §3.1, even density assumed | docs/012 M2, F1 |
+| I-019-9 | A step from D1 to D2 stalls the sim thread 20-100 ms per ordinary lot (corrected 2026-11-26: 20-80 ms, middle 45; docs/023 §4) | inferred, nothing measured | RG-2 |
 | I-019-10 | EA's distance fog is not drawn by the path-traced bridge | inferred | RG-F |
 | V-019-3 | A household holds at most 10 members, at most 8 humans and at most 6 pets | verified (decompiled `Household.CanAddSpeciesToHousehold`) | - |
 | I-019-11 | Ten blocks of 3 x 3 cells (128 m) at D3 are 68-152 MB and fit on 4096 m and 8192 m everywhere (before docs/023: ten own 512 m squares, 120-270 MB, failing at the high floor with dense squares on 8192 m) | inferred (rates of docs/011, floor of docs/012, free block measured in s3 docs/320 §4.2) | §H.3 measurements |

@@ -75,9 +75,9 @@ does not fit; §3.2 gives the capped case). MB are totals, not growth.
 | 12 | Lot shells (`World/Lot` 0x4C0 bytes each) and world tree records (0x50 bytes each) | 1-4 | 4-16 | 16-64 | [verified] sizes, s3 docs/190 #28; counts [inferred] | hard: lot table, routing and scripts hold them | **resident** |
 | 13 | Routing per-lot data (lot quadtrees, footprint rows, portal records) | 20-33 | 80-132 | 320-528 | [inferred]: our replay clone of it is 20-33 MB [measured, s3 docs/66 §7]; overlaps the native side data of rows 5-8 by an unknown part | **blocked**: the sim reads it every tick; portal record saved with a 14-bit chunk (docs/010) | **resident**; shrinks with R1 for paged objects only |
 | 14 | Routing graph R | < 1 | 3 | 12 | [inferred] docs/006 §3 | - | **resident** |
-| 15 | Height samples (2 bytes each) | 8.4 | 33.6 | 134 | [verified] formula, docs/005; in-game copy may be larger | hard: one allocation, read by terrain, physics, routing | **resident** |
+| 15 | Height samples (2 bytes each) (corrected 2026-11-26: heights and the optimizer copy are loaded on demand and freed on unload; docs/012 §8 (s3 docs/360), docs/015 §7) | 8.4 | 33.6 | 134 | [verified] formula, docs/005; in-game copy may be larger | hard: one allocation, read by terrain, physics, routing | **resident** |
 | 16 | Water grid G (~16 bytes per 4 m cell) | 4 | 17 | 67 | [inferred] docs/006 §3 | hard: built once from the world | **resident** |
-| 17 | Paint layers (4 / 16 / 64 MB per full layer; 4-8 layers assumed) | 16-32 | 64-128 | 256-512 | per layer [verified] docs/005, docs/006; layer count [inferred] | paging hard (new format, docs/008 B2); a layer limit is a world file rule | **cap**: at most three full layers at 8192 m (192 MB) |
+| 17 | Paint layers (4 / 16 / 64 MB per full layer; 4-8 layers assumed) (corrected 2026-11-26: the stitched 4096 m map has 46 layers; docs/018) | 16-32 | 64-128 | 256-512 | per layer [verified] docs/005, docs/006; layer count [inferred] | paging hard (new format, docs/008 B2); a layer limit is a world file rule | **cap**: at most three full layers at 8192 m (192 MB) |
 | 18 | Scene graph and quadtree | 5-15 | 6-20 | 8-30 | [inferred], unmeasured; EA streaming already drops scene nodes of inactive lots (s3 docs/344 §1) | - | **resident** (EA already streams) |
 | 19 | Physics (terrain height-field shapes, kd-trees, object shapes) | 5-20 | 10-80 | 20-320 | [inferred], unmeasured (s3 docs/190 #28) | unknown | **resident** unless M2 shows the high end |
 | 20 | Model and texture resource caches (ResourceCache in use, compositor textures inside) | 360-400 | 360-500 | 360-500 | [measured] 2048, s3 docs/66 §3.3; bound by camera and active lots [inferred] | Apex's area; EA already evicts | **resident** |
@@ -189,7 +189,7 @@ and thin: about one eighth as dense as an EA town. Density, not area, is what th
 ## 7. Open
 
 1. M1 is done: S1 is not a build (s3 docs/344 §9). Open instead: the lot message pool peak on a filled 4096 m world (M2).
-2. Paint layer count of real worlds is assumed (4-8); read it from the four stitched worlds (docs/004).
+2. Paint layer count of real worlds is assumed (4-8); read it from the four stitched worlds (docs/004). (corrected 2026-11-26: docs/018: 46 layers on the stitched world, at most 9 per 16 m tile)
 3. Physics and scene rows have no measurement at any size.
 4. Whether furniture can join the R1 allow-list (C-011-6) or only leaf decor: M3.
 5. The save pagefile view (86.8 MB today) may scale with the world file, not the record count: M5.

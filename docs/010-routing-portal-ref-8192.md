@@ -215,7 +215,7 @@ Effort: stub + seven patches + self-test about 1-2 h; the mod-side change to its
   (`0xC23B79`, `0xC23B95`, joined at `0xC23BD4`). There is **no range check on the save side**: an index above
   65,535 loses its top bits silently.
 - A second saver `0xC22C30` (caller `0xC2C812`) writes the same tag and calls the same `0xC22770`
-  (`0xC22D27`). A second reader `0xC23CB0` (caller `0xC29D86`) calls the same header check; its body is unread.
+  (`0xC22D27`). A second reader `0xC23CB0` (caller `0xC29D86`) calls the same header check; its body is unread. (corrected 2026-11-26: read in docs/026 §3.2: second reader site `0xC23F4A`, branches on the version)
 - **Patch sites for docs/008 P2, corrected:** reader index `0xC23BD4` (as before) and the read of the two
   bytes before it; saver index in `0xC22770` at `0xC2289C..0xC228BC` (covers both savers); tag constants at
   `0xC22A9B` and `0xC22C54`; the header check's upper bound at `0xC21A85` must admit the new version when the

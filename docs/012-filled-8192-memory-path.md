@@ -80,9 +80,9 @@ Apex Radiance, we propose with proof).
 | O6 | **Far residents as `SimDescription` only, from load** (docs/011 S2) | 2-4 | 290-868 | medium, EA path exists [verified, s3 docs/344, docs/349] | [inferred] MB | Mod (s3 docs/340 phase S, LZ-8) | must hold from the first load, or the heap steps are already taken | LZ-8 A/B shows under half the estimate |
 | O7 | **Region residency by paged lots, world born paged** (docs/007 as a whole-lot design, §4) | 1, 5-8, 13, lot share of 10, 23 | row 1: 600-1,400 (the load burst is the resident set's, [inferred]); rows 5-13: about 600-1,800 steady (sixteen towns down to two; the row 10 share is unmeasured) and 300-1,000 at save | hard | [inferred]; the script index solution of docs/007 §2 is designed, not proven | Atlas; Mod supplies the page-out precondition API (s3 LZ-9) and the far-object catch-up | EA's lot load run during play (docs/007 B1); inbound references; mods that walk every object | docs/007 §10, unchanged; kill 2 (P1) switches to O8 |
 | O8 | **Region split with EA's world switch**: the world is cut into region worlds, each its own `<world>.nhd` in the save folder; crossing an edge is EA's travel load; Sims of other regions are `MiniSimDescription` | all content rows | everything outside the active region: 1.9-4.6 GB | medium | per-world `.nhd` and TravelDB [verified, s3 docs/15]; mini descriptions for Sims of other worlds and the pack-up path [verified, s3 docs/324 §5.1]; any world as a destination [community, NRaas Traveler] | Atlas | loading screen at every edge; EA travel rules (trip length, home world frozen) must be bent; neighbours' lots are not visible across an edge; region size: a 4096 m quarter with shared 8192 m terrain is +465-950 MB and does not fit safely, a 2048 m tile does | chosen only when O7's P1 fails; dropped if a region change costs more than about 90 s |
-| O9 | **Section with windowed views** (pagefile-backed section larger than the address space, small views mapped on demand) | 17, later 15 | paint 240-480 (four to eight layers), heights 100 | medium to hard, by reader count | paint reads check against the map through one site `0xC21AE0` [verified, docs/008 §2.2]; who reads paint after load [inferred, not read]; height readers not counted | Atlas | a raw pointer kept past the accessor (s3 docs/215 rule: a window may not move under a live pointer) | static pass T0 finds a reader that keeps the pointer, or more than about 10 reader sites |
+| O9 | **Section with windowed views** (pagefile-backed section larger than the address space, small views mapped on demand) (corrected 2026-11-26: only as a tile pager, docs/015 §0) | 17, later 15 | paint 240-480 (four to eight layers), heights 100 | medium to hard, by reader count | paint reads check against the map through one site `0xC21AE0` [verified, docs/008 §2.2]; who reads paint after load [inferred, not read]; height readers not counted | Atlas | a raw pointer kept past the accessor (s3 docs/215 rule: a window may not move under a live pointer) | static pass T0 finds a reader that keeps the pointer, or more than about 10 reader sites |
 | - | AWE (`AllocateUserPhysicalPages`) | - | - | - | [inferred, not checked on this machine]: needs the "lock pages in memory" right, which players do not have | - | - | **no.** O9 gives the same window without a privilege |
-| O10 | Paint kept only on the render side | 17 | 240-480 | easy if true | [inferred]: true only if nothing reads the layers on the CPU after the terrain textures are built | Atlas reads; Apex if a render change is needed | footsteps, terrain type queries, CAW-style edits in Edit Town | T0 finds a play-time CPU reader: use O9 |
+| O10 | Paint kept only on the render side (corrected 2026-11-26: dead: the chunk builder re-reads CPU layers on every rebuild, docs/015 §0) | 17 | 240-480 | easy if true | [inferred]: true only if nothing reads the layers on the CPU after the terrain textures are built | Atlas reads; Apex if a render change is needed | footsteps, terrain type queries, CAW-style edits in Edit Town | T0 finds a play-time CPU reader: use O9 |
 | O11 | **Far households as mini records** (deeper cut of the managed heap) | 9, rest of 10 | 60-285 and part of row 10 | hard: docs/011 calls it blocked, because every description-driven system reads descriptions | EA's own mini form exists [verified, s3 docs/324 §5.1]; MB [inferred, unmeasured] | Mod (far-Sim model) with the Atlas sidecar | story progression, relationships, genealogy, phone, NRaas StoryProgression | measurement D0 shows descriptions of sixteen towns under about 100 MB: leave them resident |
 | O12 | Heights and water behind a window | 15, 16 | 100 and 50 | hard: one allocation each, read by terrain, physics and routing | sizes [verified, docs/005] | Atlas | reader count unknown | reserve only (§3.2) |
 | - | Content budget (docs/011 S3) | - | - | - | - | - | - | **rejected by Rodney as the goal.** What remains is the *resident* budget of §3 |
@@ -117,8 +117,8 @@ world holds today). Per extra resident town: **115-253 MB** (rows 1, 5-10, 13).
 | 10 | Managed heap rest | +250-750 | 0 | +17-50 | C (lot share), D |
 | 11 | Alarms | +0-7 | +0-1 | +0-1 | C |
 | 12 | Lot shells, world tree records | +15-60 | +15-60 | +15-60 | resident |
-| 13 | Per-lot routing data | +300-495 | +0-60 | +20-93 | C (0-60 kept for empty-lot structures, unknown) |
-| 14-16 | Routing graph, heights, water grid | +200 | +200 | +200 | resident |
+| 13 | Per-lot routing data (corrected 2026-11-26: freed only by the bulldoze path `0x829D50` / `0xAB1EB0`, not by lot removal; docs/015 §0) | +300-495 | +0-60 | +20-93 | C (0-60 kept for empty-lot structures, unknown) |
+| 14-16 | Routing graph, heights, water grid (corrected 2026-11-26: heights and optimizer copy are on demand, docs/012 §8 (s3 docs/360), docs/015 §7; floor not recomputed) | +200 | +200 | +200 | resident |
 | 17 | Paint | +240-480 | +0-32 | +0-32 (fallback cap: +160-176) | E |
 | 18, 19 | Scene, physics | +18-315 | +18-315 | +18-315 | resident; P0 measures |
 | 20 | Resource caches | +0-100 | +0-100 | +0-100 | resident |
@@ -229,7 +229,7 @@ full to be paged, and writing pages offline needs a transcoder nobody has. Repla
    check of docs/007 P1 covers a clash.
 
 So C = docs/007 P0-P6 and P5b, plus the bake (new packages B1-B3 below). docs/007 P7 (shell and imposter
-paging) stays dropped: shells are cheap, and imposters hold no memory at the site once blamed (s3 docs/344 §9).
+paging) stays dropped: shells are cheap, and imposters hold no memory at the site once blamed (s3 docs/344 §9). (corrected 2026-11-26: imposters hold 0.33-0.41 MB each, 30.6-38.4 MB per town, never freed; docs/021 §4)
 
 ## 5. Packages
 
@@ -318,7 +318,7 @@ too (§3.3), so it no longer waits behind a 4096 m miss for its static half (C1s
 | Id | Claim | Tag | Check |
 |---|---|---|---|
 | C-012-1 | Out-of-process moves cannot take the heavy rows; only a render-side copy (paint) can leave that way | inferred from s3 docs/215 rule and rows; imposter part closed by LZ-0 [verified] | T0 |
-| C-012-2 | A far lot that is not resident holds no per-lot routing data | inferred | docs/007 P1 probe, memory line |
+| C-012-2 | A far lot that is not resident holds no per-lot routing data (corrected 2026-11-26: docs/015 §0: per-lot routing data is freed only by the bulldoze path) | inferred | docs/007 P1 probe, memory line |
 | C-012-3 | The lot-linked share of row 10 leaves with the lot contents | inferred, unmeasured | D0 |
 | C-012-4 | A page written in a bake world loads in the shells-only final world | inferred | BK2 |
 | C-012-5 | Terrain floor at 8192 m is +233-607 MB over a 2048 m world | inferred | P0 |

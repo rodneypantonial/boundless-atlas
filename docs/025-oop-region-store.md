@@ -27,7 +27,7 @@ that doc, not re-checked here; **[inferred]**.
 
 - **Go, as the one page path of Atlas, hosted in Apex's restart host. Not a memory lever.** The store takes
   **1-30 MB** out of the game at 4096 m and 8192 m (staging of lots queued for page-in, and the page index),
-  up to about 55 MB in a dense burst [inferred, §5]. That is 1-5% of the +700 MB growth line of docs/019 §H. The
+  up to about 55 MB in a dense burst [inferred, §5]. (corrected 2026-11-26: §5 gives 1-26 MB (up to about 52) at 4096 m, 2-30 (up to about 56) at 8192 m) That is 1-5% of the +700 MB growth line of docs/019 §H. The
   live ceiling does not move.
 - **Why so little:** a paged-out lot is already outside the process. Its bytes are a page file on disk
   (docs/007, docs/020) and the Windows file cache keeps them in 64-bit RAM for free. What is left in the game
@@ -49,8 +49,8 @@ that doc, not re-checked here; **[inferred]**.
   a lot on EA's path, docs/023 §2.1; file and index in the staged loader). The far-Sim machine has no ticks to
   move (s3 docs/345: state is a pure function of time). Managed script reads stay in the game's VM.
 - **Transport: the existing Apex helper channel, unchanged in shape.** One named section, 8 slots of 256 KB,
-  2 MB mapped in the game [verified]. Round trip 6-14 us [measured, s3 handoff and docs/305]. An ordinary lot
-  page (116 KB) crosses in one call, about 30-60 us; the largest page (1 MB) in four, 0.3-0.5 ms [inferred].
+  2 MB mapped in the game [verified]. Round trip 6-14 us [measured, s3 handoff and docs/305]. (corrected 2026-11-26: §9.1 re-run: 16.6 us median for a 116 KB page in one call) An ordinary lot
+  page (116 KB) crosses in one call, about 30-60 us; the largest page (1 MB) in four, 0.3-0.5 ms [inferred]. (corrected 2026-11-26: §9.1 A0 echo bench measured 17 us, 0.12 ms, 9-10 GB/s; handler cost not included)
   Need is under 2 MB per second; the channel carries 2-3 GB per second. No second section, no pipe, no
   `ReadProcessMemory`.
 - **Apex PR:** two steps. PR-A is the helper channel itself (built in our fork, not upstream [verified]). PR-B is a

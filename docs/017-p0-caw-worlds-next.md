@@ -119,7 +119,7 @@ Keep `tools/world-empty.ts` for 8192 m, where CAW has no path yet. Change in sim
    re-parse.
 5. Cost at load: with no 0x06DC847E instance 1 the pass does size^2 lookups times the cell's layer count: 16.8 M
    steps at 4096 m, 67 M at 8192 m [verified loop bounds; time unmeasured]. Writing the grid resource ourselves
-   would skip it; its header is four u32 (two sizes and two more fields, not decoded), so that is a later step.
+   would skip it; its header is four u32 (two sizes and two more fields, not decoded) (corrected 2026-11-26: decoded in §2.5 and docs/018 §4: 1, size x, size z, byte count of blocks), so that is a later step.
 
 Estimate: 30-45 min for the generator change and checks; one load job (thin 4096 m) proves it.
 

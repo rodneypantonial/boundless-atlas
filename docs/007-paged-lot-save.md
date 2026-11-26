@@ -90,7 +90,7 @@ binds them against the page's stream. This is EA's world load for one lot with a
 
 ## 3. The cut: what belongs to a page
 
-Finding 6 is the hard part. Without a cut, the second writer walks from a chair to its `Lot`, from there to
+Finding 6 is the hard part. (corrected 2026-11-26: `Lot` is already written as a bare lot id by EA's formatter, so no full `Lot` walk; docs/013 §3, V-013-3) Without a cut, the second writer walks from a chair to its `Lot`, from there to
 everything.
 
 **Boundary tokens.** Before the lot's objects are added, the writer's visited table is seeded: each object that
@@ -221,7 +221,7 @@ the game keeps its pages only through §6.5 (same machine) or the tool of §8.1 
 
 ### 6.2 Page file
 
-One file per lot and generation, never rewritten. Container: a fixed 64-byte header of ours, then two blocks.
+One file per lot and generation, never rewritten. (corrected 2026-11-26: the container is an EA package plus a separate 64-byte `.hdr` file; docs/020 §4) Container: a fixed 64-byte header of ours, then two blocks.
 
 | Part | Content |
 |---|---|
@@ -364,7 +364,7 @@ Not counted: the 86.8 MB pagefile-backed view at save (docs/215 #9), whose scali
 leaves resident. At 8192 m the lot shells and imposters alone (80-112 MB today for one world, docs/320 §4.1) would
 need paging too; that is a later extension of the same page file, not designed here.
 
-Page-in cost: one lot is on the order of 70 objects; EA's load creates about 11k objects in a few seconds, so a lot
+Page-in cost: one lot is on the order of 70 objects (corrected 2026-11-26: inventory contents, 532-1,130 objects per world, live outside lot lists and the page must carry them; docs/013 §0); EA's load creates about 11k objects in a few seconds, so a lot
 is tens of milliseconds plus disk [inferred]; P1 measures it. Prefetch by route destination keeps it off the frame
 the household notices.
 
@@ -396,7 +396,7 @@ the household notices.
 | B2 | Batch destroy of a lot's objects at runtime | EA path exists (bulldoze `0x7868E0`, managed destroy); routing rebuild cost unknown |
 | B3 | Inbound references | no choke point (docs/344 §3.3 row 5); P0 census decides per class |
 | B4 | NPC code reading paged lots | census needed (docs/320 b5) |
-| B5 | Offline page writer for worlds born paged (8192 m) | blocked: needs the splice transcoder of option B and a world source; not started |
+| B5 | Offline page writer for worlds born paged (8192 m) (corrected 2026-11-26: dropped, an in-game bake replaces it; docs/012 §4) | blocked: needs the splice transcoder of option B and a world source; not started |
 | B6 | Format caps past 4096 m, paged shells and imposters | docs/320 a6, b6; outside this design |
 
 Packages, wall-clock agent time; game runs listed separately. All switches default off, never in the experimental
@@ -412,7 +412,7 @@ build until the matrix passes.
 | P5 | Save As, travel, Edit Town, move, export, unpack command; stamp search of §6.5 | 4-6 h | save matrix part 2 |
 | P5b | Save tool `tools/atlas-save.ts` (§8.1): list, verify, copy, rename, export, import, prune; self-tests on synthetic save and page folders incl. a failed copy, a full disk and a name that needs sanitising | 2-3 h | none for the build; matrix rows 3a-3e |
 | P6 | Memory and hitch A/B on the 4096 m test world (largest free block, save-time low point, page-in times) | 1 h | smoke + 4-6 jobs, 10 min each |
-| P7 | Later: lot shell and imposter paging; offline writer (B5) | 8-16 h each | - |
+| P7 | Later: lot shell and imposter paging; offline writer (B5) (corrected 2026-11-26: dropped; docs/011 §5, docs/012 §4) | 8-16 h each | - |
 
 Order: P0 first and alone. P1 and the reader half of P2 can run side by side after it. P5b needs only the formats
 of P2 and P3 and no game, so it can be built beside P4. Nothing here starts before
