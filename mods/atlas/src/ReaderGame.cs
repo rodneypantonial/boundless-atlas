@@ -27,7 +27,7 @@ namespace Atlas
         static ulong sLot; static byte[] sBytes; static ulong sT0;
         static bool sBegun, sDone, sConsumed;
         // session counters
-        static int cRuns, cReady, cConsumed, cFallback, cMismatch, cUnused, cCompareDiffs, cFaults;
+        static int cRuns, cReady, cConsumed, cFallback, cLateFallback, cMismatch, cUnused, cCompares, cCompareDiffs, cCompareFaults, cFaults, cSaveWaits;
         static long cWorstStepUs;
         static readonly Dictionary<string, int> sLines = new Dictionary<string, int>();
 
@@ -42,7 +42,7 @@ namespace Atlas
         public static void Install(string where)
         {
             if (sHook != null) return;
-            try { sMode = Native.OwnReader(0); } catch (Exception) { return; } // native half not registered yet: try later
+            try { if (Native.OwnReader(5) == 0) return; sMode = Native.OwnReader(0); } catch (Exception) { return; } // native half not registered or its switches not read yet (loader A installs late): try later
             if (sMode == 0) { sHook = "off"; Say("hook", 0, "OwnReader=0: nothing installed (" + kBuild + ")"); return; }
             string why = EaBinder.Init();
             if (why == null) why = FreezeSwap.Patch(typeof(ScriptCore.LoadSaveManager), "BeginLoadObjects", new Type[] { typeof(uint), typeof(uint) }, typeof(OwnReader), "BeginHook", "BeginOrig");
@@ -54,17 +54,20 @@ namespace Atlas
         static bool On { get { return sHook == "ok" && sMode != 0; } }
 
         // ---- inside loadA's tick loop: true = this tick went to the reader (no LoadAStep) ----
-        public static bool Tick(ulong lot, bool hurry)
+        // saving: a save is starting or writing (no reader work then: loader A's call also waits for the save, LoadASaveDrain);
+        // hurry: a household, selected or unknown-scope Sim near or referring to the lot (PagedLots.HurryReason)
+        public static bool Tick(ulong lot, bool saving, string hurry)
         {
             if (!On || sDone) return false;
             if (Native.LoadAState() != 2) return false;
+            if (saving || Native.OwnReader(4) != 0) { cSaveWaits++; return false; }
             try
             {
                 if (!sBegun) { Begin(lot); if (sDone) return false; }
-                if (hurry)
+                if (hurry != null)
                 {
                     sReader.Step(int.MaxValue, long.MaxValue);
-                    Say("hurry", lot, "a hurry: the rest read in one tick");
+                    Say("hurry", lot, "a hurry (" + hurry + "): the rest read in one tick");
                 }
                 else
                 {
@@ -97,8 +100,16 @@ namespace Atlas
             sBinder.CloseClassReader();
             if (r.Stage != ScriptStreamReader.SReady)
             {
-                cFallback++;
-                Say("fallback", lot, "record " + r.WhyRecord + ": " + r.Why + " (stage reached before: none of our objects is used; EA's reader)");
+                if (r.FailStage >= ScriptStreamReader.SPrecreate)
+                {   // constructors of our classes (census-safe only, SrCtorCensus) already ran on objects EA will build again
+                    cLateFallback++;
+                    Say("late-fallback", lot, "record " + r.WhyRecord + ": " + r.Why + " in stage " + ScriptStreamReader.StageNames[r.FailStage] + " (our objects built so far are dropped; EA's reader)");
+                }
+                else
+                {
+                    cFallback++;
+                    Say("fallback", lot, "record " + r.WhyRecord + ": " + r.Why + " in stage " + (r.FailStage < 0 ? "?" : ScriptStreamReader.StageNames[r.FailStage]) + " (no constructor of ours ran; EA's reader)");
+                }
                 Drop(); return;
             }
             cReady++; if (r.MaxStepUs > cWorstStepUs) cWorstStepUs = r.MaxStepUs;
@@ -116,7 +127,8 @@ namespace Atlas
             if (!sBegun) { sDone = false; return; }
             if (sArmed != null && !sConsumed) { cUnused++; Say("unused", lot, "the graph was ready but EA's call did not ask for it (loadA " + rc + "): dropped"); }
             Say("summary", lot, "run: " + (sConsumed ? "our graph" : "EA's reader") + ", loadA " + rc + ", wall " + ((Native.Micros() - sT0) / 1000.0).ToString("F2") + " ms; session runs " + cRuns + ", ready " + cReady + ", consumed " + cConsumed
-                + ", fallback " + cFallback + ", mismatch " + cMismatch + ", unused " + cUnused + ", faults " + cFaults + ", compare diffs " + cCompareDiffs + ", worst tick " + (cWorstStepUs / 1000.0).ToString("F2") + " ms, lines suppressed " + Suppressed());
+                + ", fallback " + cFallback + ", late fallback " + cLateFallback + ", mismatch " + cMismatch + ", unused " + cUnused + ", faults " + cFaults + ", save waits " + cSaveWaits
+                + ", compares " + cCompares + ", compare diffs " + cCompareDiffs + ", compare faults " + cCompareFaults + ", census unsafe " + SrCtorCensus.Unsafe + " of " + SrCtorCensus.Checked + ", worst tick " + (cWorstStepUs / 1000.0).ToString("F2") + " ms, lines suppressed " + Suppressed());
             Drop(); sBegun = false; sDone = false;
         }
 
@@ -129,32 +141,44 @@ namespace Atlas
             ulong t0 = Native.Micros();
             FastStreamReader fs = new FastStreamReader(streamHandle);
             byte[] theirs = null;
-            try { theirs = fs.ToArray(); fs.Seek(0, System.IO.SeekOrigin.Begin); } catch (Exception) { }
+            try { theirs = fs.ToArray(); } catch (Exception) { }
             bool same = theirs != null && theirs.Length == mine.Length;
             for (int i = 0; same && i < mine.Length; i++) same = theirs[i] == mine[i];
+            try { fs.Seek(0, System.IO.SeekOrigin.Begin); } catch (Exception) { same = false; }
+            if (!same)
+            {   // EA's own body, untouched statics: it opens its own reader on the handle (ours is left unread, not disposed: EA's disposes the handle once)
+                cMismatch++; Say("mismatch", sLot, "EA opened another stream (" + (theirs == null ? -1 : theirs.Length) + " bytes, ours " + mine.Length + "): EA's read");
+                BeginOrig(streamHandle, nativeReaderHandle);
+                return;
+            }
             EaBinder.SetNativeReader(nativeReaderHandle);
             ScriptCore.PersistReader ea = new ScriptCore.PersistReader();
-            EaBinder.SetGroupReader(ea);
             try
             {
-                if (!same)
-                {
-                    cMismatch++; Say("mismatch", sLot, "EA opened another stream (" + (theirs == null ? -1 : theirs.Length) + " bytes, ours " + mine.Length + "): EA's read");
-                    ea.Load(fs, null);
+                ScriptCore.PersistReader full = null;
+                if (sMode == 2)
+                {   // EA's full read of the same bytes, with itself as the group reader while it loads (as BeginLoadObjects would)
+                    full = new ScriptCore.PersistReader();
+                    EaBinder.SetGroupReader(full);
+                    try { using (FastStreamReader c = new FastStreamReader(mine)) full.Load(c, null); }
+                    catch (Exception e) { cCompareFaults++; Say("compare", sLot, "EA's full read threw " + e.GetType().Name + ": " + e.Message); full = null; }
                 }
-                else
+                EaBinder.SetGroupReader(ea);
+                eb.Attach(ea, fs, r);
+                r.Finish();
+                sConsumed = true; cConsumed++;
+                Say("consumed", sLot, "finish " + ((Native.Micros() - t0) / 1000.0).ToString("F2") + " ms: fix-up precreate " + r.FinishFixPre + ", EA creates " + r.FinishFixCreate + ", patches " + r.FinishPatched + ", swallowed " + r.FinishSwallowed);
+                if (full != null)
                 {
-                    ScriptCore.PersistReader full = null;
-                    if (sMode == 2) { full = new ScriptCore.PersistReader(); using (FastStreamReader c = new FastStreamReader(mine)) full.Load(c, null); }
-                    eb.Attach(ea, fs, r);
-                    r.Finish();
-                    sConsumed = true; cConsumed++;
-                    Say("consumed", sLot, "finish " + ((Native.Micros() - t0) / 1000.0).ToString("F2") + " ms: fix-up precreate " + r.FinishFixPre + ", EA creates " + r.FinishFixCreate + ", patches " + r.FinishPatched + ", swallowed " + r.FinishSwallowed);
-                    if (full != null) { Compare(full, r); full.Dispose(); }
+                    cCompares++;
+                    try { Compare(full, r); } catch (Exception e) { cCompareFaults++; Say("compare", sLot, "the compare threw " + e.GetType().Name + ": " + e.Message); }
+                    full.Dispose();
                 }
+                else if (sMode == 2) PagedLots.Say("atlas:reader compare-result lot=0x" + sLot.ToString("X16") + " " + r.N + " records, EA's full read failed: FAIL");
             }
             catch (Exception e) { cFaults++; Say("fault", sLot, "in the hook: " + e.GetType().Name + ": " + e.Message + " (the lot may be partly read; verify decides)"); }
             finally { fs.Dispose(); }
+            EaBinder.SetGroupReader(ea);
             EaBinder.SetTaskStates(ea);
         }
         public static void BeginOrig(uint streamHandle, uint nativeReaderHandle) { cFaults++; } // stub: receives EA's body
@@ -279,6 +303,7 @@ namespace Atlas
             if (fMarshaler.GetValue(pc) != null) { Fix(c, "group marshaler"); return; }
             if (t == null) { c.Kind = SrClass.KNull; return; }
             c.Kind = t.IsValueType ? SrClass.KValue : SrClass.KPlain;
+            if (SrCtorCensus.Why(t, t.IsValueType ? null : c.Ctor) != null) { Fix(c, "constructor census"); return; }
             if (c.FieldNames == null) return;
             // EA: the leading fast fields are read natively (their FieldInfo is no longer kept), the rest from mFields
             Array fast = (Array)fFast.GetValue(pc), rest = (Array)fFields.GetValue(pc);

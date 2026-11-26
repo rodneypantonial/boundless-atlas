@@ -1025,7 +1025,7 @@ namespace Atlas
                     if (now) hurry = "a save is starting";
                     else try { hurry = HurryReason(lot, far); } catch (Exception e) { hurry = "check threw " + e.GetType().Name + " (unknown scope)"; }
                     if (hurry != null && Native.LoadAHurry(hurry) == 1) { hurried++; if (firstHurry == null) firstHurry = hurry; }
-                    if (OwnReader.Tick(sLot, hurry != null)) { steps++; continue; } // our reader's slice this tick (OwnReader=0: never)
+                    if (OwnReader.Tick(sLot, now, now ? null : hurry)) { steps++; continue; } // our reader's slice this tick (OwnReader=0: never)
                     rc = Native.LoadAStep(); steps++;
                 }
             }

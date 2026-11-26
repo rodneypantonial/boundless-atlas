@@ -805,7 +805,7 @@ typedef bool (*AtlasInstallFn)();
 void AtlasPatchRegister(const char* name, AtlasInstallFn fn);  // atlas.cpp
 // Loader A through the patch registry: until it is released g_loaderA stays 0 and "loadA" takes EA's path.
 static wchar_t g_laIni[MAX_PATH];
-static bool LoaderAInstall() { LoaderAInit(g_laIni); StreamReaderInit(g_laIni); return g_loaderA && g_laShape; } // the reader needs loader A (docs/033)
+static bool LoaderAInstall() { LoaderAInit(g_laIni); StreamReaderInit(g_laIni); return g_loaderA && g_laShape; } // the reader needs loader A (docs/035)
 
 static DWORD WINAPI Boot(LPVOID) {
   wchar_t ini[MAX_PATH]; _snwprintf(ini, MAX_PATH, L"%satlas.ini", g_dir); ini[MAX_PATH - 1] = 0;

@@ -63,6 +63,113 @@ namespace Atlas
         public byte KeyCode, ValCode;                           // dictionary kinds: EA's code for K and V (16, 17 -> 1)
     }
 
+    // Static IL census of the constructors our reader may run ticks before EA's call (docs/035 §4.1): a class is built
+    // early only when its parameterless constructor, the base constructors it calls, the methods of its own class chain
+    // they call and the type initializers on the chain store no static field, take no static field address, make no
+    // delegate, no indirect or virtual call, and call nothing outside the class chain except object's constructor and
+    // mscorlib collections (System.Collections, System.Collections.Generic) and System.String. Anything else: fix-up
+    // (EA builds it inside its own call, as without our reader). Unreadable IL, and a token the game's mscorlib cannot resolve without a generic
+    // context (its Module.Resolve* take the token only), count as unsafe.
+    public static class SrCtorCensus
+    {
+        static readonly Dictionary<MethodBase, bool> sMemo = new Dictionary<MethodBase, bool>();
+        static readonly Dictionary<Type, string> sTypes = new Dictionary<Type, string>();
+        public static int Checked, Unsafe;
+
+        // null = safe to construct early, else the reason
+        public static string Why(Type t, ConstructorInfo ctor)
+        {
+            if (t == null) return null;
+            string w;
+            if (sTypes.TryGetValue(t, out w)) return w;
+            Checked++;
+            w = null;
+            for (Type b = t; b != null && b != typeof(object) && w == null; b = b.BaseType)
+            {
+                ConstructorInfo ti = b.TypeInitializer;
+                if (ti != null && !Safe(ti, t, b, 0)) w = "type initializer of " + b.Name;
+            }
+            if (w == null && ctor != null && !Safe(ctor, t, null, 0)) w = "constructor";
+            if (w != null) Unsafe++;
+            sTypes[t] = w;
+            return w;
+        }
+
+        static bool InChain(Type t, Type d)
+        {
+            if (d == null) return false;
+            Type dd = d.IsGenericType ? d.GetGenericTypeDefinition() : d;
+            for (Type b = t; b != null; b = b.BaseType) { Type bb = b.IsGenericType ? b.GetGenericTypeDefinition() : b; if (bb == dd) return true; }
+            return false;
+        }
+        static bool Allowed(Type d)
+        {
+            if (d == null) return false;
+            if (d == typeof(string)) return true;
+            return d.Assembly == typeof(object).Assembly && (d.Namespace == "System.Collections" || d.Namespace == "System.Collections.Generic");
+        }
+
+        // own: the type being built; cctorOf: the declaring type when m is a type initializer (its own statics may be set)
+        static bool Safe(MethodBase m, Type own, Type cctorOf, int depth)
+        {
+            bool r;
+            if (cctorOf == null && sMemo.TryGetValue(m, out r)) return r;
+            if (depth > 6) return false;
+            if (cctorOf == null) sMemo[m] = false; // a cycle counts as unsafe until proven
+            r = Scan(m, own, cctorOf, depth);
+            if (cctorOf == null) sMemo[m] = r;
+            return r;
+        }
+
+        static bool Scan(MethodBase m, Type own, Type cctorOf, int depth)
+        {
+            byte[] il;
+            try { MethodBody body = m.GetMethodBody(); il = body == null ? null : body.GetILAsByteArray(); } catch (Exception) { return false; }
+            if (il == null) return false;
+            for (int p = 0; p < il.Length; )
+            {
+                int op = il[p++], arg = 0;
+                if (op == 0xFE)
+                {
+                    if (p >= il.Length) return false;
+                    int o2 = il[p++];
+                    if (o2 == 0x06 || o2 == 0x07) return false;                       // ldftn, ldvirtftn: a delegate
+                    arg = o2 >= 0x09 && o2 <= 0x0E ? 2 : o2 == 0x12 || o2 == 0x19 ? 1 : o2 == 0x15 || o2 == 0x16 || o2 == 0x1C ? 4 : 0;
+                    p += arg; continue;
+                }
+                if (op == 0x80 || op == 0x7F)                                         // stsfld, ldsflda
+                {
+                    if (op == 0x7F || cctorOf == null || p + 4 > il.Length) return false;
+                    FieldInfo fi;
+                    try { fi = m.Module.ResolveField(BitConverter.ToInt32(il, p)); } catch (Exception) { return false; }
+                    if (fi == null || fi.DeclaringType != cctorOf) return false;          // a type initializer may set its own statics only
+                    p += 4; continue;
+                }
+                if (op == 0x27 || op == 0x29) return false;                           // jmp, calli
+                if (op == 0x28 || op == 0x6F || op == 0x73)                           // call, callvirt, newobj
+                {
+                    if (p + 4 > il.Length) return false;
+                    MethodBase t;
+                    try { t = m.Module.ResolveMethod(BitConverter.ToInt32(il, p)); } catch (Exception) { return false; }
+                    p += 4;
+                    if (t == null) return false;
+                    Type d = t.DeclaringType;
+                    if (d == typeof(object) && t.IsConstructor) continue;
+                    if (Allowed(d)) continue;
+                    if (!InChain(own, d) || (t.IsVirtual && !t.IsFinal)) return false;
+                    if (!Safe(t, own, null, depth + 1)) return false;
+                    continue;
+                }
+                if (op == 0x45) { if (p + 4 > il.Length) return false; p += 4 + 4 * BitConverter.ToInt32(il, p); continue; }
+                p += op >= 0x0E && op <= 0x13 || op == 0x1F || op >= 0x2B && op <= 0x37 || op == 0xDE ? 1
+                   : op == 0x21 || op == 0x23 ? 8
+                   : op == 0x20 || op == 0x22 || op >= 0x38 && op <= 0x44 || op >= 0x70 && op <= 0x75 || op == 0x79 || op >= 0x7B && op <= 0x81
+                     || op == 0x8C || op == 0x8D || op == 0x8F || op >= 0xA3 && op <= 0xA5 || op == 0xC2 || op == 0xC6 || op == 0xD0 || op == 0xDD ? 4 : 0;
+            }
+            return true;
+        }
+    }
+
     public interface ISrBinder
     {
         void Bind(SrClass c, int index, int version);          // classes stage, sim thread
@@ -99,6 +206,7 @@ namespace Atlas
 
         // results and counters
         public string Why; public int WhyRecord = -1;            // fallback reason, first record concerned
+        public int FailStage = -1;                              // stage the fallback came from (>= SPrecreate: constructors already ran)
         public int FixRecords, Deferred, Patches, Swallowed, Steps, Units;
         public long[] StageUs = new long[8]; public long MaxStepUs;
         public int[] KindCount = new int[10];
@@ -128,7 +236,7 @@ namespace Atlas
             return Busy;
         }
 
-        void Fail(string why, int rec) { Why = why; WhyRecord = rec; Stage = SFallback; }
+        void Fail(string why, int rec) { Why = why; WhyRecord = rec; FailStage = Stage; Stage = SFallback; }
 
         sealed class SrUnknown : Exception { public readonly int Record; public SrUnknown(string m, int r) : base(m) { Record = r; } }
         SrUnknown Unknown(string what) { return new SrUnknown(what, Cursor); }
@@ -394,14 +502,14 @@ namespace Atlas
             {
                 int r = sRec[i], j = sTarget[i];
                 if (st[r] != StOurs) continue;
-                if (sCtx[i] == 1 && st[j] == StFix) { Why = "record " + r + " holds a reference to fix-up record " + j + " inside a value type"; WhyRecord = r; Stage = SFallback; return; }
+                if (sCtx[i] == 1 && st[j] == StFix) { Why = "record " + r + " holds a reference to fix-up record " + j + " inside a value type"; WhyRecord = r; FailStage = Stage; Stage = SFallback; return; }
                 if (sCtx[i] == 2 && st[j] == StFix) dictFix[r] = true;
             }
             for (int i = 0; i < sRec.Count; i++)
             {
                 int r = sRec[i], j = sTarget[i];
                 if (sCtx[i] == 2 && dictFix[r] && j < r && st[j] == StOurs && IsValueRecord(j))
-                { Why = "dictionary record " + r + " waits for a fix-up and copies value record " + j; WhyRecord = r; Stage = SFallback; return; }
+                { Why = "dictionary record " + r + " waits for a fix-up and copies value record " + j; WhyRecord = r; FailStage = Stage; Stage = SFallback; return; }
             }
             sRec.Clear(); sTarget.Clear(); sCtx.Clear();
         }

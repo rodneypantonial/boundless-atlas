@@ -34,6 +34,15 @@ namespace T
     public class Flaky { public static int Calls; public int A; public Flaky() { if (Calls++ == 0) throw new InvalidOperationException(); } } // fails once: the create pass retries
     public class Throws { public int A; public Throws() { throw new InvalidOperationException(); } }
     public class Blob { public string Text; public object Ref; } // fix-up class: its own body format (like an IPersistable)
+    // constructor census cases (SrCtorCensus)
+    public class CBase { public List<int> L = new List<int>(); public string S = string.Concat("a", "b"); protected void Init() { L.Add(1); } }
+    public class COk : CBase { public Dictionary<int, string> D; public COk() { D = new Dictionary<int, string>(); Init(); } }
+    public class CStatic { public static int N; public CStatic() { N = 1; } }
+    public class CDelegate { public Cb F; public CDelegate() { F = Hit; } void Hit(int x) { } }
+    public class COutside { public COutside() { Console.WriteLine(); } }
+    public class CVirtual { public CVirtual() { Go(); } protected virtual void Go() { } }
+    public class CCctor { static readonly List<int> sL = new List<int>(); public int A; }
+    public class CCctorBad { static int sN = Seed(); static int Seed() { Console.WriteLine(); return 1; } public int A; }
 
     // ---- the model of EA's reader (docs/035 §3): recursive, two passes; also the fix-up engine of the test binder ----
     public sealed class RefModel
@@ -433,9 +442,23 @@ namespace T
         public static int Main(string[] args)
         {
             if (args.Length > 0 && args[0] == "real") { for (int i = 1; i < args.Length; i++) Real(args[i]); }
-            else Synthetic();
+            else { Synthetic(); Census(); }
             Console.WriteLine((fails == 0 ? "PASS" : "FAIL") + " " + checks + " checks, " + fails + " failed");
             return fails == 0 ? 0 : 1;
+        }
+
+        static void Census()
+        {
+            Check(SrCtorCensus.Why(typeof(COk), typeof(COk).GetConstructor(Type.EmptyTypes)) == null, "census: base chain, collections, string, own method = safe");
+            Check(SrCtorCensus.Why(typeof(CCctor), typeof(CCctor).GetConstructor(Type.EmptyTypes)) == null, "census: type initializer setting its own static = safe");
+            Check(SrCtorCensus.Why(typeof(Vec), null) == null, "census: value type without type initializer = safe");
+            Check(SrCtorCensus.Why(typeof(CStatic), typeof(CStatic).GetConstructor(Type.EmptyTypes)) == "constructor", "census: static store = unsafe");
+            Check(SrCtorCensus.Why(typeof(Plain), typeof(Plain).GetConstructor(Type.EmptyTypes)) == "constructor", "census: counter in a constructor = unsafe");
+            Check(SrCtorCensus.Why(typeof(CDelegate), typeof(CDelegate).GetConstructor(Type.EmptyTypes)) == "constructor", "census: delegate = unsafe");
+            Check(SrCtorCensus.Why(typeof(COutside), typeof(COutside).GetConstructor(Type.EmptyTypes)) == "constructor", "census: call outside the chain = unsafe");
+            Check(SrCtorCensus.Why(typeof(CVirtual), typeof(CVirtual).GetConstructor(Type.EmptyTypes)) == "constructor", "census: virtual call = unsafe");
+            string w = SrCtorCensus.Why(typeof(CCctorBad), typeof(CCctorBad).GetConstructor(Type.EmptyTypes));
+            Check(w != null && w.StartsWith("type initializer"), "census: type initializer calling outside = unsafe (" + w + ")");
         }
 
         // ---- synthetic streams ----

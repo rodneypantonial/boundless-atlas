@@ -5,23 +5,29 @@
 // Switch: [PagedLots] OwnReader=0 (default off). 1: when loader A is at its call stage, the script half reads the page's
 // script stream with our resumable reader over several ticks and EA's single read inside the call is replaced by the
 // finished graph. 2: as 1, plus EA's own reader on the same bytes for a record-by-record compare (test only: EA's
-// constructors run twice). ReaderK (records per tick, 1..65536) and ReaderBudgetUs (100..50000) bound one tick.
+// constructors run twice; refused unless TestHarness=1, which only the harness queue sets). ReaderK (records per tick, 1..65536) and ReaderBudgetUs (100..50000) bound one tick.
 // Needs LoaderA=1 (the script half only runs it inside loadA). Nothing here writes game memory.
 //
 // Internal calls:
-//   OwnReader(what)          0 switch, 1 budget us, 2 K, 3 Verbose ([PagedLots] Verbose)
+//   OwnReader(what)          0 switch, 1 budget us, 2 K, 3 Verbose ([PagedLots] Verbose), 4 loader A latched for a save,
+//                            5 switches read (0: ask again later; before that every value reads as off)
 //   LoadAState()             loader A's stage (0 idle, 1 W1, 2 ready for the call, 3.. after the call); no log line
 //   ScriptStream(byte[] dst) the page's script stream (0x06B981ED, instance 1), RefPack unpacked: with a null or short
 //                            dst returns -(size) and keeps the bytes; with dst of that size copies and returns size.
 //                            Negative codes below -(1 << 28) are refusals (see kSr*), logged with their reason.
-static int g_ownReader, g_srBudgetUs = 2000, g_srK = 64;
+static int g_ownReader, g_srBudgetUs = 2000, g_srK = 64, g_srDropped;
+static bool g_srInit;                         // switches read (StreamReaderInit runs in loader A's install, after the internal calls)
 static BYTE* g_srBytes; static DWORD g_srLen;
-static const int kSrState = -(1 << 28) - 1, kSrFile = kSrState - 1, kSrMissing = kSrState - 2, kSrPack = kSrState - 3, kSrCopy = kSrState - 4;
+static const int kSrState = -(1 << 28) - 1, kSrFile = kSrState - 1, kSrMissing = kSrState - 2, kSrPack = kSrState - 3, kSrCopy = kSrState - 4, kSrChanged = kSrState - 5;
 
 static int SrSelfCheck(const char* file);
 static void StreamReaderInit(const wchar_t* ini) {
   g_ownReader = (int)GetPrivateProfileIntW(L"PagedLots", L"OwnReader", 0, ini);
   if (g_ownReader < 0 || g_ownReader > 2) g_ownReader = 0;
+  if (g_ownReader == 2 && GetPrivateProfileIntW(L"PagedLots", L"TestHarness", 0, ini) != 1) {
+    Log("atlas:reader refused lot=0x0000000000000000 OwnReader=2 needs TestHarness=1 (harness queues only: EA's constructors run twice): OwnReader off");
+    g_ownReader = 0;
+  }
   g_srK = (int)GetPrivateProfileIntW(L"PagedLots", L"ReaderK", 64, ini);
   if (g_srK < 1) g_srK = 1; if (g_srK > 65536) g_srK = 65536;
   g_srBudgetUs = (int)GetPrivateProfileIntW(L"PagedLots", L"ReaderBudgetUs", 2000, ini);
@@ -29,6 +35,7 @@ static void StreamReaderInit(const wchar_t* ini) {
   if (g_ownReader && SrSelfCheck(NULL)) { Log("atlas:reader start lot=0x0000000000000000 self-check FAIL: OwnReader off"); g_ownReader = 0; }
   Log("atlas:reader start lot=0x0000000000000000 OwnReader=%d ReaderK=%d ReaderBudgetUs=%d Verbose=%d LoaderA=%d%s", g_ownReader, g_srK, g_srBudgetUs,
       g_laVerbose, g_loaderA, g_ownReader && !g_loaderA ? " (OwnReader needs LoaderA=1: off)" : "");
+  g_srInit = true;
 }
 
 // RefPack (EA QFS) as DBPF 2.0 stores a compressed resource. NULL on any inconsistency.
@@ -90,6 +97,7 @@ static int SrLoad() {
   if (la.state != 2) return kSrState;
   DWORD n = 0; BYTE* f = ReadAll(la.page, &n);
   if (!f) return kSrFile;
+  if (n != la.h.pkgLength || Crc32(f, n) != la.h.pkgCrc) { free(f); return kSrChanged; } // not the bytes W1 checked
   int r = SrFind(f, n);
   free(f);
   return r;
@@ -126,7 +134,7 @@ static int ScriptStream(BYTE* dst, int cap) {
   if (!dst || cap < (int)g_srLen || !g_srBytes) {
     int r = SrLoad();
     if (r) {
-      static const char* kWhy[] = { "loader A is not at its call stage", "page file not read", "no script stream (0x06B981ED, 1) in the page", "stream compression not RefPack or RefPack damaged", "out of memory" };
+      static const char* kWhy[] = { "loader A is not at its call stage", "page file not read", "no script stream (0x06B981ED, 1) in the page", "stream compression not RefPack or RefPack damaged", "out of memory", "page length or crc changed since W1" };
       Log("atlas:reader stream-refused lot=0x%016I64X %s (code %d)", la.h.lotId, kWhy[kSrState - r], r);
       return r;
     }
@@ -138,8 +146,16 @@ static int ScriptStream(BYTE* dst, int cap) {
   return n;
 }
 
+// loader A abort and world quit: stream bytes the script half never took
+static void SrDrop() {
+  if (!g_srBytes) return;
+  g_srDropped++;
+  Log("atlas:reader dropped lot=0x%016I64X %u stream bytes the script half did not take freed (%d this session)", la.h.lotId, g_srLen, g_srDropped);
+  free(g_srBytes); g_srBytes = NULL; g_srLen = 0;
+}
+
 static int __cdecl IcOwnReader(int what) {
-  switch (what) { case 0: return g_loaderA ? g_ownReader : 0; case 1: return g_srBudgetUs; case 2: return g_srK; case 3: return g_laVerbose; }
+  switch (what) { case 0: return g_loaderA ? g_ownReader : 0; case 1: return g_srBudgetUs; case 2: return g_srK; case 3: return g_laVerbose; case 4: return la.saving ? 1 : 0; case 5: return g_srInit ? 1 : 0; }
   return -1;
 }
 static int __cdecl IcLoadAState() { return la.state; }

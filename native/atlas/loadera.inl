@@ -379,8 +379,10 @@ static int LoadAStep() {
   return pending ? -31 : 0;
 }
 
+static void SrDrop(); // streamreader.inl: stream bytes the script half did not take
 static int LoadAAbort() {
   int was = la.state;
+  SrDrop();
   if (was) ReleaseAll("abort");
   if (was) { Finish(la.path); LaLog("abort", "aborted at state %d", was); }
   return was;

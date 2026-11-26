@@ -97,6 +97,16 @@ Stages: header, classes, validate, precreate, create, ready (or fallback). `Step
   A slot of ours that points at a fix-up record is patched in the final step; a list-like whose source array is a fix-up
   (or sits higher and is still pending) is deferred; a dictionary with fix-up targets is deferred. A reference we cannot
   patch later (inside a value type) or a dictionary copying a value record at a lower index sends the stream to fallback.
+- **Constructor census** (`SrCtorCensus`): a class is built early (before EA's call) only when a static IL scan proves its
+  parameterless constructor, the base constructors and own-chain methods it calls, and the type initializers on its
+  chain safe: no static store (a type initializer may set its own statics only), no static field address, no delegate,
+  no indirect, `jmp` or virtual call, and no call outside the class chain except `object`'s constructor, `System.String`
+  and the mscorlib collections. Anything else, or IL the scan cannot read or resolve, is a fix-up: EA builds it inside its
+  own call, as without our reader. **[synthetic]** on 9 test classes (§5.1); its effect on the real fix-up share is only
+  seen in game (`atlas:reader ready` lists `constructor census` among the fix-up reasons).
+- **Late fallback**: a fault after precreate began (constructors of census-safe classes already ran) logs
+  `atlas:reader late-fallback` (not `fallback`); the objects built so far are dropped and EA reads the stream. The queue
+  forbids it.
 - **Finish** runs inside EA's call: the engine precreates fix-up records backward, then one backward sweep where EA's own
   per-record code creates the fix-up and deferred records and our patches are applied.
 
@@ -108,21 +118,28 @@ Stages: header, classes, validate, precreate, create, ready (or fallback). `Step
 - `BeginLoadObjects` is swapped (FreezeSwap, the ts3fixes mechanism) before its first compile: at the `Instantiator`
   static constructor, again at startup-app and at world-load start. The hook takes our graph only when it is ready **and** the stream EA
   opened is byte-equal to ours; it then builds EA's `PersistReader` on our tables, sets the same statics EA sets, and runs
-  Finish with EA's private `LoadObject` as the fix-up engine. Every other case runs EA's original body.
-- `OwnReader=2` (test only): also EA's full read of the same bytes, then a record-by-record deep compare (references by
-  record index); `atlas:reader compare-result ... PASS/FAIL`.
+  Finish with EA's private `LoadObject` as the fix-up engine. Every other case (nothing armed, different bytes, the byte
+  copy or the rewind throwing) calls EA's original body before any static is touched.
+- `OwnReader=2` (test only): also EA's full read of the same bytes (with itself as the group reader while it loads), then
+  a record-by-record deep compare (references by record index); `atlas:reader compare-result ... PASS/FAIL`; a throw in
+  EA's full read or in the compare is counted and the result is FAIL. Refused at start (logged `atlas:reader refused`,
+  switch off) unless `[PagedLots] TestHarness=1`, which only harness queues set.
 
 ### 4.3 Native half (`native/atlas/streamreader.inl`)
 
 Internal calls `OwnReader(what)`, `LoadAState()`, `ScriptStream(byte[], cap)`: the stream bytes of the page loader A's W1
-checked (`la.page`), DBPF index lookup and RefPack decode. Nothing writes game memory. RefPack self-check at start when the
+checked (`la.page`; the file must still have W1's length and CRC-32, else `stream-refused`), DBPF index lookup and
+RefPack decode. Nothing writes game memory. Stream bytes the script half never took are freed on loader A abort and world
+quit (`atlas:reader dropped`, counted). The switches are read in loader A's install (Atlas main's patch registry runs it after the internal calls are registered); until then `OwnReader(5)` reads 0 and the script half keeps the hook uninstalled and asks again at the next install point (startup-app, world-load start). RefPack self-check at start when the
 switch is on (a failure turns the switch off) and as `AtlasReaderSelfCheck` for rundll32.
 
 ### 4.4 Inside loader A
 
 While loader A waits at its call stage (`la.state == 2`), `PagedLots.LoadA`'s tick loop runs one reader slice per tick
-instead of `LoadAStep`; a hurry (household / selected / unknown Sim near, a save starting) finishes the read in that tick.
-When the reader is ready (or fell back), `LoadAStep` makes EA's call as before. Abort and world quit drop a prepared graph.
+instead of `LoadAStep`. While a save is starting or writing (`SaveGameInProgress`, or loader A latched by the save
+bracket) the reader does no work and loader A's call waits for the save as before; the read resumes after. Only a
+household, selected or unknown-scope Sim near or referring to the lot (a hurry) finishes the read in one tick. When the
+reader is ready (or fell back), `LoadAStep` makes EA's call as before. Abort and world quit drop a prepared graph.
 
 ### 4.5 Household rule
 
@@ -138,13 +155,16 @@ suppressed). First 5 lines per code, then counted; per-tick trace only with `Ver
 
 ## 5. Self-checks (offline, `node tools/stream-reader-check.ts [--asi native/atlas/out/atlas.asi] [--save <folder>]`)
 
-### 5.1 Synthetic **[synthetic]**: PASS 38 checks
+### 5.1 Synthetic **[synthetic]**: PASS 47 checks
 
 Streams written from the format (§2) against an independent recursive model of EA's two passes (§3): round trip; resume at
 K = 1, 2, 3, 7 and budget 0 (identical result at every record boundary); fix-ups (delegate records, IPersistable, patches,
 list and dictionary deferral, constructor failing once); fallbacks on codes 200, 4 (Char in an unexpected place), 6, 27,
 bad tag and a damaged record, each with no constructor run. Mutations of the reader that the suite catches: no list
 deferral, no constructor retry, no dictionary deferral, no fix-up precreate, no precreate pass, forward create order.
+Constructor census: 3 safe shapes (base chain with collections and own method, type initializer setting its own static,
+value type) and 6 unsafe ones (static store, counter, delegate, outside call, virtual call, type initializer calling out).
+The driver also self-tests its own log regexes and refuses `--asi` outside `native/atlas/out`.
 
 ### 5.2 Recorded streams **[verified]** (validate stage, structural binder; no game DLL, no constructors)
 
@@ -167,8 +187,10 @@ The native decode of each save's script stream equals node's decoder (`tools/wor
 ## 6. Queue (s3 `feature/atlas-stream-reader-1126`, from `feature/atlas-p0-load-1126`)
 
 `tools/harness/queues/atlas-stream-reader-1126.json`, repro `atlas-stream-reader-sv`, Sunset Valley: inspect, then two loader A
-page-ins (cold, warm) on each of three pageable lots (small, median, dense), verify after each, clean. Three arms:
-`OwnReader=0` (baseline), `1`, `2` (compare). `extraAsi` pins `game-copy/atlas-stream-reader/atlas.asi` by sha256; mod set
+page-ins (cold, warm) on each of three pageable lots (small, median, dense), verify after each, clean. Three arms, in
+this order: `OwnReader=2` (compare; its failure stops the queue), `0` (baseline), `1`. Arms 1 and 2 require
+`run: our graph` six times and forbid `fallback`, `late-fallback`, `mismatch`, `unused`, `fault` and `stream-refused`;
+arm 2 sets `TestHarness=1`. `extraAsi` pins `game-copy/atlas-stream-reader/atlas.asi` by sha256; mod set
 `atlas-stream-reader`; build read back by the hook line (`reader-1`). Census (`verify objects`) and timing (`atlas:loadA call`,
 `atlas:reader ready`) compared across arms from atlas.log. Dry-run clean; not run.
 
@@ -182,12 +204,16 @@ page-ins (cold, warm) on each of three pageable lots (small, median, dense), ver
    were read on Steam 1.67; the reader patches none of them (it only reads the stream bytes and uses managed reflection),
    so docs/034's EA app 1.69 map needs no entry for it [inferred].
 3. The swap must land before `BeginLoadObjects` compiles **[inferred]** that the `Instantiator` static constructor (or the
-   startup-app event, tried next) runs before the first world load; if not, the hook line says `REFUSED already compiled` and EA's read stays.
+   startup-app or world-load-start event, tried next) runs before the first world load, and that loader A's install (the
+   region store gate's release) comes before one of them; if the release comes later the hook is never installed and EA's
+   read stays (no `atlas:reader hook` line); if the method is already compiled, the hook line says `REFUSED already compiled` and EA's read stays.
 4. `FastStreamReader.ToArray()` on EA's handle stream for the byte compare **[inferred]** to read the whole stream and leave
    it seekable; if it throws, the hook treats it as a mismatch and runs EA's read.
-5. Constructors of our classes run over several ticks before EA's call. For the paged lot's objects this is what the split
-   is for; a constructor with global side effects would see the world one or more ticks earlier than with EA's read
-   **[inferred]** harmless for the census classes of docs/013, unproven in general.
+5. Constructors of our classes run over several ticks before EA's call. Proven: only classes passing the constructor
+   census (§4.1) are built early, so no early constructor stores a static, makes a delegate or calls code outside its
+   class chain, mscorlib collections and `String` **[synthetic]** on the test classes. Not proven: that the census reads
+   every game class's IL the same way the game's Mono runs it (it is a scan of IL bytes, not of the compiled code), and
+   how many classes it moves to fix-up in game.
 6. Fix-up share (11-14% of records on world streams) still runs inside the call; per-lot pages are expected to carry fewer
    delegates **[inferred]**. Build B (worker read, docs/023 §9) reuses this reader.
 
