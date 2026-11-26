@@ -56,7 +56,9 @@ static wchar_t g_bornSrc[MAX_PATH]; static u64 g_bornSrcSize, g_bornSrcTime;  //
 static struct { LONG calls, skipped, why[11]; double eaMs; bool summarised; DWORD srcVt; } bc;
 static const char* const kBornWhy[11] = { "skip", "world loaded", "not a plain lot", "active lot", "save load (world-level script state)",
                                          "source not a DBPF file", "not listed", "set full", "other world file", "fault", "not a community lot" };
-static int g_bornFail;                        // test hook: the next n page-ins fail at the source check (born mark op 3)
+static int g_bornFail; static u64 g_bornFailLot;  // test hook: the next n page-ins of that one lot fail at the source check (born mark op 3)
+// pure (self-checked): true = this page-in of lot `req` is one of the armed failures; other lots never use them up
+static bool BornFailHit(u64 req) { if (g_bornFail <= 0 || !g_bornFailLot || req != g_bornFailLot) return false; g_bornFail--; return true; }
 
 // ---- pure helpers (self-checked) ----
 
@@ -189,7 +191,7 @@ static bool BornPage(PageHeader* h, wchar_t* page) {
   int k = BornFind(g_set, g_setN, g_bornReq);
   u64 size = 0, time = 0;
   if (k < 0 || !g_bornSrc[0] || !BornStat(g_bornSrc, &size, &time) || size != g_bornSrcSize || time != g_bornSrcTime) return false;
-  if (g_bornFail > 0) { g_bornFail--; return false; }
+  if (BornFailHit(g_bornReq)) return false;
   // EA opens the page as its package open does: stream open (1, 3, 1, 2) = 0x4DB4C0 GENERIC_READ, OPEN_EXISTING,
   // FILE_SHARE_READ, random access. The same open here first, so a sharing violation is a clear refusal, not EA's.
   HANDLE fh = CreateFileW(g_bornSrc, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
@@ -460,7 +462,11 @@ static int BornPruneSaves() {
 // lines of harness saves (keys "Repro-...")
 static BornLot g_mark[kBornMax]; static int g_markN; static wchar_t g_markFor[MAX_PATH];
 static int BornMarkImpl(int op, u64 id, DWORD count, DWORD census, DWORD worth) {
-  if (op == 3) { g_bornFail = (int)count; Log("atlas:born test-fail armed: the next %d page-ins fail", g_bornFail); return g_bornFail; }
+  if (op == 3) {
+    if (!id || BornFind(g_set, g_setN, id) < 0) return -6;   // only an empty born lot of this session
+    g_bornFailLot = id; g_bornFail = (int)count;
+    Log("atlas:born test-fail armed: the next %d page-ins of lot 0x%016I64X fail", g_bornFail, id); return g_bornFail;
+  }
   if (op == 4) {
     if (!Root()) return -3;
     wchar_t pat[MAX_PATH]; _snwprintf(pat, MAX_PATH, L"%sborn-skip\\*.txt", g_root); pat[MAX_PATH - 1] = 0;
@@ -470,7 +476,7 @@ static int BornMarkImpl(int op, u64 id, DWORD count, DWORD census, DWORD worth) 
     h = FindFirstFileW(pat, &d);
     if (h != INVALID_HANDLE_VALUE) { do { wchar_t dir[MAX_PATH]; _snwprintf(dir, MAX_PATH, L"%s%s", g_root, d.cFileName); dir[MAX_PATH - 1] = 0; k += BornDeleteIn(dir, L"born.*.txt") + BornDeleteIn(dir, L"born.*.tmp"); } while (FindNextFileW(h, &d)); FindClose(h); }
     int dropped = BornLedgerFilter(BornKeepNotRepro);
-    g_skipFor[0] = 0; g_bornFail = 0;
+    g_skipFor[0] = 0; g_bornFail = 0; g_bornFailLot = 0;
     Log("atlas:born clean files=%d ledger-lines=%d", k, dropped);
     return k;
   }
@@ -542,6 +548,9 @@ static int BornSelfCheck() {
   g_skipFor[0] = 0; g_skipN = 0; bc.srcVt = 0;
   char k2[128], nw[MAX_PATH]; BornNarrow(L"C:\\Game\\Worlds\\Sunset Valley.world", nw, sizeof nw); Key(nw, "world", k2, sizeof k2);
   Chk(!strcmp(k2, "Sunset_Valley.world"), "born: list key from the world file name");
+  g_bornFailLot = 5; g_bornFail = 2;
+  Chk(!BornFailHit(7) && g_bornFail == 2 && BornFailHit(5) && BornFailHit(5) && !BornFailHit(5) && g_bornFail == 0, "born: test failures hit only the armed lot, then stop");
+  g_bornFailLot = 0; g_bornFail = 0;
   u64 ls = 0, lt = 0; const char* hd = "# atlas born-skip 2 size=80331776 time=01db3f00aabbccdd\n0000000000000007 3\n";
   Chk(BornListHead(hd, strlen(hd), &ls, &lt) && ls == 80331776ull && lt == 0x01DB3F00AABBCCDDull && !BornListHead("# atlas born-skip 1\n", 19, &ls, &lt), "born: skip list version header read, old header refused");
   const char* lg = "Repro-a.sims3 SunsetValley 0000000000000001\r\nB.sims3 SunsetValley 0000000000000002\n";

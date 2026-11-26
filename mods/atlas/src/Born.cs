@@ -42,7 +42,7 @@ namespace Atlas
         static bool sHooked, sNotified, sManifestNotified;
         static long sSaveTicks;
         static string sSaveId = "";
-        static ulong sNextUs;
+        static ulong sNextUs, sFailLot;   // sFailLot: the lot "born fail" armed; "born visit" goes there
 
         class Fail { public int n, lastRc; public ulong next; public bool noticed; }
         static readonly Dictionary<ulong, Fail> sFails = new Dictionary<ulong, Fail>();
@@ -135,7 +135,7 @@ namespace Atlas
 
         public static void WorldQuit()
         {
-            sFails.Clear();
+            sFails.Clear(); sFailLot = 0;
             try { int n = Native.BornQuit(); if (n > 0) Say("atlas:born world-quit lots=" + n + " empty born lots dropped from the session"); } catch (Exception) { }
         }
 
@@ -296,13 +296,33 @@ namespace Atlas
             return "p1: RESULT " + r;
         }
 
+        // the empty born lot nearest the selected Sim
+        static Lot Nearest()
+        {
+            Sim sim = Sim.ActiveActor; Lot lot = null; float best = float.MaxValue;
+            if (sim == null) return null;
+            for (int i = 0; i < Count(); i++) { Lot l = PagedLots.Find(Native.BornId(i)); float d = l == null ? float.MaxValue : PagedLots.Dist(sim.Position, l); if (d < best) { best = d; lot = l; } }
+            return lot;
+        }
+
         static ulong ParseId(string s) { return ulong.Parse(s.StartsWith("0x") ? s.Substring(2) : s, System.Globalization.NumberStyles.HexNumber); }
 
         static string Run(string[] w)
         {
             string op = w.Length > 1 ? w[1] : "status";
             if (op == "status") return (Count() < 0 ? "REFUSED born paged off" : "PASS born status lots " + Count());
-            if (op == "fail") { int n = w.Length > 2 ? int.Parse(w[2]) : 1; return "PASS born fail armed " + Native.BornMark(3, 0, (uint)n, 0, 0); }
+            if (op == "fail")
+            {
+                // "born fail <lot|nearest> <n>": the next n page-ins of that one lot fail (nearest = the born lot nearest the
+                // selected Sim); "born visit" without a lot then sends the Sim there
+                if (w.Length < 4) return "FAIL born fail: born fail <lot|nearest> <n>";
+                Lot lot = w[2] == "nearest" ? Nearest() : PagedLots.Find(ParseId(w[2]));
+                if (lot == null) return "REFUSED born fail: no such born lot";
+                int r = Native.BornMark(3, lot.LotId, uint.Parse(w[3]), 0, 0);
+                if (r < 0) return "REFUSED born fail: lot 0x" + lot.LotId.ToString("X16") + " is not an empty born lot (" + r + ")";
+                sFailLot = lot.LotId;
+                return "PASS born fail armed " + r + " lot 0x" + lot.LotId.ToString("X16");
+            }
             if (op == "clean") { int k = Native.BornMark(4, 0, 0, 0, 0); return k >= 0 ? "PASS born clean files " + k : "FAIL born clean " + k; }
             if (op == "visit")
             {
@@ -310,9 +330,10 @@ namespace Atlas
                 // rule must page it in before the Sim arrives
                 Sim sim = Sim.ActiveActor;
                 if (sim == null || Count() <= 0) return "REFUSED born visit: " + (sim == null ? "no selected Sim" : "no empty born lot");
-                Lot lot = null; float best = float.MaxValue;
+                Lot lot;
                 if (w.Length > 2) lot = PagedLots.Find(ParseId(w[2]));
-                else for (int i = 0; i < Count(); i++) { Lot l = PagedLots.Find(Native.BornId(i)); float d = l == null ? float.MaxValue : PagedLots.Dist(sim.Position, l); if (d < best) { best = d; lot = l; } }
+                else if (sFailLot != 0 && Native.BornExpect(sFailLot, 0) != 0) lot = PagedLots.Find(sFailLot);   // the armed lot
+                else lot = Nearest();
                 if (lot == null) return "FAIL born visit: no such lot";
                 bool q = sim.InteractionQueue.Add(VisitCommunityLot.Singleton.CreateInstance(lot, sim, new Sims3.Gameplay.Interactions.InteractionPriority(Sims3.Gameplay.Interactions.InteractionPriorityLevel.UserDirected), false, true));
                 return (q ? "PASS born visit lot 0x" : "FAIL born visit not queued lot 0x") + lot.LotId.ToString("X16");
