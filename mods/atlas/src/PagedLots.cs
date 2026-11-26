@@ -277,6 +277,7 @@ namespace Atlas
             bool busy = sBusy || sQueued != null, pass = !busy && sResult != null && sResult.StartsWith("p1: RESULT PASS");
             r["busy"] = busy; r["pass"] = pass; r["failed"] = !busy && sResult != null && !pass;
             r["result"] = sResult ?? ""; r["command"] = sCommand ?? ""; r["stage"] = sStage; r["damaged"] = sDamaged;
+            r["native"] = AtlasNative.Has(AtlasNative.kP1); // the harness waits for true before its first Start (never calls a missing call)
             return r;
         }
 
