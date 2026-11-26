@@ -297,3 +297,53 @@ answer for generated populations; this store is for EA-written and promoted ones
 | C-045-6 | Superset filter + rejection draw equals EA's pick distribution over the full pool | inferred (standard), MH-6 selftest |
 | C-045-7 | Eviction after load returns no address space; far records must be born out of process | verified mechanism (s3 198, 344), consequence inferred |
 | C-045-8 | Materialisation 1-5 ms per household | inferred from docs/023 |
+
+## 8. Build (branch `feature/far-desc-store-1126`, 2026-11-27)
+
+Built without a game run (Rodney's call: D0 has not run, so every size in §0 and §4 stays an **estimate**).
+Default off: `[FarDesc] Enable=0` registers no internal call and swaps nothing. Code: `mods/atlas/src/FarDescCore.cs`
+(pure parts), `mods/atlas/src/FarDesc.cs` (game half), `native/atlas/fardesc.cpp` (store, internal-call group 8).
+
+| Id | State | Check |
+|---|---|---|
+| MH-0 | `Census()` line, `D0Step(n)`, `D0Pairs(k)` (Enable 2 or 3); D0 job in s3 queue `atlas-far-desc-1126` | never run |
+| MH-1 | `tools/mh-census.ts`, `docs/data/mh1-enumerators.csv` (397 methods: a 182, b 64, c 33, s 46, u 39, x 33) | `--check` and regex self-tests pass |
+| MH-2 | R pass over the three roots, genealogy fields, careers, partners, roles, urnstones; far groups; once per sim hour | offline Graph self-test |
+| MH-3 | File store in `atlas.asi` (`ts3native\atlas\fd\<guid>\work\`, `save\`), not yet the docs/025 host (needs a protocol bump) | native self-test 27 checks |
+| MH-4 | Evict (EA export, dry-import fidelity census, put + read back, EA emigration removal) and materialise (travel-import id rule, household ids restored) | compiles; never run |
+| MH-5 | `SimDescription.Find` and `Household.Find` swapped; a miss loads the group | compiles; never run |
+| MH-6 | Pick engine (superset filter + rejection draw, exact odds self-tested, C-045-6) and the 64-site table; **no site hooked yet** | offline odds self-test |
+| MH-7 | Aging day adds and daily pair decay at materialise; career and bills catch-up open | offline closed-form tests |
+| MH-8 | Store commit before EA writes the `.sims3` (gate, order 40; failure refuses the save); Save As moves the store; resident wins at load | native self-test; never run |
+| MH-9 | NRaas StoryProgression at boot, load or later = stand down, every group loads back | never run |
+
+Because no class (b) site is hooked, `Enable=1` always stands down (no gaps). `Enable=3` (test moves on harness
+commands) waives that gate for test worlds; `Enable=2` loads every stored group back (the way to turn the store off).
+
+**MH-1 against §3.2.** Sites / methods found: `sHouseholdList` 82 / 67 (doc 91 / 72), `sAllRelationships` 27 / 15
+(28 / 16), `sMiniSims` 25 / 14 (26 / 14). Wrappers the doc missed: one-argument `Relationship.Get(desc)` (40 sites),
+`Household.AllNonGhostSimsLivingInWorld`, `NpcParty.GetCandidateHosts` and its overrides, `GetCandidateNpcGuests`,
+`MiniSimDescription.GetVacationWorldSimDescriptions`, `GetChildrenNeedFixUp`, `CharacterImportCommands` helpers,
+`SocialComponent.FindAllFriendsNotInList`, `BuildIntroducableList`. Entries that are debug or edit-town only (class u):
+`Terrain.PushRandomNpcToVisitLot`, `TownieMaker`, `Opportunity.TryForceRequirements`,
+`Household.DestroyHouseholdsWithoutGuardians`. Facet hints for parties, wedding, chef, roommates and story picks are
+partly inferred.
+
+**Decisions for Rodney.**
+1. Townie households are not forced resident (departs from §3.1): service, role and special households stay resident.
+2. A by-id lookup of a stored Sim while the gate is closed (paused, CAS, build, save) returns EA's answer, null, and
+   counts `mhFindGated`; tests require 0. The other choice is an inline load against the gating rule.
+3. The store lives in `atlas.asi` files (out of the game's heap; the Windows file cache holds it), not in the docs/025
+   host yet.
+4. No minis are created; groups are closed, so existing minis stay and `MiniSimDescription.Find` is not hooked.
+
+**Open (from the rule review).** Holders outside R's roots (situations, opportunities, memories, rosters) are not
+enumerated; `mhEvictLeft` shows them only after the fact, so `Enable=1` also needs a soak with it at 0. A Find miss
+inside an EA walk over `sAllRelationships` would throw (the household list is guarded with `QuietList`, the
+dictionary is not). `SimDescription.Dispose` of the dry-import copy fires EA's destroyed events for ids that stay
+live. A record kept after a materialise is dropped at the next evict of all its Sims or at load (resident wins); a
+failed save between the two can leave two records for one Sim (load: newer stamp wins).
+
+**Tests.** `node tools/selftest/fardesc/run.ts` (62 checks), `tools/selftest/fardesc/store.cmd` (27 checks). Game
+queue: s3 `tools/harness/queues/atlas-far-desc-1126.json` on branch `feature/atlas-fardesc-queues-1126` (OFF, shadow,
+test moves, D0), dry-run only.
