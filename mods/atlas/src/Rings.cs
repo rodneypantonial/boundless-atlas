@@ -148,7 +148,7 @@ namespace Atlas
             return kOk;
         }
 
-        static readonly string[] kRefuseWhy = { "the paged-lot world is damaged", "a lot page-out is still open", "a lot load is still releasing", "a test block is on", "too many paged lots to hold their pictures" };
+        static readonly string[] kRefuseWhy = { "the paged-lot world is damaged", "a lot page-out is still open", "a lot load is still releasing", "a test block is on", "too many paged lots to hold their pictures", "a world move (rebase) may have damaged the world" };
 
         // every sim tick: clouds go before a save writes anything; a save the native backstop refused tells the player
         public static void EveryTick()

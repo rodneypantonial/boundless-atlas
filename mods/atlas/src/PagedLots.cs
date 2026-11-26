@@ -89,8 +89,8 @@ namespace Atlas
             Freeze.Boot();  // [Regions] FreezeLeftBehind (Freeze.cs): swaps go in here, before the game compiles the methods
             World.OnStartupAppEventHandler += delegate { Freeze.BootLate(); };
             World.OnWorldLoadStartedEventHandler += delegate { Freeze.BootLate(); };
-            World.OnWorldLoadFinishedEventHandler += delegate { try { PollTask.Start(); } catch (Exception) { } try { RingsTask.Start(); } catch (Exception) { } };
-            World.OnWorldQuitEventHandler += delegate { try { PollTask.Halt(); } catch (Exception) { } try { PagedLots.WorldQuit(); } catch (Exception) { } try { RingsTask.Quit(); } catch (Exception) { } }; // each runs even if one throws
+            World.OnWorldLoadFinishedEventHandler += delegate { try { PollTask.Start(); } catch (Exception) { } try { RingsTask.Start(); } catch (Exception) { } try { RebaseTask.Start(); } catch (Exception) { } };
+            World.OnWorldQuitEventHandler += delegate { try { PollTask.Halt(); } catch (Exception) { } try { PagedLots.WorldQuit(); } catch (Exception) { } try { RingsTask.Quit(); } catch (Exception) { } try { RebaseTask.Halt(); } catch (Exception) { } }; // each runs even if one throws
         }
     }
 

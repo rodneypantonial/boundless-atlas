@@ -1293,6 +1293,32 @@ and V idempotent once the dropped column is unloaded. I-022-33 group L (camera, 
 tables) is the only store set that main-thread code compares across stores between slices. I-022-34 no
 main-thread reader derives a pointer from a height or grid value.
 
+#### 8.8.10 P1 build notes (branch `feature/rebase-p1-1126`, 2026-11-26)
+
+Built: gate, slices, passes O / P / Rt / L and the dev command `rebase dx dz` (native/atlas/rebase.cpp). Checked or
+assumed while building it:
+
+- V-022-54 the lot-moved call `0xAB8CF0` posts message `0x41F88AC` to `g_MessageServer` `[0x11B1378]` (getter
+  `0x44C470`, `Post` = vtable `+0x1C` at `0xAB8D9C`), whose queue the main thread drains (s3 docs/61: two EAMessage
+  servers, `0x11B1378` main, `0x11D4BC0` sim). A lot moved from the sim thread (fallback) is still handled on the main
+  thread, after the gate.
+- V-022-55 EA's lock `0x4E16F0` takes a pointer to an absolute `GetTickCount` deadline (EA's callers pass `0x1021CF0` =
+  -1, none) and returns the hold count, -1 on failure, -2 when the deadline passed. The rebase passes a 2 s deadline; a
+  timeout stops the run and rolls it back.
+- V-022-56 the lot index dirty byte `WM+0x1CC` is cleared by the rebuild `0xC68680` under the lock `WM+0x228`
+  (`0xC68689`); the rebase sets it under the same lock.
+- V-022-57 the [MonoThread] worker of sims3-modernization runs a job only from `MtSubmit`, called on the sim thread only
+  (ts3native source, `autshadow-run.cpp`); its state is exported (`ts3native_mtprobe` +0x38, 3 = in a job). With the sim
+  thread parked in the gate an idle worker stays idle: the drain is a wait for idle.
+- I-022-37 a physics shape moved and moved back sits in the same loose-quadtree node: the insert `0x6818F0` picks the
+  node from the position and the shape size only, so the same bits give the same node. Node membership is not compared;
+  the tree drop count `+0x14` is.
+- I-022-38 a frame counter `[0x11CDD94]` that stands still for FallbackMs with our job not started means the main
+  thread waits on the sim thread (or is stuck), so the sim thread may run that slice. The rebase falls back only after
+  its first write, one slice at a time, and gives the main thread the next slice again; before the first write it
+  refuses (`main-not-running`). Unproven: a long main-thread frame that is not waiting on the sim thread would race a
+  sim-side slice. The 30 s ceiling and the rollback bound the damage.
+
 ## 9. Phases and effort
 
 Wall-clock for Claude with agents. CAW jobs run with no game; game jobs on Apex + bridge. No 4096 m game loads
