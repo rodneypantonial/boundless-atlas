@@ -8,7 +8,7 @@ committed; methods are named and paraphrased, no code is quoted). EA 1.69 not ch
 
 Tags: **[verified]** = read in the disassembly or the decompile in this pass; **[verified NN]** = verified in that
 doc, not re-read; **[inferred]** = reasoned from verified facts, with the test that settles it; **[community]** =
-player or modder report. Claims are numbered V-046-n / I-046-n (§8); gaps are G-493..G-506 (§9, docs/030).
+player or modder report. Claims are numbered V-046-n / I-046-n (§8); gaps are G-493..G-506 and G-519 (§9, docs/030).
 
 ## 0. Verdict
 
@@ -36,6 +36,14 @@ saves the Sim at its spot, EA re-plans at load, no leg state in `.sims3`.
   from 32-51 h: the extra is the closed-list and chunk-cache re-init (H-1, §4.3), the s3 clone invalidation, the
   script-side leg driver being larger than docs/022 §8.9.3 assumed (§2), and the tile cut from per-region CAW
   graphs, shared with docs/047 CW-4 (§4.5: region seams carry no links, so a pure chunk re-map walls every seam).
+- **Seams and the closest-waypoint cache** (§4.7, 2026-11-27): a region graph built alone holds no reference past
+  its bounds (G-504 closed, verified in both binaries). EA's builder is not local: all waypoints go into one
+  triangulation, so a fixed 3-chunk seam band is not safe; bands come from square 4096 m CAW windows (a 4096 x 2048
+  pair build is corrupt, EA's encoder takes z from c div h) cut by a ring-equality rule, built as
+  `tools/seam-band.ts` (G-505). The FindClosest cache `W+0xE0` keeps absolute chunk ids and raw record pointers
+  across plans; a default-off invalidation after every chunk-table move is built (G-506). Both on branch
+  `feature/lr-fc-invalidate-1127`. New G-519: the rebase Rt pass lacks the closed-list re-init and `W+0xC0` clear
+  that a one-way slide needs.
 
 ## 1. EA's planner when the goal is not in the graph
 
@@ -288,17 +296,17 @@ module, two outputs.**
   present.
 - **Region seams have no links.** A region built alone has no waypoints past its edge, so its graph holds no
   reference across the edge (EA's decode has no bounds check, and stock worlds hold no such reference, s3 99
-  §1.3) [verified for Sunset Valley; inferred for CAW regions, LR-9 check]. A pure chunk re-map (R-a as written)
-  therefore gives a block graph with **every region seam walled**: a Sim cannot cross. That is the ~40 % risk
-  docs/047 put on R-a, made concrete.
-- **Seam bands from CAW pair builds** (proposal): for each region seam, open a 4096 x 2048 m pair (or the 4096 m
-  2 x 2 block at a corner) in CAW (fits the CAW caps, docs/047 §2) with routing rebuilt, and take from it only
-  the seam band: the records of the 3 chunks on each side of the seam, plus every reference that crosses it. These
-  replace the band in both regions' tiles. EA's builder then made every seam edge with its own rules; nothing is
-  synthesised by our tool. Whether the waypoints the pair build places in the band equal the single-region ones
-  (they need not: the band is replaced whole) and whether the builder is local (a waypoint's edges depend only on
-  geometry within a few chunks) is [inferred], LR-9 compares the interior of a pair build with the two single
-  builds.
+  §1.3) [verified for Sunset Valley; **verified in the builder code for CAW regions, §4.7.1**]. A pure chunk
+  re-map (R-a as written) therefore gives a block graph with **every region seam walled**: a Sim cannot cross.
+  That is the ~40 % risk docs/047 put on R-a, made concrete.
+- **Seam bands from CAW window builds** (corrected 2026-11-27, §4.7.2): for each region seam, open the square
+  4096 m seam window of docs/047 §3.3 (or the 4096 m 2 x 2 block at a corner) in CAW (fits the CAW caps,
+  docs/047 §2) with routing rebuilt, and take from it the seam band plus every reference that crosses the seam.
+  These replace the band in both regions' tiles. EA's builder then made every seam edge with its own rules;
+  nothing is synthesised by our tool. **Not a 4096 x 2048 pair:** EA's encoder takes a chunk's z from c div h,
+  so a non-square world gets wrong position bytes and references [verified, §4.7.2]. **Not a fixed 3-chunk
+  band:** the builder has a global pass (one Delaunay triangulation of the whole world), so the band width is
+  chosen per seam by the ring rule of §4.7.2 (`tools/seam-band.ts`, branch `feature/lr-fc-invalidate-1127`).
 - **Output A, block (<= 8192 m, docs/047 CW-4):** re-key every tile into the 256 x 256 graph at
   (rx x 64 + cx, rz x 64 + cz) and restore all seam links: the same re-key as the in-game enter (§4.4 steps 1-2),
   run offline, so the block join and the live enter share one code path and one selftest. Portal fields keep the
@@ -347,7 +355,8 @@ Record room (a) vs (b) is not part of this pass and stays in LR-1's remainder.
 - Our clear: the same swap-with-empty on `W+0xC0` only, then `0x657650` on the swapped-out copy, under the routing
   lock. The cache refills lazily on the next closest-waypoint test (EA's own behaviour after a world load).
 - New, small: the FindClosest object `W+0xE0` ("FindClosestParams" list, s3 91) keeps cached search areas between
-  plans; whether they hold waypoint references that outlive a re-key is unread (G-506).
+  plans; whether they hold waypoint references that outlive a re-key is unread (G-506). (Read 2026-11-27: they
+  do, §4.7.3.)
 
 **3. World-lot tree keys** [verified docs/022 §8.7.8 item 1; closes G-498]
 - The routing world-lot quadtree (`LotQuadTree_SetBounds 0x6646F0`) stores **no coordinate and no chunk id**:
@@ -368,6 +377,129 @@ Record room (a) vs (b) is not part of this pass and stays in LR-1's remainder.
   whole way, as the 50 % community-lot walkers do; on = car legs with road entrances, §3.2) and passes the
   caller's options unchanged to every leg. Car legs end at road entrances, so a car leg never ends in a short
   road stub that EA would walk [inferred, T-L6].
+
+### 4.7 Builder, seams and the FindClosest cache (static, 2026-11-27, capstone on Steam 1.67 and the CAW copy)
+
+Scope: G-504, G-505, G-506. Capstone (the s3 CAW `pe.py` helper plus scratch scripts, not committed) on
+`game-copy/bin/TS3W.exe` and `game-copy/caw/Sims3Common.dll`; no game or CAW run. Pass names below come from EA's
+allocator tags; what each middle pass builds is [inferred] from those tags.
+
+**Build pipeline** [verified call order]: `RoutingWorld_BuildWorldRoutingData 0x8349C0` builds a source graph S
+(`WorldRoutingData`, on its stack; chunk vector `+0x2C` of 0x50-byte chunks, 32-byte waypoints, 8-byte edges, s3 99
+§1.9) through `0x814380` (bounds from `WM+0xB4..+0xC0`, w = ceil(size / 32)), `0x8120A0` (streets), `0x812340`
+(trails, "Routing/TempTrailVector"), `0x8135C0` -> `0x8125D0` (lot and footprint polygons, "Routing/poly"),
+`0x8135F0` (open-ground waypoints, triangulation, edges), then encodes S into R with `0x810720` and builds G.
+
+#### 4.7.1 G-504: no reference leaves a region built alone [verified, both binaries]
+
+- **Encoder `0x810720`** (CAW twin `0x106006E0`, instruction for instruction): per source edge with its valid byte
+  set, `dx = (t mod w) - (c mod w)`, `dz = (t div h) - (c div h)`, packed as `(dx + 3) << 10 & 0x1C00`,
+  `(dz + 3) << 13 & 0xE000`, `wp & 0x3FF`. No range check and no clamp; position bytes are `(x - corner) * 8`
+  truncated to a byte, also unclamped. It only encodes what S holds.
+- **S holds only edges between its own waypoints**: the triangulation runs over the world's own sites (§4.7.2) and
+  every edge goes through `0x811EC0`, which tests the segment (`0x80FF30`) and splits it at the midpoint with a new
+  type-`0x11` waypoint until each piece is shorter than 64 m. So |dx|, |dz| <= 2 and the 3-bit fields never wrap.
+  Road and trail edges join waypoints of the same pass [inferred; those passes were not read in full].
+- **The only world-edge rule is placement**: open-ground samples within 1.6 m of the world bounds are skipped
+  (`0x813A90..0x813AC8`: x or z below 1.6, or above `WM+0xBC` / `+0xC0` minus 1.6). Split points lie between two
+  in-world waypoints, so they stay inside. The builder never clamps a reference because it never needs to.
+- **One cross-edge influence, not a link**: the level-of-interest pre-pass (`0x813660..0x813730`) raises the
+  interest of chunks c - 1, c + 1, c - w, c + w around every chunk that already holds waypoints, with an index range
+  check only, so the first and last chunk of each row also mark the far end of the neighbouring row. It changes the
+  waypoint density of the edge column only, inside any seam band [verified code; effect inferred].
+- Verdict: a region graph built alone holds no reference past its bounds; R-a walls every seam (I-046-6 is now
+  V-046-9). The LR-9 decode count stays as a cheap confirmation, not a gate. **G-504 closed.**
+
+#### 4.7.2 G-505: EA's builder has one global pass; seam bands need a ring rule, not a fixed width
+
+- **Placement is local** [verified code; tuning field meanings inferred]: per chunk, `0x8135F0` walks a staggered
+  lattice: columns every 1.6 m from corner + 0.8, rows every 1.6 m from corner + 0.8 or + 0.05, alternating per
+  column (20 columns per chunk, so the phase runs on across chunks). A sample becomes a type-`0x10` waypoint when it
+  is valid (routable `0xC6BAB0`, no lot `0xC68990`, above water `0xC61670` vs `0xC6A250`, no road `0xC60E70`,
+  outside the chunk's footprint polygons `0x7CD7E0` gathered by `0x813450` with a 1.6 m margin, no waypoint near it
+  `0x80FA20`) and either the chunk's interest is high and the sample is on every fifth lattice point (8 m), or it
+  hugs something (a footprint within 1 m, or one of the four 1 m probes invalid, `0x80FCB0`). Open land away from
+  roads and lots gets no inner waypoints. Inputs: the chunk plus 1.6 m and its 4 neighbours' interest: <= 1 chunk.
+  When the caller passes a chunk set and an old R exists, chunks outside the set copy their old `0x10` / `0x13`
+  waypoints instead (`0x813770..0x81396A`) [verified branch; which callers pass a set is unread].
+- **Edges come from one global triangulation** [verified code; that it is Delaunay is inferred from the tags
+  "Routing/Triangulation", "Routing/siteList" and the edge-callback shape; the triangulation's own code under
+  `0x8394F0` / `0x8395D0` was not read]: every
+  waypoint of types `0x10`, 2, `0x15`, 3, 7, 9, `0xD` of the whole world is added as a site (`0x8394F0`, id
+  `chunk << 16 | wp`), jittered by x + 1.1e-4 c + 1.7e-4 wp, z + 7e-5 c + 2.3e-4 wp (constants `0x1020E04..0x1020E10`,
+  c = absolute chunk index, wp = waypoint index); `0x8395D0` runs it and calls `0x812FD0` per edge. The callback
+  skips road pairs (7-7, 3 / 9 with 3 / 9; the road passes join those), sends lot-edge pairs and `0xE` pairs to
+  their own tests (`0x80FE10`, `0x80FEA0`), and joins the rest through `0x811EC0`; an edge longer than 32 m with a
+  type-`0x10` end first gets type-`0x10` points at 1/n and (n-1)/n, n = 1 + floor(len / 32) (`0x8101B0`).
+- **Searched and not found**: whole-graph smoothing, hierarchy levels, global portal numbering (portals are lot data
+  built at run time), chunk-count-dependent ids in R (absolute ids live only in S; R gets relative references).
+  Colours are the game's flood at load. The triangulation is the one global pass.
+- **What the global pass means** [inferred from the verified code]: an edge depends on every site inside the
+  circumcircles of its two triangles. In the 8 m lattice or along obstacles that radius is a few metres (under one
+  chunk); in open land with no inner waypoints a triangle spans the whole empty area, so no constant bounds it. Exact
+  ties (co-circular sites, for example rectangles of road or lot-edge waypoints) are broken by the jitter, which
+  depends on c: between a 64-chunk region and a 128-chunk window the relative jitter of two sites in neighbouring
+  chunk rows changes (their c differ by w), and float rounding at larger coordinates is of the same order (2.4e-4 m
+  at 2048-4096 m). The open-ground lattice itself is never co-circular (parallelograms with a 0.75 m shear), so it is
+  robust. Split points take their index in callback order, so one different edge shifts the indices of later
+  points in that chunk. **Dependency radius**: placement <= 1 chunk; edges: under 1 chunk in built-up or lattice
+  land, unbounded in empty open land, plus tie flips anywhere. **A fixed 3-chunk band is not safe in general**; how
+  often it fails is LR-9's compare.
+- **Non-square trap** [verified, CAW twin identical]: the encoder takes a chunk's z from `c div h` (`0x810823`) and
+  dz from `t div h - c div h` (`0x81094E..0x810964`; the s3 99 §1.2 quirk). With w = 2h every z offset and every dz
+  is wrong, so **a 4096 x 2048 pair build is corrupt**. Windows must be square: the docs/047 §3.3 seam window,
+  4096 x 4096 m, w = h = 128.
+- **Fix (built): the ring rule**, `tools/seam-band.ts` on branch `feature/lr-fc-invalidate-1127` (commit `40e5bd1`).
+  Cut at band width k: chunks closer than k to the seam from the window build, the rest from the region's own build.
+  Accept k only when every chunk within 2 chunks (both axes) of the other side of the cut is equal record for record
+  in both builds (count, order, flags, position bytes, relative references, edge bytes). Then every reference that
+  crosses the cut lands on the same waypoint it had in its own build, and both sides are EA-made; differences deeper
+  inside either side do not matter (each build is self-consistent). The smallest k from 3 to 16 (one 512 m tile)
+  wins; none means a wider or re-centred window, never synthesis. Corners: the window covering the corner, both
+  sides listed (band = union of the strips). Square graphs only. Self-check 13 checks; a mutation to reach 1 fails it.
+  `choose <region>.world <window>.world --offset ox,oz --sides E[,N]` prints k and the ring mismatches per k.
+- **Windows needed** [inferred]: a window centred on a region covers its 4 seams and 4 corners with 1024 m on the
+  far side, enough for k <= 16; in checkerboard order, half the regions' windows cover every seam of a block
+  (8 CAW window jobs for a 4 x 4 block of 2048 m regions; a 2 x 2 block at 4096 m is one exact build with no seam).
+- **CAW twins** [verified, address-normalised instruction diff 0 lines]: encoder `0x106006E0`, waypoint and
+  triangulation pass `0x106034E0`, edge callback `0x10602EC0`, join `0x10601DB0`, split count `0x10600120`; the jitter
+  constants sit at `0x10AE52A4`. What holds for the game's builder holds for CAW's.
+
+#### 4.7.3 G-506: the FindClosest cache holds absolute chunk ids and record pointers [verified]; invalidation built
+
+- **Object** `F = W+0xE0` (init `0x652C50` from `0x654101`, `lea ecx, [esi + 0xE0]`): an EASTL list of nodes
+  {next, prev, block}; the init appends 10 blocks ("Routing/FindClosestParams"). EA's reset `0x654110` (only from
+  the W reset `0x657EA0`, routing teardown) frees blocks and candidate buffers and zeroes F's `+0x0C`, `+0x10`,
+  `+0x14`, `+0x18` (P, W, world manager, R); after it the lookup returns 0 for every query until `0x652C50` runs
+  again.
+- **Lookup** `0x652D80` (only caller `0x65976B` in `0x6595B0`): a block matches on mode (flags & 7), the chunk index
+  of the query point (`+0x28`, c = cz w + cx from the world origin, with a sub-chunk band 0 / 1 / 2 per axis at 10
+  and 21 m, `+0x14` / `+0x1C`, and an offset table `0xFED1F8`), radii `+0x18` / `+0x20` at least the request and
+  an extra argument `+0x24`. A hit moves the block to the front, overwrites its flags with the caller's (no `0x400`)
+  and reuses its candidates as they are. A miss re-keys the least recently used block and sets `0x400`; then
+  `0x6595B0` runs the gather `0x654790`, which empties the vector (`0x65479F`) and clears `0x400` (`0x654A57`).
+- **Candidates** (32 bytes, `0x654B6B..0x654C9E`): `+0x0C` / `+0x10` world x, z (from the record's chunk corner, or
+  the lot portal's `+0x50` / `+0x54` for lot-edge types via `0x650030`), `+0x14` waypoint, `+0x16` absolute chunk,
+  `+0x18` a raw pointer to the R record, `+0x1C` type. **So yes:** after a tile enter into a reused slot, a window
+  slide or any move of R's chunk table, a hit hands back another place's waypoints, or a pointer into a moved
+  record area [holders verified; consequence inferred, T-L3].
+- **Who uses the live cache** [verified call chain; threads inferred]: plans (`0x65E0D0`, under `world+0x918`) and
+  the script check `World_ArePointsConnectedByLand 0x787240` -> `0x65DF90` -> `0x65BB90`, which takes the lock only
+  inside the lot gather (s3 docs/670, row `0x62FB74`). So the invalidation must run where the sim thread is parked
+  (the rebase gate parks it, as LR-3's enter must), not merely under the lock.
+- **Minimal invalidation (built)**, branch `feature/lr-fc-invalidate-1127` (commit `cddec77`), switch
+  `[Rebase] FindClosestReset=0` (default off): under `world+0x918`, walk F's list (cap 64 nodes) and give each block
+  chunk key `0x7FFFFFFF` (no query computes it) and an empty candidate vector. Buffers stay; no EA call, no free. The
+  next query misses, re-keys the LRU block and gathers fresh. EA's own reset `0x654110` is not reused: it disables the
+  cache until `0x652C50` runs again with W, P and R (the s3 `[RouteSnap]` W' contract), a larger change for the same
+  effect. Called after every Rt rotate and after the rollback's table copy; LR-3's tile enter and a one-way slide
+  reuse it. In P1's dev round trip the sim thread is parked, so there it only proves the call. 5 new shape sites (52
+  sites, 53 checks), self-check PASS 201 checks (was 195) in 32-bit `rundll32`, one log line for the first 4 marks
+  and a count line per run, rebase version 3.
+- **New, G-519** [verified by reading `RouteApply` and a grep of P1 and P3]: the rebase Rt pass rotates R's chunk
+  table without re-running the closed-list init (H-1: per-index counts change under a rotation) or clearing
+  `W+0xC0`. Harmless in the dev round trip (sim parked, tables restored before anything plans); a one-way slide
+  and LR-3 need both, beside the FindClosest mark.
 
 ## 5. Hard stops
 
@@ -397,8 +529,8 @@ no realistic big-world judgments yet).
 | LR-6 | script leg driver for walking (decision, leg loop, failure pass-through, household test) | 7-11 | 2 (T-L4, T-L5) |
 | LR-7 | car and service-vehicle legs, off-screen exits handed to far-sim | 7-11 | 2 (T-L6) |
 | LR-8 | far-Sim arrival times from the tile graph into the far-sim state machine | 3-5 | 1 |
-| LR-9 | cut module (region graph -> tiles, seam links), seam bands from CAW pair builds, block output shared with docs/047 CW-4 (CW-4's join becomes this module's output A) | 3-5 | 0 (+1-2 CAW jobs) |
-| **total** | | **41-65** (was 32-51) | **7** (+2 reruns; +1-2 CAW jobs) |
+| LR-9 | cut module (region graph -> tiles, seam links), seam bands from square CAW window builds cut by the ring rule (`tools/seam-band.ts`, built 2026-11-27), block output shared with docs/047 CW-4 (CW-4's join becomes this module's output A) | 3-5 | 0 (+1 CAW job per window: 8 for a 4 x 4 block, checkerboard, §4.7.2) |
+| **total** | | **41-65** (was 32-51) | **7** (+2 reruns; +1 CAW job per seam window, 8 for a 4 x 4 block) |
 
 Order: LR-0 and LR-1 first (static, no build), then LR-9 (it feeds LR-2/3/4 and docs/047 CW-4), then LR-2/3 with
 LR-4 in parallel, then LR-5/6, then LR-7/8. CW-4 should not build its own join: one module, so the offline block
@@ -432,12 +564,20 @@ LR-3 depends on the rebase P3 code (seam stash) running in game first.
 | I-046-3 | a re-keyed slot with a larger count aliases closed bits and can write past the bitset | §4.3 | inferred, T-L2 |
 | I-046-4 | stale `W+0xC0` rings change closest-waypoint answers in a reused slot | §4.3 | inferred, T-L3 |
 | I-046-5 | `[RouteSnap]` replay does not see our R writes and keeps a stale clone | §4.2 | inferred, LR-3 |
-| I-046-6 | a region graph built alone in CAW holds no reference across its edge, so a chunk re-map join walls every region seam | §4.5 | inferred, LR-9 |
+| I-046-6 | a region graph built alone in CAW holds no reference across its edge, so a chunk re-map join walls every region seam | §4.5 | **verified 2026-11-27 (V-046-9)** |
 | V-046-6 | `0x6735C0` = `add ecx,4; jmp 0x673500`, `ret 8`; called as `ecx = W+0x18`, args R and G (pushed G, R at `0x6540E9`); `0x673500` frees and re-allocates the table and bitset from the live R and zero-fills the bitset | capstone | verified |
 | V-046-7 | the W reset clears `W+0xC0` by swap with the empty array `0x114C900` (count 1) and destroys the old copy through `0x657650` | capstone `0x657F43..0x657FDB`, `0x658095` | verified |
 | V-046-8 | `MinimumDistanceForCarTravel` is written by `0x82A590` to `world+0x968` and `W+0x8C` and read in the street-run pass `0x659BC0` at `0x65A44D` and `0x65A6A0` (only `+0x8C` float reads in `0x620000..0x680000` besides `0x641360` on another object) | capstone scan | verified |
 | I-046-8 | `+0x1C` of the street-run record is the run length; runs under the minimum are walked | §4.6 | inferred, T-L6 |
-| I-046-7 | CAW's builder is local: a pair build's waypoints and edges away from the seam band equal the single-region build | §4.5 | inferred, LR-9 |
+| I-046-7 | CAW's builder is local: a pair build's waypoints and edges away from the seam band equal the single-region build | §4.5 | **refuted as a general rule 2026-11-27**: one global triangulation (V-046-11); replaced by the ring rule (§4.7.2) |
+| V-046-9 | the encoder `0x810720` packs `dx = t mod w - c mod w`, `dz = t div h - c div h` into 3-bit fields with no range check or clamp; every source edge joins two of the world's own waypoints and is split below 64 m (`0x811EC0`); open-ground samples skip 1.6 m at the world bounds (`0x813A90..0x813AC8`): a region built alone holds no reference past its bounds | capstone, TS3W and CAW | verified |
+| V-046-10 | open-ground waypoints: staggered 1.6 m lattice per chunk, kept when on the 8 m sub-lattice of a high-interest chunk or next to an obstacle (1 m probes, footprints within 1 m); interest from the chunk's 4 neighbours with an x wrap at row ends | `0x8135F0`, `0x80FCB0` | verified (tuning field meanings inferred) |
+| V-046-11 | all waypoints of types `0x10`, 2, `0x15`, 3, 7, 9, `0xD` of the world go into one triangulation with site jitter x + 1.1e-4 c + 1.7e-4 wp, z + 7e-5 c + 2.3e-4 wp; edges come from its callback `0x812FD0` | `0x813F63..0x81409C` | verified (Delaunay inferred) |
+| V-046-12 | the encoder derives z from `c div h` and dz from `t div h`: non-square builds are wrong | `0x810823`, `0x81094E..0x810964` | verified |
+| V-046-13 | CAW's encoder, waypoint pass, edge callback, join and split count are instruction twins of the game's (`0x106006E0`, `0x106034E0`, `0x10602EC0`, `0x10601DB0`, `0x10600120`) | normalised diff | verified |
+| V-046-14 | FindClosest `W+0xE0`: 10 blocks keyed by mode, absolute chunk `+0x28`, sub-chunk bands, radii; a hit reuses 32-byte candidates holding world x, z, waypoint, absolute chunk and a raw R record pointer; only the teardown resets it | `0x652D80`, `0x6595B0`, `0x654790`, `0x654110` | verified |
+| I-046-9 | a seam band's dependency radius is the circumradius of the local triangles: under one chunk in built-up land, unbounded in empty open land, plus tie flips anywhere between a region and a window build | §4.7.2 | inferred, LR-9 compare |
+| I-046-10 | a stale FindClosest hit after a chunk-table move returns another place's waypoints | §4.7.3 | inferred, T-L3 |
 
 ## 9. Gaps (registered in docs/030)
 
@@ -445,6 +585,8 @@ G-493 band width of the closest-waypoint gather per try (LR-0); G-494 straight g
 (T-L1); G-495 closed-list table re-init contract and cost (LR-1, T-L2); G-496 `W+0xC0` clear without a full W
 reset (LR-1); G-497 `[RouteSnap]` / routehost discard on re-key (LR-3); G-498 world-lot tree keys (LR-1, was
 `kUnmapped`); G-499 how often a household Sim's cross-window route pins the window (H-2, measurement only, not a blocker);
-G-504 region seams walled by a re-map-only join (LR-9); G-505 seam bands from CAW pair builds: builder locality
-and band width (LR-9); G-506 FindClosest cached areas across a re-key (LR-3); G-500 NPC hand-off at EA's off-screen exits (LR-7); G-501 native walk / car choice (LR-1); G-502 (closed by decision) save during a
+G-504 (**closed 2026-11-27**, §4.7.1) region seams walled by a re-map-only join; G-505 seam bands from CAW window
+builds: the builder is not local, band width by the ring rule (**rule built**, LR-9 runs it on real windows, §4.7.2);
+G-506 FindClosest cached areas across a re-key (**read and invalidation built**, T-L3 left, §4.7.3); G-519 rebase Rt
+pass without the closed-list re-init and the `W+0xC0` clear (needed for a one-way slide and LR-3, §4.7.3); G-500 NPC hand-off at EA's off-screen exits (LR-7); G-501 native walk / car choice (LR-1); G-502 (closed by decision) save during a
 cross-window trip (LR-6); G-503 bike and horse choice (LR-7).
