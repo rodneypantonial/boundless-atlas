@@ -94,6 +94,8 @@ namespace Atlas
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int OwnReader(int what);
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int LoadAState();
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int ScriptStream(byte[] dst, int cap);
+        // CtorRules=5: has the class's type initializer run (1), not yet (0), unknown (-1); type handle, name, namespace
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int ClassInited(IntPtr type, string name, string ns);
     }
 
     public class Instantiator

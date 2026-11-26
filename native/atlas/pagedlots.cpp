@@ -861,7 +861,7 @@ static DWORD WINAPI Boot(LPVOID) {
   // until loader A's install read the switches); the script half asks Has(kReader) before every call (ReaderGame.cs)
   static const AtlasIcall kReaderIcs[] = {
     { "Atlas.Native::OwnReader", (const void*)IcOwnReader }, { "Atlas.Native::LoadAState", (const void*)IcLoadAState },
-    { "Atlas.Native::ScriptStream", (const void*)IcScriptStream } };
+    { "Atlas.Native::ScriptStream", (const void*)IcScriptStream }, { "Atlas.Native::ClassInited", (const void*)IcClassInited } };
   AtlasIcallsAdd(kIcGroupReader, "reader", kReaderIcs, (int)(sizeof kReaderIcs / sizeof kReaderIcs[0]));  // false: its line says why; P1 stays on
   Log("paged lots: probe on (Probe=1, FarM=%d), %d internal calls registered, command file atlas-cmd.txt next to the asi", g_farM, (int)(sizeof kIcs / sizeof kIcs[0]));
   wcscpy(g_laIni, ini);

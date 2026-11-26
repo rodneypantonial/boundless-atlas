@@ -43,6 +43,20 @@ namespace T
     public class CVirtual { public CVirtual() { Go(); } protected virtual void Go() { } }
     public class CCctor { static readonly List<int> sL = new List<int>(); public int A; }
     public class CCctorBad { static int sN = Seed(); static int Seed() { Console.WriteLine(); return 1; } public int A; }
+    public class CReadsBad { public int A; public CReadsBad() { A = CBadHolder.X; } }       // StrictStatics: reading runs a bad type initializer
+    public static class CBadHolder { public static int X = Seed(); static int Seed() { Console.WriteLine(); return 2; } }
+    public class CPure { public int A; public CPure() { A = PureMath.Twice(3); } }          // PureCallees: a pure helper outside the chain
+    public static class PureMath { public static int Twice(int x) { return x + x; } }
+    // CtorRules levels (docs/035 §10)
+    public class CTypeof { static readonly Type sT = typeof(int); public Type Get() { return sT; } }                 // 2: typeof in a type initializer
+    public class CQueue { public Queue<int> Q = new Queue<int>(); }                                                // 2: System.dll collection
+    public static class OtherHit { public static void Hit(int x) { } }
+    public class CDelegateOut { public Cb F; public CDelegateOut() { F = OtherHit.Hit; } }                         // 3: a method outside the chain stays unsafe
+    public class CVirtualBad : CVirtual { protected override void Go() { CStatic.N = 2; } }                         // 4: the own override decides
+    public class CVTarget { public virtual void Run() { } }
+    public class CVLocal : CVTarget { public CVLocal() { CVTarget x = this; Keep(x); x.Run(); } static void Keep(CVTarget x) { } } // 4: receiver not ldarg.0 stays unsafe
+    public class CDeep { public CDeep() { M1(); } void M1() { M2(); } void M2() { M3(); } void M3() { M4(); } void M4() { M5(); } void M5() { M6(); } void M6() { M7(); } void M7() { } } // 4: depth 7
+    public class CGen<TItem> { public List<TItem> L; public CGen() { L = new List<TItem>(); } }                     // 4: generic member token (reviewed list)
 
     // ---- the model of EA's reader (docs/035 §3): recursive, two passes; also the fix-up engine of the test binder ----
     public sealed class RefModel
@@ -447,18 +461,77 @@ namespace T
             return fails == 0 ? 0 : 1;
         }
 
+        static string W(Type t) { return SrCtorCensus.Why(t, t.IsValueType ? null : t.GetConstructor(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, Type.EmptyTypes, null)); }
         static void Census()
         {
-            Check(SrCtorCensus.Why(typeof(COk), typeof(COk).GetConstructor(Type.EmptyTypes)) == null, "census: base chain, collections, string, own method = safe");
-            Check(SrCtorCensus.Why(typeof(CCctor), typeof(CCctor).GetConstructor(Type.EmptyTypes)) == null, "census: type initializer setting its own static = safe");
+            SrCtorCensus.SetLevel(1, false);   // the game default
+            Check(W(typeof(COk)) == null, "census: base chain, collections, string, own method = safe");
+            Check(W(typeof(CCctor)) == null, "census: type initializer setting its own static = safe");
             Check(SrCtorCensus.Why(typeof(Vec), null) == null, "census: value type without type initializer = safe");
-            Check(SrCtorCensus.Why(typeof(CStatic), typeof(CStatic).GetConstructor(Type.EmptyTypes)) == "constructor", "census: static store = unsafe");
-            Check(SrCtorCensus.Why(typeof(Plain), typeof(Plain).GetConstructor(Type.EmptyTypes)) == "constructor", "census: counter in a constructor = unsafe");
-            Check(SrCtorCensus.Why(typeof(CDelegate), typeof(CDelegate).GetConstructor(Type.EmptyTypes)) == "constructor", "census: delegate = unsafe");
-            Check(SrCtorCensus.Why(typeof(COutside), typeof(COutside).GetConstructor(Type.EmptyTypes)) == "constructor", "census: call outside the chain = unsafe");
-            Check(SrCtorCensus.Why(typeof(CVirtual), typeof(CVirtual).GetConstructor(Type.EmptyTypes)) == "constructor", "census: virtual call = unsafe");
-            string w = SrCtorCensus.Why(typeof(CCctorBad), typeof(CCctorBad).GetConstructor(Type.EmptyTypes));
+            Check(W(typeof(CStatic)) == "constructor", "census: static store = unsafe");
+            Check(W(typeof(Plain)) == "constructor", "census: counter in a constructor = unsafe");
+            Check(W(typeof(CDelegate)) == "constructor", "census: delegate = unsafe");
+            Check(W(typeof(COutside)) == "constructor", "census: call outside the chain = unsafe");
+            Check(W(typeof(CVirtual)) == "constructor", "census: virtual call = unsafe");
+            string w = W(typeof(CCctorBad));
             Check(w != null && w.StartsWith("type initializer"), "census: type initializer calling outside = unsafe (" + w + ")");
+            string d = SrCtorCensus.Detail(typeof(CStatic));
+            Check(d != null && d.StartsWith("static store ") && d.Contains("CStatic.N"), "census detail names the static store (" + d + ")");
+            d = SrCtorCensus.Detail(typeof(CDelegate));
+            Check(d != null && d.StartsWith("delegate in "), "census detail names the delegate (" + d + ")");
+            d = SrCtorCensus.Detail(typeof(CVirtual));
+            Check(d != null && d.StartsWith("virtual call ") && d.EndsWith(".Go"), "census detail names the virtual call (" + d + ")");
+            Check(SrCtorCensus.Detail(typeof(COk)) == null, "census detail of a safe class is null");
+            // strict statics (level 1 on): reading a static runs that class's type initializer
+            Check(W(typeof(CReadsBad)) == "constructor", "census L1: foreign static read with a bad type initializer = unsafe");
+            d = SrCtorCensus.Detail(typeof(CReadsBad));
+            Check(d != null && d.StartsWith("type initializer of ") && d.Contains("CBadHolder"), "census L1 detail names the type initializer (" + d + ")");
+            Check(W(typeof(CTypeof)) != null && W(typeof(CQueue)) != null && W(typeof(CDeep)) != null && W(typeof(CGen<int>)) != null, "census L1: typeof, Queue, depth 7, generic token = unsafe");
+            d = SrCtorCensus.Detail(typeof(CDeep));
+            Check(d != null && d.StartsWith("call depth over 6"), "census L1 detail: call depth (" + d + ")");
+            // level 2
+            SrCtorCensus.SetLevel(2, false);
+            Check(W(typeof(CTypeof)) == null && W(typeof(CQueue)) == null, "census L2: typeof and System.dll Queue = safe");
+            Check(W(typeof(CDelegate)) != null && W(typeof(CCctorBad)) != null, "census L2: delegate and bad type initializer stay unsafe");
+            // level 3
+            SrCtorCensus.SetLevel(3, false);
+            Check(W(typeof(CDelegate)) == null, "census L3: own delegate in own field = safe");
+            Check(W(typeof(CDelegateOut)) != null, "census L3: delegate to a method outside the chain = unsafe");
+            Check(W(typeof(CVirtual)) != null && W(typeof(CDeep)) != null, "census L3: virtual call and depth 7 stay unsafe");
+            // level 4
+            SrCtorCensus.SetLevel(4, false);
+            Check(W(typeof(CVirtual)) == null, "census L4: virtual call on this resolved to the own (empty) override = safe");
+            Check(W(typeof(CVirtualBad)) == "constructor", "census L4: the own override storing a static = unsafe (memo per class)");
+            Check(W(typeof(CVLocal)) == "constructor", "census L4: virtual call on a local = unsafe (" + SrCtorCensus.Detail(typeof(CVLocal)) + ")");
+            Check(W(typeof(CDeep)) == null, "census L4: depth 7 within 8 = safe");
+            Check(W(typeof(CGen<int>)) != null, "census L4: unlisted generic token = unsafe");
+            string[] keep = (string[])SrCtorCensus.Reviewed.Clone();
+            SrCtorCensus.Reviewed[0] = typeof(CGen<>).FullName; SrCtorCensus.SetLevel(4, false);
+            Check(W(typeof(CGen<int>)) == null, "census L4: reviewed generic constructor = safe");
+            SrCtorCensus.SetLevel(3, false);
+            Check(W(typeof(CGen<int>)) != null, "census L3: reviewed list not used below level 4");
+            keep.CopyTo(SrCtorCensus.Reviewed, 0);
+            SrCtorCensus.SetLevel(1, false); SrCtorCensus.GenericContext = true;
+            Check(SrCtorCensus.CheckCtor(typeof(CGen<int>).GetConstructor(Type.EmptyTypes)) == null, "census: generic-context resolve proves the generic constructor (offline self-check path)");
+            SrCtorCensus.GenericContext = false;
+            // level 5: only a type initializer reported as run is skipped; unknown counts as not run
+            SrCtorCensus.SetLevel(4, false); SrCtorCensus.Inited = delegate(Type t) { return 1; };
+            Check(W(typeof(CCctorBad)) != null, "census L4: Inited is not consulted");
+            SrCtorCensus.SetLevel(5, false);
+            Check(W(typeof(CCctorBad)) == null && W(typeof(CReadsBad)) == null && SrCtorCensus.InitYes >= 2, "census L5: type initializers that ran = skipped (" + SrCtorCensus.InitYes + ")");
+            SrCtorCensus.SetLevel(5, false); SrCtorCensus.Inited = delegate(Type t) { return -1; };
+            Check(W(typeof(CCctorBad)) != null && SrCtorCensus.InitUnknown >= 1, "census L5: unknown = not run = unsafe");
+            SrCtorCensus.SetLevel(5, false); SrCtorCensus.Inited = delegate(Type t) { throw new InvalidOperationException(); };
+            Check(W(typeof(CCctorBad)) != null, "census L5: a throwing check = not run");
+            SrCtorCensus.SetLevel(5, false); SrCtorCensus.Inited = null;
+            Check(W(typeof(CCctorBad)) != null, "census L5: no native check = not run");
+            Check(W(typeof(CStatic)) == "constructor", "census L5: a static store in the constructor stays unsafe");
+            // offline-only pure callees
+            SrCtorCensus.SetLevel(1, false);
+            Check(W(typeof(CPure)) == "constructor", "census L1: pure outside helper = unsafe");
+            SrCtorCensus.SetLevel(1, true);
+            Check(W(typeof(CPure)) == null && W(typeof(COutside)) == "constructor", "census pure callees: pure helper safe, Console call unsafe");
+            SrCtorCensus.SetLevel(1, false);
         }
 
         // ---- synthetic streams ----
@@ -683,20 +756,8 @@ namespace T
         static void Real(string file)
         {
             byte[] s = File.ReadAllBytes(file);
-            TestBinder tb = new TestBinder(); tb.Structural = true;
-            ScriptStreamReader r = null; int learned = 0; long t0 = Micros();
-            for (int round = 0; round < 400; round++)
-            {
-                r = new ScriptStreamReader(s, tb, Micros);
-                while (r.Stage <= ScriptStreamReader.SValidate && r.Step(4096, long.MaxValue)) { }
-                if (r.Stage != ScriptStreamReader.SFallback || r.WhyRecord < 0 || r.WhyRecord >= r.N) break;
-                // a class whose body is a formatter's (offline we cannot know): learn it as a fix-up and run again
-                int at = BitConverter.ToInt32(s, BitConverter.ToInt32(s, 20) + 4 * r.WhyRecord);
-                if (s[at] != 16) break;
-                SrClass c = r.Classes[BitConverter.ToInt32(s, at + 1)];
-                if (tb.LearnedFix.ContainsKey(c.Name) || c.Kind != SrClass.KPlain) break;
-                tb.LearnedFix[c.Name] = true; learned++;
-            }
+            int learned; long t0 = Micros();
+            ScriptStreamReader r = ValidateRecorded(s, out learned);
             long ms = (Micros() - t0) / 1000;
             bool ok = r.Stage == ScriptStreamReader.SPrecreate || r.Stage == ScriptStreamReader.SReady;
             int ours = r.N - r.FixRecords;
@@ -721,6 +782,26 @@ namespace T
                 Console.WriteLine(sb.ToString());
             }
             Check(ok, "real " + Path.GetFileName(file) + ": every record parses to its exact end or is a fix-up");
+        }
+
+        // validate stage of a recorded stream with the structural binder (also used by tools/ctor-census)
+        public static ScriptStreamReader ValidateRecorded(byte[] s, out int learned)
+        {
+            TestBinder tb = new TestBinder(); tb.Structural = true;
+            ScriptStreamReader r = null; learned = 0;
+            for (int round = 0; round < 400; round++)
+            {
+                r = new ScriptStreamReader(s, tb, Micros);
+                while (r.Stage <= ScriptStreamReader.SValidate && r.Step(4096, long.MaxValue)) { }
+                if (r.Stage != ScriptStreamReader.SFallback || r.WhyRecord < 0 || r.WhyRecord >= r.N) break;
+                // a class whose body is a formatter's (offline we cannot know): learn it as a fix-up and run again
+                int at = BitConverter.ToInt32(s, BitConverter.ToInt32(s, 20) + 4 * r.WhyRecord);
+                if (s[at] != 16) break;
+                SrClass c = r.Classes[BitConverter.ToInt32(s, at + 1)];
+                if (tb.LearnedFix.ContainsKey(c.Name) || c.Kind != SrClass.KPlain) break;
+                tb.LearnedFix[c.Name] = true; learned++;
+            }
+            return r;
         }
         static string[] Kinds(ScriptStreamReader r) { List<string> l = new List<string>(); for (int k = 0; k < r.KindCount.Length; k++) if (r.KindCount[k] > 0) l.Add(SrClass.KindNames[k] + " " + r.KindCount[k]); return l.ToArray(); }
     }
