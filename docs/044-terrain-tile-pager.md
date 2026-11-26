@@ -640,7 +640,59 @@ reads safe as a side effect.
 | V-044-11 | Of the height-field shape's 12 vtable slots only `0xC29C60` (slot 10) reads its sample pointer, stride and size | Capstone scan of every slot function, `0x107690C..0x1076938` | verified |
 | V-044-12 | The shape clone `0xC2A240` copies the raw sample pointer and keeps vtable `0x107690C` | `0xC2A24E..0xC2A27E` | verified |
 | V-044-13 | `0xAA8550` (stride) has exactly 5 call sites, `0xAA8640` (sample allocation) 2 | rel32 scan of `.text` | verified |
-| I-044-4 | Height-field shapes can outlive the game's unload and then read freed memory (s3 360 O1) | no swap at unload; lifetime not read | inferred |
+| I-044-4 | Height-field shapes can outlive the game's unload and then read freed memory (s3 360 O1) | 9.6: no swap or release on the unload path (verified); shapes alive at the unload in practice (inferred) | partly verified |
+| V-044-14 | Height-field shapes are made only by `0xC29B80` (from `0xC2AA32`) and `0xC2A240` (clone); the map drop `0xC29BC0` has one caller, `0xC62C49` | vtable store scan, rel32 scan | verified |
+| V-044-15 | None of the 30 `.rdata` references to `0xF1D820` can dispatch with a height map: its vtable `0x1064068` has only `0xAA87E0` | `0x1064068` read, map constructors `0xC2A2E7` / `0xC2A3A5` | verified |
 
-Open: G-491: shape lifetime against the unload `0xC638E0` (who else releases `cell+0x38`); G-492: which of
-`0xC84460` / `0xC8334A` run in edit modes with a null tree (the H1 traffic).
+G-491 (shape lifetime against the unload) and G-492 (which builders pass a null tree): answered in 9.6.
+
+### 9.6 G-491 / G-492: shape lifetime and the EA use-after-free (2026-11-27) [verified this pass unless marked]
+
+**Who builds height-field shapes.** The 0xA0 shape's vtable `0x107690C` is stored at exactly two places in `.text`:
+`0xC29BA4` (constructor `0xC29B80`, one caller `0xC2AA32` in `0xC2A840`) and `0xC2A24E` (copy constructor `0xC2A240`, one
+caller: the clone slot `0xC2AAF0`).
+
+- `0xC8334A` (chunk build `0xC83200`, one caller `0xC84FCE`) pushes a literal 0 tree: always the height-field path.
+- `0xC84460` is inside `0xC84090` (the chunk state 3 branch at `0xC84ED0`), which first builds a kd-tree from the
+  optimizer copy (`0xC26810`) and passes it: a height-field shape there only when the tree allocation at `0xC840E6`
+  fails (`0xC84291` stores the null).
+- `0xC2EECB` (mode 1 terrain data loader) passes the stored per-cell tree.
+- G-492 answer: the height-field traffic is `0xC83200`, chunk states other than 3, while `holder+0x1C` is 0 (the array
+  loaded) [the state meaning is inferred; that `0xC2A9AA` / `0xC2A9B8` read `holder+0x08` without a null check is
+  verified, so the branch cannot run with the array absent without faulting].
+
+**Where a shape's pointer goes.** Right after building, `0xC83389` calls `0xC2A040`, which clones the cell's shape
+(vtable slot 2) into the chunk at `chunk+0x70`; `0xC8339B` adds the clone to a physics collection (`0x686ED0`). So each
+height-field chunk holds a clone with the same raw pointer, beside the cell's own shape at `cell+0x38`.
+
+**Who releases them.** `cell+0x38`: `0xC2A891` (replaced on the next `0xC2A840` for that cell) and `0xC2CE12` (holder
+teardown `0xC2CD90`, from `0xC2D4F0`). `chunk+0x70`: `0xC83374` (the next `0xC83200` for that chunk). Height-field shapes
+are destroyed through slot 0 `0xC29CC0` (shared with three other vtables).
+
+**What the unload frees.** The unload job `0xC62BF0` (posted by `0xC638E0`; callers `0x78706F` internal call,
+`0xACE8BC`, `0xC6C0A8`) calls `0xC24190` (optimizer copy) and `0xC29BC0`, whose only caller is `0xC62C49`: it deletes the
+height map object at `holder+0x08` through its virtual destructor (the samples go with it), zeroes `holder+0x08` and sets
+`+0x1C` = 1, `+0x1D` = 0, `+0x20` = 0. Neither function walks cells or chunks.
+
+**Verdict (EA bug, I-044-4 upgraded in part).** Every height-field shape and chunk clone alive at the unload keeps a
+pointer into freed memory [verified: no swap, no release on the unload path]. A ray into such a cell after the unload
+reads the freed block through `0xC29C60`: stale heights while the heap block is unused, garbage once it is reused,
+and an access violation if the heap released the pages (a 134 MB block at 8192 m is a direct OS allocation, so the
+pages go back at free [inferred from the size, heap policy not read]). Whether shapes are alive at the unload in
+practice (chunks in height-field state at Buy exit or Edit Town exit) is [inferred likely: the unload rebuilds no
+chunk, and chunks are rebuilt only when their state changes]; the guard's counters below measure it.
+
+**Fix, `[Terrain] HeightShapeGuard` (separate from the pager, default 0, s3 rule "fix EA bugs too"):** count live
+height-field shapes per height map (constructor `0xC29B80`, copy constructor `0xC2A240`, slot 0 of `0x107690C`); in
+`0xC29BC0`, if the map still has shapes, do EA's field writes but park the map object instead of deleting it; delete it
+when its last shape goes. Exact (EA's own data, freed later). Cost: the map's memory stays until those chunks are
+rebuilt; the log line `atlas:hshape parked` / `freed` and the counters give the size and the time. Household rule: not
+Sim state. A later port to ts3native for non-Atlas worlds is the s3 side's call (the bug is on every world).
+
+**`0xF1D820` callers, all 57 [verified this pass]:** 8 terrain call sites (§9.3); 19 direct calls elsewhere, each read
+(`this` from `+0x210` members, `+0x40`, `+0x5C`, `+0x60`, `+0x4F4`, `0x444710` results, `0x68EC50`, a global, or an
+argument of `0x5C8390`); 30 absolute references in `.rdata`, all slots of other vtables. Height maps are constructed only
+at `0xC2A2E7` (stored at `holder+0x08`) and `0xC2A3A5` (the water loader's own map), and the height map's vtable
+`0x1064068` has one slot, its destructor `0xAA87E0`, so none of the 30 vtable slots can be reached with a height map
+as `this`. The 19 direct calls take `this` from fields that never hold a holder's map [verified for the field reads
+listed; the argument of `0x5C8390` (one caller `0x5C882E`) and `0x9DF713` (`[edi+0x3C]`) were followed one level only].
