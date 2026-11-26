@@ -67,7 +67,7 @@ set, EA shows everything) outside live mode, in map view, during a save, during 
 | `atlas:rings icalls 15 registered`, `atlas:rings script ready (rings-1) live=N` | script host up, world loaded |
 | `atlas:fog apex=present|absent ...` | start with Fog on |
 | `atlas:fog apply why=first|config-reread sky=.. near a-b far c-d -> S-E` | each write |
-| `atlas:fog readback sky=.. FogParams start=.. end=.. want=S-E match|differs (...)` | 30 ticks after a write; verbose every minute |
+| `atlas:fog readback sky=.. FogParams start=.. end=.. want=S-E match|differs (...)` | 30 ticks after a write, on every `Atlas.Rings.Status`; verbose every 3600 ticks |
 | `atlas:fog restore why=world-quit|switch-off ...`, `atlas:fog restore-skip why=.. ...` | restore |
 | `atlas:imp veto lot=0x.. why=D0 ring>4`, `atlas:imp reshow lot=0x.. why=left-D0|<lift>` | set change per lot |
 | `atlas:imp drop lot=0x.. imposter freed (D0)`, `atlas:imp shown lot=0x.. EA show path runs again (left D0)` | main thread, per lot |

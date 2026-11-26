@@ -634,7 +634,11 @@ static void __cdecl IcQuit() {
   } __except (Fault("rings", "world-quit", GetExceptionInformation())) {}
   Summary("world-quit");
 }
-static void __cdecl IcSummary(const void* tag) { char t[32]; Str(tag, t, sizeof t); Summary(t[0] ? t : "status"); }
+static void __cdecl IcSummary(const void* tag) {  // Atlas.Rings.Status: a fog read-back at the current camera, then the summary
+  char t[32]; Str(tag, t, sizeof t);
+  __try { if (g_fogLive && g_fog.have && Sky() == g_fog.sky) FogReadback(g_fog.sky); } __except (Fault("fog", "readback", GetExceptionInformation())) {}
+  Summary(t[0] ? t : "status");
+}
 static void __cdecl IcSay(const void* line) { char s[512]; Str(line, s, sizeof s); if (Allow(kScript) || strstr(s, "FAULT")) Log("%s", s); }
 static void __cdecl IcSaveBlock(int src, const void* why) {
   if (src != 0 && src != 3) return;  // the script half owns p1-damaged and harness-test only
