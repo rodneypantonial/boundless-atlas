@@ -1401,12 +1401,80 @@ Claims:
 - I-022-43 statics of types with a type initializer can hold positions; the walk never reads them (it would run the
   initializer), so they count as unread and refuse a one-way slide until each is classified by name.
 
-Still unmapped (`kUnmapped`, one-way slides refused live): terrain tables (R-7 I-patches not built); routing world-lot
+Still unmapped (`kUnmapped`, one-way slides refused live): terrain tables (R-7 built in §8.8.13 for the cell x / z and their keys; heights, paint, type map and grids not); routing world-lot
 tree, footprint polygons, portals, finished paths, lot planner matrices; FrameDatabase queued frames; unparented effects
 and Swarm particles; scene maps; window restore at load (R-1 restore half); water grid payload trees and the G maps with
 `GridKeys=0`. The script half also refuses on unclassified or refuse keys, unread statics and a truncated walk; the game
 census (`rebase walk dx dz`) has not run yet. Next: s3 queue `atlas-rebase-p3-1126` (heap-walk dry run, T6 slide /
 save / reload, T5 east-then-west compare, T3 clean ticks).
+
+#### 8.8.13 R-7 build notes (branch `feature/rebase-r7-1126`, 2026-11-26)
+
+Built (native/atlas/rebase-r7.inl, `RB_VERSION 5`), behind `[Rebase] Enable=0` and the new switch `CellKeys=0`, through
+the install gate (rebase's boot thread, `AtlasPatchRegister("rebase")`). Branch base: P3 `db91505` plus main 0.3.10
+(the shared internal-call wait and `AtlasNative.Groups`; without it no rebase internal call registers). Offline
+self-check 346 of 346 (P3's 307 plus 39 R-7 checks). Static work with capstone on the Steam 1.67 copy, no Ghidra.
+
+**The two-site design was incomplete.** The cell's +4 / +8 also feed five play-time builds of a second resource type,
+`0xB2D882`, through the key builders `0xC321B0` / `0xC32110` (both `(z << 16) + x` from their arguments). Patching only
+`0xC8035E` / `0xC83D70` would have broken those keys while a cell is shifted. R-7 patches all seven:
+
+| Site | Function | Reads | Output (as EA's code) | Resume | Tag |
+|---|---|---|---|---|---|
+| A `0xC8035E` | `0xC80300` (caller `0xB893FB`), walks owner +0xB0 | esi = cell | eax = z, esi = x | `0xC80364` | verified |
+| B `0xC83D70` | `0xC83D00` (3 calls + 14 table refs; caller `0xC84AF2` walks owner +0xB0) | esi = cell | eax:edx += (u32)(z << 16) with carry, ebx = 0, ecx = x | `0xC83D7F` | verified |
+| C `0xC7ED34` | `0xC7ECE0` (vtable slot, walks owner +0xB0, writes the cell's `0xB2D882` resource to a package) | esi = cell | edx = z, eax = x | `0xC7ED3A` | verified; "save path" inferred |
+| D `0xC7F8CA` | `0xC7F750` (cell = first argument; caller `0xC8289A` passes the cell) | edi = cell | ecx = z, edx = x | `0xC7F8D0` | verified |
+| E `0xC7F997` | `0xC7F750` | edi = cell | eax = z, ecx = x | `0xC7F99D` | verified |
+| F `0xC8489D` | `0xC845C0`, walks owner +0xB0 | esi = cell | eax = z, ecx = x | `0xC848A3` | verified |
+| G `0xC82762` | `0xC825F0` (esi = cell) | stack copies of +8 / +4 taken at `0xC82634` / `0xC82631` | edx = z, eax = x | `0xC8276A` | verified (copies not written again before the site, no branch back) |
+
+Owner: vtable `0x107A664`, constructor `0xC82330` (cell vector +0xB0 / +0xB4 / +0xB8) from world init `0xC622D0`
+[verified]. Not R-7 [verified]: `0xC2EDF2` (world-init loop over owner +0xAC, x at +0, once per load), `0xC274A0` and the
+`0xC24100..0xC29AE0` callers of the key builders (x / z of other structures at +8 / +0xC), `0xC302D0..0xC317E0`,
+`0xC60240`, `0x67DCC0..0x67EE90` (type plumbing), `0xC64ED0` (lists every `0xAE39399F` key at save). Whole-exe scan for
+`(z << 16) + x` from one base finds only A and B with the cell layout; every call of the four `(x, z)` key builders was read.
+
+Per site: start and resume on instruction boundaries, no branch into the patched bytes (linear sweep of the function and
+a raw rel8 / rel32 scan of `.text`), the 8-byte write inside one cache line [all verified]. Method: one locked 8-byte
+write per site (E9 rel32, NOPs to the site end, the original bytes after); B's bytes `0xC83D78..0xC83D7E` stay, dead
+behind the jmp. All sites or none: every site's bytes are compared first; a write that loses a race rolls back the ones
+before it. Stub: pushfd, pushad, call `R7Site` (edits the saved registers), popad, popfd, jmp resume. B's flags are dead
+at its resume (`0xC83D7F` add writes every arithmetic flag) [verified].
+
+S: holder "terrain cell" in pass T, slots +4 / +8 as integers (window test on the integer metres); its side-table entry
+(source x / z, the x / z last written) is added on the sim thread before the first write, then kept in step by Apply
+and the rollback. A key build uses the source only while the cell still holds what we wrote (else EA's own: counted
+stale). The owner comes from sites A / B (ebx / edi = this) and is checked by vtable at the gate; no owner yet = cells
+not shifted this run (`r7-no-owner`). Cleared at world load (P3 load hook) and world quit.
+
+Log: `R-7 site 0x... on (...)` per site, `R-7 on: 7/7 key sites`, refusals `R-7 REFUSED r7-bytes-differ | r7-unreadable
+| r7-write-race | r7-protect | r7-memory` (nothing left written), run lines `R-7: terrain cells not shifted this run
+(r7-no-owner | r7-owner-shape | r7-cell-unreadable)`, `RESULT REFUSED r7-table-full`, `lists R-7: terrain cells n`,
+and `R-7 counters at world quit: key builds A..G, source keys used, stale, owners seen, cells shifted, side table, refused`.
+
+Self-check: the seven sites' real bytes run on a fake cell (EA's code is the reference), then patched: registers and
+flags equal with no entry and with a shifted cell; side table, cell list, vtable refusal, Apply and back, a differing
+byte refuses with nothing written, the rollback restores the bytes.
+
+Claims:
+
+- V-022-65 Play-time keys from terrain cell +4 / +8 are built at seven sites: A `0xC8035E`, B `0xC83D70` (`0xAE39399F`)
+  and C `0xC7ED34`, D `0xC7F8CA`, E `0xC7F997`, F `0xC8489D`, G `0xC82762` (`0xB2D882` through `0xC321B0` / `0xC32110`).
+  Supersedes the two-site list of V-038-15 / I-022-42.
+- V-022-66 The cell owner has vtable `0x107A664` (constructor `0xC82330`, called from world init `0xC622D0`); its cell
+  vector is +0xB0 / +0xB4.
+- I-022-44 Pass T and every R-7 key build run on the main thread, so a key build never sees a half-written cell. T never
+  runs in the sim-thread fallback [verified, rebase.cpp]; the key builds' thread was not traced.
+- I-022-45 Cells are not destroyed or rebuilt during play (the side table is keyed by cell pointer; a reused pointer
+  would fail the "holds what we wrote" test and keep EA's key). No writer of cell +4 / +8 after creation was found; the
+  cell constructor was not located.
+- I-022-46 No key build of the old world runs at the `WorldManager_LoadWorld` entry, where the side table is cleared.
+
+Open: cell +0xC / +0x10 feed `0xC32110` at `0xC82E6B` (meaning unknown, not shifted); other readers of +4 / +8 as
+positions; S3SS, S3PP and Apex bytes at the seven sites (a differing byte refuses all). Terrain tables stay in
+`kUnmapped` (heights, paint, type map, grids), so one-way slides stay refused; with `CellKeys=1` a one-way precheck
+counts the cells in the dropped column (`dropped-column-occupied`, -9) before the unmapped refusal (-10).
 
 ### 8.9 Routing tiles beyond the live window (design, Rodney 2026-11-26; not built)
 
