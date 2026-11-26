@@ -1,7 +1,9 @@
 // Region files of an Atlas world set (docs/022 §3-§5): split a block into 2048 m region world files plus the set
 // manifest, repair seams before load, and the modded-load check. Run through tools/world-stitch.ts:
-//   node tools/world-stitch.ts split <block.world> --set <Set> --root <root> [--sea 0]    root = Documents\Electronic Arts\The Sims 3
-//   node tools/world-stitch.ts repair <manifest> [--band 96] [--slope 0.5] [--save-uses-set] [--game-worlds <dir>]
+//   node tools/world-stitch.ts split <block.world> --set <Set> --root <root> [--sea 0] [--game-worlds <dir>]   root = Documents\Electronic Arts\The Sims 3
+// split and repair refuse while TS3W / TS3 / CAW / AtlasCawHost runs. repair finds save use by scanning Saves\*.sims3 for
+// <world>_0x<hex>.nhd; when it cannot tell, it does not re-key lot ids unless --no-save-uses-set.
+//   node tools/world-stitch.ts repair <manifest> [--band 96] [--slope 0.5] [--save-uses-set | --no-save-uses-set] [--game-worlds <dir>]
 //   node tools/world-stitch.ts check <manifest> [--json] [--game-worlds <dir>]   exit 1 when a region is closed or the set refused
 // Layout (docs/027 §2, NAMES below): <root>\InstalledWorlds\<Set>.world (main), <Set>_rXX_ZZ.world (regions);
 // <root>\ts3native\atlas\sets\<Set>\<Set>.atlas.json. A set breaking docs/027 rules 1, 7-11 is refused.
@@ -17,9 +19,10 @@
 // Region outputs hold the source world's creator / EA data: keep them out of git.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { lotPoints, parseBlend, parseLayerObjects, parseLot, parseRoads, parseWtxt, unpackSims3Pack, writeBlend, writeRoads as wsWriteRoads, type BlendMap, type Lot, type Roads, type Tile } from './world-stitch.ts';
 
@@ -42,18 +45,62 @@ export const NAMES = {
   setRe: /^[A-Za-z0-9][A-Za-z0-9-]{0,47}$/,        // part of every file name: no "_" (main world), no '"'
   copySuffixRe: /\(\d+\)\.world$/i,                 // "(k)" copies made on a name collision (docs/027 rule 8)
   setDirRe: /[\\/]ts3native[\\/]atlas[\\/]sets[\\/]([^\\/]+)[\\/]([^\\/]+)\.atlas\.json$/i, // set folder, manifest set
-  tmp: (f: string) => f + '.tmp',
+  savesDir: (root: string) => join(root, 'Saves'),
+  nhdRe: /^(.+)_0x[0-9a-f]{8}\.nhd$/i,              // <world>_0x<8 hex>.nhd in a .sims3 folder (docs/027 rule 1)
+  busyRe: /^(TS3W|TS3|CAW|AtlasCawHost)\.exe$/i,    // the game, CAW and our CAW host: no writes while one runs
+  tmp: (f: string, stage: string) => join(stage, `${basename(f)}.${process.pid}.tmp`),
 };
-// docs/027 rules 9 and 10; the self-checks lower mainM to run on small synthetic worlds.
-export const RULES = { mainM: 2048, maxEntries: 200000, maxBytes: 4 * 1024 ** 3 };
-export const FORMAT_VERSION = 1, TOOL_VERSION = 'world-regions 0.2.0';
+// docs/027 rules 9 and 10, docs/022 §3.2 paint limits; the self-checks lower some to run on small synthetic worlds.
+export const RULES = { mainM: 2048, maxEntries: 200000, maxBytes: 4 * 1024 ** 3, maxLayers: 256, maxTiles: 65536 };
+export const TEST = { processes: undefined as string[] | undefined }; // self-checks: a fixed process list
+export const FORMAT_VERSION = 1, TOOL_VERSION = 'world-regions 0.3.0';
 export const GRID_M = 2048;
-const GATE_ON_SEAM = 0.05, GATE_PAIR = 1, LOT_MOVE = 0.05, MAX_LAYERS = 256, MAX_TILES = 65536;
+const GATE_ON_SEAM = 0.05, GATE_PAIR = 1, LOT_MOVE = 0.05;
 
 const T_LOT = 0xd063545b, T_LAYERHDR = 0x03d86ea4, T_LAYEROBJ = 0x04a4d951, T_OBJDATA = 0x4d1a5589, T_ROAD = 0x9063660e;
 const hex = (n: number | bigint, w = 16) => '0x' + n.toString(16).toUpperCase().padStart(w, '0');
 const sha = (...b: (Buffer | string)[]) => { const h = createHash('sha256'); for (const x of b) h.update(x); return h.digest('hex'); };
-const put = (f: string, data: Buffer | string) => { writeFileSync(NAMES.tmp(f), data); renameSync(NAMES.tmp(f), f); }; // write beside, rename
+const isUnder = (f: string, dir: string) => { const r = relative(resolve(dir), resolve(f)); return !!r && !r.startsWith('..') && !isAbsolute(r); };
+const isMainAt = (e: { x: number; z: number }) => e.x === 0 && e.z === 0; // the main world is grid (0, 0); the manifest flag is not trusted
+// Write staged in `stage` (the set folder, same volume), then one rename. Never into a save folder or the game's
+// Worlds folder (`forbid`). The rename is retried on EPERM / EBUSY / EACCES: the AV scanner holds new files briefly.
+function put(f: string, data: Buffer | string, stage: string, forbid: (string | undefined)[] = []) {
+  const abs = resolve(f);
+  if (abs.split(/[\\/]/).some(s => /^saves$/i.test(s) || /\.sims3$/i.test(s))) throw new Error(`refusing to write ${abs}: under Saves or a .sims3 folder (docs/027 rule 1)`);
+  for (const d of forbid) if (d && isUnder(abs, d)) throw new Error(`refusing to write ${abs}: inside ${d} (the game's Worlds folder; docs/027 rule 7)`);
+  mkdirSync(stage, { recursive: true });
+  const tmp = NAMES.tmp(abs, stage); writeFileSync(tmp, data);
+  for (let i = 0; ; i++) {
+    try { renameSync(tmp, abs); return; } catch (e) {
+      if (!['EPERM', 'EBUSY', 'EACCES'].includes((e as NodeJS.ErrnoException).code ?? '') || i >= 9) { rmSync(tmp, { force: true }); throw e; }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100 * (i + 1));
+    }
+  }
+}
+// Names of running processes; undefined when they cannot be listed.
+function processList(): string[] | undefined {
+  try {
+    return process.platform === 'win32'
+      ? execFileSync('tasklist', ['/FO', 'CSV', '/NH'], { encoding: 'utf8', timeout: 15000 }).split(/\r?\n/).map(l => l.match(/^"([^"]+)"/)?.[1] ?? '').filter(Boolean)
+      : execFileSync('ps', ['-A', '-o', 'comm='], { encoding: 'utf8', timeout: 15000 }).split('\n').map(l => basename(l.trim())).filter(Boolean);
+  } catch { return undefined; }
+}
+// Refuse while the game or CAW runs (they hold and rewrite world files). `list` is injected by the self-checks.
+export function refuseIfBusy(list: string[] | undefined = processList()) {
+  if (!list) throw new Error('cannot list running processes: refusing (the game or CAW may be running)');
+  const busy = list.filter(p => NAMES.busyRe.test(p));
+  if (busy.length) throw new Error(`refusing while ${[...new Set(busy)].join(', ')} runs`);
+}
+// Does a save use the set: Saves\*.sims3\<world>_0x<hex>.nhd naming one of the set's worlds. undefined = cannot tell.
+export function scanSaves(root: string, worlds: string[]): { uses: boolean | undefined; why: string } {
+  const dir = NAMES.savesDir(root), names = new Set(worlds.map(w => w.replace(/\.world$/i, '').toLowerCase()));
+  if (!existsSync(dir)) return { uses: undefined, why: `no Saves folder at ${dir}` };
+  try {
+    for (const s of readdirSync(dir).filter(x => /\.sims3$/i.test(x)))
+      for (const f of readdirSync(join(dir, s))) { const m = f.match(NAMES.nhdRe); if (m && names.has(m[1].toLowerCase())) return { uses: true, why: `${s} holds ${f}` }; }
+  } catch (e) { return { uses: undefined, why: `Saves not readable: ${(e as Error).message}` }; }
+  return { uses: false, why: 'no save names a world of the set' };
+}
 
 // ---- Manifest (docs/022 §3.2)
 export type Side = 'xMin' | 'xMax' | 'zMin' | 'zMax';
@@ -61,7 +108,7 @@ const SIDES: Side[] = ['xMin', 'xMax', 'zMin', 'zMax'];
 export type Gate = { offsetM: number; kind: string; junction: number };
 export type Edge = { h: string; paint: string; gates: string };
 export type RegionEntry = { x: number; z: number; file: string; main: boolean; rev: number; bytes: number; mtimeMs: number; sha256: string;
-  edges: Record<Side, Edge>; lotIds: string[]; objectIds: string[]; idsHash: string; paletteHash: string; routing: 'stale' | 'built'; closed?: string };
+  edges: Record<Side, Edge>; lotIds: string[]; objectIds: string[]; idsHash: string; paletteHash: string; routing: 'stale' | 'built'; closed?: string; pending?: boolean };
 export type SeamGate = { offsetM: number; kind: string; junctionOwner: number; junctionOther: number };
 export type Seam = { a: [number, number]; b: [number, number]; axis: 'x' | 'z'; owner: [number, number]; gates: SeamGate[] };
 export type Manifest = { set: string; formatVersion: number; toolVersion: string; gridM: number; heightScale: number; maxHeightM: number; seaLevelM: number;
@@ -136,10 +183,10 @@ function setIds(entries: RegionEntry[]) {
   const all = entries.flatMap(e => [...e.lotIds, ...e.objectIds]).sort();
   return { lots: entries.reduce((s, e) => s + e.lotIds.length, 0), objects: entries.reduce((s, e) => s + e.objectIds.length, 0), hash: sha(all.join()).slice(0, 32) };
 }
-const writeManifest = (file: string, m: Manifest) => put(file, JSON.stringify(m, null, 1) + '\n');
+const writeManifest = (file: string, m: Manifest) => put(file, JSON.stringify(m, null, 1) + '\n', dirname(file));
 export const readManifest = (file: string): Manifest => {
   const m = JSON.parse(readFileSync(file, 'utf8')) as Manifest;
-  if (m.formatVersion !== FORMAT_VERSION || !Array.isArray(m.regions) || !m.regions.some(r => r.main)) throw new Error(`${file}: not a format ${FORMAT_VERSION} Atlas manifest with a main region`);
+  if (m.formatVersion !== FORMAT_VERSION || !Array.isArray(m.regions) || !m.regions.some(isMainAt)) throw new Error(`${file}: not a format ${FORMAT_VERSION} Atlas manifest with a main region`);
   return m;
 };
 
@@ -156,7 +203,8 @@ export function nameRules(m: Manifest): string[] {
   if (!NAMES.setRe.test(m.set)) bad.push(`set name "${m.set}" does not match ${NAMES.setRe} (docs/027 rule 8)`);
   for (const e of m.regions) {
     if (e.file.includes('"') || NAMES.copySuffixRe.test(e.file)) bad.push(`${e.file}: a '"' or a (k) copy suffix (docs/027 rule 8)`);
-    if (e.main && e.file.includes('_')) bad.push(`${e.file}: the main world name has a "_" (docs/027 rule 8)`);
+    if (!!e.main !== isMainAt(e)) bad.push(`${e.file}: main flag ${e.main} at grid ${e.x}, ${e.z}; the main world is grid 0, 0`);
+    if (isMainAt(e) && e.file.includes('_')) bad.push(`${e.file}: the main world name has a "_" (docs/027 rule 8)`);
     else if (e.file !== NAMES.region(m.set, e.x, e.z)) bad.push(`${e.file}: want ${NAMES.region(m.set, e.x, e.z)}`);
     if (seen.has(e.file.toLowerCase())) bad.push(`${e.file}: listed twice`); seen.add(e.file.toLowerCase());
   }
@@ -183,7 +231,7 @@ export function findWorld(manifestFile: string, name: string, gameWorlds?: strin
 }
 export function setRules(manifestFile: string, m: Manifest, gameWorlds?: string): string[] {
   const bad = [...pathRules(manifestFile, m.set), ...nameRules(m)];
-  for (const e of m.regions) { const w = findWorld(manifestFile, e.file, gameWorlds); bad.push(...w.bad); if (existsSync(w.path)) bad.push(...fileRules(w.path, e.main)); }
+  for (const e of m.regions) { const w = findWorld(manifestFile, e.file, gameWorlds); bad.push(...w.bad); if (existsSync(w.path)) bad.push(...fileRules(w.path, isMainAt(e))); }
   return bad;
 }
 
@@ -262,16 +310,23 @@ function cropRoads(r: Roads, c: number, rr: number, g: number, pieceHome: Map<nu
 }
 
 // ---- split (docs/022 §3.4 step 2)
-export function split(src: string, set: string, root: string, o: { grid?: number; sea?: number } = {}): { manifest: Manifest; log: string[] } {
+export type SplitOpts = { grid?: number; sea?: number; gameWorlds?: string; processes?: string[] };
+export function split(src: string, set: string, root: string, o: SplitOpts = {}): { manifest: Manifest; log: string[] } {
   const g = o.grid ?? GRID_M, log: string[] = [];
   if (!NAMES.setRe.test(set)) throw new Error(`set name "${set}" must match ${NAMES.setRe}`);
   if (g % 256) throw new Error(`grid ${g} m is not a multiple of 256 m`);
   if (g !== RULES.mainM) throw new Error(`grid ${g} m: the main world must stay ${RULES.mainM} m (docs/027 rule 10)`);
   const worldsDir = NAMES.worldsDir(root), setDir = NAMES.setDir(root, set), manifestFile = join(setDir, NAMES.manifest(set));
   const pre = pathRules(manifestFile, set); if (pre.length) throw new Error(pre.join('; '));
+  refuseIfBusy(o.processes ?? TEST.processes);
   const d = readRegion(readFileSync(src)), S = d.S, N = S / g, w = d.w;
   if (S % g) throw new Error(`world ${S} m is not a multiple of the ${g} m grid`);
   if (d.origin[0] !== 0 || d.origin[1] !== 0) throw new Error(`world origin ${d.origin}: must be 0, 0`);
+  // docs/027 rule 8: never overwrite; every name new in both world folders, and no manifest of that set yet
+  const targets = Array.from({ length: N * N }, (_, i) => NAMES.region(set, i % N, Math.floor(i / N)));
+  const exists = [manifestFile, ...targets.flatMap(t => [join(worldsDir, t), ...(o.gameWorlds ? [join(o.gameWorlds, t)] : [])])].filter(p => existsSync(p));
+  if (exists.length) throw new Error(`refusing to overwrite: ${exists.join(', ')} already exist (docs/027 rule 8)`);
+  log.push(`split ${S} m into ${N} x ${N} regions of ${g} m; targets new; docs/027 path rules pass`);
   // lots and their resources
   const lotHome = new Map<bigint, [number, number]>(); for (const l of d.lots) lotHome.set(l.id, lotRegion(l, g));
   const layerInst = new Set<bigint>(w.res.filter(r => r.type === T_LAYERHDR).map(r => r.instance));
@@ -322,7 +377,7 @@ export function split(src: string, set: string, root: string, o: { grid?: number
       } else if (!isDone.has(t) || r.instance !== 1n) { res.push(r); if (main) whole.set(hex(t, 8), (whole.get(hex(t, 8)) ?? 0) + 1); }
     }
     const file = join(worldsDir, NAMES.region(set, c, rr)), pkg = dbpf.writePackage(res);
-    put(file, pkg);
+    put(file, pkg, setDir, [o.gameWorlds]);
     const rd = readRegion(pkg); data.set(`${c},${rr}`, rd);
     entries.push(stampRegion(file, rd, c, rr));
     log.push(`${NAMES.region(set, c, rr)}: ${res.length} resources, ${(pkg.length / 1048576).toFixed(1)} MB, lots ${rd.lots.length}, road junctions ${rd.roads?.nodes[0].length ?? 0}`);
@@ -338,12 +393,24 @@ export function split(src: string, set: string, root: string, o: { grid?: number
 }
 
 // ---- repair (docs/022 §5.2)
-export type RepairOpts = { band?: number; slope?: number; saveUsesSet?: boolean; gameWorlds?: string };
-export function repair(manifestFile: string, o: RepairOpts = {}): { manifest: Manifest; log: string[]; written: string[]; refused: Record<string, string>; setErrors: string[] } {
+export type RepairOpts = { band?: number; slope?: number; saveUsesSet?: boolean; noSaveUsesSet?: boolean; gameWorlds?: string; processes?: string[]; crashAfterWrites?: number };
+export function repair(manifestFile: string, o: RepairOpts = {}): { manifest: Manifest; log: string[]; written: string[]; refused: Record<string, string> } {
   const band = o.band ?? 96, slope = o.slope ?? 0.5, m = readManifest(manifestFile), log: string[] = [], refused: Record<string, string> = {};
-  if (o.saveUsesSet) m.saveUsesSet = true;
+  const setDir = dirname(manifestFile), root = NAMES.rootOfManifest(manifestFile);
+  refuseIfBusy(o.processes ?? TEST.processes);
+  const pre = setRules(manifestFile, m, o.gameWorlds); if (pre.length) throw new Error(`set breaks docs/027, nothing repaired: ${pre.join('; ')}`);
+  log.push('docs/027 set rules: pass');
+  let saveUnknown: string | undefined;
+  // does a save use the set: the flag, then the manifest (sticky), then a scan of Saves\*.sims3
+  if (o.saveUsesSet) { m.saveUsesSet = true; log.push('save use: set by --save-uses-set'); }
+  else if (m.saveUsesSet) log.push('save use: yes (manifest)');
+  else { const s = scanSaves(root, m.regions.map(e => e.file));
+    if (s.uses) { m.saveUsesSet = true; log.push(`save use: yes, ${s.why}`); } else if (s.uses === false) log.push(`save use: no, ${s.why}`);
+    else log.push(`save use: unknown (${s.why})${o.noSaveUsesSet ? ', --no-save-uses-set given: treated as no' : '; lot ids will not be re-keyed'}`);
+    if (s.uses === undefined && !o.noSaveUsesSet) saveUnknown = s.why; }
   const key = (e: { x: number; z: number }) => `${e.x},${e.z}`, data = new Map<string, RegionData>(), changed = new Map<string, Set<'h' | 'roads' | 'ids'>>();
-  const order = [...m.regions].sort((a, b) => a.x + a.z - b.x - b.z || a.z - b.z);
+  const order = [...m.regions].sort((a, b) => a.x + a.z - b.x - b.z || a.z - b.z), wasPending = new Set(m.regions.filter(e => e.pending).map(key));
+  if (wasPending.size) log.push(`an earlier repair stopped mid-write: ${[...wasPending].join(' ')} pending, their routing stays stale`);
   const refuse = (e: RegionEntry, why: string) => { refused[key(e)] = why; data.delete(key(e)); log.push(`REFUSED ${e.file}: ${why}; region left closed`); };
   for (const e of order) {
     const f = findWorld(manifestFile, e.file, o.gameWorlds).path;
@@ -351,14 +418,33 @@ export function repair(manifestFile: string, o: RepairOpts = {}): { manifest: Ma
     let d: RegionData; try { d = readRegion(readFileSync(f)); } catch (err) { refuse(e, `unreadable: ${(err as Error).message}`); continue; }
     if (d.S !== m.gridM || d.origin[0] || d.origin[1]) { refuse(e, `size ${d.S} m / origin ${d.origin} differs from the set (${m.gridM} m, 0, 0)`); continue; }
     if (d.scale !== m.heightScale || d.maxH !== m.maxHeightM) { refuse(e, `height scale ${d.scale} / max height ${d.maxH} m differ from the set (${m.heightScale}, ${m.maxHeightM} m)`); continue; }
-    if (d.keys.length > MAX_LAYERS || (d.S / 16) ** 2 > MAX_TILES) { refuse(e, `paint ${d.keys.length} layers / ${(d.S / 16) ** 2} tiles over the limits (${MAX_LAYERS}, ${MAX_TILES})`); continue; }
+    if (d.keys.length > RULES.maxLayers || (d.S / 16) ** 2 > RULES.maxTiles) { refuse(e, `paint ${d.keys.length} layers / ${(d.S / 16) ** 2} tiles over the limits (${RULES.maxLayers}, ${RULES.maxTiles})`); continue; }
     data.set(key(e), d); changed.set(key(e), new Set());
   }
   if (refused['0,0']) throw new Error(`main region refused (${refused['0,0']}): nothing to repair against`);
-  // 1. seam heights: owner rows copied, the non-owner blended (band, slope cap), the band stops at a lot
+  log.push(`read ${data.size} of ${m.regions.length} regions`);
+  // 1. ids set-wide, before any height work: a lot clash is re-keyed in the later region while no save uses the set
+  const seen = new Map<string, string>();
+  for (const e of order) {
+    const d = data.get(key(e)); if (!d) continue;
+    const obj = d.objectIds.map(i => hex(i)).find(i => seen.has(i));
+    if (obj) { refuse(e, `object id ${obj} also in ${seen.get(obj)} (object data not decoded: no re-key)`); continue; }
+    const clash = d.lots.filter(l => seen.has(hex(l.id)));
+    if (clash.length && m.saveUsesSet) { refuse(e, `lot id ${hex(clash[0].id)} also in ${seen.get(hex(clash[0].id))} and a save uses the set`); continue; }
+    if (clash.length && saveUnknown) { refuse(e, `lot id ${hex(clash[0].id)} also in ${seen.get(hex(clash[0].id))}; save use unknown (${saveUnknown}), pass --no-save-uses-set to re-key`); continue; }
+    for (const l of clash) {
+      let nid = dbpf.fnv64(`${m.set}:${e.x}:${e.z}:${hex(l.id)}`) as bigint; while (seen.has(hex(nid)) || d.lots.some(x => x.id === nid)) nid = dbpf.fnv64(hex(nid));
+      const old = l.id; for (const r of d.w.res) if (r.instance === old) r.instance = nid;
+      for (const r of d.w.res) if (r.type === T_LAYERHDR) setBody(r, editLayerHeader(d.w.body(r), () => true, id => (id === old ? nid : id)));
+      log.push(`${e.file}: lot id ${hex(old)} clashed with ${seen.get(hex(old))}: re-keyed to ${hex(nid)}`); l.id = nid; changed.get(key(e))!.add('ids');
+    }
+    for (const i of [...d.lots.map(l => hex(l.id)), ...d.objectIds.map(x => hex(x))]) seen.set(i, e.file);
+  }
+  log.push(`ids: ${seen.size} lot and object ids checked set-wide`);
+  // 2. seam heights: owner rows copied, the non-owner blended (band, slope cap), the band stops at a lot
   const fall = (t: number) => 1 - t * t * (3 - 2 * t);
   for (const e of order) {
-    const d = data.get(key(e)); if (!d || e.main) continue;
+    const d = data.get(key(e)); if (!d || isMainAt(e)) continue;
     const n = d.S + 1, S = d.S, delta = new Float64Array(n * n), stamps: [Side, Uint16Array][] = [];
     for (const side of ['xMin', 'zMin'] as Side[]) {
       const oe = side === 'xMin' ? `${e.x - 1},${e.z}` : `${e.x},${e.z - 1}`, od = data.get(oe);
@@ -382,9 +468,9 @@ export function repair(manifestFile: string, o: RepairOpts = {}): { manifest: Ma
     if (worst > LOT_MOVE) { refuse(e, `the seam blend would move terrain under lot "${worstLot}" by ${worst.toFixed(2)} m (limit ${LOT_MOVE} m)`); continue; }
     if (d.hs.some((v, i) => v !== before[i])) { changed.get(key(e))!.add('h'); log.push(`${e.file}: seam heights moved to the owner (${d.hs.reduce((s, v, i) => s + (v !== before[i] ? 1 : 0), 0)} samples)`); }
   }
-  // 2. gates: pair road ends within 1 m, snap the non-owner's end; an end with no partner closes the gate (logged)
+  // 3. gates: pair road ends within 1 m, snap the non-owner's end; an end with no partner closes the gate (logged)
   for (const e of order) {
-    const d = data.get(key(e)); if (!d || e.main) continue;
+    const d = data.get(key(e)); if (!d || isMainAt(e)) continue;
     for (const side of ['xMin', 'zMin'] as Side[]) {
       const od = data.get(side === 'xMin' ? `${e.x - 1},${e.z}` : `${e.x},${e.z - 1}`); if (!od) continue;
       const own = gatesOf(od, side === 'xMin' ? 'xMax' : 'zMax'), mine = gatesOf(d, side), used = new Set<number>();
@@ -401,47 +487,35 @@ export function repair(manifestFile: string, o: RepairOpts = {}): { manifest: Ma
       for (const x of mine) if (!used.has(x.junction)) log.push(`${e.file} ${side}: road end at ${x.offsetM.toFixed(2)} m (${x.kind}) has no partner: gate closed`);
     }
   }
-  // 3. ids set-wide: a lot clash is re-keyed in the later region while no save uses the set; else refused
-  const seen = new Map<string, string>();
-  for (const e of order) {
-    const d = data.get(key(e)); if (!d) continue;
-    const obj = d.objectIds.map(i => hex(i)).find(i => seen.has(i));
-    if (obj) { refuse(e, `object id ${obj} also in ${seen.get(obj)} (object data not decoded: no re-key)`); continue; }
-    const clash = d.lots.filter(l => seen.has(hex(l.id)));
-    if (clash.length && m.saveUsesSet) { refuse(e, `lot id ${hex(clash[0].id)} also in ${seen.get(hex(clash[0].id))} and a save uses the set`); continue; }
-    for (const l of clash) {
-      let nid = dbpf.fnv64(`${m.set}:${e.x}:${e.z}:${hex(l.id)}`) as bigint; while (seen.has(hex(nid)) || d.lots.some(x => x.id === nid)) nid = dbpf.fnv64(hex(nid));
-      const old = l.id; for (const r of d.w.res) if (r.instance === old) r.instance = nid;
-      for (const r of d.w.res) if (r.type === T_LAYERHDR) setBody(r, editLayerHeader(d.w.body(r), () => true, id => (id === old ? nid : id)));
-      log.push(`${e.file}: lot id ${hex(old)} clashed with ${seen.get(hex(old))}: re-keyed to ${hex(nid)}`); l.id = nid; changed.get(key(e))!.add('ids');
-    }
-    for (const i of [...d.lots.map(l => hex(l.id)), ...d.objectIds.map(x => hex(x))]) seen.set(i, e.file);
-  }
   // 4. palette: set-wide union, new keys appended (logged)
   for (const e of order) { const d = data.get(key(e)); if (!d) continue; for (const k of d.keys) if (!m.palette.some(p => p.key === k)) { m.palette.push({ key: k, layer: m.palette.length }); log.push(`${e.file}: texture ${k} added to the palette as layer ${m.palette.length - 1}`); } }
-  if (m.palette.length > MAX_LAYERS) log.push(`palette ${m.palette.length} layers: over ${MAX_LAYERS}, a block of these regions cannot be built`);
-  // 5. write touched regions (never the main world), mark routing, restamp the manifest last
-  const written: string[] = [];
+  if (m.palette.length > RULES.maxLayers) log.push(`palette ${m.palette.length} layers: over ${RULES.maxLayers}, a block of these regions cannot be built`);
+  // 5. write: manifest first with the touched regions pending, then the regions (never the main world, never under
+  //    Saves or in the game's Worlds folder), then the final manifest. A rerun after a crash sees pending.
+  const written: string[] = [], touched = m.regions.filter(e => changed.get(key(e))?.size);
+  if (touched.length) { for (const e of touched) e.pending = true; writeManifest(manifestFile, m); log.push(`manifest: ${touched.map(e => e.file).join(', ')} marked pending before writing`); }
+  const mainFile = NAMES.region(m.set, 0, 0);
   m.regions = m.regions.map(e => {
     const d = data.get(key(e)); if (!d) return { ...e, closed: refused[key(e)] ?? e.closed };
     const ch = changed.get(key(e))!, f = findWorld(manifestFile, e.file, o.gameWorlds).path;
     if (ch.size) {
-      if (e.main) throw new Error('internal: repair would write the main world');
+      if (isMainAt(e) || e.file.toLowerCase() === mainFile.toLowerCase()) throw new Error(`internal: repair would write the main world ${e.file}`);
+      if (o.crashAfterWrites !== undefined && written.length >= o.crashAfterWrites) throw new Error('self-check: simulated crash mid-write');
       const n = d.S + 1, hb = Buffer.alloc(20 + n * n * 2); d.hdr.copy(hb); for (let i = 0; i < d.hs.length; i++) hb.writeUInt16LE(d.hs[i], 20 + i * 2);
       setBody(need(d.w, T.height), hb);
       if (ch.has('roads')) setBody(need(d.w, T_ROAD), wsWriteRoads(d.roads!));
-      put(f, dbpf.writePackage(d.w.res)); written.push(e.file);
+      put(f, dbpf.writePackage(d.w.res), setDir, [o.gameWorlds]); written.push(e.file); log.push(`${e.file}: written`);
     }
-    const s = stampRegion(f, d, e.x, e.z, { rev: e.rev + (ch.size ? 1 : 0), routing: ch.has('h') || ch.has('roads') ? 'stale' : e.routing });
-    if (s.routing === 'stale' && ch.size) log.push(`${e.file}: rev ${s.rev}, routing stale (CAW routing job)`);
+    const stale = ch.has('h') || ch.has('roads') || wasPending.has(key(e));
+    const s = stampRegion(f, d, e.x, e.z, { rev: e.rev + (ch.size || wasPending.has(key(e)) ? 1 : 0), routing: stale ? 'stale' : e.routing });
+    if (ch.size || wasPending.has(key(e))) log.push(`${e.file}: rev ${s.rev}, routing ${s.routing}${stale ? ' (CAW routing job)' : ''}`);
     return s;
   });
   m.seams = seamsOf(m.regions.filter(e => data.has(key(e))), data).concat(m.seams.filter(s => !data.has(s.a.join()) || !data.has(s.b.join())));
   m.ids = setIds(m.regions); m.toolVersion = TOOL_VERSION;
   if (m.blocks.length) log.push(`${m.blocks.length} block(s) listed: rebuild of blocks and proxies is not built yet`);
-  const setErrors = setRules(manifestFile, m, o.gameWorlds); for (const b of setErrors) log.push(`SET REFUSED (docs/027): ${b}`);
-  writeManifest(manifestFile, m);
-  return { manifest: m, log, written, refused, setErrors };
+  writeManifest(manifestFile, m); log.push(`manifest restamped: ${written.length} written, ${Object.keys(refused).length} refused`);
+  return { manifest: m, log, written, refused };
 }
 
 // ---- check (docs/022 §5.1): size and time, then hash, then edge hashes. Never refuses the main world.
@@ -453,6 +527,7 @@ export function checkSet(manifestFile: string, o: { gameWorlds?: string } = {}):
   for (const e of m.regions) {
     const f = findWorld(manifestFile, e.file, o.gameWorlds).path, r: CheckResult = { x: e.x, z: e.z, file: e.file, result: 'ok', reasons: [] }; out.set(key(e), r);
     if (e.closed) { r.result = 'closed'; r.reasons.push(`repair refused: ${e.closed}`); }
+    if (e.pending && !isMainAt(e)) { r.result = 'closed'; r.reasons.push('repair stopped mid-write: rerun repair'); }
     if (!existsSync(f)) { r.result = 'closed'; r.reasons.push('file missing'); continue; }
     const st = statSync(f); if (st.size === e.bytes && st.mtimeMs === e.mtimeMs) continue;
     const buf = readFileSync(f), h = sha(buf); if (h === e.sha256) { r.reasons.push('time changed, contents equal'); continue; }
@@ -465,7 +540,7 @@ export function checkSet(manifestFile: string, o: { gameWorlds?: string } = {}):
   }
   const cur = (e: RegionEntry) => now.get(key(e))?.e ?? e, byKey = new Map(m.regions.map(e => [key(e), e]));
   // an unequal seam closes its non-owner side: the owner is the low side, so the main world is never closed
-  const close = (k: string, why: string) => { const r = out.get(k)!; if (byKey.get(k)!.main) { r.reasons.push(`not closed (main): ${why}`); return; } r.result = 'closed'; r.reasons.push(why); };
+  const close = (k: string, why: string) => { const r = out.get(k)!; if (isMainAt(byKey.get(k)!)) { r.reasons.push(`not closed (main): ${why}`); return; } r.result = 'closed'; r.reasons.push(why); };
   for (const s of m.seams) {
     const a = byKey.get(s.a.join()), b = byKey.get(s.b.join()); if (!a || !b || (!now.has(key(a)) && !now.has(key(b)))) continue;
     const other = key(a) === s.owner.join() ? b : a, sa = `${s.axis}Max` as Side, sb = `${s.axis}Min` as Side, name = `${key(a)}|${key(b)}`;
@@ -479,11 +554,11 @@ export function checkSet(manifestFile: string, o: { gameWorlds?: string } = {}):
   for (const [k, { e: c }] of now) for (const o of m.regions) {
     if (key(o) === k) continue;
     const ids = new Set([...cur(o).lotIds, ...cur(o).objectIds]), hit = [...c.lotIds, ...c.objectIds].find(i => ids.has(i));
-    if (hit) close(c.main ? key(o) : k, `id ${hit} also in ${c.main ? c.file : o.file}`);
+    if (hit) close(isMainAt(c) ? key(o) : k, `id ${hit} also in ${isMainAt(c) ? c.file : o.file}`);
   }
   // a set that breaks docs/027 is refused: every region closed (the main world still loads, it is never refused)
   const setErrors = setRules(manifestFile, m, o.gameWorlds);
-  if (setErrors.length) for (const e of m.regions) { const r = out.get(key(e))!; if (e.main) r.reasons.push('set refused (docs/027)'); else { r.result = 'closed'; r.reasons.push('set refused (docs/027)'); } }
+  if (setErrors.length) for (const e of m.regions) { const r = out.get(key(e))!; if (isMainAt(e)) r.reasons.push('set refused (docs/027)'); else { r.result = 'closed'; r.reasons.push('set refused (docs/027)'); } }
   return { mainOnly: false, refused: setErrors.length > 0, setErrors, regions: [...out.values()] };
 }
 
@@ -493,11 +568,11 @@ const f32b = (...v: number[]) => { const b = Buffer.alloc(v.length * 4); v.forEa
 const u64b = (v: bigint) => { const b = Buffer.alloc(8); b.writeBigUInt64LE(v); return b; };
 const strb = (s: string) => Buffer.concat([u32b(s.length), Buffer.from(s, 'utf16le')]);
 type SynthLot = { name: string; x: number; z: number; sx: number; sz: number; id: bigint };
-type SynthOpts = { size: number; h?: (x: number, z: number) => number; lots?: SynthLot[]; roads?: Roads; keys?: bigint[]; objects?: bigint[] };
+type SynthOpts = { size: number; h?: (x: number, z: number) => number; lots?: SynthLot[]; roads?: Roads; keys?: bigint[]; objects?: bigint[]; origin?: [number, number] };
 const SCALE = 1 / 64; // 1/64 m per sample: exact in f32
 export function synthWorld(o: SynthOpts): Buffer {
   const S = o.size, n = S + 1, res: any[] = [], r = (type: number, data: Buffer, instance = 1n, group = 0) => res.push({ type, group, instance, data });
-  const bnd = Buffer.alloc(39); bnd.writeUInt16LE(14); bnd.writeUInt32LE(S, 10); bnd.writeUInt32LE(S, 14); r(T.layer, bnd);
+  const bnd = Buffer.alloc(39); bnd.writeUInt16LE(14); bnd.writeFloatLE(o.origin?.[0] ?? 0, 2); bnd.writeFloatLE(o.origin?.[1] ?? 0, 6); bnd.writeUInt32LE(S, 10); bnd.writeUInt32LE(S, 14); r(T.layer, bnd);
   const hm = Buffer.alloc(20 + n * n * 2); hm.writeUInt32LE(n, 0); hm.writeUInt32LE(n, 4); hm.writeFloatLE(SCALE, 8); hm.writeFloatLE(1, 12); hm.writeUInt32LE(1, 16);
   for (let z = 0; z < n; z++) for (let x = 0; x < n; x++) hm.writeUInt16LE(Math.round((o.h?.(x, z) ?? 10) / SCALE), 20 + (z * n + x) * 2);
   r(T.height, hm);
@@ -529,7 +604,7 @@ const mutate = (f: string, fn: (w: World, d: RegionData) => void) => {
   const d = readRegion(readFileSync(f)); fn(d.w, d);
   const n = d.S + 1, hb = Buffer.alloc(20 + n * n * 2); d.hdr.copy(hb); for (let i = 0; i < d.hs.length; i++) hb.writeUInt16LE(d.hs[i], 20 + i * 2);
   setBody(need(d.w, T.height), hb); if (d.roads) setBody(need(d.w, T_ROAD), wsWriteRoads(d.roads));
-  put(f, dbpf.writePackage(d.w.res));
+  put(f, dbpf.writePackage(d.w.res), dirname(f));
 };
 const results = (c: ReturnType<typeof checkSet>) => Object.fromEntries(c.regions.map(r => [`${r.x},${r.z}`, r.result]));
 
@@ -541,6 +616,9 @@ export function selfCheckNames() {
   const setDir = ['C:', 'U', 'Documents', 'Electronic Arts', 'The Sims 3', 'ts3native', 'atlas', 'sets', 'Atlas1', 'Atlas1.atlas.json'];
   assert.deepEqual(setDir.join('\\').match(NAMES.setDirRe)?.slice(1), ['Atlas1', 'Atlas1']); assert.deepEqual(setDir.join('/').match(NAMES.setDirRe)?.slice(1), ['Atlas1', 'Atlas1']);
   assert.equal('C:/x/ts3native/atlas/Atlas1/Atlas1.atlas.json'.match(NAMES.setDirRe), null);
+  for (const [n, want] of [['Syn_r01_00_0x0000abcd.nhd', 'Syn_r01_00'], ['Syn_0xDEADBEEF.NHD', 'Syn'], ['Syn_0x123.nhd', null], ['Syn_0x0000abcd.nhd.bak', null], ['Meta.data', null]] as const) assert.equal(n.match(NAMES.nhdRe)?.[1] ?? null, want, n);
+  for (const [p, hit] of [['TS3W.exe', true], ['ts3.EXE', true], ['CAW.exe', true], ['AtlasCawHost.exe', true], ['TS3Wrap.exe', false], ['ts3wrap.exe', false], ['NotCAW.exe', false]] as const) assert.equal(NAMES.busyRe.test(p), hit, p);
+  assert.throws(() => refuseIfBusy(['explorer.exe', 'TS3W.exe']), /refusing while TS3W\.exe runs/); refuseIfBusy(['explorer.exe', 'TS3Wrap.exe']);
   // docs/027 path and name rules
   const root = resolve('/D/TS3'), good = join(NAMES.setDir(root, 'Atlas1'), 'Atlas1.atlas.json');
   assert.deepEqual(pathRules(good, 'Atlas1'), []); assert.equal(NAMES.rootOfManifest(good), root);
@@ -558,7 +636,7 @@ export function selfCheckNames() {
   console.log('names self-check OK');
 }
 export function selfCheckSplit() {
-  RULES.mainM = 256; // synthetic 256 m grid
+  RULES.mainM = 256; TEST.processes = []; // synthetic 256 m grid; no game or CAW running
   const tmp = mkdtempSync(join(tmpdir(), 'atlas-split-'));
   try {
     const S = 512, g = 256, src = join(tmp, 'block.world');
@@ -590,18 +668,25 @@ export function selfCheckSplit() {
     writeFileSync(src, synthWorld({ size: 768 }));
     RULES.mainM = 512; assert.throws(() => split(src, 'Syn', join(tmp, 'x'), { grid: 512 }), /not a multiple of the 512 m grid/); RULES.mainM = 256;
     assert.throws(() => split(src, 'Syn', join(tmp, 'x'), { grid: 512 }), /must stay 256 m \(docs\/027 rule 10\)/);
+    writeFileSync(src, synthWorld({ size: S, origin: [5, 0] })); assert.throws(() => split(src, 'Syn', join(tmp, 'x'), { grid: g }), /world origin 5,0: must be 0, 0/);
+    writeFileSync(src, synthWorld({ size: S })); assert.throws(() => split(src, 'Syn', join(tmp, 'Saves', 'x'), { grid: g }), /under Mods or Saves/);
+    assert.throws(() => split(src, 'Syn', tmp, { grid: g }), /refusing to overwrite: .*Syn\.atlas\.json.*Syn\.world.*already exist \(docs\/027 rule 8\)/);
+    const gw = join(tmp, 'GameWorlds'); mkdirSync(gw); writeFileSync(join(gw, 'Syn_r01_01.world'), 'x');
+    assert.throws(() => split(src, 'Syn', join(tmp, 'y'), { grid: g, gameWorlds: gw }), /refusing to overwrite: .*GameWorlds.Syn_r01_01\.world already exist/);
+    assert.ok(!existsSync(join(tmp, 'y', 'InstalledWorlds')), 'refused split wrote nothing');
+    assert.throws(() => split(src, 'Syn', join(tmp, 'z'), { grid: g, processes: ['CAW.exe'] }), /refusing while CAW\.exe runs/);
     assert.throws(() => split(src, 'bad name', join(tmp, 'x'), { grid: 256 }), /set name/); assert.throws(() => split(src, 'Syn_1', join(tmp, 'x'), { grid: 256 }), /set name/);
-  } finally { rmSync(tmp, { recursive: true, force: true }); RULES.mainM = 2048; }
+  } finally { rmSync(tmp, { recursive: true, force: true }); Object.assign(RULES, { mainM: 2048, maxEntries: 200000, maxBytes: 4 * 1024 ** 3, maxLayers: 256, maxTiles: 65536 }); TEST.processes = undefined; }
   console.log('split self-check OK');
 }
 function freshSet(tmp: string, h: (x: number, z: number) => number = () => 10, extra: Partial<SynthOpts> = {}) {
   const src = join(tmp, 'block.world'), root = join(tmp, 'root' + Math.random().toString(36).slice(2, 7));
   writeFileSync(src, synthWorld({ size: 512, h, roads: seamRoad(512, 100), lots: [{ name: 'Near', x: 300, z: 300, sx: 20, sz: 20, id: 0x500n }], ...extra }));
-  split(src, 'Syn', root, { grid: 256 }); const dir = NAMES.setDir(root, 'Syn');
+  split(src, 'Syn', root, { grid: 256 }); const dir = NAMES.setDir(root, 'Syn'); mkdirSync(NAMES.savesDir(root), { recursive: true });
   return { root, dir, mf: join(dir, 'Syn.atlas.json'), f: (x: number, z: number) => join(NAMES.worldsDir(root), NAMES.region('Syn', x, z)) };
 }
 export function selfCheckRepair() {
-  RULES.mainM = 256; // synthetic 256 m grid
+  RULES.mainM = 256; TEST.processes = []; // synthetic 256 m grid; no game or CAW running
   const tmp = mkdtempSync(join(tmpdir(), 'atlas-repair-'));
   try {
     // 1. a non-owner region raised 5 m: check closes it; repair copies the owner rows, blends, the set checks ok
@@ -666,12 +751,42 @@ export function selfCheckRepair() {
     s = freshSet(tmp); mutate(s.f(1, 1), w => { const r2 = need(w, T.wtxt), b = Buffer.from(w.body(r2)); b.writeBigUInt64LE(99n, 34); setBody(r2, b); }); // 34: first layer key's instance (u32 12, u16, u32 w, h, 1, max height, count, u32 type, u32 group)
     r = repair(s.mf); assert.ok(r.log.some(l => /texture 0x00B2D882:0x00000000:0x0000000000000063 added to the palette as layer 2/.test(l)), r.log.join('\n')); assert.equal(r.manifest.palette.length, 3);
     // the main world itself refused: repair stops
-    s = freshSet(tmp); writeFileSync(s.f(0, 0), synthWorld({ size: 512 })); assert.throws(() => repair(s.mf), /main region refused/);
-  } finally { rmSync(tmp, { recursive: true, force: true }); RULES.mainM = 2048; }
+    s = freshSet(tmp); writeFileSync(s.f(0, 0), synthWorld({ size: 512 })); assert.throws(() => repair(s.mf), /set breaks docs\/027, nothing repaired: Syn\.world: main world 512 m, must stay 256 m/);
+    // 8. review cases: missing, unreadable, scale alone, max height alone, paint limit, set rules, busy, main flag
+    s = freshSet(tmp); rmSync(s.f(1, 1)); r = repair(s.mf); assert.equal(r.refused['1,1'], 'file missing'); assert.ok(r.log.some(l => /^REFUSED Syn_r01_01\.world: file missing; region left closed$/.test(l)), r.log.join('\n'));
+    s = freshSet(tmp); writeFileSync(s.f(1, 0), 'not a package'); assert.match(repair(s.mf).refused['1,0'], /^unreadable: /);
+    s = freshSet(tmp); mutate(s.f(1, 1), (_, d) => { d.hdr.writeFloatLE(SCALE * 2, 8); }); assert.match(repair(s.mf).refused['1,1'], /height scale 0\.03125 \/ max height 300 m differ/);
+    s = freshSet(tmp); mutate(s.f(1, 1), w => { const r2 = need(w, T.wtxt), b = Buffer.from(w.body(r2)); b.writeUInt32LE(301, 18); setBody(r2, b); }); assert.match(repair(s.mf).refused['1,1'], /height scale 0\.015625 \/ max height 301 m differ/);
+    s = freshSet(tmp); RULES.maxLayers = 1; assert.throws(() => repair(s.mf), /main region refused \(paint 2 layers \/ 256 tiles over the limits \(1, 65536\)\)/); RULES.maxLayers = 256;
+    RULES.maxTiles = 100; assert.throws(() => repair(s.mf), /paint 2 layers \/ 256 tiles over the limits \(256, 100\)/); RULES.maxTiles = 65536;
+    const shaBefore = sha(readFileSync(s.mf)); RULES.maxEntries = 10; assert.throws(() => repair(s.mf), /set breaks docs\/027, nothing repaired: .*index entries, limit 10/); RULES.maxEntries = 200000; assert.equal(sha(readFileSync(s.mf)), shaBefore, 'set refusal writes nothing');
+    assert.throws(() => repair(s.mf, { processes: ['TS3W.exe'] }), /refusing while TS3W\.exe runs/);
+    { const m3 = readManifest(s.mf); m3.regions[0].main = false; m3.regions[1].main = true; writeManifest(s.mf, m3); assert.throws(() => repair(s.mf), /Syn\.world: main flag false at grid 0, 0.*Syn_r01_00\.world: main flag true at grid 1, 0/); }
+    //    a world found only in the game's Worlds folder is never written there
+    s = freshSet(tmp); const gw = join(tmp, 'GW' + Math.random().toString(36).slice(2, 6)); mkdirSync(gw); renameSync(s.f(1, 0), join(gw, 'Syn_r01_00.world'));
+    mutate(join(gw, 'Syn_r01_00.world'), (_, d) => { for (let i = 0; i < d.hs.length; i++) d.hs[i] += 64; });
+    assert.throws(() => repair(s.mf, { gameWorlds: gw }), /refusing to write .*Syn_r01_00\.world: inside .*the game's Worlds folder/);
+    // 9. save use: a save naming a world of the set makes it used (no re-key); no Saves folder = unknown, no re-key unless --no-save-uses-set
+    const clashSet = () => { const c = freshSet(tmp, () => 10, { lots: [{ name: 'L1', x: 20, z: 20, sx: 10, sz: 10, id: 0x900n }, { name: 'L2', x: 300, z: 20, sx: 10, sz: 10, id: 0x901n }] });
+      mutate(c.f(1, 0), w => { for (const r2 of w.res) if (r2.instance === 0x901n) r2.instance = 0x900n; }); return c; };
+    s = clashSet(); mkdirSync(join(s.root, 'Saves', 'My.sims3')); writeFileSync(join(s.root, 'Saves', 'My.sims3', 'Syn_r01_00_0x0000abcd.nhd'), '');
+    r = repair(s.mf); assert.ok(r.log.includes('save use: yes, My.sims3 holds Syn_r01_00_0x0000abcd.nhd'), r.log.join('\n')); assert.match(r.refused['1,0'], /a save uses the set/); assert.equal(readManifest(s.mf).saveUsesSet, true);
+    s = clashSet(); rmSync(join(s.root, 'Saves'), { recursive: true });
+    r = repair(s.mf); assert.match(r.refused['1,0'], /save use unknown \(no Saves folder at .*\), pass --no-save-uses-set to re-key/);
+    r = repair(s.mf, { noSaveUsesSet: true }); assert.ok(r.log.some(l => /re-keyed/.test(l)) && !r.refused['1,0'], r.log.join('\n'));
+    // 10. crash mid-write: the manifest marks the touched regions pending first; check closes them; a rerun finishes, routing stays stale
+    s = freshSet(tmp); mutate(s.f(1, 0), (_, d) => { for (let i = 0; i < d.hs.length; i++) d.hs[i] += 5 / SCALE; });
+    assert.throws(() => repair(s.mf, { band: 4, crashAfterWrites: 1 }), /simulated crash mid-write/);
+    let mp = readManifest(s.mf); assert.deepEqual(mp.regions.filter(e => e.pending).map(e => e.file), ['Syn_r01_00.world', 'Syn_r01_01.world']);
+    assert.match(checkSet(s.mf).regions[1].reasons.join(), /repair stopped mid-write/);
+    r = repair(s.mf, { band: 4 }); assert.ok(r.log.some(l => /stopped mid-write: 1,0 1,1 pending/.test(l)), r.log.join('\n'));
+    mp = readManifest(s.mf); assert.ok(mp.regions.every(e => !e.pending)); assert.deepEqual(mp.regions.map(e => [e.rev, e.routing]), [[1, 'stale'], [2, 'stale'], [1, 'stale'], [2, 'stale']]);
+    assert.deepEqual(results(checkSet(s.mf)), { '0,0': 'ok', '1,0': 'ok', '0,1': 'ok', '1,1': 'ok' });
+  } finally { rmSync(tmp, { recursive: true, force: true }); Object.assign(RULES, { mainM: 2048, maxEntries: 200000, maxBytes: 4 * 1024 ** 3, maxLayers: 256, maxTiles: 65536 }); TEST.processes = undefined; }
   console.log('repair self-check OK');
 }
 export function selfCheckCheck() {
-  RULES.mainM = 256; // synthetic 256 m grid
+  RULES.mainM = 256; TEST.processes = []; // synthetic 256 m grid; no game or CAW running
   const tmp = mkdtempSync(join(tmpdir(), 'atlas-check-'));
   try {
     const s = freshSet(tmp);
@@ -703,23 +818,24 @@ export function selfCheckCheck() {
     rmSync(s.f(1, 0)); assert.deepEqual(checkSet(s.mf).regions[1].reasons, ['file missing']);
     // a refused region stays closed even with matching files
     const m = readManifest(s.mf); m.regions[2].closed = 'test'; writeManifest(s.mf, m); assert.match(checkSet(s.mf).regions[2].reasons.join(), /repair refused: test/);
-  } finally { rmSync(tmp, { recursive: true, force: true }); RULES.mainM = 2048; }
+  } finally { rmSync(tmp, { recursive: true, force: true }); Object.assign(RULES, { mainM: 2048, maxEntries: 200000, maxBytes: 4 * 1024 ** 3, maxLayers: 256, maxTiles: 65536 }); TEST.processes = undefined; }
   console.log('check self-check OK');
 }
 
 export function regionsMain(cmd: string, args: string[]) {
   const flag = (n: string) => args.includes(`--${n}`), val = (n: string) => { const i = args.indexOf(`--${n}`); return i >= 0 ? args[i + 1] : undefined; };
-  const pos = args.filter((a, i) => !a.startsWith('--') && !(i > 0 && args[i - 1].startsWith('--') && !['--self-check', '--json', '--save-uses-set'].includes(args[i - 1])));
+  const pos = args.filter((a, i) => !a.startsWith('--') && !(i > 0 && args[i - 1].startsWith('--') && !['--self-check', '--json', '--save-uses-set', '--no-save-uses-set'].includes(args[i - 1])));
   if (flag('self-check')) { selfCheckNames(); ({ split: selfCheckSplit, repair: selfCheckRepair, check: selfCheckCheck } as Record<string, () => void>)[cmd](); return; }
   const num = (n: string, def: number) => { const v = val(n) === undefined ? def : Number(val(n)); if (!Number.isFinite(v)) throw new Error(`--${n} needs a number`); return v; };
   if (cmd === 'split') {
     if (pos.length !== 1 || !val('set') || !val('root')) throw new Error('usage: split <block.world> --set <name> --root <Documents\\Electronic Arts\\The Sims 3> [--sea 0]');
-    const { log } = split(resolve(pos[0]), val('set')!, resolve(val('root')!), { grid: num('grid', GRID_M), sea: num('sea', 0) }); log.forEach(l => console.log(l));
+    const { log } = split(resolve(pos[0]), val('set')!, resolve(val('root')!), { grid: num('grid', GRID_M), sea: num('sea', 0), gameWorlds: val('game-worlds') }); log.forEach(l => console.log(l));
   } else if (cmd === 'repair') {
     if (pos.length !== 1) throw new Error('usage: repair <set>.atlas.json [--band 96] [--slope 0.5] [--save-uses-set]');
-    const r = repair(resolve(pos[0]), { band: num('band', 96), slope: num('slope', 0.5), saveUsesSet: flag('save-uses-set'), gameWorlds: val('game-worlds') });
+    if (flag('save-uses-set') && flag('no-save-uses-set')) throw new Error('--save-uses-set and --no-save-uses-set exclude each other');
+    const r = repair(resolve(pos[0]), { band: num('band', 96), slope: num('slope', 0.5), saveUsesSet: flag('save-uses-set'), noSaveUsesSet: flag('no-save-uses-set'), gameWorlds: val('game-worlds') });
     r.log.forEach(l => console.log(l)); console.log(`written ${r.written.length}: ${r.written.join(', ') || 'none'}; refused ${Object.keys(r.refused).length}`);
-    if (Object.keys(r.refused).length || r.setErrors.length) process.exitCode = 1;
+    if (Object.keys(r.refused).length) process.exitCode = 1;
   } else if (cmd === 'check') {
     if (pos.length !== 1) throw new Error('usage: check <set>.atlas.json [--json]');
     const c = checkSet(resolve(pos[0]), { gameWorlds: val('game-worlds') });
