@@ -2,10 +2,12 @@
 // Compiled into atlas.asi beside atlas.cpp. Test use only: the one command is the dev check `rebase dx dz`.
 //
 // Switch: [Rebase] Enable=0 in atlas.ini (default off). Off: one log line, nothing registered. On, and only on TS3W.exe
-// Steam 1.67 (link stamp, image size, 47 code sites and the 32 m chunk constant: 48 checks; an entry ts3native detours
+// Steam 1.67 (link stamp, image size, 52 code sites and the 32 m chunk constant: 53 checks; an entry ts3native detours
 // with its own 5-byte jmp passes when the bytes after the jmp still match): runs the offline self-check,
 // waits for the script host and registers the internal calls of Atlas.RebaseNative (mods/atlas/src/Rebase.cs).
-// Other switches: SliceMs (8; 0 = the whole run in one main-thread job), FallbackMs (200), Verbose (0).
+// Other switches: SliceMs (8; 0 = the whole run in one main-thread job), FallbackMs (200), Verbose (0),
+// FindClosestReset (0; 1 = after every move of R's chunk table, under the routing lock, mark W+0xE0's cached
+// closest-waypoint search areas stale: Atlas docs/046 §4.7, G-506; the hook point LR-3's tile enter and a one-way slide reuse).
 //
 // What `rebase dx dz` does (the script half calls in from its own task on the sim thread, under EA's black layer):
 //   dx = dz = 0  identity: every pass runs with a step of 0 (bits written back as read), then every holder is compared
@@ -66,7 +68,7 @@
 #include "atlas_icall.h"
 #include <malloc.h>
 
-#define RB_VERSION 2
+#define RB_VERSION 3
 extern const int g_verRb = RB_VERSION;  // atlas.cpp start line
 typedef unsigned __int64 u64;
 typedef void* P;
@@ -165,7 +167,35 @@ static void Rotate(DWORD* t, DWORD* tmp, int w, int h, int dcx, int dcz) {
   for (int z = 0; z < h; z++)
     for (int x = 0; x < w; x++) t[((z + sz) % h) * w + (x + sx) % w] = tmp[z * w + x];
 }
-struct Route { DWORD R, lock; int w, h; DWORD* tabCopy; DWORD* idxCopy; DWORD* tmp; int idxN; };
+struct Route { DWORD R, lock; int w, h; DWORD* tabCopy; DWORD* idxCopy; DWORD* tmp; int idxN; DWORD W; };
+
+// ---- FindClosest search-area cache (Atlas docs/046 §4.7, G-506) ----
+// W = [routing world +0x960]; W+0xE0 is an EASTL list {next, prev} of nodes {next, prev, block} (reset 0x654110, init
+// 0x652C50 appends 10 blocks). 0x652D80 reuses a block when mode, chunk key +0x28 (absolute chunk index of the query
+// point), sub-chunk bands +0x14 / +0x1C, radii +0x18 / +0x20 and arg +0x24 match; only a miss sets flag 0x400 in +0x2C,
+// which makes 0x6595B0 run the gather 0x654790 again. The kept candidates (32 bytes in +0x30 / +0x34) hold the absolute
+// chunk (+0x16), the waypoint (+0x14), the world x, z (+0x0C / +0x10) and a raw pointer into R's record area (+0x18)
+// [verified]. After R's chunk table moves, a hit would hand back another place's waypoints, so every block gets a key
+// no query computes (+0x28 = 0x7FFFFFFF: misses, the LRU block is re-keyed and gathered fresh) and an empty candidate
+// vector. Blocks and their buffers stay (no free, no EA call). Caller holds the routing lock world+0x918.
+// Returns the blocks marked; -1 = the list did not close within 64 nodes (nothing past that point was touched).
+static int g_fcReset;              // [Rebase] FindClosestReset, default 0
+static long g_fcCalls, g_fcBlocks; // light key counters for the result line
+static int FcInvalidate(DWORD W) {
+  if (!W) return 0;
+  const DWORD F = W + 0xE0; DWORD n = RD(F); int k = 0, seen = 0;
+  for (; n && n != F && seen < 64; n = RD(n), seen++) {
+    DWORD b = RD(n + 8); if (!b) continue;
+    RD(b + 0x28) = 0x7FFFFFFF; RD(b + 0x34) = RD(b + 0x30); k++;
+  }
+  return n == F ? k : -1;
+}
+static void FcAfterMove(DWORD W, const char* where) {
+  if (!g_fcReset) return;
+  int k = FcInvalidate(W); g_fcCalls++; if (k > 0) g_fcBlocks += k;
+  if (k < 0) Log("FindClosest: cache list of W 0x%08X did not close (%s); blocks marked up to the cap", W, where);
+  else if (g_fcCalls <= 4) Log("FindClosest: %d cached search areas marked stale (%s)", k, where);
+}
 
 // ---- enumerators (sim thread at the gate; also run on fakes by the self-check) ----
 
@@ -275,6 +305,7 @@ static int RouteApply(const RunState& r, float dx, float dz) {
   __try {
     Rotate((DWORD*)(DWORD_PTR)RD(r.rt.R + 8), r.rt.tmp, r.rt.w, r.rt.h, dcx, dcz);
     if (r.rt.idxN == r.rt.w * r.rt.h) Rotate((DWORD*)(DWORD_PTR)RD(r.rt.R + 0x18), r.rt.tmp, r.rt.w, r.rt.h, dcx, dcz);
+    FcAfterMove(r.rt.W, "Rt");
   } __finally { if (g_lockLeave) g_lockLeave(r.rt.lock); }
   return 1;
 }
@@ -417,6 +448,7 @@ static int RollbackBody() {
     else __try {
       memcpy((void*)(DWORD_PTR)RD(r.rt.R + 8), r.rt.tabCopy, (size_t)r.rt.w * r.rt.h * 4);
       if (r.rt.idxCopy && (int)((RD(r.rt.R + 0x1C) - RD(r.rt.R + 0x18)) / 4) == r.rt.idxN) memcpy((void*)(DWORD_PTR)RD(r.rt.R + 0x18), r.rt.idxCopy, (size_t)r.rt.idxN * 4);
+      FcAfterMove(r.rt.W, "rollback");
     } __finally { if (g_lockLeave) g_lockLeave(r.rt.lock); }
   }
   int shapes = 0, lots = 0;
@@ -655,6 +687,35 @@ static bool SelfCheck() {
     Chk(SiteOk(live, 0x6819B0, want, 9, FakeIsTs3n) == 0, "site: detour into another module refused");
     *(LONG*)(live + 1) = (LONG)(0x10001000 - (0x6819B0 + 5)); live[7] = 0x90;
     Chk(SiteOk(live, 0x6819B0, want, 9, FakeIsTs3n) == 0, "site: detour with a changed tail refused"); }
+  // FindClosest cache: 10 blocks as 0x652C50 leaves them plus a node without a block; every block re-keyed and emptied
+  { BYTE* W = Z(0x198); BYTE* nodes = Z(11 * 12); BYTE* blk = Z(10 * 0x48); BYTE* cand = Z(10 * 64);
+    DWORD F = A(W) + 0xE0, prev = F;
+    for (int i = 0; i < 11; i++) {
+      BYTE* n = nodes + i * 12; RD(prev) = A(n); RD(A(n) + 4) = prev; prev = A(n);
+      if (i == 4) continue;                                    // node without a block: skipped
+      int j = i < 4 ? i : i - 1; BYTE* b = blk + j * 0x48;
+      RD(A(n) + 8) = A(b); RD(A(b) + 0x28) = 100 + j; RD(A(b) + 0x30) = A(cand + j * 64); RD(A(b) + 0x34) = A(cand + j * 64) + 64;
+    }
+    RD(prev) = F; RD(F + 4) = prev;
+    Chk(FcInvalidate(A(W)) == 10, "FindClosest: ten blocks marked");
+    bool all = true;
+    for (int j = 0; j < 10; j++) { BYTE* b = blk + j * 0x48; all = all && RD(A(b) + 0x28) == 0x7FFFFFFF && RD(A(b) + 0x34) == RD(A(b) + 0x30) && RD(A(b) + 0x30) == A(cand + j * 64); }
+    Chk(all, "FindClosest: keys out of reach, candidates empty, buffers kept");
+    Chk(FcInvalidate(0) == 0, "FindClosest: no W, nothing done");
+    RD(A(nodes) + 10 * 12) = A(nodes);                        // last node loops back to the first: never closes
+    Chk(FcInvalidate(A(W)) == -1, "FindClosest: open list refused at the cap");
+    RD(A(nodes) + 10 * 12) = F;
+    // through the Rt pass: the switch on, one round trip on the fake graph marks twice (forward, back)
+    ResetRun(); RunState& r = g_r;
+    r.nDirs = 2; r.win[0] = w; r.d[0][0] = 32; r.win[1] = Moved(w, 32, 0); r.d[1][0] = -32;
+    r.rt.R = A(R); r.rt.w = r.rt.h = 64; r.rt.idxN = 64 * 64; r.rt.tmp = (DWORD*)malloc(64 * 64 * 4); r.rt.W = A(W);
+    long c0 = g_fcCalls; int sw = g_fcReset;
+    g_fcReset = 0; Chk(RouteApply(r, 32, 0) == 1 && g_fcCalls == c0, "FindClosest: switch off, Rt pass leaves the cache");
+    RD(A(blk) + 0x28) = 7; g_fcReset = 1;
+    Chk(RouteApply(r, -32, 0) == 1 && g_fcCalls == c0 + 1 && RD(A(blk) + 0x28) == 0x7FFFFFFF, "FindClosest: switch on, Rt pass marks under the lock");
+    g_fcReset = sw; g_fcCalls = c0; g_fcBlocks = 0;
+    free(r.rt.tmp); ResetRun();
+    _aligned_free(W); _aligned_free(nodes); _aligned_free(blk); _aligned_free(cand); }
   SelfCheckDrive(objItems, nObj, w);
   // mismatch report: one changed slot is found and named
   { ResetRun(); SnapTake(objItems, 3, H_OBJ);
@@ -720,6 +781,11 @@ static const struct { DWORD a; BYTE n; BYTE b[14]; const char* what; } kShape[] 
   { 0x0082F9A1, 3, { 0x8D, 0x4E, 0x54 }, "graph at routing world +0x54" },
   { 0x00829374, 11, { 0x8D, 0xBE, 0x18, 0x09, 0x00, 0x00, 0x68, 0xF0, 0x1C, 0x02, 0x01 }, "routing lock +0x918, counter 0x1021CF0" },
   { 0x0066CE40, 6, { 0x8B, 0x4E, 0x04, 0x89, 0x2C, 0x81 }, "colour index, u32 per chunk" },
+  { 0x00829C0E, 6, { 0x8D, 0x81, 0x60, 0x09, 0x00, 0x00 }, "world planner W at routing world +0x960" },
+  { 0x006540FB, 6, { 0x8D, 0x8E, 0xE0, 0x00, 0x00, 0x00 }, "FindClosest object W+0xE0 (init call 0x654101)" },
+  { 0x00652EB7, 3, { 0x39, 0x48, 0x28 }, "FindClosest block chunk key +0x28" },
+  { 0x0065479F, 6, { 0x8B, 0x45, 0x30, 0x89, 0x45, 0x34 }, "FindClosest gather empties candidates +0x30 / +0x34" },
+  { 0x00654A57, 7, { 0x81, 0x65, 0x2C, 0xFF, 0xFB, 0xFF, 0xFF }, "FindClosest gather clears flag 0x400" },
   { 0x004E16F0, 8, { 0x53, 0x55, 0x56, 0x8B, 0xF1, 0x80, 0x7E, 0x24 }, "lock enter" },
   { 0x004E17B0, 8, { 0x83, 0x41, 0x20, 0xFF, 0x80, 0x79, 0x24, 0x00 }, "lock leave" },
   { 0x00C686CB, 12, { 0x8B, 0x83, 0xA0, 0x00, 0x00, 0x00, 0x8B, 0xB3, 0x9C, 0x00, 0x00, 0x00 }, "lot list WM+0x9C / +0xA0" },
@@ -997,7 +1063,7 @@ static int Session(int dx, int dz) {
   if (nO < 0 || nP < 0 || nL < 0 || nC < 0) { Log("RESULT REFUSED list-shape objects %d shapes %d lots %d camera %d", nO, nP, nL, nC); return -1; }
   g_items[0] = (Item*)calloc(nO + 1, sizeof(Item)); g_items[1] = (Item*)calloc(nP + 1, sizeof(Item)); g_items[2] = (Item*)calloc(nL + nC + 1, sizeof(Item));
   g_capSnap = (nO + nP + nL + nC) * kMaxSlots + 16; g_snap = (Snap*)calloc(g_capSnap, sizeof(Snap));
-  r.rt.R = R; r.rt.lock = rw + 0x918; r.rt.w = w; r.rt.h = h;
+  r.rt.R = R; r.rt.lock = rw + 0x918; r.rt.w = w; r.rt.h = h; r.rt.W = RD(rw + 0x960);
   r.rt.tmp = (DWORD*)malloc((size_t)w * h * 4); r.rt.tabCopy = (DWORD*)malloc((size_t)w * h * 4);
   DWORD ib = RD(R + 0x18), ie = RD(R + 0x1C);
   r.rt.idxN = ib && ie > ib ? (int)((ie - ib) / 4) : 0;
@@ -1048,6 +1114,7 @@ static int Session(int dx, int dz) {
       r.slicesMain, r.simSlices, r.reposts, g_sliceWorst, g_sliceWorstPass >= 0 ? kPass[g_sliceWorstPass].tag : "-", r.simSlices > 0);
   if (g_mis > 20) Log("MISMATCH and %d more", g_mis - 20);
   Log("verify: slots %d, mismatches %d, physics drops %ld", slots, mis, drops - drops0);
+  if (g_fcReset) Log("FindClosest: %ld marks, %ld cached search areas marked stale (FindClosestReset=1)", g_fcCalls, g_fcBlocks);
   const char* mode = r.nDirs == 2 ? "roundtrip" : "identity";
   if (ran && !mis && drops == drops0 && !r.workerWoke) { Log("RESULT PASS %s step (%d, %d) slots %d", mode, dx, dz, slots); return 1; }
   // FAIL: every snapshot value back, as one more slice under the same rules
@@ -1161,6 +1228,7 @@ static DWORD WINAPI Boot(LPVOID) {
   g_sliceMs = (int)GetPrivateProfileIntW(L"Rebase", L"SliceMs", 8, ini);
   g_fallbackMs = (int)GetPrivateProfileIntW(L"Rebase", L"FallbackMs", 200, ini);
   g_verbose = (int)GetPrivateProfileIntW(L"Rebase", L"Verbose", 0, ini);
+  g_fcReset = (int)GetPrivateProfileIntW(L"Rebase", L"FindClosestReset", 0, ini) == 1;
   if (g_sliceMs < 0) g_sliceMs = 0; if (g_sliceMs > 50) g_sliceMs = 50;
   if (g_fallbackMs < 50) g_fallbackMs = 50;
   if (en != 1) { Log("off (Enable=%d)", en); return 0; }
