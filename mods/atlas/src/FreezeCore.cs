@@ -41,6 +41,14 @@ namespace Atlas
             return deadline + h;
         }
 
+        // NewDeadline, except an aging-state alarm (birthday, age-up messages) that fell due inside the held window
+        // (deadline <= now): it is not shifted and fires at the release (docs/042 §5.1, the vanilla trip's behaviour)
+        public static long ReleaseDeadline(int rule, long deadline, long periodTicks, long now, long h, bool aging)
+        {
+            if (aging && h > 0 && deadline <= now) return now;
+            return NewDeadline(rule, deadline, periodTicks, now, h);
+        }
+
         // Stored times (H3). kind: D = DateAndTime ticks, T = long ticks, M = float sim minutes, H = float sim hours.
         // An unset stamp (0, float.MinValue, not finite) stays unset.
         public static long ShiftTicks(long ticks, long h, bool wholeDays)

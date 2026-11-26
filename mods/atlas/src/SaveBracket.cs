@@ -15,9 +15,12 @@
 //
 // Order: Pre handlers run by ascending order before EA's body, Post handlers by descending order after it (also when
 // EA's body throws). A Pre that throws is logged and its Post is skipped; the save goes on. A gate that throws is
-// logged and counts as allow. Orders in use: gates 10 rings save guard, 20 rebase, 30 oop; handlers 10 loader A (drain parked proxies,
-// docs/023 §9.10.1), 20 freeze (release holds before, re-hold after), 40 seed (Post only: seed sidecar after a
-// kNoError save, docs/361 §6.6; its Post runs first, right after EA's body).
+// logged and counts as allow. Orders in use: gates 5 park (docs/042: refuses a save a parked Sim cannot be undone for),
+// 10 rings save guard, 20 rebase, 30 oop, 35 born (docs/036); handlers 10 loader A (drain parked proxies,
+// docs/023 §9.10.1), 15 park (docs/042: unpark before freeze releases its holds, park again after freeze held them
+// again, then the RG-3 placement file after a kNoError save), 20 freeze (release holds before, re-hold after), 35 born
+// (docs/036: skipped-lot manifest, temp in Pre, commit in Post), 40 seed (Post only: seed sidecar after a kNoError save,
+// docs/361 §6.6; its Post runs first, right after EA's body).
 // Offline self-check: node tools/selftest/savebracket/run.ts.
 using System;
 using System.Collections.Generic;
