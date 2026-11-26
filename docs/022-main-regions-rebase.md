@@ -1685,6 +1685,77 @@ Every hold is still released before each native save and applied again after it 
 the persistence of two struct records (H3), the ErrorTrap load check and the other StoryProgression managers,
 deeper callees of the H2 sites, and EA 1.69.
 
+### 11.4 FZ-1 build (2026-11-26, built and self-checked offline, no game run)
+
+Built in the Atlas script mod (`mods/atlas/src/Freeze.cs`, `FreezeCore.cs`, `FreezeSwap.cs`, the shared
+`SaveBracket.cs`) and the asi (`native/atlas/freeze.cpp`), behind `atlas.ini [Regions] FreezeLeftBehind=0` (default
+off: the asi registers no call, the script half swaps no method and refuses every command). `Verbose=0` in the same
+section. Version 0.1.1-fz1 (after the rule review of 0.1.0). The game test is s3 queue `atlas-frozen-sim-1126`
+(branch `feature/atlas-frozen-sim-1126` there), not run.
+
+**Managed hooks.** The method swap of s3 ts3fixes (`Fixes.Patch` / `SwapMethod`), ported with its refusals (compiled
+method, signature, inlined shapes, body-less method, same hook twice). A method ts3fixes also swaps chains (ours on top
+or below, either order). Safe only while no hooked method yields (a saved task frame would resume in the other body);
+every hook here is a non-yielding body. Applied in `Atlas.Instantiator`'s static constructor at tuning time, before the
+game compiles the methods; a refused swap is one `atlas:freeze hook-refused` line and that guard stays out. 21 swaps,
+plus the two of the shared save bracket. NRaas StoryProgression loaded: nothing is swapped at all.
+
+| Hold table row (§11.3) | Built as | Notes |
+|---|---|---|
+| `Autonomy.Update` head | swap: returns at once for a held Sim, never for the selected Sim (checked live) | both callers; the update task itself still runs (SimUpdate, look-ats) |
+| timers of rows 2-3 and H1 | global queue scan at the hold: every timer whose owner or callback target is owned by the Sim leaves the queue only | owner only: the Sim or description itself, an owner field (`Occupation.OwnerDescription`, `AgingState.SimDescription`, `Opportunity.Actor`, `mOwner`, `mSim`, a closure's `this`, ...) or an owned occupation / occult, depth 3. A second-party field (Boss, coworkers, `SimDescriptionA/B`, targets) never links: B's career with Boss = A stays live. Release: rule R by `FreezeCore.NewDeadline`; a timer EA cancelled meanwhile is dropped |
+| H5 callbacks | closed list of 13 `Type.Method` names, R3 | a one-shot not on the list gets R2 and is counted (`one-shot R2`, the FZ-2 watch item) |
+| aging list | the aging state leaves the list; back at its index at release, no cancel (its alarms are held timers and come back by rule R) | re-applied 1 sim-minute after a load and by an hourly check (counts `aging re-added`); the check snapshot includes the aging alarms |
+| School lists | the Sim is dropped from the field-trip list and the graduation map | permanent (vanilla result) |
+| relationship decay | swap of `Relationship.DecayAll`: the held Sims' rows emptied (same slot) and their pairs out of the partners' rows for the pass, put back after | slot order: a pair goes back at the end of the partner's row (enumeration order changes, values do not) |
+| `GetActorsOfType` | swap: held Sims removed from the result | a hook error counts and returns the original result |
+| 21 description-list sites | 16 read-only method swaps: the method runs with held Sims out of their household's three lists, put back at their index | `PostTravelingFixUp` writes and disposes descriptions: left out (travel goes through the save and export brackets). Not put back when the call moved the Sim to another household (`unhide-skip`). The 3 player-action sites are not named in §11.3: not covered |
+| listener dispatch | swap of `EventListener.DoesEventApply`: false for a listener whose delegate target (or the listener) is owned by a held Sim | integrity ids let through: object disposed, description disposed, Sim died, Sim instantiated, child taken by the social worker, wish subject destroyed, wish retest; a hook error falls through to the original |
+| 99 stored times | 96 by list (`FreezeCore.kFields`, 7 of them whole days) + 14 pair fields | 3 not moved: `SkillManager.mLastInfluenceEffectTime` is a real-time stopwatch value, the two household field-trip dates are shared with members who were not held |
+| save, export | the shared `SaveBracket` (order 20) around `LoadSaveManager.SaveGame` / `SaveTravel`, and a swap of `DownloadContent.ExportHousehold` (X1): release every hold before, hold again after | a failure in the release never stops the save; the check context survives the bracket (segments) |
+| selected Sim | `kEventSimSelected` and the hourly check: a held Sim that becomes selected is released (with its check) | the pump guard also passes the selected Sim through |
+| NRaas StoryProgression | any `NRaasStoryProgression*` assembly loaded: no swaps, every hold refused | conservative: the scenario options are not read |
+
+**Release.** Every timer and every step (alarms, aging, fields) has its own try. A Sim whose timers or aging state did
+not all go back stays on a release-pending list (a new hold is refused) and the hourly check retries the rest; the
+release line then says `RESULT FAIL ... failed steps N (pending ...)`. Field errors are counted, not retried (a retry
+would move the fields that did move twice).
+
+**Change against §11.3 found while building.** A stamp is moved at release only when it still has its hold-time
+value. The update task keeps running for a held Sim object (only the pump is held), so `SimUpdate.mLastTime` and the
+look-at stamps stay current; moving them by H would put them H in the future. The release line counts these as
+"written while held". [verified in `SimUpdate.Simulate`'s use of its stamp; inferred that nothing else writes a listed
+stamp of a held Sim, which the check would show]
+
+**Load.** The Sims held at a quit are held again 1 sim-minute after the next load only if it is the same save file and
+world (`GameStates.LoadFileName` + world file); another load clears the list (`load-rehold cleared`).
+
+**Debug command and check.** `Atlas.Freeze.Command("hold <auto|id|first name> <hours>")` holds, takes a snapshot
+(motives, buffs, age and aging counter, relationship values and STC, occupation primitives, the held timers including
+the aging state's, every listed stamp) and releases after that many sim-hours; the release compares the snapshot moved
+through every hold segment by the same rules with the Sim as it is: `atlas:freeze check PASS|FAIL`. `watch` is the
+control arm (snapshot without a hold, must differ). `release`, `status`; `Atlas.Freeze.State()` for the harness.
+
+**Self-check.** Offline `node tools/selftest/freeze/run.ts`: 440 checks (rules R1-R3, the shift and the pump's
+elapsed time under float rounding, the field list row by row against the local static-pass TSV, the P-d hide and its
+ownership skip, the owner walk (B's career with Boss = A stays live, relationships never link, a gig of A's career
+links), the decay pull-out, the log limiter). In game at boot: list size, two rule vectors, the game's tick units, the
+integrity event names, the alarm manager layout.
+
+**Native registration.** `freeze.cpp` registers its two calls from a thread that polls for the script host every 5 ms.
+If the script half asks first, its call throws, `Boot()` catches it and the feature stays off for the session (Mono may
+keep the failed lookup): nothing is swapped, and the queue's required startup line fails the job.
+
+**To-do for s3.** AutShadow (ts3fixes) needs an allow-list entry for `Autonomy.Update` (swapped here) before AutShadow
+ships ON.
+
+**Gaps.** The held Sim object is not hidden and its autonomy search and interaction queue still run (the park is not
+part of FZ-1; the test turns household autonomy off). A held Sim can still be the target of other Sims' socials. Timers
+whose only link to the Sim is a captured local of a closure or a second-party field stay live (owner rule; the check
+shows any that matter). Struct records inside dictionaries are not written back (the two "unsure" records of H3). The 3
+unnamed player-action description sites. Load re-apply covers an in-session reload of the same save only (the placement
+file that names the held Sims after a cold load is RG-3's). EA 1.69 not checked.
+
 ## 12. Open
 
 | # | Question | Who |
@@ -1777,6 +1848,8 @@ deeper callees of the H2 sites, and EA 1.69.
 | I-022-32 | With the dropped column unloaded first, the vacated-half test makes the object, physics and render passes idempotent | inferred, exact by §8.1 |
 | I-022-33 | Camera, lots, terrain cell table and paint tables (group L) are the only stores main-thread code compares between slices | inferred |
 | I-022-34 | No main-thread reader derives a pointer or index from a height or grid value | inferred; height readers on the main thread not enumerated |
+| I-022-35 | FZ-1 as built holds a household Sim with no saved change and gives back its state at release (motives, buffs, age, relationships, careers, alarms incl. aging, stamps); owner-only linking leaves every other Sim's objects live | inferred; built and self-checked offline (§11.4), game proof = s3 queue atlas-frozen-sim-1126 |
+| I-022-36 | A listed stamp of a held Sim that changed while held was written by code that still runs (the update task) and must not be moved at release | inferred (§11.4); the check would show any other writer |
 | I-022-9 | EA tolerates saved lot state for lots the world file lacks (C1); has a fixup for a Sim outside the world (C2) | open, BK-0 |
 
 ## 14. Method
