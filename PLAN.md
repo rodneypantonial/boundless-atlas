@@ -13,6 +13,8 @@ Resume point after a context reset. Standards: sims3-modernization (see AGENTS.m
 
 - Stitched-world route (docs/004, handoff docs/handoffs/stitched-world-1126.md): Rodney chose four 2048 m Mod The Sims worlds -> 4096 m. `tools/world-stitch.ts` step 1 built and run: `stitched-4096.png` and `lots.csv` in the ignored game-copy/worlds/stitched/ of sims3-modernization. **Waits for Rodney: one CAW run with the 4096 PNG (handoff, Open 1-2).**
 
+- Game static pass done (docs/006, handoff docs/handoffs/game-re-1126.md): `TS3W.exe` has no cap that blocks 4096 m (three limits sit exactly at 4096 m and fit; world origin must be (0, 0); ini line `SceneQuadTree=4096,512,7`); 8192 m needs the physics root `0xFEFBCC`, the paint tile index, per-region routing graphs and streaming. **Next: a thin 4096 m load job** (docs/006 §5 item 1).
+
 ## Next tasks
 
 0. WS-0 stage A (docs/003 accepted): the heightmap generator (docs/003 §5 item 1), then his CAW build (WS-0c), then the world file check and ring report.
