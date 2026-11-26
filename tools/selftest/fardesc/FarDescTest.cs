@@ -12,9 +12,19 @@ static class FarDescTest
 
     static int Main()
     {
-        Facets(); Filter(); PickExact(); PickFrequency(); PickCounts(); Related(); RecordFrame(); Gate(); Closed(); Texts();
+        Facets(); Filter(); PickExact(); PickFrequency(); PickCounts(); Related(); RecordFrame(); Gate(); Closed(); Texts(); Species();
         Console.WriteLine("fardesc selftest: " + (sFails == 0 ? "PASS" : "FAIL") + " (" + sChecks + " checks, " + sFails + " failed)");
         return sFails == 0 ? 0 : 1;
+    }
+
+    // species is a value (Cat = Human | Horse): SpeciesIs compares the whole species field (EA CASAgeGenderFlags)
+    static void Species()
+    {
+        FarDescCore.FacetFilter human = new FarDescCore.FacetFilter(); human.SpeciesIs = 0x100;
+        FarDescCore.Facets h = new FarDescCore.Facets(); h.AgeGenderSpecies = 0x100 | 0x20 | 0x1000;
+        FarDescCore.Facets cat = new FarDescCore.Facets(); cat.AgeGenderSpecies = 0x300 | 0x20 | 0x2000;
+        Check(human.Accepts(h) && !human.Accepts(cat), "species: human filter takes a human, refuses a cat");
+        Check(new FarDescCore.FacetFilter().Accepts(cat), "species: no filter takes everything");
     }
 
     // splitmix64 test stream (never EA's)

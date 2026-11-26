@@ -164,7 +164,8 @@ namespace Atlas
         public sealed class FacetFilter
         {
             public uint AgeGenderSpeciesAny;    // the row's flags must share a bit with this in each group the mask names; 0 = any
-            public uint AgeMask = 0x7F, GenderMask = 0x3000, SpeciesMask = 0xF00;  // EA's CASAgeGenderFlags groups [verified names; values read at boot]
+            public uint AgeMask = 0x7F, GenderMask = 0x3000, SpeciesMask = 0xCF00;  // EA's CASAgeGenderFlags masks [verified, decompiled enum]
+            public uint SpeciesIs;              // species is a value, not flags (Cat = Human | Horse): row species == this; 0 = any
             public uint OccultAny, OccultNone;  // OccultAny: row shares a bit; OccultNone: row has none of these bits
             public uint CareerKey;              // 0 = any
             public int CareerLevelMin = 0, CareerLevelMax = 255, CelebrityMin = 0;
@@ -181,8 +182,9 @@ namespace Atlas
                     uint a = AgeGenderSpeciesAny, r = f.AgeGenderSpecies;
                     if ((a & AgeMask) != 0 && (r & a & AgeMask) == 0) return false;
                     if ((a & GenderMask) != 0 && (r & a & GenderMask) == 0) return false;
-                    if ((a & SpeciesMask) != 0 && (r & a & SpeciesMask) == 0) return false;
+                    if ((a & SpeciesMask) != 0 && (r & a & SpeciesMask) == 0) return false;  // superset only: species shares bits
                 }
+                if (SpeciesIs != 0 && (f.AgeGenderSpecies & SpeciesMask) != SpeciesIs) return false;
                 if (OccultAny != 0 && (f.Occult & OccultAny) == 0) return false;
                 if (OccultNone != 0 && (f.Occult & OccultNone) != 0) return false;
                 if (CareerKey != 0 && f.CareerKey != CareerKey) return false;

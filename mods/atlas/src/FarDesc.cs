@@ -237,10 +237,23 @@ namespace Atlas
             Say("atlas:fd hook-refused " + (target != null ? target.Name : "?") + "." + method + ": " + why);
         }
 
+        // A class (b) site swap (FarDescSites.cs): counted in hooks n/m, and the site counts as hooked only when it went in
+        internal static void Site(string key, Type target, string method, Type[] args, Type hook, string repl, string stub)
+        {
+            int i = Array.IndexOf(kPickSites, key), before = sHooksOk;
+            if (i < 0) { Say("atlas:fd ERROR step site: " + key + " is not in the class (b) table"); return; }
+            Hook(target, method, args, hook, repl, stub);
+            if (sHooksOk > before) sPickHooked[i] = true;
+        }
+
+        // site hooks take EA's own path (same answer, same random draws) while nothing is stored
+        internal static bool FarActive { get { return sSimGroup.Count > 0; } }
+
         static void ApplyHooks()
         {
             Hook(typeof(SimDescription), "Find", new Type[] { typeof(ulong) }, typeof(FdHooks), "FindHook", "FindOrig");
             Hook(typeof(Household), "Find", new Type[] { typeof(ulong) }, typeof(FdHooks), "HouseholdFindHook", "HouseholdFindOrig");
+            FarDescSites.Apply();
             sHooksIn = sHooksOk == sHooksAll;
         }
 
@@ -1015,8 +1028,9 @@ namespace Atlas
             public bool AcceptFar(ulong id)
             {
                 ulong g;
-                if (!sSimGroup.TryGetValue(id, out g) || Materialise(g, "pick") != FarDescCore.kOk) { Inc("mhPickFallback"); return false; }
+                if (sSimGroup.TryGetValue(id, out g) && Materialise(g, "pick") != FarDescCore.kOk) { Inc("mhPickFallback"); return false; }  // not stored: loaded with an earlier draw's group
                 SimDescription d = ResidentFind(id);
+                if (d == null) { Inc("mhPickFallback"); return false; }
                 bool ok = d != null && Test(d);
                 if (ok) Chosen = d;
                 return ok;
@@ -1045,6 +1059,59 @@ namespace Atlas
             return r.Found ? src.Chosen : null;
         }
 
+
+        sealed class HouseholdSource : FarDescCore.IPickSource
+        {
+            public IList<Household> Residents; public Predicate<Household> Test; public Household Chosen;
+            public int Rand(int n) { return RandomUtil.GetInt(0, n - 1); }
+            public bool AcceptResident(int i) { bool ok = Test(Residents[i]); if (ok) Chosen = Residents[i]; return ok; }
+            public bool AcceptFar(ulong key)
+            {
+                ulong g;
+                if (sHhGroup.TryGetValue(key, out g) && Materialise(g, "pick") != FarDescCore.kOk) { Inc("mhPickFallback"); return false; }
+                Household h = null;
+                foreach (Household x in Household.sHouseholdList) if (HhKey(x.HouseholdId) == key) { h = x; break; }
+                if (h == null) { Inc("mhPickFallback"); return false; }
+                bool ok = Test(h);
+                if (ok) Chosen = h;
+                return ok;
+            }
+        }
+
+        // Uniform household pick over EA's resident pool plus every stored household (by its 32-bit key); EA's test
+        // decides every drawn one, far ones after their group is loaded back.
+        internal static Household PickHousehold(string site, IList<Household> residents, Predicate<Household> eaTest)
+        {
+            Inc("mhPick");
+            List<ulong> far = new List<ulong>(sHhGroup.Keys);
+            HouseholdSource src = new HouseholdSource { Residents = residents, Test = eaTest };
+            FarDescCore.PickResult r = FarDescCore.Pick(residents.Count, far, src, new int[residents.Count + far.Count]);
+            Inc("mhPickFar", r.FarLoads); Inc("mhPickFarRejected", r.FarRejected);
+            return r.Found ? src.Chosen : null;
+        }
+
+        // Far Sim ids whose facet rows pass the filter, in store order (for first-match sites)
+        internal static List<ulong> FarMatching(FarDescCore.FacetFilter filter)
+        {
+            List<ulong> far = new List<ulong>();
+            ulong[] row = new ulong[8];
+            foreach (KeyValuePair<ulong, int> kv in sFacetRow)
+            {
+                for (int w = 0; w < 8; w++) row[w] = sFacetWords[kv.Value * 8 + w];
+                if (filter.Accepts(FarDescCore.Unpack(row, 0))) far.Add(kv.Key);
+            }
+            return far;
+        }
+
+        // Loads the stored Sim's group if needed; the Sim, or null when it cannot come back now
+        internal static SimDescription LoadFar(ulong id)
+        {
+            ulong g;
+            if (sSimGroup.TryGetValue(id, out g) && Materialise(g, "pick") != FarDescCore.kOk) { Inc("mhPickFallback"); return null; }
+            SimDescription d = ResidentFind(id);
+            if (d == null) Inc("mhPickFallback");
+            return d;
+        }
         // ---- the evictor task, load, save, quit ----
 
         // low byte of Native.OopState: 2 = armed; -1 when the oop internal calls are not registered (never called then)
