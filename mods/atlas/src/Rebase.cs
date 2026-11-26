@@ -42,6 +42,7 @@ namespace Atlas
         public static void Start()
         {
             Halt();
+            if (!AtlasNative.Has(AtlasNative.kRebase)) return; // never call a missing internal call (AtlasNative.cs)
             try { if (RebaseNative.Version() <= 0) return; } catch (Exception) { return; }
             sInstance = new RebaseTask();
             Simulator.AddObject(sInstance);
@@ -53,7 +54,7 @@ namespace Atlas
         public static void Halt()
         {
             if (sInstance != null) { sInstance.mRunning = false; sInstance = null; try { CommandSystem.UnregisterCommand("rebase"); } catch (Exception) { } }
-            try { RebaseNative.Drain(2); } catch (Exception) { } // world quit: park released, leak check line
+            if (AtlasNative.Has(AtlasNative.kRebase)) { try { RebaseNative.Drain(2); } catch (Exception) { } } // world quit: park released, leak check line
         }
 
         public override void Simulate()
@@ -73,7 +74,7 @@ namespace Atlas
         static string sQueued, sResult, sCommand;
         static bool sBusy;
 
-        public static void Say(string line) { try { RebaseNative.Log(line); } catch (Exception) { } }
+        public static void Say(string line) { if (AtlasNative.Has(AtlasNative.kRebase)) { try { RebaseNative.Log(line); } catch (Exception) { } } }
 
         // SaveBracket gate "rebase" (order 20, after rings): a damaged session refuses every normal save until restart
         // (g_damaged is sticky; rings' block list is reset at world load, this gate is not). The owner notifies the player.
@@ -111,6 +112,8 @@ namespace Atlas
         public static string Start(string text)
         {
             if (sBusy || sQueued != null) throw new InvalidOperationException("a rebase command is still running");
+            string missing = AtlasNative.Missing(AtlasNative.kRebase);
+            if (missing != null) { AtlasNative.Say("atlas:rebase RESULT REFUSED " + missing); throw new InvalidOperationException("atlas:rebase RESULT REFUSED " + missing); }
             if (RebaseNative.Version() <= 0) throw new InvalidOperationException("native rebase off");
             sResult = null; sQueued = sCommand = (text ?? "").Trim();
             return "queued";
@@ -124,7 +127,7 @@ namespace Atlas
             // done: a result is in; fail: a FAIL (a REFUSED wrote nothing: the round trip may be refused by the binade rule)
             r["done"] = !busy && sResult != null; r["fail"] = !busy && sResult != null && sResult.StartsWith("RESULT FAIL");
             r["result"] = sResult ?? ""; r["command"] = sCommand ?? "";
-            int damaged = 0; try { damaged = RebaseNative.Damaged(); } catch (Exception) { }
+            int damaged = 0; if (AtlasNative.Has(AtlasNative.kRebase)) { try { damaged = RebaseNative.Damaged(); } catch (Exception) { } }
             r["damaged"] = damaged != 0;
             return r;
         }

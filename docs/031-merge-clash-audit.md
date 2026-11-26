@@ -445,3 +445,49 @@ or levels != 11, rolls back to the old root with exactly the old set (verified, 
 `rundll32 atlas.asi,AtlasSelfCheckPhysics` on fake memory: 14 PASS. The start line did not change (still 0.3.9): the
 queues tell this build from 7c27eee by sha256. Staged: s3 `game-copy/atlas-main4/` and `game-copy/mod-sets/atlas-main4/`.
 Game proof: T4 in s3 queue `atlas-oop-1126` (G-442, G-447).
+
+## 12. Internal calls never registered in the game: the domain offset (2026-11-26, 0.3.10)
+
+**Symptom.** s3 job `atlas-main-smoke-1126` / `atlas-main-smoke-on-sv` (0.3.6, Probe=1) crashed twice at its first
+`reflect_call Atlas.PagedLots.Start(["inspect"])`: `C0000005` at EIP 0, called from the Mono runtime (`0xE526C4`).
+`atlas.log` ends after `p1 self-check: PASS`; `paged lots: probe on` never appears. No Atlas internal call was ever
+registered in any game run so far (no `probe on`, `internal calls registered`, `script calls registered` or
+`atlas:log native on` line in any captured `atlas.log`).
+
+**Cause (verified, V-031-1..3).**
+- V-031-1 (crash dump, `ApexRadiance_Crash.dmp` of run 1432): the P1 boot thread (start `atlas.asi+0x1CF0` = `Boot`,
+  frame `sub esp, 0x228`) is alive at the crash, in `NtDelayExecution` with 0x364 bytes of stack: it was still sleeping
+  in the domain wait ~105 s after start, long after the world loaded.
+- V-031-2 (capstone, Steam 1.67): `[0x11EE514]` is the host object H (stored at `0xD7F360`); `[0x11D4BBC]` = H+8 (stored
+  at `0xD7F37E` after the host's init returned true). `MonoScriptHost_Init 0xD7E560` (vtable `0x108B690` slot 4, the
+  vtable the ctor writes at H+8) runs with `this` = H+8 (it passes `[esi-8]` = H as the host) and writes
+  `mono_interp_init`'s domain to `[this+0xAC4]` at `0xD7E616`; `0xD710A0` (`mono_array_new` caller through
+  `[0x11D4BBC]`) reads it there. So the domain is **H+0xACC**. Nothing in TS3W.exe writes H+0xAC4 (= interface+0xABC):
+  every Atlas wait (`pagedlots.cpp`, `oop.cpp`, `rebase.cpp`, `rings.cpp`, `freeze.cpp`, `seedsims.cpp` and the
+  always-on `AtlasNative::Log` of `atlas.cpp`) read H+0xAC4 and could never end. docs/104 of sims3-modernization calls
+  the interface "host"; the offset was copied onto H.
+- V-031-3 (dump + s3 off runs): on TS3's Mono the **first** call of an unregistered internal call throws
+  `MissingMethodException` (the Probe=0 smoke runs survived `PollTask.Start`'s `Native.Version()` at world load), the
+  **second** jumps to address 0. Run 1432: `PollTask.Start` at world load (threw, caught), then `PagedLots.Start` ->
+  `Native.Version()` -> EIP 0. Every "try the call, catch, retry later" probe in the script half was a crash on its
+  second call (PollTask/Rings/Rebase start at the second world load, `WorldQuit`, `Freeze.BootLate`, `AtlasNative.Say`).
+
+Not the cause: Apex's loader (the wait itself is correct code, verified in the 0.3.6 disassembly; `atlas.asi` loaded at
+`0x6AC00000`, its thread ran), the assembly name (`AtlasMod`, class `Atlas.Native` matches the registered names), a
+loader-lock deadlock (the thread sleeps, it does not wait on a lock), the extraAsi order.
+
+**Fix (0.3.10).** `atlas_icall.h` / `atlas.cpp` `AtlasIcallsAdd(group, who, calls, n)`: the one wait and registration
+path for all seven groups. 5 ms poll on `[[0x11EE514]+0xACC]`, a line `atlas:icalls <who> waiting <s> s: host ..., domain
+[host+0xACC] = 0` every 10 s, `atlas:icalls <who> SKIP no script domain in 600 s ...` at the timeout, then
+`mono_add_internal_call` for the group under one lock and the group's flag bit, line `atlas:icalls <who>: <n> registered
+<ms> ms after start of wait (domain 0x...), group <g> flag set`. The first group also registers
+`Atlas.AtlasNative::Registered(group)`. Script half: `AtlasNative.Has(group)` calls `Registered` the first time inside a
+catch, once per process (missing = every group off, never called again), then asks the group's flag; every entry point
+that used to probe by calling (`PollTask.Start`, `PagedLots.Start` / `Run` / `Say` / `WorldQuit` / save drain, `Oop`,
+`RebaseTask`, `Rebase.Start` / `Say` / `State`, `RingsTask.Start`, `Rings.Say` / `Leftovers`, `Freeze.Boot` / `Say`,
+`SeedSims.On` / `Say`, `AtlasNative.Say`) asks `Has` first. Probe work without the flag returns or throws
+`p1: RESULT REFUSED <why>` (and logs it through `AtlasNative.Say` when that group is there) instead of crashing.
+Groups: 1 log, 2 p1, 3 oop, 4 freeze, 5 rebase, 6 rings, 7 seed. Self-checks unchanged and PASS (p1 30, loader A 20,
+W8192 212, rings 41, rebase 195, physics 14; script self-tests freeze 202, savebracket 17, seedsims 53333). Not proven in
+the game yet: one smoke-on run (s3 queue `atlas-main-smoke-1126`, which now waits for `paged lots: probe on` before its
+first `reflect_call`). Staged: s3 `game-copy/atlas-main5/` and `game-copy/mod-sets/atlas-main5/`.

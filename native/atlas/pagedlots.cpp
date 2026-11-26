@@ -28,6 +28,7 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
+#include "atlas_icall.h"
 
 #define P1_VERSION 2 // 2: loader A commands (loadera.inl)
 extern const int g_verP1 = P1_VERSION;  // atlas.cpp start line
@@ -156,7 +157,7 @@ extern "C" void CALLBACK AtlasSelfCheck(HWND, HINSTANCE, LPSTR, int) { SelfCheck
 static const DWORD kHostStamp = 0x52DEC247, kHostSize = 0x00E5A000;
 static const DWORD kWorldMgrPP = 0x011ECBC4, kObjSvcPP = 0x011DC350, kScriptHostPP = 0x011EE514, kLastIdP = 0x011D8900;
 static const DWORD kLotVtable = 0x01065268, kScriptCtxVtable = 0x01043F8C, kPkgVtable = 0x00FB2600;
-static const DWORD aAddIcall = 0x00E82550, aNewTagged = 0x004E41F0, aNew = 0x004E4170, aPkgCtor = 0x004A8F70;
+static const DWORD aNewTagged = 0x004E41F0, aNew = 0x004E4170, aPkgCtor = 0x004A8F70;
 static const DWORD aCtxCtor = 0x007D76F0, aCtxDtor = 0x007D7760, aSetInit = 0x00936EB0, aSetFill = 0x009375A0, aSetMode = 0x00936DB0, aSetDtor = 0x00936CE0;
 static const DWORD aWriterCtor = 0x007D3F70, aWriterInit = 0x007D4420, aWriterDtor = 0x007D3EC0, aReaderCtor = 0x007D3C30, aReaderDtor = 0x007D3C60;
 static const DWORD aTableCtor = 0x007D69B0, aTableDtor = 0x007D6660, aTableSave = 0x007D6710, aTableLoad = 0x007D71C0;
@@ -822,13 +823,7 @@ static DWORD WINAPI Boot(LPVOID) {
   DWORD size = *(const DWORD*)(nt + 0x50);
   if (g_stamp != kHostStamp || size != kHostSize) { Log("paged lots: SKIP not TS3W.exe Steam 1.67 (link stamp 0x%08X, image size 0x%08X); EA 1.69 is not mapped", g_stamp, size); return 0; }
   if (!SelfCheck()) { Log("paged lots: SKIP self-check failed"); return 0; }
-  // the script host's domain exists once Mono is up (host = [0x11EE514], domain at +0xAC4)
-  for (int i = 0; i < 1200; i++, Sleep(500)) {
-    DWORD host = RD(kScriptHostPP);
-    if (host && Readable(host + 0xAC4, 4) && RD(host + 0xAC4)) break;
-    if (i == 1199) { Log("paged lots: SKIP no script host in 600 s"); return 0; }
-  }
-  static const struct { const char* name; const void* fn; } kIcs[] = {
+  static const AtlasIcall kIcs[] = {
     { "Atlas.Native::Version", (const void*)IcVersion }, { "Atlas.Native::Log", (const void*)IcLog }, { "Atlas.Native::Poll", (const void*)IcPoll },
     { "Atlas.Native::PollArg", (const void*)IcPollArg }, { "Atlas.Native::LotCount", (const void*)IcLotCount }, { "Atlas.Native::LotObject", (const void*)IcLotObject },
     { "Atlas.Native::Inspect", (const void*)IcInspect }, { "Atlas.Native::OutBegin", (const void*)IcOutBegin }, { "Atlas.Native::OutWrite", (const void*)IcOutWrite },
@@ -840,7 +835,7 @@ static DWORD WINAPI Boot(LPVOID) {
     { "Atlas.Native::LoadAAbort", (const void*)IcLoadAAbort }, { "Atlas.Native::LoadAPath", (const void*)IcLoadAPath },
     { "Atlas.Native::LoadAStatus", (const void*)IcLoadAStatus }, { "Atlas.Native::LoadAHurry", (const void*)IcLoadAHurry },
     { "Atlas.Native::LoadASaveDrain", (const void*)IcLoadASaveDrain } };
-  for (int i = 0; i < (int)(sizeof kIcs / sizeof kIcs[0]); i++) ((void(__cdecl*)(const char*, const void*))(DWORD_PTR)aAddIcall)(kIcs[i].name, kIcs[i].fn);
+  if (!AtlasIcallsAdd(kIcGroupP1, "p1", kIcs, (int)(sizeof kIcs / sizeof kIcs[0]))) { Log("paged lots: SKIP internal calls not registered"); return 0; }
   Log("paged lots: probe on (Probe=1, FarM=%d), %d internal calls registered, command file atlas-cmd.txt next to the asi", g_farM, (int)(sizeof kIcs / sizeof kIcs[0]));
   wcscpy(g_laIni, ini);
   AtlasPatchRegister("loader-a", LoaderAInstall);

@@ -71,6 +71,7 @@ namespace Atlas
         {
             Halt();
             int live;
+            if (!AtlasNative.Has(AtlasNative.kRings)) return; // never call a missing internal call (AtlasNative.cs)
             try { live = RingsNative.Tick(); } catch (Exception) { return; } // native half absent or every switch off
             if (live == 0) return;
             Rings.CloudsClear(null);
@@ -124,7 +125,7 @@ namespace Atlas
 
         public static void Say(string line)
         {
-            try { RingsNative.Say(line); } catch (Exception) { }
+            if (AtlasNative.Has(AtlasNative.kRings)) { try { RingsNative.Say(line); } catch (Exception) { } }
         }
 
         public static void Fault(string step, Exception e)
@@ -399,7 +400,8 @@ namespace Atlas
         {
             Dictionary<string, object> r = new Dictionary<string, object>();
             r["clouds"] = sClouds.Count;
-            try { r["d0"] = RingsNative.Count(100); r["shown"] = RingsNative.Count(5); } catch (Exception e) { r["error"] = e.GetType().Name; }
+            if (!AtlasNative.Has(AtlasNative.kRings)) r["error"] = "not registered";
+            else try { r["d0"] = RingsNative.Count(100); r["shown"] = RingsNative.Count(5); } catch (Exception e) { r["error"] = e.GetType().Name; }
             return r;
         }
     }

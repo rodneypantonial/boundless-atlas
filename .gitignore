@@ -36,3 +36,6 @@ bin/
 obj/
 node_modules/
 probe-out/
+
+# Agent worktrees
+.claude/worktrees/

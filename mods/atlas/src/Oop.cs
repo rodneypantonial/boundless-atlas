@@ -46,6 +46,7 @@ namespace Atlas
 
         public static void Report(bool wait)
         {
+            if (!AtlasNative.Has(AtlasNative.kOop)) return; // never call a missing internal call (AtlasNative.cs)
             try { Native.OopState(); }
             catch (Exception) { return; } // Oop=0, no asi, or the calls are not registered yet: nothing swapped
             if (!sGateAdded)
@@ -98,13 +99,14 @@ namespace Atlas
 
         public static void WorldQuit()
         {
-            try { Native.OopWorldQuit(); } catch (Exception) { }
+            if (AtlasNative.Has(AtlasNative.kOop)) { try { Native.OopWorldQuit(); } catch (Exception) { } }
         }
 
         // Once per session each: the stand-down and the host-loss notice.
         public static void NoticeIfNeeded()
         {
             int s;
+            if (!AtlasNative.Has(AtlasNative.kOop)) return;
             try { s = Native.OopState(); } catch (Exception) { return; }
             int state = s & 0xFF, check = s >> 8;
             if (state == 3 && !sToldStoodDown)

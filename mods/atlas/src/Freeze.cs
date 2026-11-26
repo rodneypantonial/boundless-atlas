@@ -104,6 +104,7 @@ namespace Atlas
         {
             if (sBooted) return;
             int on, verbose;
+            if (!AtlasNative.Has(AtlasNative.kFreeze)) return; // never call a missing internal call (AtlasNative.cs); BootLate asks again
             try { on = FreezeNative.Switch("FreezeLeftBehind"); verbose = FreezeNative.Switch("Verbose"); }
             catch (Exception) { return; }  // calls not registered: switch off, or the asi not there (yet); retried at app start
             sBooted = true;
@@ -128,7 +129,7 @@ namespace Atlas
         // late registration of the native calls: the tuning loader may run before atlas.asi registered them
         public static void BootLate() { if (!sBooted) Boot(); }
 
-        internal static void Say(string line) { try { FreezeNative.Log(line); } catch (Exception) { } }
+        internal static void Say(string line) { if (AtlasNative.Has(AtlasNative.kFreeze)) { try { FreezeNative.Log(line); } catch (Exception) { } } }
         static void Verbose(string kind, string line) { if (sVerbose && sLines.Allow(kind)) Say("atlas:freeze v " + kind + " " + line); }
         static void Error(string step, ulong id, Exception e)
         {
