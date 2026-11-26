@@ -181,6 +181,10 @@ objects are not lost, they are in the page folder, but vanilla cannot read them.
 stamp of that new save no longer matches (§6) and the pages become orphans for it; the older save and its pages stay
 usable.
 
+With a seed-only population (s3 docs/361) the households of far lots are in the save only once they are promoted,
+so "their households living there" above holds for promoted and EA households; the no-mod contract for Sims and
+relationships is s3 docs/361 §2.4.
+
 **Leaving the mod cleanly: "unpack".** A command pages every lot in and saves (option A once). It needs the
 memory to hold the whole world, so it works at 2048 m and 4096 m and may not at 8192 m [inferred]; there the offline
 writer (§11 B5) in its splice form would be the way.

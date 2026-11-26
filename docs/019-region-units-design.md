@@ -442,6 +442,13 @@ freezes the Sims at home.
   [inferred from the `TravelDB.package` role, s3 docs/15]. If EA's path cannot do either, the fallback is
   Rodney's earlier option: the household present crosses together.
 - **Sidecar.** One line per world: state (frozen or far), leave time, household Sim ids in it. No Sim data.
+- **No-mod load (Rodney 2026-11-26, s3 docs/361 §2.4).** "If world is loaded without the mod, we should move sims
+  back to main world." So a left-behind Sim's EA record is **not** in the frozen world's `.nhd`: at the switch it
+  is written as a member of its household on the home lot of the main world, with EA's travel-return path, and
+  only its placement (region world, lot, position, leave time) is kept by us, in a placement file. This removes
+  point (2) of "New against EA" above and replaces it with: run EA's return for one Sim, and hold that member out
+  of the main world while the placement stands (s3 docs/361 S3, Q7). The frozen world still holds its lots and
+  NPCs as saved. If S3 fails, the fallback is unchanged: the household crosses together.
 
 ## 5. Caps beaten, per option
 
@@ -510,7 +517,8 @@ Order: S1 now (no game, no dependency), RG-F's static half beside it. RG-1 and R
     region's residents are `G(region seed, lot, sim time)` with no record in the `.sims3`, the sidecar or memory;
     a household becomes a normal EA household once anything outside the generator touches it. It covers point 3
     for generated Sims and docs/012 open 2, costs nothing in budget B (§H), and is free to freeze (§4.3). Open
-    there: Rodney's answer on a no-mod load showing far towns without residents, and static check S1.
+    there: static checks S1 and S3, and two questions for Rodney (Q6 no-mod path of one 8192 m world, Q7 aging
+    of a left-behind Sim).
 
 ## 9. Claims
 
