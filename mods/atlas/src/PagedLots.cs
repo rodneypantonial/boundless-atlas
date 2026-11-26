@@ -21,6 +21,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using Sims3.Gameplay.Abstracts;
 using Sims3.Gameplay.Actors;
 using Sims3.Gameplay.ActorSystems;
@@ -76,6 +77,8 @@ namespace Atlas
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int LoadAStatus();
         // releases every parked proxy now (a household, selected or unknown Sim near or referring to the lot); 1 = done
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int LoadAHurry(string why);
+        // the save prefix (SaveDrainHook): -1 is loader A on (0) / off (-1); 1 latch + release all, 2 count, 0 unlatch
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int LoadASaveDrain(int phase);
     }
 
     public class Instantiator
@@ -202,7 +205,7 @@ namespace Atlas
 
     public static class PagedLots
     {
-        public const string kScriptBuild = "loadA-3"; // read back by the harness (atlas.log "script half ready")
+        public const string kScriptBuild = "loadA-4"; // read back by the harness (atlas.log "script half ready")
         public const int kCmdInspect = 1, kCmdOut = 2, kCmdDrop = 3, kCmdIn = 4, kCmdVerify = 5, kCmdRun = 6, kCmdStatus = 7, kCmdClean = 8, kCmdLoadA = 9;
         static readonly string[] kWords = { "", "inspect", "out", "drop", "in", "verify", "run", "status", "clean", "loadA" };
         static readonly string[] kPicks = { "same", "small", "median", "dense" };
@@ -881,6 +884,35 @@ namespace Atlas
             if (sSaveHook) return;
             try { LoadSaveManager.ObjectGroupSaving += OnGroupSaving; sSaveHook = true; }
             catch (Exception e) { Say("atlas:loadA save-hook-failed lot=0x0000000000000000 LoadSaveManager.ObjectGroupSaving not hooked: " + e.GetType().Name); }
+            int on;
+            try { on = Native.LoadASaveDrain(-1); } catch (Exception) { on = -1; }
+            if (on != 0) return; // LoaderA=0 or shape check failed: EA's save methods stay as they are
+            string a = SaveDrainHook.Swap("SaveGame"), b = SaveDrainHook.Swap("SaveTravel");
+            if (a != null || b != null) Say("atlas:loadA save-hook-failed lot=0x0000000000000000 save prefix: SaveGame " + (a ?? "ok") + ", SaveTravel " + (b ?? "ok"));
+            else Say("atlas:loadA save-hook lot=0x0000000000000000 prefix on LoadSaveManager.SaveGame and SaveTravel");
+        }
+
+        // Inside the save prefix, in the save task (docs/023 §9.10.1): no new park or call (latched), every parked node
+        // released, then one yield per pass until EA's own pass has initialised every released node (none left at state
+        // 0 or 1), at most 10 passes. The save goes on either way; ObjectGroupSaving stays as the last net.
+        internal static void SaveDrain(string what)
+        {
+            int left;
+            try { left = Native.LoadASaveDrain(1); } catch (Exception) { return; }
+            if (left == -2) return; // loader A not in flight
+            int passes = 0;
+            try
+            {
+                while (left > 0 && passes < 10) { Simulator.Sleep(0); passes++; left = Native.LoadASaveDrain(2); }
+            }
+            catch (Exception e) { Say("atlas:loadA save-drain-failed lot=0x" + sLot.ToString("X16") + " yield threw " + e.GetType().Name + " (" + what + ")"); }
+            Say("atlas:loadA save-drain lot=0x" + sLot.ToString("X16") + " passes=" + passes + " left=" + left + " (" + what + ")");
+            if (left != 0) Say("atlas:loadA save-drain-timeout lot=0x" + sLot.ToString("X16") + " " + left + " released nodes not initialised after " + passes + " passes; the " + what + " goes on");
+        }
+
+        internal static void SaveDrainEnd()
+        {
+            try { Native.LoadASaveDrain(0); } catch (Exception) { }
         }
 
         static void OnGroupSaving(IScriptObjectGroup group)
@@ -1049,6 +1081,64 @@ namespace Atlas
             if (n < 0) return "REFUSED native clean " + n;
             sStage = kNone; sLot = 0; sBefore = null;
             return "PASS clean " + n + " files";
+        }
+    }
+
+    // Prefix on the static forwarders Sims3.SimIFace.LoadSaveManager.SaveGame / SaveTravel, which every save path calls
+    // (menu, autosave, travel saves of GameStates, NRaas Saver and Traveler) before the native save. Installed the way
+    // ts3fixes installs its hooks (Fixes.SwapMethod): the target's MonoMethod header goes to the *Orig stub, the hook's
+    // header to the target (name word and access bits kept). Only with LoaderA=1, before the first call.
+    public static class SaveDrainHook
+    {
+        public static uint SaveGameHook(LoadSaveFileInfo info, bool bIsTravelling)
+        {
+            PagedLots.SaveDrain(bIsTravelling ? "travel save (SaveGame)" : "save");
+            try { return SaveGameOrig(info, bIsTravelling); }
+            finally { PagedLots.SaveDrainEnd(); }
+        }
+        public static uint SaveGameOrig(LoadSaveFileInfo info, bool bIsTravelling) { throw new InvalidOperationException("SaveDrainHook stub not swapped"); }
+
+        public static uint SaveTravelHook()
+        {
+            PagedLots.SaveDrain("travel save");
+            try { return SaveTravelOrig(); }
+            finally { PagedLots.SaveDrainEnd(); }
+        }
+        public static uint SaveTravelOrig() { throw new InvalidOperationException("SaveDrainHook stub not swapped"); }
+
+        const int kMethodHeader = 40, kNameOffset = 0x18, kSlotOffset = 0x1C, kCodeOffset = 0x14;
+        const BindingFlags kStatic = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+
+        // null when the swap went in, else why not
+        internal static string Swap(string name)
+        {
+            try
+            {
+                MethodInfo t = typeof(LoadSaveManager).GetMethod(name, kStatic), h = typeof(SaveDrainHook).GetMethod(name + "Hook", kStatic), o = typeof(SaveDrainHook).GetMethod(name + "Orig", kStatic);
+                if (t == null || h == null || o == null) return "not found";
+                if (t.IsVirtual) return "virtual";
+                if (Marshal.ReadInt32(new IntPtr(t.MethodHandle.Value.ToInt32() + kCodeOffset)) != 0) return "already compiled";
+                if (t.GetParameters().Length != h.GetParameters().Length || t.ReturnType != h.ReturnType) return "signature differs";
+                Copy(t, o);
+                IntPtr s = new IntPtr(o.MethodHandle.Value.ToInt32() + kSlotOffset); // the stub is only called directly (ts3fixes StubDirect)
+                Marshal.WriteInt32(s, Marshal.ReadInt32(s) | ~0xFFF);
+                Copy(h, t);
+                return null;
+            }
+            catch (Exception e) { return e.GetType().Name; }
+        }
+
+        // the header of from onto to, except to's name word and access bits (ts3fixes Fixes.SwapMethod, KeepAccess)
+        static void Copy(MethodInfo from, MethodInfo to)
+        {
+            IntPtr f = from.MethodHandle.Value, d = to.MethodHandle.Value;
+            byte[] src = new byte[kMethodHeader], own = new byte[kMethodHeader];
+            Marshal.Copy(f, src, 0, kMethodHeader);
+            Marshal.Copy(d, own, 0, kMethodHeader);
+            const int access = (int)MethodAttributes.MemberAccessMask;
+            src[0] = (byte)((src[0] & ~access) | (own[0] & access));
+            Marshal.Copy(src, 0, d, kNameOffset);
+            Marshal.Copy(src, kNameOffset + 4, new IntPtr(d.ToInt32() + kNameOffset + 4), kMethodHeader - kNameOffset - 4);
         }
     }
 }

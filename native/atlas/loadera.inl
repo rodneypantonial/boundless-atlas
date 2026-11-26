@@ -38,9 +38,9 @@
 // script half refuses a loadA when the active household is unknown. [Experimental] HouseholdToo has no effect.
 
 static int g_loaderA, g_budgetMs = 3, g_laVerbose;
-static const int kLaVersion = 3;              // read back by the start line
+static const int kLaVersion = 4;              // read back by the start line
 
-// Logging (docs/023 §9.9 "Log lines"): one line per stage change, decision, refusal, fallback or fault, as
+// Logging (docs/023 §9.10 "Log lines"): one line per stage change, decision, refusal, fallback or fault, as
 // "atlas:loadA <code> lot=0x<id> <text>". Each code prints its first kLaRepeat lines per session, then is counted
 // (the summary and status lines print the suppressed count). Per-tick detail only with [PagedLots] Verbose=1.
 static const int kLaRepeat = 5, kLaRepeatVerbose = 2000;
@@ -73,6 +73,7 @@ static struct {
   double w1Ms, waitMs, callMs, parkMs, sceneMs, excessMs, maxExcessMs, baseTick, lastStep, begun;
   LaNode* nodes; DWORD* byAddr; int count, next, released, perTick, maxPerTick, every, stepNo, ticks, waitTicks, lost, unparked, foreign;
   BYTE dirty, eaDirty; int dirtyFixes; bool hurry, releasedLast;
+  bool saving;                               // a save is in the LoadSaveManager prefix: no new park, no call
   DWORD foreignIdLo, foreignIdHi;            // the first node left to EA (logged)
 } la;
 static u64 la_lotId() { return la.h.lotId; }
@@ -213,6 +214,7 @@ static int LotIds(DWORD lot, u64** out) {
   return k;
 }
 static void LoaderAAfter(DWORD lot) {
+  if (la.saving) { la.unparked = 1; LaLog("no-park", "a save is draining; EA inits the lot on the next tick"); return; }
   double t = Now();
   u64* ids = NULL;
   int nIds = LotIds(lot, &ids);
@@ -315,6 +317,7 @@ static int LoadAStep() {
     return 1;                                // the call goes on the next tick: a stage per tick
   }
   if (la.state == 2) {
+    if (la.saving) return 1;                 // the call waits for the save (LoadASaveDrain)
     const char* busy = Busy(); if (busy) { Finish(0); lac.refused++; LaLog("refused", "%s (before the call)", busy); return -2; }
     if (ListWalk(la.host, NULL, 0) < 0) return EaPath("pending list not sane before the call");
     la.lot = FindLot(la.h.lotId);
@@ -400,6 +403,7 @@ static bool Bytes(DWORD a, const char* hex) {
 }
 
 static int LaSelfCheck();
+static int Uninit(DWORD H);
 static void LoaderAInit(const wchar_t* ini) {
   g_loaderA = (int)GetPrivateProfileIntW(L"PagedLots", L"LoaderA", 0, ini);
   g_budgetMs = (int)GetPrivateProfileIntW(L"PagedLots", L"BudgetMs", 3, ini);
@@ -464,10 +468,13 @@ static int LaSelfCheck() {
   Chk(g_fakeInitCount == 2 && g_fakeInits[0] == 1 && g_fakeInits[1] == 9 && RD(c + kNodeState) == kParked, "loadA: a tick inits only the nodes that are not parked");
   la.next = 0; la.released = 0; la.lost = 0;
   Chk(Release(H, 2) == 2 && RD(b + kNodeState) == 0 && RD(c + kNodeState) == 0 && RD(d + kNodeState) == kParked, "loadA: release two, in bind order");
-  Chk(Pending(H) == 2, "loadA: two released nodes pending");
+  Chk(Pending(H) == 2 && Uninit(H) == 2, "loadA: two released nodes pending");
   g_fakeInitCount = 0; FakeTick(H);
   Chk(g_fakeInitCount == 2 && g_fakeInits[0] == 2 && g_fakeInits[1] == 3, "loadA: the tick inits the released two in order");
   Chk(Pending(H) == 0, "loadA: nothing pending after the tick");
+  Chk(Uninit(H) == 2, "loadA: save drain counts state 1 (in the init map) as not done");
+  FakeTick(H);
+  Chk(Uninit(H) == 0, "loadA: save drain done once the released nodes moved past state 1");
   FakeUnlink(d);                               // a parked node taken off the list by someone else
   Chk(Release(H, 8) == 0 && la.lost == 1 && RD(d + kNodeState) == kParked, "loadA: a node gone from the list is not written");
   free((void*)(DWORD_PTR)d);
@@ -513,6 +520,34 @@ static int __cdecl IcLoadAAbort() { return LoadAAbort(); }
 static int __cdecl IcLoadAPath() { return la.path; }
 static int __cdecl IcLoadAStatus() { return LoadAStatus(); }
 static int HurryImpl(const void* why) { char w[160]; Str(why, w, sizeof w); return LoadAHurry(w); }
+// Released nodes EA has not initialised yet: present and at state 0 (not moved yet) or 1 (in the init map). Leaves
+// e.done alone (Pending's bookkeeping).
+static int Uninit(DWORD H) {
+  if (!la.nodes || !Present(H)) return 0;
+  int n = 0;
+  for (int i = 0; i < la.next; i++) { LaNode& e = la.nodes[i]; if (e.released && e.present && RD(e.node + kNodeState) <= 1) n++; }
+  return n;
+}
+
+// The prefix on LoadSaveManager.SaveGame / SaveTravel (docs/023 §9.10.1). phase -1: is loader A on (0) or not (-1);
+// 1: latch "saving" (no new park, no call), release everything, return the uninit count (-2 when nothing is in flight);
+// 2: the uninit count after a yield; 0: unlatch.
+static int LoadASaveDrain(int phase) {
+  if (phase == -1) return g_loaderA && g_laShape ? 0 : -1;
+  if (phase == 0) { la.saving = false; return 0; }
+  if (phase == 1) {
+    la.saving = true;
+    if (la.state < 2) return -2;
+    if (la.next < la.count) { la.hurry = true; ReleaseAll("hurry (a save is in the save prefix)"); }
+  }
+  return la.state >= 3 ? Uninit(la.host) : 0;
+}
+static int __cdecl IcLoadASaveDrain(int phase) {
+  int r = -99;
+  __try { r = LoadASaveDrain(phase); } __except (Fault("LoadA", GetExceptionInformation())) { r = -99; }
+  return r;
+}
+
 static int __cdecl IcLoadAHurry(const void* why) {
   int r = -99;
   __try { r = HurryImpl(why); } __except (Fault("LoadA", GetExceptionInformation())) { r = -99; }

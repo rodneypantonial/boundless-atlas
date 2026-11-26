@@ -721,13 +721,13 @@ paged in the first place.
 | `0xD77BDC` | find-by-id in `0xD77BA0` (slot `0x108B83C`): walks the ring comparing `+0x18` / `+0x1C`, no state test | lookups by id find parked nodes | [verified] |
 | `0xD781D0` | list free, called once from `0xD7CDC6` (`lea ecx,[esi+0xBD8]`, host reset): frees every node whatever its state | a parked node at teardown is freed, never initialised | [verified] |
 
-The eleven shape rows (the ten above it plus `0xD7F82C`) are checked byte for byte at start (`atlas:loadA start version 3
+The eleven shape rows (the ten above it plus `0xD7F82C`) are checked byte for byte at start (`atlas:loadA start version 4
 LoaderA=1 BudgetMs=3 Verbose=0 shape 11/11 self-check PASS: on`); any mismatch sends every
 `loadA` to EA's path. No byte of the game is written, no detour; S3PP's entry detour on `0xD80BC0` and s3
 `[HostMapIterFix]` (`0xD814B6`) do not touch the checked bytes, and sims3-modernization has no patch at any of them
 [verified grep of its native and mod sources].
 
-**Self-check (synthetic, `rundll32 atlas.asi,AtlasLoaderASelfCheck`, and at start with `Probe=1`): PASS, 18 checks.**
+**Self-check (synthetic, `rundll32 atlas.asi,AtlasLoaderASelfCheck`, and at start with `Probe=1`): PASS, 20 checks.**
 A fake host with EA's ring layout and a fake tick (0 -> init and 1, 1 -> 3, 3 erased, other states skipped): only
 the nodes appended after the old tail, at state 0 and with a page id are parked; a foreign node appended after the
 old tail stays at 0, is counted and is initialised by the next tick (a mutation that drops the id test fails 4
@@ -760,7 +760,9 @@ object unless `[PagedLots] Verbose=1`; each code prints its first 5 lines per se
 | `status` | `status` command (never limited) | state, counters of this run, and session counters: runs, path A / EA, refused, hurry, faults, stuck, worst init excess, worst total |
 | `trace-batch` | `Verbose=1` only, one per release tick | tick ms, released, next, per tick |
 | `script-result` / `script-summary` | script half after each `loadA` | native code, path, ticks, wall ms / saves started, hurries, first hurry reason |
-| `world-quit` / `save-hook-failed` | script half | |
+| `world-quit` / `save-hook` / `save-hook-failed` | script half; `save-hook` once at start when the save prefix went in (§9.10.1) | |
+| `save-drain` | the save prefix, only when loader A is in flight: `passes=N left=M (save / travel save)` | passes, nodes left |
+| `save-drain-timeout` / `save-drain-failed` | 10 passes and still uninit nodes / a yield threw; the save goes on | count |
 
 Faults inside the call keep the probe's `p1: native fault .. in LoadA, step '..'` line. The call itself still logs the
 probe's `p1 time in:` line (`file` = W1 on the worker).
@@ -774,7 +776,7 @@ probe's `p1 time in:` line (`file` = W1 on the worker).
    W1 buffer to the call (memory stream) is not built.
 4. Save: two nets release everything before or inside a save (rule review fixes above); no save is held back. A
    save that walks the pending list before its first object group, started outside `OptionsModel` and inside the
-   one tick before our check, would still meet state 4. Answered in §9.9.1: the save never walks the list, but travel
+   one tick before our check, would still meet state 4. Answered in §9.10.1: the save never walks the list, but travel
    saves and a task-order race write parked objects without their init; the fix is a prefix on the save forwarders. The queue
    saves once mid-release (dense lot, harness pace 1 node every 10 ticks) and reloads that save.
 5. One lot at a time (the probe has one page); "between lots" is a design rule here, not exercised.
@@ -783,7 +785,7 @@ probe's `p1 time in:` line (`file` = W1 on the worker).
 7. `BudgetMs` governs the release batch only; the budget does not cover the call.
 8. The batch time is the whole tick minus the 20-tick base: other work in the tick counts as init cost.
 
-#### 9.9.1 Gap 4 answered: saves with parked nodes (static, 2026-11-26)
+#### 9.10.1 Gap 4 answered: saves with parked nodes (static, 2026-11-26)
 
 Static only, Steam 1.67 `game-copy/bin/TS3W.exe` (capstone), the local script decompile and the NRaas source clone
 (read, not copied). No game run.
@@ -818,7 +820,7 @@ call `0x742A95` -> `0xAB1030`; no simulate pass runs inside it) [verified unless
 
 - **The save never reads the pending list.** None of the save-side callees above (`0x769CB0`, `0x769D40`, `0x769E60`,
   `0x769F80`, `0x94ED90`, `0x94F3D0`, `0x94F600`, `0x94F640`, `0x937100`) touches `H+0xBD8`, `+0xBDC` or `+0xBE4`
-  [verified bodies]; the readers of those words (§9.8.2, §9.9 hook table) are bind, init, destroy queue, find-by-id and
+  [verified bodies]; the readers of those words (§9.8.2, §9.10 hook table) are bind, init, destroy queue, find-by-id and
   teardown, none on this path [verified for the save wrappers; not a whole-program proof]. State 4 or 0 at save time
   writes the same bytes.
 - **A parked object is saved anyway.** It is in the lot's native object list (5c, 5d), and `SaveObject`'s `GetProxy`
@@ -855,6 +857,19 @@ yields one step earlier in both `SaveGameSynchronous` and `SwitchWorlds` (GameSt
 hit: log `release-all .. save-uninit N` and count it. Keep the `ObjectGroupSaving` net as the last line; a parked
 node found there means the prefix was bypassed. Order: this prefix runs before s3 docs/353 H2, which must not yield.
 
+**Built (2026-11-26, not run):** `SaveDrainHook` in `mods/atlas/src/PagedLots.cs` swaps the two forwarders the way
+ts3fixes installs its hooks (`Fixes.SwapMethod`: the target's MonoMethod header to the `*Orig` stub, the hook's
+header to the target, name word and access bits kept, the stub only called directly), only with `LoaderA=1` and a
+passed shape check (native `LoadASaveDrain(-1)`), and only before the first call (code pointer `+0x14` still 0).
+`SaveGameHook` / `SaveTravelHook` call `LoadASaveDrain(1)` (latch `saving`: no new park, the state-2 call waits;
+release all), then `Simulator.Sleep(0)` and `LoadASaveDrain(2)` until no released node is present at state 0 or 1,
+at most 10 passes, log `atlas:loadA save-drain lot=.. passes=N left=M`, and `save-drain-timeout` when M > 0; the
+latch is dropped in `finally` after EA's body. State 1 counts as not done although `0xD7FE80` runs the init map in
+the same pass: one extra pass, no reading of when the node leaves state 1 needed. Self-check: `Uninit` counts 0 and
+1 and is 0 once the nodes moved on (20 checks). `ObjectGroupSaving` stays as the last net. Open: whether EA's save
+writes the save task's own frames (our hook's frame is on its stack during the yields) is not read; a stacked hook on
+the same forwarders (s3 docs/353 H2, not built) chains, the later swap runs first.
+
 Forcing the pass synchronously (no yield) is possible but not proposed: with `ecx = H`, call `0xD80620`,
 `0xD80BC0(0)` and `0xD7FE80` (plus `0xD74800`, `0xD7F8B0` when the word at interface `+0xA2C` is <= 0), as
 `0xD81CED..0xD81D14` does. That runs EA's pending work for every node early and nests `Init` calls inside the save
@@ -864,6 +879,6 @@ are not read [open].
 Claims: V-023-17 `OptionsModel.SaveGame` sets the flag at :513 before either branch; the travel saves call
 `SaveTravel` directly and never set it. V-023-18 native save order 1-6 above: first `ObjectGroupSaving` at 5c, all
 field writes at 5f. V-023-19 no save-side callee reads the pending list or node state. V-023-20 a parked object is
-indexed and serialized through `GetProxy` without its `PostLoad`. I-023-12 a host init pass between our tick release
-and a flagged save's write depends on task order. I-023-13 `lot+0x75` means the lot has a script group. Proposed for
+indexed and serialized through `GetProxy` without its `PostLoad`. I-023-13 a host init pass between our tick release
+and a flagged save's write depends on task order. I-023-14 `lot+0x75` means the lot has a script group. Proposed for
 s3 docs/51, not entered by this package.
