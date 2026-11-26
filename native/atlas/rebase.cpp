@@ -2,7 +2,8 @@
 // Compiled into atlas.asi beside atlas.cpp. Test use only: the one command is the dev check `rebase dx dz`.
 //
 // Switch: [Rebase] Enable=0 in atlas.ini (default off). Off: one log line, nothing registered. On, and only on TS3W.exe
-// Steam 1.67 (link stamp, image size and 38 code and data sites compared byte for byte): runs the offline self-check,
+// Steam 1.67 (link stamp, image size, 47 code sites and the 32 m chunk constant: 48 checks; an entry ts3native detours
+// with its own 5-byte jmp passes when the bytes after the jmp still match): runs the offline self-check,
 // waits for the script host and registers the internal calls of Atlas.RebaseNative (mods/atlas/src/Rebase.cs).
 // Other switches: SliceMs (8; 0 = the whole run in one main-thread job), FallbackMs (200), Verbose (0).
 //
@@ -21,9 +22,13 @@
 // sets pause bit 0x8 (bits 1, 2, 4 are EA's, V-022-47), and posts one slice at a time to the main thread through EA's
 // remote call 0x7D98C0 with selector 0 and async 1, then waits on its own event (I-022-27: never EA's synchronous wait).
 // If the main thread does not run a posted slice while its frame counter stands still for FallbackMs, the sim thread
-// claims the slice and runs the rest itself (counter rebaseFinishOnSim). The route worker of sims3-modernization is
-// parked by the script half before the gate ([Rewind] Park channel); its [MonoThread] worker has no drain yet, so the
-// gate refuses while that switch is on.
+// claims that slice and runs it itself (counter rebaseFinishOnSim), one slice at a time, only after the first write
+// (before it the gate refuses: main-not-running) and under a 30 s ceiling. A frame counter frozen past FallbackMs with our
+// job not started is taken as the main thread waiting on the sim thread [inferred]. A FAIL, a fault, a lock timeout or the
+// ceiling writes every snapshot value back (rollback, as a slice like any other); a rollback that fails or does not verify
+// marks the session damaged and blocks saves (AtlasSaveBlock, rings.cpp save guard, sources 4 and 0). The route worker of
+// sims3-modernization is parked by the script half before the gate ([Rewind] Park channel); its [MonoThread] worker is
+// drained by waiting until it is idle (only the sim thread hands it jobs, and the sim thread is the gate).
 //
 // Passes, slide order O P V T Rt M Rd L, the way back L Rd M Rt T V P O (L of both directions in one slice, so no frame
 // sees half a camera). Built (all [verified], capstone on the Steam 1.67 copy, 2026-11-26):
@@ -60,7 +65,7 @@
 #include <string.h>
 #include <malloc.h>
 
-#define RB_VERSION 1
+#define RB_VERSION 2
 typedef unsigned __int64 u64;
 typedef void* P;
 
@@ -123,7 +128,7 @@ static const int kMaxSlots = 16;
 // EA calls behind pointers so the self-check runs them on fakes
 static void (*g_reinsert)(DWORD realm, DWORD shape);
 static void (*g_lotMoved)(DWORD lot, const float* m16);
-static void (*g_lockEnter)(DWORD lock);
+static int (*g_lockEnter)(DWORD lock);   // > 0 held; -1 failed, -2 deadline passed (EA's 0x4E16F0 return)
 static void (*g_lockLeave)(DWORD lock);
 static double (*g_now)();
 static void (*g_beforeL)();   // main thread, right before L of the first direction: camera values read again
@@ -254,18 +259,29 @@ struct RunState {
   int slices, slicesMain, reposts; double worstMs; int worstPass;
   int stubLogged[PS_N];
   int camSkip, camMis, camSlots, workerWoke;
+  int wrote, simSlices, rollingBack; const char* abortWhy; volatile LONG rbDone, rbOk, rbFault;
 };
 static RunState g_r;
 
 static int PassAt(int dir, int step) { return dir == 0 ? step : PS_N - 1 - step; }
 
-static void RouteApply(const RunState& r, float dx, float dz) {
-  if (!r.rt.R || !RD(r.rt.R + 8)) return;
+// 0 = the routing lock world+0x918 was not taken by its deadline: nothing rotated
+static int RouteApply(const RunState& r, float dx, float dz) {
+  if (!r.rt.R || !RD(r.rt.R + 8)) return 1;
   int dcx = (int)(dx / 32.0f), dcz = (int)(dz / 32.0f);
-  if (g_lockEnter) g_lockEnter(r.rt.lock);
-  Rotate((DWORD*)(DWORD_PTR)RD(r.rt.R + 8), r.rt.tmp, r.rt.w, r.rt.h, dcx, dcz);
-  if (r.rt.idxN == r.rt.w * r.rt.h) Rotate((DWORD*)(DWORD_PTR)RD(r.rt.R + 0x18), r.rt.tmp, r.rt.w, r.rt.h, dcx, dcz);
-  if (g_lockLeave) g_lockLeave(r.rt.lock);
+  if (g_lockEnter && g_lockEnter(r.rt.lock) <= 0) return 0;
+  __try {
+    Rotate((DWORD*)(DWORD_PTR)RD(r.rt.R + 8), r.rt.tmp, r.rt.w, r.rt.h, dcx, dcz);
+    if (r.rt.idxN == r.rt.w * r.rt.h) Rotate((DWORD*)(DWORD_PTR)RD(r.rt.R + 0x18), r.rt.tmp, r.rt.w, r.rt.h, dcx, dcz);
+  } __finally { if (g_lockLeave) g_lockLeave(r.rt.lock); }
+  return 1;
+}
+// the lot index dirty byte under EA's WM+0x228 lock (the rebuild 0xC68680 clears it under that lock); 0 = lock not taken
+static int MarkLotsDirty(DWORD wm) {
+  if (!wm) return 1;
+  if (g_lockEnter && g_lockEnter(wm + 0x228) <= 0) return 0;
+  __try { *(volatile BYTE*)(DWORD_PTR)(wm + 0x1CC) = 1; } __finally { if (g_lockLeave) g_lockLeave(wm + 0x228); }
+  return 1;
 }
 
 // One slice from the cursor: returns 1 when the whole run is done. budget 0 = no limit. Every 256 items the clock is read.
@@ -288,9 +304,13 @@ static int Slice(double budgetMs) {
       if (kPass[p].atomic && worked && !mirror && budgetMs > 0) return 0;  // budget 0 = one stall, no slices
       if (p == PS_L && r.dir == 0 && r.cursor == 0 && g_beforeL) g_beforeL();
       double ps = g_now();
+      r.wrote = 1;
       if (r.cursor == 0) Log("pass %s start dir %d step (%g, %g): %d items", kPass[p].tag, r.dir, dx, dz, p == PS_RT ? 1 : r.n[p]);
       st.slices++;
-      if (p == PS_RT) { RouteApply(r, dx, dz); st.items = 1; st.shifted = r.rt.R ? 1 : 0; r.cursor = 1; }
+      if (p == PS_RT) {
+        if (!RouteApply(r, dx, dz)) { r.abortWhy = "routing-lock-timeout"; Log("ERROR routing lock world+0x918 not taken in 2 s: pass Rt dir %d not run", r.dir); return 0; }
+        st.items = 1; st.shifted = r.rt.R ? 1 : 0; r.cursor = 1;
+      }
       else {
         Item* it = r.items[p]; int n = r.n[p], k = 0;
         while (r.cursor < n) {
@@ -299,7 +319,7 @@ static int Slice(double budgetMs) {
           st.items++; r.cursor++;
           if (!kPass[p].atomic && budgetMs > 0 && (++k & 255) == 0 && g_now() - t0 >= budgetMs) break;
         }
-        if (p == PS_L && r.cursor >= n && r.wm) *(volatile BYTE*)(DWORD_PTR)(r.wm + 0x1CC) = 1;
+        if (p == PS_L && r.cursor >= n && !MarkLotsDirty(r.wm)) { r.abortWhy = "lot-index-lock-timeout"; Log("ERROR lot index lock WM+0x228 not taken in 2 s after pass L dir %d", r.dir); return 0; }
       }
       st.ms += g_now() - ps; worked = 1;
       if (kPass[p].atomic) r.lastAtomic = p;
@@ -383,6 +403,32 @@ static int Verify(int holderMask, int* slots) {
   return g_mis - before;
 }
 
+// ---- rollback: every snapshot value written back, then EA's follow-ups (a FAIL, a fault, a lock timeout, the ceiling) ----
+
+// 1 = done; 0 = the routing lock was not taken (tables left as they are)
+static int RollbackBody() {
+  RunState& r = g_r; int wrote = 0;
+  for (int i = 0; i < g_nSnap; i++) if (RD(g_snap[i].addr) != g_snap[i].old) { RD(g_snap[i].addr) = g_snap[i].old; wrote++; }
+  int ok = 1;
+  if (r.rt.R && r.rt.tabCopy && RD(r.rt.R + 8)) {
+    if (g_lockEnter && g_lockEnter(r.rt.lock) <= 0) ok = 0;
+    else __try {
+      memcpy((void*)(DWORD_PTR)RD(r.rt.R + 8), r.rt.tabCopy, (size_t)r.rt.w * r.rt.h * 4);
+      if (r.rt.idxCopy && (int)((RD(r.rt.R + 0x1C) - RD(r.rt.R + 0x18)) / 4) == r.rt.idxN) memcpy((void*)(DWORD_PTR)RD(r.rt.R + 0x18), r.rt.idxCopy, (size_t)r.rt.idxN * 4);
+    } __finally { if (g_lockLeave) g_lockLeave(r.rt.lock); }
+  }
+  int shapes = 0, lots = 0;
+  for (int i = 0; i < r.n[PS_P]; i++) { const Item& it = r.items[PS_P][i]; if (g_reinsert && RD(it.p + 0x48)) { g_reinsert(it.a, it.p); shapes++; } }
+  for (int i = 0; i < r.n[PS_L]; i++) {
+    const Item& it = r.items[PS_L][i];
+    if (it.holder != H_LOT || !g_lotMoved) continue;
+    __declspec(align(16)) float m[16]; memcpy(m, (const void*)(DWORD_PTR)(it.p + 0x1B0), 64); g_lotMoved(it.p, m); lots++;
+  }
+  if (!MarkLotsDirty(r.wm)) ok = 0;
+  Log("rollback: %d slots written back of %d, %d shapes reinserted, %d lots reposted, routing tables %s", wrote, g_nSnap, shapes, lots, ok ? "restored" : "NOT restored (lock)");
+  return ok;
+}
+
 // ---- command text (the script half passes dx, dz; people type "rebase dx dz") ----
 
 // 1 = ok; *why names the refusal
@@ -407,17 +453,27 @@ static double FakeNow() { return g_fakeT += 0.01; }   // 0.01 ms per read
 static int g_fakeReinserts, g_fakeLotMoves, g_fakeLocks;
 static void FakeReinsert(DWORD, DWORD) { g_fakeReinserts++; }
 static void FakeLotMoved(DWORD, const float*) { g_fakeLotMoves++; }
-static void FakeLock(DWORD) { g_fakeLocks++; }
+static int g_fakeLockFail;
+static int FakeLock(DWORD) { if (g_fakeLockFail) return -2; g_fakeLocks++; return 1; }
 static void FakeUnlock(DWORD) { g_fakeLocks--; }
 static BYTE* Z(size_t n) { BYTE* p = (BYTE*)_aligned_malloc(n, 16); if (p) memset(p, 0, n); return p; }
 #define A(p) ((DWORD)(DWORD_PTR)(p))
 
+static bool FakeIsTs3n(DWORD a) { return a >= 0x10000000 && a < 0x10100000; }
+// 1 exact; 2 a ts3native detour (E9 at the entry into ts3native, the bytes after the jmp unchanged); 0 neither
+static int SiteOk(const BYTE* live, DWORD liveAddr, const BYTE* want, int n, bool (*isTs3n)(DWORD)) {
+  if (!memcmp(live, want, n)) return 1;
+  if (n < 5 || live[0] != 0xE9 || memcmp(live + 5, want + 5, n - 5)) return 0;
+  DWORD t = liveAddr + 5 + *(const LONG*)(live + 1);
+  return isTs3n && isTs3n(t) ? 2 : 0;
+}
+static void SelfCheckDrive(const Item* objItems, int nObj, const Win& w);
 static void ResetRun() { memset(&g_r, 0, sizeof g_r); g_r.lastAtomic = -1; g_nSnap = 0; g_mis = 0; }
 
 static bool SelfCheck() {
   g_checks = g_fails = 0;
   double (*now0)() = g_now; void (*ri)(DWORD, DWORD) = g_reinsert; void (*lm)(DWORD, const float*) = g_lotMoved;
-  void (*le)(DWORD) = g_lockEnter; void (*ll)(DWORD) = g_lockLeave; void (*bl)() = g_beforeL; void (*al)() = g_afterL;
+  int (*le)(DWORD) = g_lockEnter; void (*ll)(DWORD) = g_lockLeave; void (*bl)() = g_beforeL; void (*al)() = g_afterL;
   g_beforeL = NULL; g_afterL = NULL;
   g_now = FakeNow; g_reinsert = FakeReinsert; g_lotMoved = FakeLotMoved; g_lockEnter = FakeLock; g_lockLeave = FakeUnlock;
   int savedVerbose = g_verbose; g_verbose = 0; g_quiet = 1;
@@ -555,6 +611,7 @@ static bool SelfCheck() {
     Chk(r.st[0][PS_O].items == nObj && (r.nDirs == 1 || r.st[1][PS_O].items == nObj), "cursor visits each item once per direction");
     Chk(g_fakeReinserts == linked * r.nDirs && g_fakeLotMoves == nLot * r.nDirs && g_fakeLocks == 0, "EA follow-ups once per shifted item in the tree, lock balanced");
     Chk(r.st[0][PS_L].slices == 1 && r.st[0][PS_RT].slices == 1, "atomic groups never split");
+    Chk(r.wrote == 1 && !r.abortWhy, "first write flagged, no abort");
     Chk(*(BYTE*)(wm + 0x1CC) == 1, "lot index marked dirty");
     if (bi == 0) Chk(slices == 1, "budget 0: one slice");
     if (bi == 1 && r.nDirs == 2) Chk(slices > 4, "thin budget: several slices");
@@ -569,6 +626,34 @@ static bool SelfCheck() {
     *(float*)(comps + 1 * 0x40 + 0x20) = keep;
     memset(&pr, 0, sizeof pr); Win small = { 0, 1024, 0, 2048 }; Precheck(objItems, nObj, small, 32, 0, H_OBJ, &pr);
     Chk(pr.caught > 0, "precheck: unshifted item in the way-back window found"); }
+  // a routing lock timeout stops the run at Rt; the rollback writes every value back, tables included
+  { ResetRun(); RunState& r = g_r;
+    r.nDirs = 2; r.win[0] = w; r.d[0][0] = 32; r.win[1] = Moved(w, 32, 0); r.d[1][0] = -32;
+    r.items[PS_O] = objItems; r.n[PS_O] = nObj; r.items[PS_P] = shItems; r.n[PS_P] = nSh; r.items[PS_L] = lItems; r.n[PS_L] = nLot + nCam;
+    r.rt.R = A(R); r.rt.w = r.rt.h = 64; r.rt.idxN = 64 * 64; r.rt.tmp = (DWORD*)malloc(64 * 64 * 4);
+    r.rt.tabCopy = (DWORD*)malloc(64 * 64 * 4); r.rt.idxCopy = (DWORD*)malloc(64 * 64 * 4);
+    memcpy(r.rt.tabCopy, tab, 64 * 64 * 4); memcpy(r.rt.idxCopy, idx, 64 * 64 * 4); r.wm = A(wm);
+    SnapTake(objItems, nObj, -1); SnapTake(shItems, nSh, -1); SnapTake(lItems, nLot + nCam, -1);
+    g_fakeLockFail = 1; int guard = 0;
+    while (!Slice(0.05) && !r.abortWhy && ++guard < 10000) {}
+    Chk(r.abortWhy && !strcmp(r.abortWhy, "routing-lock-timeout") && r.st[0][PS_O].shifted > 0, "lock timeout: run stops at Rt after O moved");
+    g_fakeLockFail = 0;
+    tab[5] ^= 0x55; idx[7] ^= 0x55;  // as if the tables had moved
+    Chk(RollbackBody() == 1, "rollback: done");
+    int vs = 0; Chk(Verify((1 << H_OBJ) | (1 << H_SHAPE) | (1 << H_LOT) | (1 << H_CAM) | 0x100, &vs) == 0 && vs > 0, "rollback: every slot and both tables back");
+    g_fakeLockFail = 1; Chk(RollbackBody() == 0, "rollback: lock timeout reported"); g_fakeLockFail = 0;
+    free(r.rt.tmp); free(r.rt.tabCopy); free(r.rt.idxCopy); }
+  // shape check: exact, a ts3native detour with the rest intact, a detour into another module, a changed tail
+  { static const BYTE want[9] = { 0x56, 0x57, 0x8B, 0x7C, 0x24, 0x0C, 0x57, 0x8B, 0xF1 };
+    BYTE live[9]; memcpy(live, want, 9);
+    Chk(SiteOk(live, 0x6819B0, want, 9, FakeIsTs3n) == 1, "site: exact");
+    live[0] = 0xE9; *(LONG*)(live + 1) = (LONG)(0x10001000 - (0x6819B0 + 5));
+    Chk(SiteOk(live, 0x6819B0, want, 9, FakeIsTs3n) == 2, "site: ts3native detour accepted");
+    *(LONG*)(live + 1) = (LONG)(0x20001000 - (0x6819B0 + 5));
+    Chk(SiteOk(live, 0x6819B0, want, 9, FakeIsTs3n) == 0, "site: detour into another module refused");
+    *(LONG*)(live + 1) = (LONG)(0x10001000 - (0x6819B0 + 5)); live[7] = 0x90;
+    Chk(SiteOk(live, 0x6819B0, want, 9, FakeIsTs3n) == 0, "site: detour with a changed tail refused"); }
+  SelfCheckDrive(objItems, nObj, w);
   // mismatch report: one changed slot is found and named
   { ResetRun(); SnapTake(objItems, 3, H_OBJ);
     float keep = RF(objItems[2].p + 0x28); RF(objItems[2].p + 0x28) = keep + 1.0f;
@@ -613,7 +698,9 @@ static const struct { DWORD a; BYTE n; BYTE b[14]; const char* what; } kShape[] 
   { 0x007D99F0, 6, { 0xA1, 0x8C, 0x8A, 0x1D, 0x01, 0xC3 }, "sim thread id" },
   { 0x007D99D0, 6, { 0xA1, 0x88, 0x8A, 0x1D, 0x01, 0xC3 }, "main thread id" },
   { 0x00938B50, 6, { 0xA1, 0x50, 0xC3, 0x1D, 0x01, 0xC3 }, "object service global" },
-  { 0x00939104, 14, { 0x8B, 0x74, 0x24, 0x14, 0x8B, 0x06, 0x33, 0xD2, 0x57, 0xBF, 0x09, 0x04, 0x00, 0x00 }, "id hash 0x409 buckets" },
+  // 0x93910C, not the entry 0x939100: Apex ObjectLookupIndex and ts3native [IdCache] detour the entry (its first three
+  // instructions end at 0x939108); the bucket count is what the passes rely on
+  { 0x0093910C, 8, { 0x57, 0xBF, 0x09, 0x04, 0x00, 0x00, 0xF7, 0xF7 }, "id hash 0x409 buckets (push edi; mov edi, 0x409; div edi)" },
   { 0x0093912D, 3, { 0x8B, 0x40, 0x10 }, "id hash chain +0x10" },
   { 0x00935770, 9, { 0x8B, 0x51, 0x2C, 0x8B, 0x44, 0x24, 0x04, 0x85, 0xD0 }, "component mask +0x2C" },
   { 0x009357B3, 4, { 0x8B, 0x44, 0x81, 0x34 }, "components from +0x34" },
@@ -654,11 +741,20 @@ static bool Readable(DWORD addr, SIZE_T n) {
   return VirtualQuery((void*)(DWORD_PTR)addr, &m, sizeof m) && m.State == MEM_COMMIT && !(m.Protect & (PAGE_NOACCESS | PAGE_GUARD))
       && (DWORD_PTR)addr + n <= (DWORD_PTR)m.BaseAddress + m.RegionSize;
 }
+static bool IsTs3n(DWORD a) {
+  HMODULE m = NULL; wchar_t f[MAX_PATH];
+  if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)(DWORD_PTR)a, &m)) return false;
+  DWORD n = GetModuleFileNameW(m, f, MAX_PATH); if (!n || n >= MAX_PATH) return false;
+  const wchar_t* b = wcsrchr(f, L'\\'); b = b ? b + 1 : f;
+  return _wcsnicmp(b, L"ts3native", 9) == 0;
+}
+static char g_detoured[160];  // entries seen behind a ts3native detour, for the startup line
 static int ShapeCheck(const char** first) {
-  int ok = 0; *first = NULL;
+  int ok = 0; *first = NULL; g_detoured[0] = 0;
   for (int i = 0; i < kShapeN; i++) {
-    bool good = Readable(kShape[i].a, kShape[i].n) && !memcmp((const void*)(DWORD_PTR)kShape[i].a, kShape[i].b, kShape[i].n);
-    if (good) ok++; else if (!*first) *first = kShape[i].what;
+    int k = Readable(kShape[i].a, kShape[i].n) ? SiteOk((const BYTE*)(DWORD_PTR)kShape[i].a, kShape[i].a, kShape[i].b, kShape[i].n, IsTs3n) : 0;
+    if (k == 2) { size_t l = strlen(g_detoured); _snprintf(g_detoured + l, sizeof g_detoured - l, " 0x%06X", kShape[i].a); g_detoured[sizeof g_detoured - 1] = 0; }
+    if (k) ok++; else if (!*first) *first = kShape[i].what;
   }
   if (Readable(kChunkM, 4) && RF(kChunkM) == 32.0f) ok++; else if (!*first) *first = "chunk size 32.0 at 0x1020C78";
   return ok;
@@ -669,7 +765,9 @@ static int ShapeCheck(const char** first) {
 #define T2(f, s, a, b)     ((DWORD(__fastcall*)(P, P, DWORD, DWORD))(DWORD_PTR)(f))((P)(s), 0, (DWORD)(a), (DWORD)(b))
 static void EaReinsert(DWORD realm, DWORD shape) { T1(aReinsert, realm, shape); }
 static void EaLotMoved(DWORD lot, const float* m) { T1(aLotMoved, lot, (DWORD)(DWORD_PTR)m); }
-static void EaLockEnter(DWORD lock) { T1(aLockEnter, lock, kRtLockCounter); }
+// EA's 0x4E16F0 takes a pointer to an absolute GetTickCount deadline (EA passes 0x1021CF0 = -1, no deadline); ours is 2 s.
+// Called through the entry, so ts3native's [RouteAsync] / [Verify] detour of it runs as for EA's own callers.
+static int EaLockEnter(DWORD lock) { DWORD deadline = GetTickCount() + 2000; return (int)T1(aLockEnter, lock, (DWORD)(DWORD_PTR)&deadline); }
 static void EaLockLeave(DWORD lock) { ((DWORD(__fastcall*)(P, P))(DWORD_PTR)aLockLeave)((P)(DWORD_PTR)lock, 0); }
 static LARGE_INTEGER g_qpf;
 static double QpcNow() { LARGE_INTEGER t; QueryPerformanceCounter(&t); return (double)t.QuadPart * 1000.0 / (double)g_qpf.QuadPart; }
@@ -682,13 +780,26 @@ static bool OurFault(const EXCEPTION_POINTERS* x) {
   bool hw = code == EXCEPTION_ACCESS_VIOLATION || code == EXCEPTION_ILLEGAL_INSTRUCTION || code == EXCEPTION_INT_DIVIDE_BY_ZERO || code == EXCEPTION_PRIV_INSTRUCTION;
   return hw && ((at >= g_img && at < g_img + kHostSize) || (at >= g_self && at < g_self + g_selfSize));
 }
-static volatile LONG g_damaged;   // sticky: a fault inside a pass; every later command is refused
+static volatile LONG g_damaged;   // sticky: a fault, or a rollback that failed; every later command is refused, saves blocked
+// The save guard's shared block list (branch feature/rings-fog-1126, rings.cpp, docs/029; source 0 = "p1-damaged", the world
+// may be damaged). Until that branch is merged the linker falls back to RbSaveBlockNone (no refuse, logged).
+void AtlasSaveBlock(int src, const char* why);
+void RbSaveBlockNone(int, const char* why) { if (why && *why) Log("save-block: no save guard in this build: %s", why); }
+#pragma comment(linker, "/alternatename:?AtlasSaveBlock@@YAXHPBD@Z=?RbSaveBlockNone@@YAXHPBD@Z")
+static void SetDamaged(const char* why) {
+  if (InterlockedExchange(&g_damaged, 1)) return;
+  Log("DAMAGED %s: every later command refused, saves blocked", why);
+  // source 4 "rebase-damaged" (docs/031 C6: rings.cpp kSources 5); source 0 "p1-damaged" too, so a save guard without
+  // source 4 (rings.cpp ignores an unknown source) still refuses
+  AtlasSaveBlock(4, "rebase: the world may be damaged");
+  AtlasSaveBlock(0, "rebase: the world may be damaged");
+}
 static int Fault(const char* where, const EXCEPTION_POINTERS* x) {
   if (!OurFault(x)) return EXCEPTION_CONTINUE_SEARCH;
   int p = g_r.dir < g_r.nDirs ? PassAt(g_r.dir, g_r.step) : -1;
   Log("FAULT 0x%08X at 0x%p in %s, pass %s dir %d cursor %d of %d. The world may be damaged: do not save.", x->ExceptionRecord->ExceptionCode,
       x->ExceptionRecord->ExceptionAddress, where, p >= 0 ? kPass[p].tag : "-", g_r.dir, g_r.cursor, p >= 0 ? (p == PS_RT ? 1 : g_r.n[p]) : 0);
-  InterlockedExchange(&g_damaged, 1);
+  SetDamaged("fault");
   return EXCEPTION_EXECUTE_HANDLER;
 }
 
@@ -700,11 +811,22 @@ static RCall g_rc;
 static volatile LONG g_job;        // 0 idle, 1 posted, 2 running on main, 3 claimed by the sim thread
 static HANDLE g_ev;
 static int g_sliceMs = 8, g_fallbackMs = 200;
-static volatile LONG g_lastFrame = -1, g_sameFrame;
+struct RwPark { DWORD magic, version; volatile LONG request, idle, held; };
+static volatile LONG g_lastFrame = -1;
+static LONG g_sameFrame;   // set by a give-back before its event
 static double g_sliceWorst; static int g_sliceWorstPass;
 static LONG Frame() { return (LONG)RD(kClock + 0x4C); }
+static int Post() { return (BYTE)T2(aDispatch, &g_rc, 0, 1); }   // selector 0 = main, async 1; through the entry
+static LONG (*g_frame)() = Frame;
+static int (*g_post)() = Post;
 
 static void RunSliceGuarded(double budget, const char* where) {
+  if (g_r.rollingBack) {
+    __try { InterlockedExchange(&g_r.rbOk, RollbackBody()); }
+    __except (Fault(where, GetExceptionInformation())) { InterlockedExchange(&g_r.rbFault, 1); }
+    InterlockedExchange(&g_r.rbDone, 1);
+    return;
+  }
   int p = g_r.dir < g_r.nDirs ? PassAt(g_r.dir, g_r.step) : -1;
   double t = g_now();
   __try { if (Slice(budget)) InterlockedExchange(&g_r.done, 1); }
@@ -719,38 +841,110 @@ static P __fastcall RcDtor(P self, P, DWORD) { return self; }  // static object:
 static void __fastcall RcRun(RCall* self, P) {
   self->result = 1;
   // one slice per frame: a second job in the same frame gives its turn back
-  if (g_sliceMs > 0 && Frame() == g_lastFrame) { if (InterlockedCompareExchange(&g_job, 0, 1) == 1) { InterlockedIncrement(&g_sameFrame); SetEvent(g_ev); } return; }
+  if (g_sliceMs > 0 && g_frame() == g_lastFrame) { if (InterlockedCompareExchange(&g_job, 0, 1) == 1) { InterlockedIncrement(&g_sameFrame); SetEvent(g_ev); } return; }
   if (InterlockedCompareExchange(&g_job, 2, 1) != 1) return;  // stale, or the sim thread took over
-  g_lastFrame = Frame();
+  g_lastFrame = g_frame();
   g_r.slicesMain++;
   RunSliceGuarded((double)g_sliceMs, "main");
   InterlockedExchange(&g_job, 0);
   SetEvent(g_ev);
 }
 
+// ---- driving the slices ----
+
+static const double kCeilingMs = 30000.0;
+static bool RunOver() { return g_r.rollingBack ? g_r.rbDone != 0 : (g_r.done || g_r.fault || g_r.abortWhy); }
+static const char* PassTag() { return g_r.dir < g_r.nDirs ? kPass[PassAt(g_r.dir, g_r.step)].tag : "-"; }
+// Posts one slice at a time to the main thread and waits on our event. The stall clock restarts only when the frame
+// counter moves (a give-back in the same frame does not restart it). Once it stands still for FallbackMs with our job
+// not started: before the first write, 1 (refuse, nothing written); after it, the sim thread runs that one slice and
+// posts the next. 2 = the 30 s ceiling (the job is claimed first, so nothing of ours runs later). 0 = done.
+static RwPark* g_park;
+static LONG g_finishOnSim;
+// The [MonoThread] worker of sims3-modernization runs a job only when the sim thread hands it one (MtSubmit, sim thread
+// only; its one caller autshadow-run.cpp AsDispatch) [verified, ts3native source]. With the sim thread parked in our call
+// an idle worker stays idle, so its drain is: wait until it is idle. State from the export ts3native_mtprobe (version >= 8,
+// workerState +0x38: 3 = in a job).
+static const volatile LONG* MonoState() {
+  HMODULE m = GetModuleHandleW(L"ts3native.asi");
+  const volatile LONG* p = m ? (const volatile LONG*)GetProcAddress(m, "ts3native_mtprobe") : NULL;
+  return p && p[0] >= 8 ? p : NULL;
+}
+static bool MonoBusy() { const volatile LONG* p = MonoState(); return p && p[0x38 / 4] == 3; }
+static int Drive() {
+  RunState& r = g_r;
+  double t0 = g_now(), tFrame = t0; LONG fr = g_frame();
+  while (!RunOver()) {
+    InterlockedExchange(&g_job, 1); ResetEvent(g_ev);
+    if (!g_post()) Log("ERROR remote call post failed (dir %d pass %s): waiting for the stall rule", r.dir, PassTag());
+    bool sim = false;
+    for (;;) {
+      bool sig = WaitForSingleObject(g_ev, 2) == WAIT_OBJECT_0;
+      double now = g_now(); LONG f = g_frame();
+      if (f != fr) { fr = f; tFrame = now; }
+      bool gaveBack = sig && InterlockedExchange(&g_sameFrame, 0);
+      if (sig && !gaveBack) break;                                   // a slice ran on the main thread
+      if (gaveBack) r.reposts++;
+      bool frozen = now - tFrame >= g_fallbackMs, late = now - t0 >= kCeilingMs;
+      if (!frozen && !late) { if (gaveBack) { Sleep(1); break; } continue; }  // given back: post again (the stall clock keeps running)
+      // claim the slice: posted and not started (1), or given back (0); a slice running on the main thread (2) is waited for
+      if (InterlockedCompareExchange(&g_job, 3, 1) != 1 && InterlockedCompareExchange(&g_job, 3, 0) != 0) continue;
+      if (late) { Log("ERROR ceiling: %.0f ms in the %s without finishing, at dir %d pass %s cursor %d", now - t0, r.rollingBack ? "rollback" : "run", r.dir, PassTag(), r.cursor); return 2; }
+      if (!r.wrote && !r.rollingBack) return 1;
+      sim = true; break;
+    }
+    if (sim) {
+      if (!r.simSlices++) {
+        LONG n = InterlockedIncrement(&g_finishOnSim);
+        Log("fallback to the sim thread: main frame %ld frozen for %d ms with our job not started, at %s dir %d pass %s cursor %d (rebaseFinishOnSim %ld)",
+            fr, g_fallbackMs, r.rollingBack ? "rollback" : "run", r.dir, PassTag(), r.cursor, n);
+      }
+      RunSliceGuarded((double)g_sliceMs, "sim");
+      InterlockedExchange(&g_job, 0);
+      continue;
+    }
+    if (g_park && !g_park->idle && !r.workerWoke) { r.workerWoke = 1; Log("ERROR route worker woke during the gate (dir %d pass %s): result is FAIL", r.dir, PassTag()); }
+    if (MonoBusy() && !r.workerWoke) { r.workerWoke = 1; Log("ERROR mono worker in a job during the gate (dir %d pass %s): result is FAIL", r.dir, PassTag()); }
+  }
+  return 0;
+}
+
 // ---- the gate ----
 
 static int g_enabled, g_shapeOk;
 static volatile LONG g_busy;
-static LONG g_finishOnSim;
 static wchar_t g_s3ini[MAX_PATH];
-struct RwPark { DWORD magic, version; volatile LONG request, idle, held; };
-static RwPark* g_park; static HANDLE g_parkMap; static int g_parkIdleTicks;
+static HANDLE g_parkMap; static int g_parkIdleTicks, g_parkOwn;
 
+static int g_monoOn;
 static const char* Workers(int* code) {
   *code = 0;
+  // with ts3native loaded its ini says which workers run; no ini = unknown = not safe
+  if (GetModuleHandleW(L"ts3native.asi") && GetFileAttributesW(g_s3ini) == INVALID_FILE_ATTRIBUTES) { *code = -7; return "s3-ini-absent"; }
   int mono = (int)GetPrivateProfileIntW(L"MonoThread", L"Mode", 0, g_s3ini), ra = (int)GetPrivateProfileIntW(L"RouteAsync", L"Mode", 0, g_s3ini);
-  if (mono) { *code = -3; return "mono-worker-on"; }
+  g_monoOn = mono != 0;
+  if (mono && !MonoState()) { *code = -3; return "mono-worker-unknown"; }
   if (!g_park && ra) { *code = -2; return "route-worker-unparkable"; }
   if (g_park && !g_park->idle) { *code = -4; return "route-worker-busy"; }
+  if (MonoBusy()) { *code = -8; return "mono-worker-busy"; }
   return NULL;
 }
 
-// Drain(1): ask the route worker to park; 0 = parked and idle for 5 polls in a row, 1 = keep polling, < 0 refused.
-// Drain(0): release. Called from the script task on the sim thread, one poll per tick, so a running job can finish.
+// Drain(1): ask the route worker to park; 0 = it and the mono worker idle for 5 polls in a row, 1 = keep polling, < 0
+// refused. Drain(0): release. Drain(2): world quit (release, then the leak check line). Called from the script task on the
+// sim thread, one poll per tick, so a running job can finish.
+static LONG g_runs;
+static Item* g_items[3]; // O, P, L lists of the current run
 static int DrainImpl(int op) {
+  if (op == 2) {
+    DrainImpl(0);
+    int live = (g_items[0] != NULL) + (g_items[1] != NULL) + (g_items[2] != NULL) + (g_snap != NULL) + (g_r.rt.tmp != NULL) + (g_r.rt.tabCopy != NULL) + (g_r.rt.idxCopy != NULL);
+    Log("world quit: runs %ld, live lists %d, snapshot slots %d, park mapping %s, busy %ld", g_runs, live, g_nSnap, g_park ? "held" : "released", g_busy);
+    return live;
+  }
   if (!op) {
-    if (g_park) { InterlockedExchange(&g_park->request, 0); UnmapViewOfFile(g_park); CloseHandle(g_parkMap); g_park = NULL; g_parkMap = NULL; }
+    // only our own request is cleared: the rewind tool may hold the park (it set request first)
+    if (g_park) { if (g_parkOwn) InterlockedCompareExchange(&g_park->request, 0, 1); g_parkOwn = 0; UnmapViewOfFile(g_park); CloseHandle(g_parkMap); g_park = NULL; g_parkMap = NULL; }
     return 0;
   }
   if (!g_park) {
@@ -759,17 +953,16 @@ static int DrainImpl(int op) {
     g_park = g_parkMap ? (RwPark*)MapViewOfFile(g_parkMap, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(RwPark)) : NULL;
     if (g_park && (g_park->magic != 0x4E545752 || g_park->version != 1)) { UnmapViewOfFile(g_park); g_park = NULL; }
     if (!g_park && g_parkMap) { CloseHandle(g_parkMap); g_parkMap = NULL; }
-    if (g_park) InterlockedExchange(&g_park->request, 1);
+    // shortcut: request is one shared flag (ts3native reads only != 0), so a tool that sets it while we hold it is cleared with ours; a refcount needs a ts3native change
+    if (g_park) g_parkOwn = InterlockedCompareExchange(&g_park->request, 1, 0) == 0;
     g_parkIdleTicks = 0;
   }
   int code; Workers(&code);
-  if (code == -3 || code == -2) return code;
-  if (!g_park) return 0;          // no route worker
-  g_parkIdleTicks = g_park->idle ? g_parkIdleTicks + 1 : 0;
+  if (code == -3 || code == -2 || code == -7) return code;
+  g_parkIdleTicks = (!g_park || g_park->idle) && !MonoBusy() ? g_parkIdleTicks + 1 : 0;
   return g_parkIdleTicks >= 5 ? 0 : 1;
 }
 
-static Item* g_items[3]; // O, P, L lists of the current run
 static void FreeRun() {
   for (int i = 0; i < 3; i++) { free(g_items[i]); g_items[i] = NULL; }
   free(g_snap); g_snap = NULL; g_capSnap = g_nSnap = 0;
@@ -780,7 +973,7 @@ static void FreeRun() {
 // 1 pass, 0 fail, < 0 refused (nothing written), -99 fault (world may be damaged)
 static int Session(int dx, int dz) {
   RunState& r = g_r; memset(&r, 0, sizeof r); r.lastAtomic = -1; g_mis = 0; g_nSnap = 0;
-  const char* why = NULL; int code = -1;
+  const char* why = NULL;
   double t0 = g_now(); LONG f0 = Frame();
   DWORD wm = RD(kWorldMgrPP), rw = RD(kRoutingWorldPP), svc = RD(kObjSvcPP), pw = RD(kPhysWorldPP), cs = RD(kCamSvcPP), bit = RD(kTransformBitP);
   DWORD realm = pw ? RD(pw + 8) : 0, tree = realm ? RD(realm + 4) : 0;
@@ -817,6 +1010,7 @@ static int Session(int dx, int dz) {
   r.n[PS_P] = EnumShapes(realm, g_items[1], nP); r.items[PS_P] = g_items[1];
   int l = EnumLots(wm, kLotVt, g_items[2], nL, &other), c = EnumCams(cs, kCamVt, g_items[2] + nL, nC);
   r.n[PS_L] = l + c; r.items[PS_L] = g_items[2];
+  if (r.n[PS_O] != nO || r.n[PS_P] != nP || l != nL || c != nC) { Log("RESULT REFUSED list-changed objects %d/%d shapes %d/%d lots %d/%d camera %d/%d", r.n[PS_O], nO, r.n[PS_P], nP, l, nL, c, nC); return -1; }
   memcpy(r.rt.tabCopy, (const void*)(DWORD_PTR)RD(R + 8), (size_t)w * h * 4);
   if (r.rt.idxN) memcpy(r.rt.idxCopy, (const void*)(DWORD_PTR)ib, (size_t)r.rt.idxN * 4);
   SnapTake(r.items[PS_O], r.n[PS_O], -1); SnapTake(r.items[PS_P], r.n[PS_P], -1);
@@ -844,65 +1038,97 @@ static int Session(int dx, int dz) {
   }
   // slices
   InterlockedExchange(&g_job, 0); g_lastFrame = -1; g_sameFrame = 0; g_sliceWorst = 0; g_sliceWorstPass = -1;
-  int onSim = 0; const char* fbWhy = NULL;
   r.camSkip = 0;
-  while (!r.done && !r.fault) {
-    InterlockedExchange(&g_job, 1); ResetEvent(g_ev);
-    BYTE posted = (BYTE)T2(aDispatch, &g_rc, 0, 1);
-    if (!posted) { fbWhy = "post-failed"; InterlockedExchange(&g_job, 3); onSim = 1; break; }
-    double tFrame = g_now(), tPost = tFrame; LONG fr = Frame();
-    for (;;) {
-      if (WaitForSingleObject(g_ev, 2) == WAIT_OBJECT_0) break;
-      if (g_job == 2) { tFrame = g_now(); continue; }
-      LONG f = Frame();
-      if (f != fr) { fr = f; tFrame = g_now(); }
-      bool stalled = g_now() - tFrame >= g_fallbackMs, starved = g_now() - tPost >= 10000.0;
-      if ((stalled || starved) && InterlockedCompareExchange(&g_job, 3, 1) == 1) { fbWhy = stalled ? "main-frame-stalled" : "main-not-pumping"; onSim = 1; break; }
-    }
-    if (onSim) break;
-    if (g_sameFrame) { g_sameFrame = 0; r.reposts++; Sleep(1); }
-    if (g_park && !g_park->idle && !r.workerWoke) { r.workerWoke = 1; Log("ERROR route worker woke during the gate (dir %d pass %s): result is FAIL", r.dir, r.dir < r.nDirs ? kPass[PassAt(r.dir, r.step)].tag : "-"); }
-  }
-  if (onSim && !r.done && !r.fault) {
-    InterlockedIncrement(&g_finishOnSim);
-    int p = r.dir < r.nDirs ? PassAt(r.dir, r.step) : -1;
-    Log("fallback to the sim thread: %s, at dir %d pass %s cursor %d, main frame %ld (rebaseFinishOnSim %ld)", fbWhy, r.dir, p >= 0 ? kPass[p].tag : "-", r.cursor, Frame(), g_finishOnSim);
-    while (!r.done && !r.fault) RunSliceGuarded(0, "sim");
-  }
+  int d = Drive();
+  if (d == 1) { Log("RESULT REFUSED main-not-running: frame %ld frozen for %d ms before the first slice; nothing written", Frame(), g_fallbackMs); return -6; }
   // verify; the camera (main-thread state) was compared inside the L slice (AfterL)
-  int slots = 0, mis = r.fault ? 0 : Verify((1 << H_OBJ) | (1 << H_SHAPE) | (1 << H_LOT) | 0x100, &slots);
+  bool ran = r.done && !r.fault && !r.abortWhy && d == 0;
+  int slots = 0, mis = ran ? Verify((1 << H_OBJ) | (1 << H_SHAPE) | (1 << H_LOT) | 0x100, &slots) : 0;
   mis += r.camMis; slots += r.camSlots;
   LONG drops = (LONG)RD(tree + 0x14);
   if (drops != drops0) Log("ERROR physics tree drop count %ld -> %ld: %ld shapes left the tree", drops0, drops, drops - drops0);
-  double total = g_now() - t0; LONG frames = Frame() - f0;
-  Log("gate out: %.2f ms, frames %ld, slices %d (main %d, reposts %d), worst slice %.2f ms (pass %s), finish on sim %d", total, frames, r.slices, r.slicesMain, r.reposts,
-      g_sliceWorst, g_sliceWorstPass >= 0 ? kPass[g_sliceWorstPass].tag : "-", onSim);
+  Log("gate out: %.2f ms, frames %ld, slices %d (main %d, sim %d, reposts %d), worst slice %.2f ms (pass %s), finish on sim %d", g_now() - t0, Frame() - f0, r.slices,
+      r.slicesMain, r.simSlices, r.reposts, g_sliceWorst, g_sliceWorstPass >= 0 ? kPass[g_sliceWorstPass].tag : "-", r.simSlices > 0);
   if (g_mis > 20) Log("MISMATCH and %d more", g_mis - 20);
   Log("verify: slots %d, mismatches %d, physics drops %ld", slots, mis, drops - drops0);
-  if (r.fault) { Log("RESULT FAIL fault (damaged; do not save)"); code = -99; }
-  else if (mis || drops != drops0 || r.workerWoke) { Log("RESULT FAIL %s step (%d, %d): %d mismatches, %ld drops, route worker woke %d", r.nDirs == 2 ? "roundtrip" : "identity", dx, dz, mis, drops - drops0, r.workerWoke); code = 0; }
-  else { Log("RESULT PASS %s step (%d, %d) slots %d", r.nDirs == 2 ? "roundtrip" : "identity", dx, dz, slots); code = 1; }
-  return code;
+  const char* mode = r.nDirs == 2 ? "roundtrip" : "identity";
+  if (ran && !mis && drops == drops0 && !r.workerWoke) { Log("RESULT PASS %s step (%d, %d) slots %d", mode, dx, dz, slots); return 1; }
+  // FAIL: every snapshot value back, as one more slice under the same rules
+  const char* fwhy = r.fault ? "fault" : r.abortWhy ? r.abortWhy : d == 2 ? "ceiling" : r.workerWoke ? "route-worker-woke" : "mismatch";
+  Log("rollback: %s at dir %d pass %s cursor %d", fwhy, r.dir, PassTag(), r.cursor);
+  int mis0 = g_mis; r.rollingBack = 1;
+  int rd = Drive();
+  bool rbOk = rd == 0 && r.rbOk && !r.rbFault;
+  int rs = 0, left = rbOk ? Verify((1 << H_OBJ) | (1 << H_SHAPE) | (1 << H_LOT) | 0x100, &rs) : -1;
+  if (g_mis - mis0 > 20) Log("MISMATCH and %d more", g_mis - mis0 - 20);
+  Log("rollback %s: slots %d, mismatches after %d", rbOk ? "done" : rd == 2 ? "stopped at the ceiling" : r.rbFault ? "faulted" : "incomplete (lock)", rs, left);
+  if (!rbOk || left) SetDamaged("rollback did not restore every value");
+  if (r.fault) { Log("RESULT FAIL fault (damaged; do not save)"); return -99; }
+  Log("RESULT FAIL %s step (%d, %d): %s, %d mismatches, %ld drops, rollback %s", mode, dx, dz, fwhy, mis, drops - drops0, rbOk && !left ? "clean" : "FAILED (damaged)");
+  return 0;
 }
 
 static int RunImpl(int dx, int dz) {
   if (!g_enabled || !g_shapeOk) { Log("RESULT REFUSED off"); return -1; }
-  if (g_damaged) { Log("RESULT REFUSED damaged (an earlier fault)"); return -1; }
+  if (g_damaged) { Log("RESULT REFUSED damaged (an earlier fault or a failed rollback)"); return -1; }
   const char* why;
   if (!CheckStep(dx, dz, &why)) { Log("RESULT REFUSED %s (dx %d dz %d)", why, dx, dz); return -1; }
   if (GetCurrentThreadId() != RD(kSimIdP)) { Log("RESULT REFUSED not-sim-thread"); return -1; }
   if (InterlockedExchange(&g_busy, 1)) { Log("RESULT REFUSED busy"); return -1; }
   int code; const char* w = Workers(&code);
   if (w) { Log("RESULT REFUSED %s", w); InterlockedExchange(&g_busy, 0); return code; }
-  Log("workers drained: route worker %s, mono worker off, pagers: none in this build", g_park ? "parked (idle)" : "absent");
-  T1(aPauseSet, kClock, 8);
+  Log("workers drained: route worker %s, mono worker %s, pagers: none in this build%s", g_park ? "parked (idle)" : "absent", g_monoOn ? "idle" : "off",
+      g_park && !g_parkOwn ? " (park request held by another party)" : "");
+  g_runs++;
   int r = -99;
-  __try { r = Session(dx, dz); }
-  __except (Fault("gate", GetExceptionInformation())) { r = -99; Log("RESULT FAIL fault in the gate (damaged; do not save)"); }
-  T1(aPauseClear, kClock, 8);
-  FreeRun();
-  InterlockedExchange(&g_busy, 0);
+  __try {
+    T1(aPauseSet, kClock, 8);
+    __try { r = Session(dx, dz); }
+    __except (Fault("gate", GetExceptionInformation())) { r = -99; Log("RESULT FAIL fault in the gate (damaged; do not save)"); }
+  } __finally {  // any exception type: unpause, free, not busy
+    T1(aPauseClear, kClock, 8);
+    FreeRun();
+    InterlockedExchange(&g_busy, 0);
+  }
   return r;
+}
+
+// ---- offline self-check of the driver: a fake main thread that runs posted jobs while the frame counter stands still ----
+
+static HANDLE g_fakeMainEv; static volatile LONG g_fakeMainOn, g_fakeMainQuit, g_fakeRuns;
+static LONG FakeFrame() { return 777; }   // frozen
+static int FakePost() { SetEvent(g_fakeMainEv); return 1; }
+static DWORD WINAPI FakeMain(LPVOID) {
+  while (!g_fakeMainQuit) if (WaitForSingleObject(g_fakeMainEv, 5) == WAIT_OBJECT_0 && g_fakeMainOn) { InterlockedIncrement(&g_fakeRuns); RcRun(&g_rc, NULL); }
+  return 0;
+}
+static void SelfCheckDrive(const Item* objItems, int nObj, const Win& w) {
+  double (*now0)() = g_now; LONG (*fr0)() = g_frame; int (*po0)() = g_post; int sm0 = g_sliceMs, fb0 = g_fallbackMs;
+  if (!g_qpf.QuadPart) QueryPerformanceFrequency(&g_qpf);
+  g_now = QpcNow; g_frame = FakeFrame; g_post = FakePost; g_sliceMs = 1; g_fallbackMs = 50;
+  if (!g_ev) g_ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+  g_fakeMainEv = CreateEventW(NULL, FALSE, FALSE, NULL); g_fakeMainQuit = 0;
+  HANDLE t = CreateThread(NULL, 0, FakeMain, NULL, 0, NULL);
+  for (int k = 0; k < 2; k++) {
+    // k 0: the main thread runs jobs but the frame never moves (give-backs); k 1: it runs nothing before the first write
+    ResetRun(); RunState& r = g_r;
+    r.nDirs = 2; r.win[0] = w; r.d[0][0] = 32; r.win[1] = Moved(w, 32, 0); r.d[1][0] = -32;
+    r.items[PS_O] = (Item*)objItems; r.n[PS_O] = nObj;
+    SnapTake(objItems, nObj, -1);
+    InterlockedExchange(&g_job, 0); g_lastFrame = -1; g_sameFrame = 0; g_fakeRuns = 0; g_fakeMainOn = k == 0;
+    double t0 = QpcNow(); int d = Drive(); double ms = QpcNow() - t0;
+    if (k == 0) {
+      int vs = 0;
+      Chk(d == 0 && r.done && r.simSlices > 0 && r.slicesMain >= 1 && g_fakeRuns > 1 && ms < 5000, "driver: frozen frame with give-backs falls back to the sim thread and ends");
+      Chk(Verify(1 << H_OBJ, &vs) == 0 && vs > 0, "driver: round trip exact after the fallback");
+    } else {
+      Chk(d == 1 && !r.wrote && r.slices == 0 && g_job == 3, "driver: no main thread before the first write refuses, nothing written");
+    }
+  }
+  g_fakeMainQuit = 1; if (t) { WaitForSingleObject(t, 2000); CloseHandle(t); }
+  CloseHandle(g_fakeMainEv); g_fakeMainEv = NULL;
+  InterlockedExchange(&g_job, 0); ResetRun();
+  g_now = now0; g_frame = fr0; g_post = po0; g_sliceMs = sm0; g_fallbackMs = fb0;
 }
 
 // ---- internal calls (cdecl) ----
@@ -945,7 +1171,7 @@ static DWORD WINAPI Boot(LPVOID) {
   DWORD stamp = *(const DWORD*)(nt + 8), size = *(const DWORD*)(nt + 0x50);
   if (stamp != kHostStamp || size != kHostSize) { Log("SKIP not TS3W.exe Steam 1.67 (link stamp 0x%08X, image size 0x%08X); EA 1.69 is not mapped", stamp, size); return 0; }
   const char* first; int ok = ShapeCheck(&first);
-  if (ok != kShapeN + 1) { Log("SKIP shape %d/%d, first mismatch: %s", ok, kShapeN + 1, first); return 0; }
+  if (ok != kShapeN + 1) { Log("SKIP shape %d/%d, first mismatch: %s (detoured by ts3native:%s)", ok, kShapeN + 1, first, g_detoured[0] ? g_detoured : " none"); return 0; }
   if (!SelfCheck()) { Log("SKIP self-check failed"); return 0; }
   QueryPerformanceFrequency(&g_qpf);
   g_beforeL = BeforeL; g_afterL = AfterL;
@@ -966,6 +1192,7 @@ static DWORD WINAPI Boot(LPVOID) {
   const int nIc = (int)(sizeof kIcs / sizeof kIcs[0]);
   for (int i = 0; i < nIc; i++) ((void(__cdecl*)(const char*, const void*))(DWORD_PTR)aAddIcall)(kIcs[i].name, kIcs[i].fn);
   g_enabled = 1;
+  Log("shape: %d/%d, entries behind a ts3native detour:%s", ok, kShapeN + 1, g_detoured[0] ? g_detoured : " none");
   Log("on (Enable=1, SliceMs=%d, FallbackMs=%d, Verbose=%d), version %d, shape %d/%d, %d internal calls registered", g_sliceMs, g_fallbackMs, g_verbose,
       RB_VERSION, ok, kShapeN + 1, nIc);
   return 0;

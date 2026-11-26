@@ -26,7 +26,8 @@ namespace Atlas
     {
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int Version();
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern void Log(string line);
-        // 1: ask the route worker to park and poll (0 parked, 1 keep polling, < 0 refused); 0: release
+        // 1: ask the route worker to park and poll (0 parked and the mono worker idle, 1 keep polling, < 0 refused);
+        // 0: release; 2: world quit (release and the leak check line)
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int Drain(int op);
         // the gate; blocks this thread until the run is done: 1 pass, 0 fail, < 0 refused, -99 fault
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int Run(int dx, int dz);
@@ -45,12 +46,13 @@ namespace Atlas
             sInstance = new RebaseTask();
             Simulator.AddObject(sInstance);
             try { CommandSystem.RegisterCommand("rebase", "Atlas: rebase dx dz (dev check: 0 0 identity, else a round trip)", new CommandHandler(Rebase.OnCheat)); } catch (Exception) { }
-            Rebase.Say("script half ready (rebase-1), native version " + RebaseNative.Version());
+            Rebase.Say("script half ready (rebase-2), native version " + RebaseNative.Version());
         }
 
         public static void Halt()
         {
             if (sInstance != null) { sInstance.mRunning = false; sInstance = null; try { CommandSystem.UnregisterCommand("rebase"); } catch (Exception) { } }
+            try { RebaseNative.Drain(2); } catch (Exception) { } // world quit: park released, leak check line
         }
 
         public override void Simulate()
@@ -145,7 +147,9 @@ namespace Atlas
                 try { RebaseNative.Drain(0); } catch (Exception) { }
                 if (black) try { UIManager.BlackBackground(false); } catch (Exception) { }
             }
-            string line = r == 1 ? "RESULT PASS " + text : r == 0 ? "RESULT FAIL " + text : r == -99 ? "RESULT FAIL fault (damaged)" : "RESULT REFUSED code " + r;
+            // -5: the binade or physics-root precheck (nothing written; allowed for a round trip on a 2048 m world)
+            string line = r == 1 ? "RESULT PASS " + text : r == 0 ? "RESULT FAIL " + text : r == -99 ? "RESULT FAIL fault (damaged)"
+                : r == -5 ? "RESULT REFUSED binade (code -5)" : "RESULT REFUSED code " + r;
             Say("hub: " + line + ", black layer off");
             return line;
         }
