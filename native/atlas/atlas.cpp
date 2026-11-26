@@ -25,7 +25,7 @@
 #include <stdarg.h>
 #include <string.h>
 
-#define ATLAS_VERSION "0.2.1-w8192"
+#define ATLAS_VERSION "0.2.2-rebase1"
 
 void World8192Install(const char* ini, DWORD stamp);  // world8192.cpp
 
