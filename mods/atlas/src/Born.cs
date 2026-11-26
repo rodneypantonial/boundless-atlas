@@ -22,7 +22,8 @@
 //   loader A's handler) and captures the save's id and clock; the Pre handler writes the manifest to a temp file, the
 //   Post handler commits it when the save succeeded. A load from a save reads the manifest of its game and clock time;
 //   none = the lots stay empty, one notice.
-// - "born in <lot|all>", "born recheck <lot|auto>", "born status", "born fail <n>", "born clean": harness commands.
+// - "born in <lot|all>", "born recheck <lot|auto>", "born status", "born fail <n>", "born clean", "born visit [lot]":
+//   harness commands.
 using System;
 using System.Collections.Generic;
 using Sims3.Gameplay;
@@ -303,6 +304,19 @@ namespace Atlas
             if (op == "status") return (Count() < 0 ? "REFUSED born paged off" : "PASS born status lots " + Count());
             if (op == "fail") { int n = w.Length > 2 ? int.Parse(w[2]) : 1; return "PASS born fail armed " + Native.BornMark(3, 0, (uint)n, 0, 0); }
             if (op == "clean") { int k = Native.BornMark(4, 0, 0, 0, 0); return k >= 0 ? "PASS born clean files " + k : "FAIL born clean " + k; }
+            if (op == "visit")
+            {
+                // the harness's player action: the selected Sim visits a born lot (nearest, or the given one); the approach
+                // rule must page it in before the Sim arrives
+                Sim sim = Sim.ActiveActor;
+                if (sim == null || Count() <= 0) return "REFUSED born visit: " + (sim == null ? "no selected Sim" : "no empty born lot");
+                Lot lot = null; float best = float.MaxValue;
+                if (w.Length > 2) lot = PagedLots.Find(ParseId(w[2]));
+                else for (int i = 0; i < Count(); i++) { Lot l = PagedLots.Find(Native.BornId(i)); float d = l == null ? float.MaxValue : PagedLots.Dist(sim.Position, l); if (d < best) { best = d; lot = l; } }
+                if (lot == null) return "FAIL born visit: no such lot";
+                bool q = sim.InteractionQueue.Add(VisitCommunityLot.Singleton.CreateInstance(lot, sim, new Sims3.Gameplay.Interactions.InteractionPriority(Sims3.Gameplay.Interactions.InteractionPriorityLevel.UserDirected), false, true));
+                return (q ? "PASS born visit lot 0x" : "FAIL born visit not queued lot 0x") + lot.LotId.ToString("X16");
+            }
             if (op == "mark")
             {
                 if (GameUtils.IsFutureWorld()) return "REFUSED born mark: future world (docs/038 §2.2)";
