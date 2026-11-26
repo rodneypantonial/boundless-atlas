@@ -10,6 +10,8 @@ Resume point after a context reset. Standards: sims3-modernization (see AGENTS.m
 
 - WS-0a design sheet drafted (docs/003, handoff docs/handoffs/ws-0a-1126.md): 2048 m world `AtlasPG`, 152 lots, populations P1 / P2, scenario sheets S-1..S-12, CAW checklist. **Waits for Rodney: 9 questions in docs/003 §7, then his OK.**
 
+- Stitched-world route drafted (docs/004, handoff docs/handoffs/stitched-world-1126.md): four 2048 m Mod The Sims worlds -> 4096 m, five archives downloaded to the ignored game-copy/worlds/ of sims3-modernization. **Waits for Rodney: unpack Setra, choose the worlds or a cheaper variant (docs/004 §5).**
+
 ## Next tasks
 
 0. WS-0 stage A: after Rodney's OK of docs/003, the heightmap generator (docs/003 §5 item 1), then his CAW build (WS-0c), then the world file check and ring report.
