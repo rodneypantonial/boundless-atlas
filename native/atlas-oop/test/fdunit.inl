@@ -87,6 +87,8 @@ static void FarDescStore(const std::wstring& work) {
   CHECK(Op(kAoFdHello, 0, &hi, sizeof hi, &out) && !Op(kAoFdBegin, 0, &in, sizeof in));  // another protocol: closed
   hi.proto = kAtlasOopProto;
   CHECK(Op(kAoFdHello, 0, &hi, sizeof hi, &out) && ((AoFdHelloOut*)out.data())->rootOk && ((AoFdHelloOut*)out.data())->proto == kAtlasOopProto);
+  const std::wstring sess = ((AoFdHelloOut*)out.data())->session;
+  CHECK(sess.size() == 34 && sess[8] == L'-' && sess[25] == L'-');  // <pid>-<creation time>-<start counter>
 
   // Begin on a new key: an empty store, ready
   CHECK(!Op(kAoFdBegin, 0, &(in = AoFdIn{0, 0, K1, 0, 0, 0}), sizeof in));  // epoch 0 refused
@@ -109,7 +111,7 @@ static void FarDescStore(const std::wstring& work) {
   s = FdWaitIdle(&lines);
   CHECK(s.records == 2 && s.bytes == r1.size() + r2.size() && s.durable == 2 && s.largestGroup == G2 && s.largestBytes == r2.size() && s.writes == 2);
   CHECK(lines.find("fd put group 1122334455667788: 3000 bytes") != std::string::npos);  // Verbose 1: one line per put with sizes
-  const std::wstring host1 = root + L"00000000000000f1\\host\\";
+  const std::wstring host1 = root + L"00000000000000f1\\host\\" + sess + L"\\";  // this host's session folder
   CHECK(FdFile(host1 + L"1122334455667788.fdr") == r1 && FdFile(host1 + L"0000000000000005.fdr") == r2);
 
   // List in group order, Drop
@@ -152,7 +154,8 @@ static void FarDescStore(const std::wstring& work) {
   CHECK(Op(kAoFdCommit, 0, &in, sizeof in));
   s = FdWaitIdle(nullptr);
   CHECK(s.commitRc == 0 && s.key == K2);
-  CHECK(FdFile(root + L"00000000000000f2\\host\\0000000000000005.fdr") == r2 && FdFile(root + L"00000000000000f2\\host\\0000000000000006.fdr") == r3 &&
+  const std::wstring host2 = root + L"00000000000000f2\\host\\" + sess + L"\\";
+  CHECK(FdFile(host2 + L"0000000000000005.fdr") == r2 && FdFile(host2 + L"0000000000000006.fdr") == r3 &&
         GetFileAttributesW((root + L"00000000000000f2\\save").c_str()) == INVALID_FILE_ATTRIBUTES);
   CHECK(FdGet(2, K2, G1, &got, &found) && found && got == r1 && !FdGet(2, K1, G1, &got, &found));
 

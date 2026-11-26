@@ -6,7 +6,9 @@
 // a host loss loses nothing: it copies host\ to work\ and replays what was not durable yet (fardesc.cpp).
 // Begin (world load): host\ = save\, every record loaded. Commit (save gate, before EA writes the .sims3): everything
 // flushed to host\ (Save As: copied to the new key's host\); the game side then promotes host\ to save\ with the file
-// store's own rotation. The host writes host\ folders only: never work\ or save\ (hung-host safety).
+// store's own rotation. The host writes host\ folders only: never work\ or save\ (hung-host safety). Each host process
+// has its own session folder host\<session>\ (FdSession), so an old host still alive after Apex relaunched the game
+// never writes the new one's; Begin removes the key's session folders whose owner process is gone.
 //
 // Threads: the handler (host workers, g_mu held) only copies under g_fdMu; the fd thread does every file operation
 // without g_fdMu and never takes g_mu. Quit or a new Begin changes the epoch: the fd thread stops at the next file.
@@ -129,10 +131,78 @@ int FdCopyRecords(const std::wstring& from, const std::wstring& to) {  // to\ em
   return rc < 0 ? -1 : n;
 }
 
-// Begin's file part: host\ = save\ (save\ only read: the game side repaired it first), every record read. Records or -(step).
-int FdBeginFiles(const std::wstring& root, uint64_t key, std::unordered_map<uint64_t, std::pair<FdBlob, uint64_t>>& out, uint64_t* bytes) {
+void FdRemoveTree(const std::wstring& dir) {  // dir ends with a backslash; links are not followed
+  WIN32_FIND_DATAW w;
+  HANDLE h = FindFirstFileW((dir + L"*").c_str(), &w);
+  if (h != INVALID_HANDLE_VALUE) {
+    do {
+      if (!wcscmp(w.cFileName, L".") || !wcscmp(w.cFileName, L"..")) continue;
+      if (w.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) { if (!(w.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) FdRemoveTree(dir + w.cFileName + L"\\"); }
+      else DeleteFileW((dir + w.cFileName).c_str());
+    } while (FindNextFileW(h, &w));
+    FindClose(h);
+  }
+  RemoveDirectoryW(FdNoSlash(dir).c_str());
+}
+
+// This host's session folder name: its pid, its creation time (a reused pid gets another one) and a start counter.
+const std::wstring& FdSession() {
+  static const std::wstring s = [] {
+    FILETIME c{}, x{}, k{}, u{};
+    GetProcessTimes(GetCurrentProcess(), &c, &x, &k, &u);
+    LARGE_INTEGER q{};
+    QueryPerformanceCounter(&q);
+    wchar_t n[kAoFdSession];
+    swprintf_s(n, L"%08lx-%08lx%08lx-%08lx", GetCurrentProcessId(), c.dwHighDateTime, c.dwLowDateTime, (unsigned long)q.LowPart);
+    return std::wstring(n);
+  }();
+  return s;
+}
+// <root><key16>\host\<session>\ (created)
+bool FdSessDir(const std::wstring& root, uint64_t key, std::wstring& out) {
+  if (!FdDirOf(root, key, L"host", out, true)) return false;
+  out += FdSession();
+  CreateDirectoryW(out.c_str(), nullptr);
+  const DWORD a = GetFileAttributesW(out.c_str());
+  if (a == INVALID_FILE_ATTRIBUTES || (a & FILE_ATTRIBUTE_REPARSE_POINT)) return false;
+  out += L"\\";
+  return true;
+}
+// A session folder whose owner is gone: no process with that pid, one that exited, or one created at another time.
+// Unparsable names are kept (not ours to judge); a process we may not open counts as alive.
+bool FdOwnerGone(const wchar_t* name) {
+  unsigned long pid = 0, hi = 0, lo = 0, ctr = 0;
+  wchar_t tail = 0;
+  if (wcslen(name) != 34 || swscanf_s(name, L"%8lx-%8lx%8lx-%8lx%c", &pid, &hi, &lo, &ctr, &tail, 1) != 4) return false;
+  HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+  if (!p) return GetLastError() == ERROR_INVALID_PARAMETER;
+  FILETIME c{}, x{}, k{}, u{};
+  DWORD code = 0;
+  const bool gone = !GetProcessTimes(p, &c, &x, &k, &u) || c.dwHighDateTime != hi || c.dwLowDateTime != lo || (GetExitCodeProcess(p, &code) && code != STILL_ACTIVE);
+  CloseHandle(p);
+  return gone;
+}
+// Begin's sweep: session folders of this key whose owner process is gone (an old host still alive keeps its folder).
+void FdSweep(const std::wstring& root, uint64_t key, uint32_t* swept, uint32_t* kept) {
+  std::wstring host;
+  if (!FdDirOf(root, key, L"host", host, true)) return;
+  WIN32_FIND_DATAW w;
+  HANDLE h = FindFirstFileW((host + L"*").c_str(), &w);
+  if (h == INVALID_HANDLE_VALUE) return;
+  do {
+    if (!(w.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || (w.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) || w.cFileName[0] == L'.' || FdSession() == w.cFileName) continue;
+    if (FdOwnerGone(w.cFileName)) FdRemoveTree(host + w.cFileName + L"\\"), ++*swept;
+    else ++*kept;
+  } while (FindNextFileW(h, &w));
+  FindClose(h);
+}
+
+// Begin's file part: stale sessions swept, then this session's folder = save\ (save\ only read: the game side repaired
+// it first), every record read. Records or -(step).
+int FdBeginFiles(const std::wstring& root, uint64_t key, std::unordered_map<uint64_t, std::pair<FdBlob, uint64_t>>& out, uint64_t* bytes, uint32_t* swept, uint32_t* kept) {
   std::wstring host, save;
-  if (!FdDirOf(root, key, L"host", host, true) || !FdDirOf(root, key, L"save", save, false)) return -1;
+  FdSweep(root, key, swept, kept);
+  if (!FdSessDir(root, key, host) || !FdDirOf(root, key, L"save", save, false)) return -1;
   const int n = FdExists(FdNoSlash(save)) ? FdCopyRecords(save, host) : (FdEmptyFiles(host) ? 0 : -1);
   if (n < 0) return -3;
   WIN32_FIND_DATAW w;
@@ -163,7 +233,7 @@ int FdBeginFiles(const std::wstring& root, uint64_t key, std::unordered_map<uint
 int FdCommitFiles(const std::wstring& root, uint64_t from, uint64_t to) {
   if (from == to) return 0;
   std::wstring work, toWork;
-  if (!FdDirOf(root, from, L"host", work, true) || !FdDirOf(root, to, L"host", toWork, true)) return 1;
+  if (!FdSessDir(root, from, work) || !FdSessDir(root, to, toWork)) return 1;
   return FdCopyRecords(work, toWork) < 0 ? 5 : 0;
 }
 
@@ -179,7 +249,7 @@ bool FdFlush(std::unique_lock<std::mutex>& lk, uint32_t epoch) {
     int bad = 0;
     uint64_t badGroup = 0;
     uint32_t worst = 0, n = 0;
-    const bool dirOk = FdDirOf(root, key, L"host", dir, true);
+    const bool dirOk = FdSessDir(root, key, dir);
     for (const auto& r : snap) {
       if (!dirOk || bad) break;
       { std::lock_guard<std::mutex> g(g_fd.mu); if (g_fd.epoch != epoch) break; }  // Quit or a new Begin: stop at this file
@@ -221,7 +291,8 @@ DWORD WINAPI FdWorker(void*) {
       uint64_t bytes = 0;
       lk.unlock();
       int rc = -5;
-      try { rc = FdBeginFiles(root, j.from, recs, &bytes); } catch (...) { rc = -6; }
+      uint32_t swept = 0, kept = 0;
+      try { rc = FdBeginFiles(root, j.from, recs, &bytes, &swept, &kept); } catch (...) { rc = -6; }
       lk.lock();
       const uint32_t ms = (uint32_t)((Us() - t0) / 1000);
       g_fd.worstJobMs = std::max(g_fd.worstJobMs, ms);
@@ -230,8 +301,8 @@ DWORD WINAPI FdWorker(void*) {
       if (rc < 0) { g_fd.state = kAoFdBad; FdLine("fdbegin", "fd begin key %016llx: step %d failed, %u ms", (unsigned long long)j.from, -rc, ms); continue; }
       g_fd.recs.swap(recs), g_fd.bytes = bytes, g_fd.state = kAoFdReady;
       uint64_t lg; uint32_t lb; FdLargest(&lg, &lb);
-      FdLine("fdbegin", "fd begin key %016llx: %d records, %llu bytes, largest group %016llx %u bytes, %u ms", (unsigned long long)j.from, rc,
-             (unsigned long long)bytes, (unsigned long long)lg, lb, ms);
+      FdLine("fdbegin", "fd begin key %016llx: %d records, %llu bytes, largest group %016llx %u bytes, %u ms; session %S, %u stale session(s) swept, %u kept (owner alive)",
+             (unsigned long long)j.from, rc, (unsigned long long)bytes, (unsigned long long)lg, lb, ms, FdSession().c_str(), swept, kept);
     } else {  // Commit
       int rc = 0;
       if (!FdFlush(lk, j.epoch)) rc = 6;
@@ -288,7 +359,8 @@ bool FdHandle(uint32_t op, uint32_t arg, uint8_t* io, uint32_t inLen, uint32_t* 
     if (g_fd.state == kAoFdStoodDown) g_fd.state = kAoFdNone;
     FdLine("fdhello", "fd hello: client protocol %u, plugin %u / %u: %s, fd root %s, verbose %u", h.proto, kAtlasOopProto, kAtlasOopPluginVersion,
            same ? "match" : "MISMATCH", rootOk ? "ok" : "REFUSED (not ...\\ts3native\\atlas\\fd\\, a link, or missing)", h.verbose);
-    const AoFdHelloOut out{kAtlasOopProto, kAtlasOopPluginVersion, rootOk ? 1u : 0u, 0};
+    AoFdHelloOut out{kAtlasOopProto, kAtlasOopPluginVersion, rootOk ? 1u : 0u, 0, {}};
+    wcsncpy_s(out.session, FdSession().c_str(), _TRUNCATE);
     memcpy(io, &out, sizeof out), *outLen = sizeof out;
     return true;
   }

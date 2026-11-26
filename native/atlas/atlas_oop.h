@@ -89,7 +89,11 @@ static_assert(sizeof(AoVerifyIn) == sizeof(AoPage) + 24 && sizeof(AoStatus) == 4
 enum AoFdState : uint32_t { kAoFdNone = 0, kAoFdLoading, kAoFdReady, kAoFdCommitting, kAoFdBad, kAoFdStoodDown };
 // fdRoot: ...	s3nativetlasd\ with a trailing backslash; the plugin writes only below its final path
 struct AoFdHelloIn { uint32_t proto, verbose, reserved[2]; wchar_t fdRoot[kAoPath]; };
-struct AoFdHelloOut { uint32_t proto, pluginVersion, rootOk, reserved; };
+// session: this host's folder under host\ ("<host pid 8 hex>-<its creation time 16 hex>-<start counter 8 hex>"); every
+// host process writes only its own session folder, so an old host still alive after Apex relaunched the game cannot
+// touch the new one. Begin removes the session folders of the key whose owner process is gone.
+static const uint32_t kAoFdSession = 40;
+struct AoFdHelloOut { uint32_t proto, pluginVersion, rootOk, reserved; wchar_t session[kAoFdSession]; };
 struct AoFdIn { uint32_t epoch, arg; uint64_t key, group; uint32_t total, offset; };
 struct AoFdAck { uint64_t seq, durable; };      // seq: this op's number (0: a Put chunk short of the end); durable: every op <= it is on disk
 struct AoFdGetOut { uint32_t found, total; uint64_t seq; };
@@ -106,5 +110,5 @@ struct AoFdStatus {
 };
 static const uint32_t kAoFdMaxRecord = 8u << 20;  // FarDescCore.kMaxRecordBytes
 
-static_assert(sizeof(AoFdHelloIn) == 16 + kAoPath * 2 && sizeof(AoFdHelloOut) == 16 && sizeof(AoFdIn) == 32 && sizeof(AoFdAck) == 16, "atlas oop: one layout for x86 and x64");
+static_assert(sizeof(AoFdHelloIn) == 16 + kAoPath * 2 && sizeof(AoFdHelloOut) == 16 + kAoFdSession * 2 && sizeof(AoFdIn) == 32 && sizeof(AoFdAck) == 16, "atlas oop: one layout for x86 and x64");
 static_assert(sizeof(AoFdGetOut) == 16 && sizeof(AoFdListOut) == 16 && sizeof(AoFdRow) == 16 && sizeof(AoFdStatus) == 104, "atlas oop: one layout for x86 and x64");

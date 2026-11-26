@@ -51,11 +51,19 @@ static uint32_t __cdecl FakeCall(uint32_t svc, uint32_t op, uint32_t arg, const 
   return kOopOk;
 }
 static void HostLog(const wchar_t*) {}
-static bool Direct(uint32_t op, uint32_t arg, const void* in, uint32_t inLen) {  // the plugin itself, past the client
+static bool Direct(uint32_t op, uint32_t arg, const void* in, uint32_t inLen, ApexOopHandler h = NULL) {  // a plugin itself, past the client
   uint32_t n = 0;
   memcpy(g_io, in, inLen);
-  return g_h(op, arg, g_io, inLen, &n);
+  return (h ? h : g_h)(op, arg, g_io, inLen, &n);
 }
+static void DirectIdle(ApexOopHandler h) {  // until that host's fd thread wrote everything it took
+  for (int i = 0; i < 5000; i++) {
+    AoFdIn q = {};
+    if (Direct(kAoFdStatus, 0, &q, sizeof q, h) && !((AoFdStatus*)g_io)->busy && ((AoFdStatus*)g_io)->durable == ((AoFdStatus*)g_io)->seq) return;
+    Sleep(1);
+  }
+}
+static bool Dir(const wchar_t* d) { DWORD a = GetFileAttributesW(d); return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY); }
 
 static FakeArr a, b, c, big, out;
 static bool SameFile(const wchar_t* path, const unsigned char* d, int n) {
@@ -82,6 +90,15 @@ int wmain(int argc, wchar_t** argv) {
   ApexOopPluginInfo info = {};
   if (init(&api, &info) != kApexOopAbi) return printf("plugin init failed\n"), 2;
   g_h = info.handler;
+  // a second host (Apex relaunched the game; the old host still runs): the same plugin as another module, own globals
+  wchar_t dllB[MAX_PATH];
+  _snwprintf(dllB, MAX_PATH, L"%s.b.dll", argv[1]); dllB[MAX_PATH - 1] = 0;
+  CopyFileW(argv[1], dllB, FALSE);
+  HMODULE dll2 = LoadLibraryW(dllB);
+  ApexOopPluginInitFn init2 = dll2 ? (ApexOopPluginInitFn)GetProcAddress(dll2, "ApexOopPluginInit") : NULL;
+  ApexOopPluginInfo info2 = {};
+  if (!init2 || init2(&api, &info2) != kApexOopAbi) return printf("second plugin init failed\n"), 2;
+  const ApexOopHandler hostB = info2.handler;
 
   // scratch: <dir>\ts3native\atlas\fd\ (the root the host accepts), atlas.log in <dir>\ ;
   wchar_t dir[MAX_PATH], fd[MAX_PATH];
@@ -160,12 +177,55 @@ int wmain(int argc, wchar_t** argv) {
   }
   wchar_t w9[MAX_PATH], s9[MAX_PATH], h9[MAX_PATH];
   _snwprintf(w9, MAX_PATH, L"%s\\00000000000000f2\\work\\0000000000000009.fdr", fd); _snwprintf(s9, MAX_PATH, L"%s\\00000000000000f2\\save\\0000000000000009.fdr", fd);
-  _snwprintf(h9, MAX_PATH, L"%s\\00000000000000f2\\host\\0000000000000009.fdr", fd);
+  _snwprintf(h9, MAX_PATH, L"%s\\00000000000000f2\\%s\\0000000000000009.fdr", fd, g_fdHostSub);
   Check(SameFile(h9, a.d, 100), "the late write landed, in host\\ only");
   Check(SameFile(w9, c.d, 500) && SameFile(s9, b.d, 100), "work\\ and save\\ untouched by the late host");
   Check(Round(&key2, 9, c, 500) && IcFdCommit(&key2, &key2) == 0 && SameFile(s9, c.d, 500), "the game side's version is read and saved");
   g_hang = false, g_fdLost = false;
   Check(IcFdBegin(&key2) == 5 && IcFdSwitch(&sw) == kFdHost && Round(&key2, 9, c, 500), "next begin: host again, loads the saved version");
+
+  // Apex relaunched the game: a new host B, the old host A still alive, same key. B gets its own session folder, Begin
+  // sweeps only folders whose owner process is gone, a late write of A lands in A's folder, B's commit promotes B's only.
+  {
+    const ApexOopHandler hostA = g_h;
+    const uint32_t epochA = g_fdEpoch;
+    wchar_t subA[48], dA[MAX_PATH], dB[MAX_PATH], stale[MAX_PATH], f[MAX_PATH];
+    wcscpy(subA, g_fdHostSub);
+    // a session folder of a process that has ended (its owner is gone)
+    STARTUPINFOW si = { sizeof si };
+    PROCESS_INFORMATION pi = {};
+    wchar_t cmd[] = L"cmd.exe /d /c exit";
+    Check(CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi) != 0, "test setup: a short-lived process");
+    WaitForSingleObject(pi.hProcess, 10000);
+    FILETIME cr = {}, x = {}, k = {}, u = {};
+    GetProcessTimes(pi.hProcess, &cr, &x, &k, &u);
+    CloseHandle(pi.hThread), CloseHandle(pi.hProcess);
+    _snwprintf(stale, MAX_PATH, L"%s\\00000000000000f2\\host\\%08lx-%08lx%08lx-%08lx", fd, pi.dwProcessId, cr.dwHighDateTime, cr.dwLowDateTime, 7ul);
+    CreateDirectoryW(stale, NULL);
+    _snwprintf(f, MAX_PATH, L"%s\\0000000000000009.fdr", stale);
+    HANDLE h = CreateFileW(f, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    // the new game process: a fresh client, its own host
+    g_h = hostB, g_fdMode = kFdFile, g_fdLost = false, g_fdKey = 0;
+    FdPendFree();
+    Check(IcFdBegin(&key2) == 5 && IcFdSwitch(&sw) == kFdHost && wcscmp(g_fdHostSub, subA) != 0, "host B: begin, its own session folder");
+    _snwprintf(dA, MAX_PATH, L"%s\\00000000000000f2\\%s", fd, subA); _snwprintf(dB, MAX_PATH, L"%s\\00000000000000f2\\%s", fd, g_fdHostSub);
+    Check(!Dir(stale) && Dir(dA) && Dir(dB), "begin swept the dead owner's folder, kept the live old host's");
+    // the old host A wakes up and writes group 9 again (its own epoch, its own folder)
+    unsigned char req[sizeof(AoFdIn) + 100];
+    AoFdIn late = { epochA, 0, 0xf2, 9, 100, 0 };
+    memcpy(req, &late, sizeof late); memcpy(req + sizeof late, a.d, 100);
+    Check(Direct(kAoFdPut, 0, req, sizeof req, hostA), "old host A takes a late put");
+    DirectIdle(hostA);
+    wchar_t a9[MAX_PATH], b9[MAX_PATH];
+    _snwprintf(a9, MAX_PATH, L"%s\\0000000000000009.fdr", dA); _snwprintf(b9, MAX_PATH, L"%s\\0000000000000009.fdr", dB);
+    Check(SameFile(a9, a.d, 100) && SameFile(b9, c.d, 500), "A's late write stays in A's folder; B's copy is the saved one");
+    Check(IcFdPut(&key2, 10, &b, 100) == 0 && IcFdCommit(&key2, &key2) == 0 && SameFile(s9, c.d, 500) && Round(&key2, 9, c, 500), "B's commit promotes B's folder only");
+    _snwprintf(f, MAX_PATH, L"%s\\00000000000000f2\\save\\000000000000000a.fdr", fd);
+    Check(SameFile(f, b.d, 100), "B's new record is saved");
+    AoFdIn q = {};
+    Direct(kAoFdQuit, 0, &q, sizeof q, hostA);  // A ends: its copy leaves memory
+  }
 
   // world quit drops the host copy; Host=0 never asks the host
   long q0 = g_calls;
@@ -175,7 +235,7 @@ int wmain(int argc, wchar_t** argv) {
   Check(FdCall(kAoFdStatus, 0, &st, sizeof st, g_fdIo, kFdIo, &n) && ((AoFdStatus*)g_fdIo)->records == 0 && ((AoFdStatus*)g_fdIo)->bytes == 0, "host holds nothing after quit");
   g_fdHostOn = 0;
   q0 = g_calls;
-  Check(IcFdBegin(&key2) == 5 && IcFdSwitch(&sw) == kFdFile && g_calls == q0, "Host=0: the file store, no call");
+  Check(IcFdBegin(&key2) == 6 && IcFdSwitch(&sw) == kFdFile && g_calls == q0, "Host=0: the file store, no call");
   Check(IcFdClean() == 2, "clean");
   printf("fardesc host client selftest: %s (%d checks, %d failed), %ld channel calls, %ld fallbacks, %ld ops replayed\n", g_fails ? "FAIL" : "PASS", g_checks, g_fails, g_calls,
          g_fdFallbacks, g_fdReplayed);

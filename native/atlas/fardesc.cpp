@@ -24,7 +24,7 @@
 //
 // Host (docs/045 §3.8, protocol 5): with [FarDesc] Host=1 (default) and the Atlas plugin answering in Apex's 64-bit
 // restart host, Begin opens the store there and every call above goes to it (atlas-oop fdstore.inl): records live in
-// host memory, written behind to fd\<key16>\host\; Commit makes the host flush host\ before EA writes the .sims3,
+// host memory, written behind to fd\<key16>\host\<session>\ (one folder per host process); Commit makes the host flush host\ before EA writes the .sims3,
 // then this side promotes host\ to save\ with the file store's own rotation. The host writes host\ folders only, so a
 // host that hangs and wakes up after a fallback cannot change work\ or save\.
 // This side keeps each Put and Drop until the host reports it on disk; on any
@@ -200,6 +200,7 @@ static uint32_t g_fdSvc, g_fdEpoch;
 static bool g_fdLost, g_fdFinished = true;  // lost: Apex latched the host for the session; finished: a fallback's copy is done
 static unsigned long long g_fdKey;          // the key the host holds (0: none)
 static char g_fdKeyHex[17];
+static wchar_t g_fdHostSub[48] = L"host";   // host\<session>: the folder of the host this session talks to (FdHello)
 static unsigned char* g_fdIo;               // one request or answer (kFdIo), allocated on the first host use
 struct FdPend { unsigned long long seq, group; unsigned char* data; int len; };  // data NULL: a drop; seq 0: not answered
 static FdPend* g_fdPend;
@@ -267,6 +268,13 @@ static bool FdHostUp() {
     FdLog("atlas:fd host: plugin %u protocol %u (ours %u), fd root %s: file store", ho.pluginVersion, ho.proto, kAtlasOopProto, ho.rootOk ? "ok" : "refused");
     return false;
   }
+  // the host's session folder under host\: only hex digits and '-' (it becomes part of a path here)
+  size_t n2 = wcsnlen(ho.session, kAoFdSession);
+  bool ok = n2 == 34;
+  for (size_t i = 0; ok && i < n2; i++) ok = (ho.session[i] >= L'0' && ho.session[i] <= L'9') || (ho.session[i] >= L'a' && ho.session[i] <= L'f') || ho.session[i] == L'-';
+  if (!ok) { FdLog("atlas:fd host: bad session name: file store"); return false; }
+  _snwprintf(g_fdHostSub, sizeof g_fdHostSub / sizeof g_fdHostSub[0], L"host\\%s", ho.session);
+  g_fdHostSub[sizeof g_fdHostSub / sizeof g_fdHostSub[0] - 1] = 0;
   return true;
 }
 
@@ -298,7 +306,7 @@ static bool FdPendAdd(unsigned long long group, const unsigned char* d, int len)
 static bool FdFinish() {
   if (g_fdFinished) return true;
   wchar_t host[MAX_PATH], work[MAX_PATH], path[MAX_PATH];
-  if (!FdDirK(g_fdKeyHex, L"host", host, true) || !FdDirK(g_fdKeyHex, L"work", work, true)) return false;
+  if (!FdDirK(g_fdKeyHex, g_fdHostSub, host, false) || !FdDirK(g_fdKeyHex, L"work", work, true)) return false;
   int n = CopyRecords(host, work);
   if (n < 0) { FdLog("atlas:fd ERROR fallback: host\\ to work\\ copy failed (key %s, error %lu); %d ops kept, retried on the next call", g_fdKeyHex, GetLastError(), g_fdPendN); return false; }
   for (int i = 0; i < g_fdPendN; i++) {
@@ -467,7 +475,7 @@ static bool FdHostCommit(const void* toKey, int* rc) {
     // every op is in host\ now and the host is idle (nothing puts during a save); only this side promotes it to save\.
     // A copy, not a rename: the host goes on writing host\ after the save.
     wchar_t host[MAX_PATH];
-    *rc = FdDirK(hex, L"host", host, false) ? FdRotate(host, hex) : 1;
+    *rc = FdDirK(hex, g_fdHostSub, host, false) ? FdRotate(host, hex) : 1;  // only this session's folder
   }
   FdLog("atlas:fd host commit %s: rc %d, %u records, %llu KB, %lu ms, %d ops kept", hex, s.commitRc, s.records, s.bytes >> 10, GetTickCount() - t0, g_fdPendN);
   return true;
