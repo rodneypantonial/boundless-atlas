@@ -762,6 +762,7 @@ static int Fault(const char* what, const EXCEPTION_POINTERS* x) {
 
 #include "loadera.inl" // loader A, build A of docs/023 §9: compiled here so it shares this file's helpers
 #include "born.inl"    // born paged, docs/036: skip far lots at a first-visit load, page them in from the world file
+#include "streamreader.inl" // our own script stream reader, native half (docs/035)
 
 static int __cdecl IcVersion() { return P1_VERSION; }
 static int __cdecl IcFarM() { return g_farM; }
@@ -817,7 +818,7 @@ typedef bool (*AtlasInstallFn)();
 void AtlasPatchRegister(const char* name, AtlasInstallFn fn);  // atlas.cpp
 // Loader A through the patch registry: until it is released g_loaderA stays 0 and "loadA" takes EA's path.
 static wchar_t g_laIni[MAX_PATH];
-static bool LoaderAInstall() { LoaderAInit(g_laIni); return g_loaderA && g_laShape; }
+static bool LoaderAInstall() { LoaderAInit(g_laIni); StreamReaderInit(g_laIni); return g_loaderA && g_laShape; } // the reader needs loader A (docs/035)
 // born paged (docs/036) through the same registry: the slot swap happens only when the registry releases it
 static bool BornInstall() { return BornInit(g_laIni); }
 
@@ -856,6 +857,12 @@ static DWORD WINAPI Boot(LPVOID) {
     { "Atlas.Native::BornSave", (const void*)IcBornSave }, { "Atlas.Native::BornOpen", (const void*)IcBornOpen },
     { "Atlas.Native::BornMark", (const void*)IcBornMark }, { "Atlas.Native::BornQuit", (const void*)IcBornQuit } };
   AtlasIcallsAdd(kIcGroupBorn, "born", kBornIcs, (int)(sizeof kBornIcs / sizeof kBornIcs[0]));  // false: its line says why; P1 stays on
+  // our own script stream reader (docs/035): group 9, registered with Probe=1 whatever OwnReader says (OwnReader(5) is 0
+  // until loader A's install read the switches); the script half asks Has(kReader) before every call (ReaderGame.cs)
+  static const AtlasIcall kReaderIcs[] = {
+    { "Atlas.Native::OwnReader", (const void*)IcOwnReader }, { "Atlas.Native::LoadAState", (const void*)IcLoadAState },
+    { "Atlas.Native::ScriptStream", (const void*)IcScriptStream } };
+  AtlasIcallsAdd(kIcGroupReader, "reader", kReaderIcs, (int)(sizeof kReaderIcs / sizeof kReaderIcs[0]));  // false: its line says why; P1 stays on
   Log("paged lots: probe on (Probe=1, FarM=%d), %d internal calls registered, command file atlas-cmd.txt next to the asi", g_farM, (int)(sizeof kIcs / sizeof kIcs[0]));
   wcscpy(g_laIni, ini);
   AtlasPatchRegister("loader-a", LoaderAInstall);
