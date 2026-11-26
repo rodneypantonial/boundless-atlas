@@ -1,0 +1,604 @@
+# 022. Main world + region world files, edits and repair, the frozen left-behind Sim, crossing without a loading screen, live rebase (2026-11-26)
+
+Design only. No game run, no CAW run, no code. New reads in this pass: decompiled `GameStates`, `Household`,
+`AgingManager`, `SimDescription` (travel save order, return merge, aging gate, members without a Sim object) and
+three grep counts over the decompiled script assemblies (§1). No new disassembly of `TS3W.exe`. No EA bytes or
+decompiled code are quoted. EA 1.69 not checked.
+
+Rodney's decisions and questions (2026-11-26):
+
+- **Q6:** every Atlas world set has an **EA-size main world** that loads without the mod; the CAW tooling also
+  generates separate world files for the regions around it. Good idea? World edits? Repair before load?
+- **Q7:** a household Sim left behind in another region is **frozen** until fetched, and stays exact.
+- "Region crossing doesn't need a loading screen if we can do it off thread. Is that possible?"
+- "Closed exe" is not a reason: we patch in memory, so a live coordinate rebase is in scope. Design how.
+
+Read first: docs/004 (stitcher), 009 (CAW harness, proxy DLL), 012 (memory path), 019 (regions, §4.3, §H), 021;
+sims3-modernization ("s3") docs/361 §2.4 (no-mod contract), 353 (save hub), 343 (sidecar), 210 (Free Vacation).
+
+Tags: **[verified]** = read in the decompiled scripts in this pass; **[verified NNN]** = verified in that doc, not
+re-read; **[measured]** = counted in this pass; **[inferred]**; **[community]**.
+
+## 0. Verdict
+
+- **Q6: yes. Main + region world files are the right storage, and they are also the fallback run mode.**
+  One 2048 m world file per region on a 2048 m grid, the main world at grid (0, 0), one manifest per set. Every
+  file is inside every EA cap with no patch, the main world never depends on a region file, and CAW can open each
+  one. What the files do **not** decide is how the modded game runs them. Three run modes read the same files:
+
+  | Mode | What the game loads | Crossing | Extent | No-mod load |
+  |---|---|---|---|---|
+  | **Switch** (docs/019 option (b)) | one region world at a time, neighbours as baked proxies | EA's world switch, loading screen | any number of regions | by construction (§2.2) |
+  | **Block** (docs/019 option (a)) | one EA world built by the tool from main + neighbour regions, main at the origin corner | none: paged lots and terrain | 8192 m (4 x 4 regions) with the docs/008 / 010 patches | needs checks C1-C3 (§2.3) |
+  | **Window** (§8, new) | a block that slides: far region slots are recycled and every position is shifted | a stall of about 0.15-0.6 s [inferred] every 2048 m of travel, under a short fade | unbounded | as block |
+
+- **Recommended order:** build the files, the manifest and the repair first (they serve all three modes);
+  ship **switch** as the mode that always works and keeps Rodney's no-mod guarantee by construction; **block** is
+  the seamless mode up to 8192 m and is the docs/012 path unchanged; **window** is the seamless mode past 8192 m.
+- **World edits:** CAW edits are made in the region file (or in the main world file in stock CAW) and the harness
+  repairs the seams on save. In-game edits never touch a world file [verified 018], so they cannot break a seam.
+  **The low side owns a seam**; the main world sits at (0, 0), so it owns all of its seams and **no tool ever
+  writes the main world file**.
+- **Repair before load: check always, repair in the tool, never in the game.** The modded load compares the
+  manifest with the files (milliseconds). Drift with equal seams is accepted and logged. Drift with unequal seams
+  **closes that region** (no crossing, no proxy) and never blocks the main world or the save. The repair itself
+  (seam heights, road ends, routing rebuild in CAW) runs in the CAW harness on every save and as one command for
+  hand-edited files. A no-mod load sees nothing of this: it loads the main world only.
+- **Q7 freeze: two records, one truth.** The left-behind Sim stays, live and whole, inside its region's `.nhd`,
+  which EA wrote and which does not advance while that world is not loaded: this is exactly how EA freezes the
+  Sims at home during a trip, and it is the only store that keeps queue, motives, buffs, alarms and pregnancy
+  bit for bit. The main world already holds EA's own **home copy** of every traveller [verified: the return path
+  finds it and merges into it]; the mod holds that copy still while the main world runs. A no-mod load shows the
+  home copy on the home lot. EA's in-world "away" states (Free Vacation, boarding school) are **not** reusable as
+  the freeze: both keep aging and drop live state (§6.2).
+- **No loading screen by doing the switch off thread: no for EA's switch, yes by not switching** (§7). EA's
+  switch destroys the one world and builds the next; file reads and decodes can leave the thread, the teardown,
+  the script world load and the lot loads cannot. Seamless crossing is the block mode (one world, streaming) up
+  to 8192 m, and the window mode past it.
+- **Live rebase: designed, not ruled out** (§8; docs/019 §1.1 is corrected). Cheapest complete form: shift by a
+  multiple of 2048 m, so every grid-indexed table is **permuted**, not rebuilt; object transforms and managed
+  vectors are **shifted in place**; nothing is intercepted at readers. Keeping the live window in the top
+  binade [4096, 8192) makes every shift **exact in f32** and makes positions recognisable by value, which gives a
+  typed managed walk and a scan that finds missed holders. The hard item is positions in the locals of yielded
+  script tasks of household Sims: a conservative scan vetoes the slide until they are clean (§8.5).
+- **First static check: F0** (§11), 1-2 h, decompiled scripts only: EA's travel save and return, per Sim. It
+  decides the switch mode and the freeze. The rebase has its own first check, RB-0.
+
+## 1. New facts of this pass
+
+| # | Fact | Source | Tag |
+|---|---|---|---|
+| 1 | Departure order in `GameStates`: scene draw off, travelling loading screen, store buffs and opportunities for travel, stash the household; **start of a trip:** `LoadSaveManager.SaveTravel()` (the home world) and then `Bin.ExportHouseholdForTravel`; **end of a trip:** export, `Household.MoveToPreviousTravelerHousehold()`, send the rest home, `SaveTravel()` (the travel world); then `GotoState(TravelDeparture)` | `GameStates.cs` around 1560-1690 | [verified] |
+| 2 | Travellers cross as a household bin export (`Bin.ExportHouseholdForTravel` / `ImportHouseholdForTravel`), not as Sim objects | same, 2059 on | [verified] names; "no live Sim-object state crosses" [inferred] |
+| 3 | On the return, `ImportTravellingHousehold` looks up each imported description by id in the home world and calls `MergeTravelInformation` and `MergePregnancyInformation` on the one it finds; a home copy without a Sim object is instantiated. So **the home world keeps a copy of every traveller during a trip** | `GameStates.cs` EndVacation branch | [verified] merge; that the copy has a Sim object in the home `.nhd` [inferred from fact 1: the save runs before the export] |
+| 4 | `MoveToPreviousTravelerHousehold` destroys the travellers' Sim objects and moves their descriptions into a "previous traveler" household of the travel world. So EA itself leaves a copy of a traveller in the world it visited | `Household.cs` 3868 | [verified] |
+| 5 | `AgingManager.Enabled` returns false whenever the game is in a vacation or university world: nobody ages there | `AgingManager.cs` 559-566 | [verified] |
+| 6 | `SimDescription.AgingEnabled` is a saved flag bit (0x40); its setter adds or removes the description in the aging manager | `SimDescription.cs` 939, 3657 | [verified] |
+| 7 | `Household.PrepareToBecomeActiveHousehold` instantiates every member without a Sim object at the home lot entry (boarding-school pupils excepted). Its only caller is `PlayFlowModel` (choosing a household to play) | `Household.cs` 4232-4275, one caller | [verified]; "no such rescue at a plain save load" [inferred: other paths not searched, F0 item 5] |
+| 8 | A boarding-school pupil is a member without a Sim object and still ages (the aging pass arms its age-up alarm, without the message) | `AgingManager.cs` 1716-1756 | [verified] |
+| 9 | `ScriptCore` declares 1,932 `extern` calls; 161 carry a `Vector3`, `Vector2` or `Matrix44` (`World` 66, `UIManager` 22, `Route` 19, `RouteManager` 8, `Camera` 8, `CASUtils` 8, `Objects` 7, `Slots` 5, others 18) | grep over the decompile | [measured], signature match only |
+| 10 | The gameplay, object, store and UI assemblies declare about 394 fields of those three types (33 static) and about 45 generic collections of them | grep | [measured], approximate |
+
+## 2. Q6: the layout
+
+### 2.1 What separate files buy and cost
+
+| | Fact | Tag |
+|---|---|---|
+| Vanilla-loadable main world | a 2048 m world at origin (0, 0) is a stock EA world | [verified 006] |
+| Every region inside the EA caps | 2048 m: 14-bit routing chunk, u16 paint index, physics root, 16-bit road counts all fit with room | [verified 006, 008] |
+| Per-region memory | one region resident: heights 25 MB at 2048 m against 403 MB peak at 8192 m | [verified 019 §1.2] |
+| Stock CAW opens every file | 2048 m needs no size gate lift, so a player can edit a region without our proxy DLL | [verified 002] |
+| Cost in switch mode | a world load at every crossing: 43 s for a thin 2048 m world, more when filled; kill line 90 s | [measured 014], [inferred] |
+| Cost in block and window mode | a second, derived world file per block on disk (37-39 MB of paint alone at 4096 m) and a rebuild step after an edit | [measured 004] |
+
+Why 2048 m and not 4096 m per file: it is docs/019's region unit, every grid divides it (4 m type map, 16 m paint
+tile, 32 m routing chunk, 256 m terrain cell, 512 m square), offsets that are multiples of 2048 m are the one
+case the stitcher already handles [verified 004 §3.7], it needs no CAW patch, and it is the rebase step of §8.
+
+### 2.2 Switch mode: the no-mod guarantee by construction
+
+A crossing is EA travel between two EA worlds (docs/019 §4.2). The `.sims3` holds one `.nhd` per world, as for
+any EA trip [verified s3 15]. The main world's `.nhd` is a plain EA save of a plain EA world; a region's `.nhd`
+is a plain EA save of a 2048 m world. Nothing of ours is in either. Not settled: what an unmodded game does with
+a save whose current world is a user-made region world (the `WorldName` of a custom world is `UserCreated`, and
+EA's travel code keys vacation rules on the world type) [inferred, F0 item 6].
+
+### 2.3 Block mode: can the modded game show main + regions as one world?
+
+Yes, as a **derived world file**, not as a merge at load. Routing is never merged from parts: CAW rebuilds it
+[verified 004 §3.3], and bounds, terrain and the routing graph are fixed at load [verified s3 320 §7.7]. So the
+tool writes `block` worlds (2 x 2 regions = 4096 m, 4 x 4 = 8192 m) from the region files with the docs/004
+stitcher, and the game loads a block instead of the main world when the mod is present. Rules:
+
+- **The main world is the (0, 0) corner of every block that holds it.** World origin must be (0, 0)
+  [verified 006], and then every position on main-world ground is the same number in the block and in the main
+  world file. Regions extend toward +x and +z only.
+- **Lot ids and object ids are the same in the region file and in every block** (§3.3), so saves, lot pages
+  (docs/007) and imposters are keyed alike in all modes.
+- The save must still open without the mod in the main world file. Three checks decide that; until they pass,
+  a block-mode save is a mod-only save and the set's guarantee rests on switch mode.
+
+| Check | Question | How | Kill |
+|---|---|---|---|
+| **C1** | What does EA's loader do with saved lot state for a lot id the world file does not have (region lot shells; their contents are paged out of the `.sims3`, docs/007) | static, lot load path around `0xC70320` and the lot table build; then one no-mod load job | a crash or a script error at load -> region lot shells must be kept out of the save (a save-hub step, s3 docs/353), or block saves stay mod-only |
+| **C2** | A household Sim standing outside the main bounds at save time. s3 docs/361 N1 says no live household Sim is moved to make a save | static: EA's load fixup for a Sim at an invalid place; one no-mod load job | no safe EA fixup -> a save with a household Sim outside the main world is mod-only, and the save's description says so (Q-A, §12) |
+| **C3** | The save names the main world; the mod must open the block in its place | static: the one place that turns the save's world name into a package open | more than a name swap is needed -> block saves name the block and are mod-only |
+
+### 2.4 Recommendation
+
+Region files + manifest are the truth. Blocks are build products (never edited by hand, rebuilt from the
+manifest). Switch mode ships first; block and window follow on the same files.
+
+## 3. File layout and the CAW pipeline
+
+### 3.1 Files of a set
+
+```
+<set>/
+  <set>.atlas.json            manifest (§3.2)
+  <set>_r00_00.world          the main world, grid (0, 0), 2048 m, loads in an unmodded game
+  <set>_r01_00.world ...      one per region, 2048 m, local origin (0, 0)
+  blocks/<set>_b00_00_2.world derived: 2 x 2 regions from grid (0, 0)      (block and window mode only)
+  proxies/<set>_r01_00.package  baked neighbour proxy, docs/019 §3          (switch mode only)
+  src/<region>/               CAW source form (.world + Layers + Lots) kept by the author
+```
+
+World files go to `InstalledWorlds`; the manifest, blocks and proxies sit beside them or under the mod's own
+folder [layout to settle with the installer]. Every world name is unique.
+
+### 3.2 Manifest
+
+One JSON file, written only by our tools. Fields:
+
+- `set`, `formatVersion`, `toolVersion`, `gridM` (2048), `heightScale`, `maxHeightM`, `seaLevelM`. **One height
+  scale and one maximum height for the whole set**: each world file carries its own scale field and the samples
+  are 16-bit [verified 004 §3.1, 018], so seam rows can only be bit-equal when the scale is shared.
+- `regions[]`: grid x / z, file, `main` flag, `rev` (counts tool saves), file size and SHA-256, **edge hashes**
+  (one per side: the height row in raw samples; the paint layer textures on the edge tiles; the gate list), the
+  hash of the lot id list, the paint palette hash.
+- `seams[]`: the two regions, the axis, the owner (§4.3), and `gates[]`: offset along the seam in metres, road
+  type, width, the junction id on each side.
+- `palette[]`: texture key -> set-wide layer number. Limits checked here: 256 layers and 65,536 tiles per world
+  file [verified 004 §3.7], three layers per tile set for 8192 m blocks (docs/011).
+- `blocks[]`: file, regions covered, and the region `rev`s it was built from (a block is stale when any differs).
+- `ids`: the count of lot and object ids and a hash, for the uniqueness check.
+
+### 3.3 Ids, continuity, shared resources
+
+| Item | Rule | Tag |
+|---|---|---|
+| Lot ids | 64-bit, the lot's resource instance [verified 004 V-004-12, 005]. CAW makes them; the tool does not construct them. **Unique in the set**, checked at every pack; kept when a lot is carried into a block. A clash is re-keyed in the region file (about 36 resource types share the instance [verified 004]) as long as no save uses the set; after that the pack refuses | rule [new] |
+| Object ids | same check (3,611 objects of four joined worlds had no clash [measured 004]) | [measured 004] |
+| Heights | S + 1 samples per side; neighbours share the seam row. Equal in raw samples, by the shared scale | [verified 004 §3.2] |
+| Paint | 16 m tiles, 256 values per tile, no sample is shared across a seam [verified 004 §3.7]. Continuity is the author's; the tool checks that the edge tiles of both sides use textures of the set palette | [verified 004] |
+| Roads | per world resource 0x9063660E; roads are not joined across seams today [verified 004]. A crossing is a **gate**: on each side one road piece ends in a junction exactly on the seam at the same offset, heading across it. Switch mode: the gate is the crossing point (docs/019 §4.2 "placed at the edge they came through"). Block build: the stitcher merges the two junctions into one (new work in `world-stitch.ts`) | rule [new] |
+| Routing | per file, always rebuilt by CAW (`RebuildRoutingData`), never copied | [verified 004] |
+| Lots at a seam | a lot rectangle never crosses a seam (largest lot 64 m [verified 002]). A lot may touch a seam | rule [new] |
+| Shared resources | paint textures and road types are merged by key when a block is built [verified 004 §3.7]; each region file stays self-contained, so copies cost disk only | [verified 004] |
+
+### 3.4 Pipeline
+
+| Step | Tool | State |
+|---|---|---|
+| 1. Author | CAW on one region (stock CAW, 2048 m), or on a block through the harness / proxy `winmm.dll` (docs/009 §7) | harness built; proxy designed |
+| 2. `split` (only after block authoring) | `tools/world-stitch.ts split`: the inverse of `stitch`: crop heights, paint, mask, roads, lots and layer lists per region at multiples of 2048 m; cut roads at seams into gates | new; simpler than the join (everything is aligned); blocked like the join on the paint header block and object transforms [verified 004 §3.7] |
+| 3. Seam repair | `world-stitch.ts repair` (§5.2) | new |
+| 4. Routing + export per touched region | CAW harness job per region: open, `RebuildRoutingData`, save, export | job types exist (docs/009 §8 items 3, 4 open) |
+| 5. Pack | `tools/world-pack.ts`: CAW save -> installable `.world` [built, docs/017]; then the manifest is restamped | pack built; manifest new |
+| 6. Blocks, proxies | `world-stitch.ts stitch` from the manifest; proxy bake (docs/019 §3) | stitch built for four worlds; bake new |
+
+The harness runs steps 3-5 **on every CAW save** (a post-save step of the host, docs/009 §3), so a set that was
+only ever edited through the harness is always consistent.
+
+## 4. World edits
+
+### 4.1 Who can change what
+
+| Edit | Touches | Seam effect | Answer |
+|---|---|---|---|
+| CAW, region file, through the harness | that file | heights, paint, roads at its edges | repair on save (§5.2); neighbours' blocks and proxies marked stale |
+| CAW, main world, stock CAW by hand | the main world file | its two seams | the main world owns them: the next repair run moves the **neighbours** to it. The modded load closes those neighbours until then (§5.1) |
+| CAW, region file, stock CAW by hand | that file | as row 1, but no repair ran | modded load: check, close on unequal seams; repair command fixes |
+| In-game terraform, build, buy | the save only. Saves hold no terrain; in-game height edits are per-lot floats [verified 018] | none on files. A lot edge follows the world terrain [community], so a lot at a seam cannot lift the seam row [inferred] | nothing to do |
+| In-game Edit Town: place, move, delete a lot | the save only (lot state of that world's `.nhd`) | switch mode: none; the neighbour's baked proxy shows the file state, not the save [inferred] | switch: nothing. Block and window: **veto a placement whose rectangle crosses a manifest seam** (hook on the game's lot placement test; the CAW twin is `0x1023EDD0` [verified 002], the game site is not located) |
+| Player lot near a seam | as above | none | allowed up to the seam |
+| A road across a seam | two files | gate list of the seam | author both ends; repair pairs them, or closes the gate (§5.2) |
+
+### 4.2 What must stay consistent
+
+Seam height rows (raw samples); set height scale, maximum height and sea level; gate pairs; palette membership
+of edge tiles; set-wide lot and object ids; region size and origin; the manifest's hashes and `rev`s; blocks and
+proxies against the `rev`s they were built from. Routing portals are per file and are consistent whenever CAW
+rebuilt routing after the last height or road change (`rev` of the routing step is in the manifest).
+
+### 4.3 Seam ownership
+
+**The low side owns the seam**: the region for which the seam is its maximum-x or maximum-z edge. The owner's
+row is copied; the other side is blended to it. The main world is at (0, 0), so it is the low side of both of
+its seams. Consequences: one rule with no special case, **the main world file is never written by a tool**, and
+an unmodded player's main world can never be changed by a repair run.
+
+A save made against an older `rev` of a region: lot ids unchanged and no height change under any lot -> nothing
+to do. Otherwise the region is "changed under the save", which is the same case EA has when a world file is
+edited under a save [community]; the sidecar's region line (docs/019 §4.3) carries the `rev`, and the mod offers
+to reset that region's saved state, after bringing home any household Sim frozen in it (§6.5).
+
+## 5. Repair before load
+
+### 5.1 The check (modded load, every time)
+
+In `atlas.asi`, before the world package is opened. Per region file: size and time against the manifest; on a
+difference the SHA-256; on a difference the edge hashes. Results:
+
+| Result | Action |
+|---|---|
+| Files match | load |
+| File changed, all seams of it still equal its neighbours | load; log; the changed hashes go to our sidecar, not into the set (the game never writes world files or the manifest) |
+| A seam differs, a gate lost its pair, an id clash, a stale block | that **region is closed**: no crossing into it, no proxy drawn, its block is not used (switch mode serves the rest). One message names the region and the repair command |
+| The main world file itself changed | load it; every seam it owns is re-checked against the neighbours, which close if unequal |
+| Manifest missing or unreadable | main world only |
+
+Never refused: the main world, and the save. A household Sim whose placement points into a closed region is
+shown greyed as "region unavailable" and can be brought home (§6.5): that is our "clean up our damage on load".
+
+Without the mod there is no check and nothing to see: the game loads the main world file and knows no regions.
+
+### 5.2 The repair (tool, not game)
+
+`world-stitch.ts repair <manifest>`, run by the harness after every CAW save and by hand for edited files:
+
+1. **Seam heights:** copy the owner's row; blend the other side with the stitcher's seam rules (band, `--slope`,
+   `--smooth`, sea floor; docs/004 §3.2 [built]). The band stops at the nearest lot rectangle.
+2. **Gates:** pair road ends within 1 m of the same offset; snap the non-owner's end; a road end with no partner
+   closes the gate (logged), it is not an error.
+3. **Palette and ids:** recompute, check the limits of §3.2.
+4. **Routing:** every region whose heights or roads changed goes through the CAW routing job (§3.4 step 4).
+5. **Blocks and proxies** of touched regions are rebuilt; the manifest is restamped last (write beside, rename).
+
+Refused, with the region left closed: the blend would move terrain under a lot by more than 0.05 m (the
+stitcher's `drop-seam` test [verified 004]); a region whose size, origin, height scale or maximum height differs
+from the set; an id clash once a save uses the set; a palette or tile count over the limits.
+
+The game cannot do step 4 (only CAW builds routing), which is why the game does not repair.
+
+## 6. Q7: the frozen left-behind Sim
+
+### 6.1 What "exact" means here
+
+A household Sim B left in region R while the player continues elsewhere is, when fetched, **what EA's own save
+and load of R makes of it**: the same guarantee a vanilla household member has who stays at home during a trip.
+No model, no catch-up, no far record (`Excluded`, s3 docs/345 §10); `[Experimental] HouseholdToo` never applies.
+
+### 6.2 Can EA's "away" states be reused?
+
+| EA state | What it is | Frozen? | Use |
+|---|---|---|---|
+| **Travel: the world that is not loaded** | its `.nhd` holds everything, and nothing in it runs; in the travel world aging is off for everyone [verified, fact 5] | **yes, exact** | this is the freeze: B stays in R's `.nhd` |
+| The home copy of a traveller | description (and Sim [inferred]) in the home world, merged at the return [verified, fact 3] | frozen in EA only because the home world is not running | the no-mod record of B (§6.3) |
+| Free Vacation (Generations) | adults' Sim objects destroyed, descriptions stay in the household, an alarm brings them back after two days [verified s3 210] | no: descriptions keep aging [inferred from fact 8], dreams, opportunities and travel buffs are dropped [verified s3 210 #1] | not as the freeze. Proof that EA tolerates a member without a Sim object while home runs |
+| Boarding school | member without a Sim object, skipped by the instantiate pass [verified, fact 7] | no: it ages [verified, fact 8] | gate pattern only (phone invites are blocked for pupils and early-departure Sims [verified `SimDescription` 5015]) |
+
+### 6.3 The method: two records, one truth
+
+At the switch out of R with B staying (the player takes the others, or nobody):
+
+1. **Truth.** B is not in the traveller list. It stays a member of the travel household in R and R is saved by
+   EA's travel save with B live in it. R is then "frozen" (docs/019 §4.3): no far machine runs on it. New
+   against EA: EA's end-of-trip path moves the whole travel household out [verified, fact 4]; ours leaves B in.
+   This is point (2) of docs/019 §4.3 again and RG-3 must show it.
+2. **Home copy.** The main world already holds B's home copy from the day B left [verified, fact 3]. Nothing is
+   written for B at the switch. This replaces "run EA's travel return for B" of s3 docs/361 §2.4: that path
+   exports B (store buffs and opportunities, stash) **before** the travel world is saved [verified, fact 1], so
+   it would change the truth to make the copy. Consequence, for Rodney: **without the mod B stands at home as it
+   was when it left home**, not as it was when left behind (upgrade U1 below).
+3. **Placement line** in the placement file (s3 docs/361 §2.4): Sim id, region, leave time. No Sim data.
+4. **Hold in the main world, mod present.** While a placement line stands and the main world runs, the home
+   copy is held still and out of play:
+
+| State | Lives in | Who would move it in the running main world | Hold | Tag |
+|---|---|---|---|---|
+| Needs, motives, buffs, queue, posture | the Sim object | the Sim's own tasks | **frozen park**: the object is hidden and its tasks stopped, with the park mechanics the far-Sim work already has for NPC objects (s3 docs/324 T3: "object kept, hidden and inert; no tasks"), with **no model and no catch-up**; un-parked around every save by the save hub (s3 docs/353) so EA writes an ordinary Sim | [inferred]; census F0b |
+| Aging | the description's aging state, ticked by the aging manager | `AgingManager` | take the state out of the manager's list while held; the saved flag bit (fact 6) is never changed, or a no-mod load would show a Sim that never ages | [verified] flag; list membership at save [inferred] |
+| Alarms owned by the Sim or its description | global alarm list | the alarm clock of the main world | deadlines shifted by the held time at release; no alarm fires while held | [inferred] |
+| Pregnancy | description + alarms | alarms | as alarms | [inferred] |
+| Job and school attendance | occupation on the description, work alarms | career alarms in the main world | held members are skipped by the absence count; EA's own rule for travellers is read first | [inferred] |
+| Bills, family funds | the household | the mailbox and the household at home | **not held**: they belong to the members who are at home and run as vanilla. Whether the amount counts members is checked | [inferred] |
+| Relationship decay | relationship objects shared by two descriptions | the daily relationship update | pairs with a held member are skipped; contact with a held member is blocked the way EA blocks invites to pupils and early-departure Sims | [inferred]; gate [verified] |
+| Wishes, opportunities, invites aimed at B | the other Sim's managers | - | untouched: for the Sims at home this is what a member away on a trip looks like in vanilla | [inferred] |
+
+   The home copy is a copy. An error in the hold cannot damage the truth in R; it can only show in the no-mod
+   record and in what the Sims at home see. That is why the truth is not kept in the main world.
+5. **Fetch.** Choosing the greyed Sim switches to R (a switch that carries no Sim: point (1) of docs/019 §4.3).
+   R loads as EA saved it. The main world is now the frozen one, natively.
+6. **Coming home.** B crosses like any traveller: EA exports it from R and merges it into the home copy
+   [verified, fact 3]. The mod releases the hold just before the merge. The placement line is deleted.
+
+Clocks: R's clock stood still, the main world's ran. B is younger than a Sim that stayed, by the held time.
+That is what "frozen until fetched" means and what EA's own travel does (fact 5).
+
+**U1 (optional, after F0):** bring the home copy up to the leave state by running EA's export and merge for B
+*after* R's travel save, on state that is not saved again. Only if F0 shows the export leaves nothing behind in
+the loaded world that the next save would write.
+
+### 6.4 No-mod load, lost files
+
+| Case | Result |
+|---|---|
+| Load without the mod | B is an ordinary Sim on the home lot (the home copy). R's `.nhd` stays on disk, unused |
+| Placement file lost or stale, mod present | the same: B at home. R is a far region again |
+| The player then plays and saves | the stamp changes; the truth in R is orphaned. On the next modded load of R, B's stale twin there is removed with EA's own removal before R runs: our damage, cleaned up on load. Counter `frozenTwinDropped` |
+| Region closed by the check (§5.1) or deleted | B greyed, "region unavailable"; "bring home" deletes the placement line, B continues from the home copy |
+
+### 6.5 Fallback ladder
+
+1. As above. 2. RG-3 shows EA cannot save a travel world with a traveller left in it: the truth becomes EA's
+travel export of B, held unmerged (EA's returned-traveller state: lossy for queue and motives, but EA's own).
+3. The hold census (F0b) finds a system that cannot be held without a saved change: the household crosses
+together (docs/019 §4.3 fallback) and no Sim is ever left behind.
+
+## 7. Crossing without a loading screen: can the switch run off thread?
+
+### 7.1 EA's switch, as traced
+
+Managed side [verified, fact 1]: scene draw is switched off first, the loading screen goes up, the household is
+exported, the source world is saved (`SaveTravel`, the same native save as every save: `0xAB1030` through
+`0x742A95` [verified s3 353]), then the game state machine leaves the world (`TravelDeparture`), loads the
+destination and runs `ImportTravellingHousehold`. The native teardown and load were not traced by thread in this
+pass; the split below is from what each part touches.
+
+| Part | Off the sim and main thread? | Why | Tag |
+|---|---|---|---|
+| Reading the destination world package and `.nhd` | yes: read ahead into the OS file cache, no hook needed | plain file I/O | [inferred] |
+| Package index and RefPack decode | yes for bytes we hand over; EA's own decode runs where the loader calls it | needs a loader hook that takes ready buffers | [inferred] |
+| Heights, paint tiles, terrain cells: decode | yes (decode); the install into the terrain objects is main-thread work (allocation `0xAA8640`, cell table loader `0xC2DC70`, paint loaders [verified 015, 017]) | single terrain object, raw-pointer readers | [verified 015] holders; thread [inferred] |
+| Lot pages (docs/007) | yes: read, decompress, id check (docs/019 §T.2) | our own format | [inferred 019] |
+| Saving the source world | no | the save walks every script object on the sim thread | [verified s3 353] |
+| World teardown | no | destroys every object, the routing world, the lot manager, the script world; one of each exists [verified 019 §1.2] | [inferred] |
+| Routing world, footprint grid, lot manager build | no | single objects sized and filled at load [verified s3 320 §7.7] | [inferred] |
+| Script world load (Mono) | no | one script VM, single-threaded | [verified, project constraint] |
+| Lot loads, lot vtable `+0x24` `0xC70320` | no; one lot per slice is the unit (docs/019 §T.2) | sim thread, begin / create / bind / post-load | [verified 016] |
+
+### 7.2 Answer
+
+A full EA world switch without a loading screen is not reachable by moving work off thread: the switch is
+"destroy the only world, then build the only world", and both halves are sim-thread and main-thread work with
+drawing switched off by EA itself. Off-thread work shortens it (read-ahead of the destination files is free and
+worth doing in switch mode: package S-1, §9) but something must cover the gap.
+
+**The way to cross without a loading screen is to not switch**: keep both sides in one EA world.
+
+- **Block mode (§2.3):** main + neighbouring regions are one EA world; the region files are storage. Crossing is
+  the paging of docs/019 §T.2 and §4.1: decode on workers, instantiate one lot per sim-thread slice, 1-2 lots
+  per second. Limit: the extent of one EA world, 8192 m with the docs/008 / 010 patches (the 16-bit chunk forms
+  of the planner, docs/019 §0).
+- **Past that extent: the window mode of §8.** The world is a window over the region grid that recycles far
+  slots; this needs the live rebase.
+
+## 8. Live rebase: the sliding window
+
+docs/019 §1.1 said a live re-centre is not feasible because there is no list of position holders. That is a
+missing design, not a limit: we patch in memory. This is the design.
+
+### 8.1 The window
+
+- The EA world is 8192 m (origin (0, 0), the docs/008 / 010 patches). Live content sits only in the top binade,
+  **[4096, 8192) on x and z**: a window of 2 x 2 regions. Slots hold regions of the manifest grid.
+- A **slide** moves the window by one region (2048 m) on one axis: every position changes by exactly 2048 m,
+  the regions of the far column are dropped (paged out, or frozen with their `.nhd` in switch terms), the kept
+  column moves over, the new column is loaded into the freed slots.
+- **Why the top binade: every shift is exact.** A float in [4096, 8192) has a step of 2^-11 m (0.49 mm) over the
+  whole range. Adding or subtracting 2048 to a value that stays inside the range is exact in f32. In a window at
+  [0, 8192) only shifts toward smaller numbers are exact; a shift up from [2048, 4096) rounds by up to 0.24 mm,
+  which a household Sim's position must not do. Heights (y) and rotations are not touched. [verified by the f32
+  format; no measurement needed]
+- **Second gain: a position is recognisable by value.** Inside the window every absolute x and z is at least
+  4096; offsets, directions, sizes, `Vector3.Zero` and the out-of-world markers are not. §8.3 and §8.6 use that.
+- **Trigger:** viewer point within 768 m of a window edge, hysteresis 512 m (after a slide it is 1280 m from the
+  opposite edge). The window follows the selected Sim. View past the window edge is proxies and fog, as in
+  switch mode. A household Sim that ends up outside the window is the left-behind Sim of §6, frozen with its
+  region.
+- Cost of using a quarter of an 8192 m world: the footprint grid is sized for 8192 m (67 MB against 17 MB
+  [inferred 006]); heights load on demand (s3 docs/360). Content memory is 2 x 2 regions, less than level 1.
+
+### 8.2 Census of position holders and the method for each
+
+**P** = permute a grid-indexed table by a whole number of cells (2048 m is a multiple of every grid); **S** =
+shift in place, one write pass; **R** = rebuild from source; **I** = intercept at the reader.
+
+| Holder | Known sites | Method | Tag |
+|---|---|---|---|
+| Object and Sim transforms (native) | storage and write path not located; reached from the 66 `World` and 7 `Objects` calls of fact 9 | S: one pass over the object manager's objects; child and slot transforms are relative and stay | [inferred]; RB-0 |
+| Scene quadtree | box from the ini line, default `0x10795A8` / `0xEC9CD0` [verified 006] | P: 2048 m is a whole number of nodes at one level, so subtrees are re-hung; S for stored node boxes if they are absolute | [inferred] |
+| Physics tree and shapes | root `0xFEFBCC`, reader `0x682337`, insert `0x6818F0` [verified 006] | P for the tree, S for shape boxes and transforms | [inferred] |
+| Routing graph: chunk table | chunk position = origin + chunk corner, no origin term in the costs [verified s3 99]; routing quadtree `0x62F8A0` / `0x6646F0` | P: chunk (cx, cz) -> (cx - 64, cz); the origin stays 0, which is what the cost functions need | [inferred] |
+| Routing: lot portal records | position `+0x50 / +0x54`, 14-bit chunk `+0x4C`, 3 writers, 7 readers [verified 010] | S for the position; the chunk field is rebuilt from the position by the docs/010 hooks | [verified 010] sites |
+| Routing: plans in flight | planner nodes hold 16-bit chunk + 16-bit waypoint [verified 010]; world A* `0x676260` [verified s3 15] | no search runs during a slide (it is synchronous on the sim thread [inferred]); finished paths: S for points, constant offset for chunk references | [inferred]; RB-0 item 3 |
+| Per-lot routing data, footprints | lot table, freed through `0xAB1EB0` [verified 015] | S for polygons; the rasterised copy is in the footprint grid | [inferred] |
+| Water and footprint grid | one allocation, built at `0xC2A370` [verified 015] | P (block move by whole cells) | [inferred] |
+| Heights | one allocation `0xAA8640`, 8 raw-pointer sites, sampler `0xC29C60`; optimizer copy `0xC883E0` [verified 015] | P: move the kept rows or columns (17 MB per 2048 x 4096 m strip), write the new strip | [verified 015] holders |
+| Terrain cells and their meshes | table `0xC2C0D0`, loader `0xC2DC70`, key `0xC2EDF2` (z << 16 \| x) [verified 006, 017]; meshes are cell-local [verified 004 V-004-7] | P for the table, re-key, S for each cell's transform | [inferred] |
+| Paint | per-layer table of one entry per 16 m tile, 256-byte block per tile, class vtable `0x1076334`, readers `0xC22360`, `0xC23800`, `0xC22EF0` [verified 015] | P: move table entries; tile blocks are tile-local and stay | [verified 015] layout |
+| Terrain type map, world-builder layer 0 | `0xC2B580`, `TerrainData+0xA8`; `0xC6BAB0`, `0xC6BBC0` [verified 015] | P | [inferred] |
+| Lot positions, bounds, lot hash grid | lot vtable `0x1065268`, hash key `0xC688A0` [verified 006, 016] | S for the lot; R for the hash (a few hundred lots) | [inferred] |
+| Lot imposters | `LotRenderer+0x370`, show path `0xAD9F80`; models are lot-local [verified 021] | follows the lot's transform (S) | [inferred] |
+| World bounds, camera bounds | reader `0xC65E00`, `WM+0xB4..+0xC4` [verified 006] | unchanged: the window's extent does not move | [verified 006] |
+| Camera | 8 `Camera` calls; native state not located | S: position and target in the same frame as the objects | [inferred] |
+| Audio emitters, effects | 1 `Audio`, 4 `Swarm` calls; native state not located | emitters S; live particles R (effects restarted under the fade) | [inferred] |
+| Render side, Apex bridge | world matrices arrive per frame; history and instance tracking are keyed on world position [inferred] | a "camera cut" for the frame of the slide; Apex's area: proposal with proof | [inferred] |
+| Managed: fields, statics, arrays, collections | about 394 fields, 33 static, 45 collections [measured, fact 10] | S by a **typed walk** of the managed heap (§8.3) | [inferred] |
+| Managed: routes | `Route` 19 and `RouteManager` 8 calls; the plan is native | with the native path, above | [inferred] |
+| Managed: alarms and events with positions | objects on the managed heap | typed walk | [inferred] |
+| Managed: locals of yielded script tasks | task stacks, untyped | §8.5 | [inferred] |
+| Positions kept as two floats, or packed | not counted | static census, RB-0 item 5 | open |
+| Saved positions | the `.sims3` | none: the save hub slides the window back to the save's origin slots before the native save (exact both ways, §8.1), or the sidecar records the window origin. Saves follow block mode (§2.3) | [inferred] |
+
+### 8.3 The cheapest complete approach
+
+**Permute + shift; no reader intercepts; nothing recomputed.**
+
+- An origin offset at "a few choke readers" does not exist as an option: every consumer of a position is a
+  reader. The script boundary is a finite set (139 world-space calls: 161 of fact 9 minus `UIManager`), but
+  translating there needs script space and native space to differ, and then one of them leaves the top binade
+  and a position stops being exact on the way across. It is kept only as a reserve (§8.5, lag shim).
+- The step of 2048 m turns every table into a block move or a pointer re-hang. Only the lot hash and live
+  particles are rebuilt.
+- **Managed walk:** enumerate live objects through our own collector work (s3 generational GC lane), and for
+  each class with a field, element or boxed value of the three vector types (table built once from metadata)
+  shift the values whose x and z are both in [4096, 8192). The range test is what makes the walk safe without a
+  hand-made list of "which fields are positions".
+- **Proof of completeness, the vacated-range scan:** slide before the new column is loaded. Afterwards no
+  absolute x (or z) may remain in the vacated half [6144, 8192). Scan process memory, native and managed, for
+  floats in that range: each hit is a missed holder or a look-alike (pointers in `0x45C00000-0x45FFFFFF` are
+  the main look-alike). The hit list is triaged until every entry is explained. This replaces the list that
+  docs/019 said does not exist. Second proof: slide east then west must leave memory bit-identical.
+
+### 8.4 Stall and threads
+
+All game threads are parked at their own sync points (sim thread between tasks, render at the frame boundary);
+the passes are raw memory work and can be split over cores while the game is parked [inferred].
+
+| Pass | Size | Estimate [inferred] |
+|---|---|---|
+| Object transforms, scene and physics boxes | 20-60 thousand resident objects, 100 thousand nodes | 5-20 ms |
+| Table moves (heights strip, grids, type map) | 17-70 MB | 10-40 ms |
+| Routing chunk table, portals, paths, lot hash | thousands of records | 1-5 ms |
+| Managed typed walk | 100-300 MB heap | 100-400 ms, the cost of one full mark; less on several cores |
+| **Total** | | **about 0.15-0.6 s**, once per 2048 m of travel; a fade of 0.5-1 s, or a hitch of that size with no fade |
+
+Off thread and outside the stall: reading and decoding the new column's regions (heights, paint, cells, routing
+chunks, lot pages) before the slide; paging its lots in afterwards as in block mode.
+
+### 8.5 Household Sims stay exact
+
+- Every value is shifted exactly (§8.1), so a household Sim's position, route and targets are the same place.
+- **Locals of yielded script tasks** are the one holder with no types. A stale position there sends a Sim
+  2048 m off. Rule: before a slide the stacks of every household, selected and unknown-scope Sim's tasks are
+  scanned for the position pattern (two in-range floats 8 bytes apart). A hit **vetoes** the slide; look-alikes
+  only delay it. The scan starts 1024 m before the edge and the hard line is 256 m, so there are hundreds of
+  metres of travel to find a clean moment.
+- NPC tasks with a hit are reset by EA's own reset; the slide is under a fade, so no NPC is seen mid-change.
+- No clean moment before the hard line: the window does not slide. The Sim meets the window edge as in switch
+  mode (EA's world switch, loading screen), counter `slideVetoed`. Never a forced slide on a household Sim.
+- Reserve if clean moments are rare (measured first, RB-1): the **lag shim**, native slides now and scripts
+  later, with the 139 boundary calls translating in between. Exact only while script positions stay under
+  8192, so it buys at most the 768 m of the trigger band, and it adds every native-to-script position path that
+  is not a call signature. Built only if RB-1 says so.
+
+### 8.6 Verdict
+
+**How:** permute-and-shift under a short fade, in the top-binade window, with the typed managed walk, the stack
+veto and the vacated-range scan as the completeness proof. Seamless to 8192 m needs no rebase (block mode); past
+8192 m the window gives an unbounded region grid with a 4096 m live window. Effort about 27-48 h and 11-16 jobs
+after level 1 runs (§9). Risks in order: task-stack locals, completeness of the native census, routing plans in
+flight, the Apex history reset.
+
+## 9. Phases and effort
+
+Wall-clock for Claude with agents. CAW jobs run with no game; game jobs on Apex + bridge. No 4096 m game loads
+before the purpose-built test world exists (standing rule).
+
+| Phase | Work | Effort | Runs |
+|---|---|---|---|
+| **F0** | first static check (§11) | 1-2 h | 0 |
+| MR-1 | manifest writer and `check`; `world-stitch.ts split`; self-check on synthetic regions (seam rows, ids, gates, palette limits) | 2-4 h | 1 CAW job |
+| MR-2 | harness: post-save repair + routing + export per region, job queue (docs/009 §8 items 3, 4, 8) | 2-3 h | 3-5 CAW jobs |
+| MR-3 | `repair` with the refuse table, gate pairing, restamp; block and proxy staleness | 2-4 h | 2 CAW jobs |
+| MR-4 | load check in `atlas.asi` (closed regions, message, sidecar hashes), default off | 2-3 h | 2 game jobs |
+| S-1 | switch mode: read-ahead of the destination files; with RG-3 of docs/019 §7 | 1-2 h on top of RG-3 | 2 game jobs |
+| FZ-1 | F0b hold census (static, same agent as F0) | 1-2 h | 0 |
+| FZ-2 | freeze: placement line, frozen park + holds, greyed member, fetch and return; needs RG-3 | 5-9 h | 4 game jobs: leave, fetch, return, **no-mod load** |
+| BK-0 | block mode: C1-C3 static | 2-3 h | 2 game jobs (no-mod loads) |
+| BK-1 | block build from the manifest (junction merge at gates), world redirect | 3-5 h | 2 CAW + 2 game jobs |
+| RB-0 | rebase: static census (§11) | 2-3 h | 0 |
+| RB-1 | vacated-range scan tool; shadow counter "household task stacks clean" on an EA world | 3-5 h | 2 game jobs |
+| RB-2 | native permute + shift on a thin 8192 m world, no Sims; scan to zero unexplained hits; east-then-west identity | 6-10 h | 3-4 game jobs |
+| RB-3 | managed typed walk, stack veto; one household on an empty window | 6-10 h | 2-3 game jobs |
+| RB-4 | with paged lots, NPCs, routes in flight, save and load, the Apex cut | 10-20 h | 4-7 game jobs |
+
+Files and repair (F0, MR-1..4): about 9-16 h. Freeze: 6-11 h after RG-3. Block: 5-8 h plus the docs/012 path.
+Rebase: 27-48 h, after block mode loads an 8192 m world with paged lots.
+
+## 10. Kill criteria
+
+1. **F0:** EA's travel save cannot be run with one member left in the travel household and no usable variant
+   exists -> §6.5 step 2; if the export also cannot be held unmerged -> the household crosses together.
+2. **F0b:** a hold needs a saved field changed while held and the save hub cannot restore it around the save
+   -> that state is not held; if it is aging, motives or alarms -> no left-behind Sim at all.
+3. Any FZ-2 job: the fetched Sim differs from the Sim at leave in anything `SaveObject` writes, or a no-mod
+   load does not show the Sim usable on the home lot -> never default on; fix or §6.5 step 3.
+4. **MR-1:** `split` then `stitch` of a block does not give back the block byte for byte on heights, paint
+   map, roads and lot table -> fix before any region file is trusted.
+5. **MR-3:** a repair run changes the main world file, or moves terrain under a lot -> bug; the set is not
+   stamped.
+6. Switch mode load of a filled region over 90 s after S-1 (docs/012 O8 line) -> switch is a fallback only.
+7. **BK-0:** C1 or C3 fails with no save-hub answer -> block saves are mod-only; Rodney decides (Q-A).
+8. **RB-0:** object transforms have no single store reachable from the object manager, or finished paths hold
+   chunk references that cannot be offset -> one more design round (rebuild that holder), then park.
+9. **RB-1:** household task stacks are clean in under 1% of sim ticks -> the veto never clears; the lag shim is
+   costed, and if it is over 15 h the window mode parks with switch mode as the answer past 8192 m.
+10. **RB-2:** unexplained hits of the vacated-range scan after two triage rounds, or east-then-west not
+    identical -> stop until explained.
+11. Slide stall over 1 s at the 99th percentile, or any household counter non-zero, or any script error within
+    60 s of a slide -> not default on.
+
+## 11. First static check
+
+**F0 (1-2 h, decompiled scripts, one agent; = s3 docs/361 S3 widened):**
+
+1. The travel save for a **subset**: which calls of the departure path take the traveller list and which take
+   the whole household (`StoreHouseholdBuffsForTravel`, `StoreOpportunitiesForTravel`, `StashHousehold`,
+   `ExportHouseholdForTravel`, `MoveToPreviousTravelerHousehold`).
+2. What the export changes in the world that is saved afterwards (decides U1).
+3. The home copy during a trip: Sim object or description only; what `MergeTravelInformation` overwrites.
+4. A switch that carries no Sim: what `ImportTravellingHousehold` does with an empty traveller list.
+5. Members without a Sim object at a plain save load: any instantiate path besides fact 7.
+6. An unmodded load of a save whose current world is a `UserCreated` world reached by travel.
+
+**F0b (same agent, 1-2 h):** every system that advances a description or a parked Sim object by the world clock
+(aging list, alarms by owner, pregnancy, occupation and school absence, relationship update, bills by member
+count), and for each whether it can be held without a saved change.
+
+**RB-0 (2-3 h, REA on `TS3W.exe`, separate agent):** (1) the native store and write path of an object's
+transform behind the `World` / `Objects` position calls, and what a write updates (scene node, physics shape,
+footprint); (2) whether scene and physics nodes store absolute boxes; (3) the layout of a finished route
+(points or chunk and waypoint references); (4) native camera, audio emitter and effect position stores;
+(5) script fields that keep a position as two floats or packed.
+
+## 12. Open
+
+| # | Question | Who |
+|---|---|---|
+| Q-A | Block and window mode: a save made while a household Sim stands outside the main world cannot be shown correctly by an unmodded game unless C2 passes. Accept "this save needs the mod" for that case, or keep such sets on switch mode? | Rodney, after BK-0 |
+| Q-B | §6.3 step 2: without the mod the left-behind Sim is as it was when it left **home**. Enough, or is U1 wanted (state at the moment it was left behind) at the price of F0 item 2? | Rodney, after F0 |
+| Q-C | Window mode shows at most 768 m of live world toward the nearest edge before proxies and fog. Acceptable view distance? | Rodney, with pictures from RB-2 |
+| Q-D | A wider, inexact window ([0, 8192), up to 0.24 mm rounding on slides toward higher coordinates) is not offered because of the household rule. Confirm | Rodney |
+| Q-E | Where the manifest, blocks and proxies are installed (beside the worlds or under the mod) | with the installer |
+
+## 13. Claims
+
+| Id | Claim | Tag |
+|---|---|---|
+| V-022-1 | Departure order: save home before the export at the start of a trip; export, previous-traveler move, then save at the end (fact 1) | verified |
+| V-022-2 | The return merges each traveller into a description found in the home world (fact 3) | verified |
+| V-022-3 | EA keeps former travellers as a household of the visited world (fact 4) | verified |
+| V-022-4 | No aging in vacation and university worlds (fact 5); aging flag is a saved bit (fact 6) | verified |
+| V-022-5 | Members without a Sim object are instantiated when a household is chosen for play; one caller (fact 7); pupils age (fact 8) | verified |
+| V-022-6 | 161 of 1,932 `ScriptCore` externs carry a vector type; about 394 vector fields in the script assemblies | measured |
+| V-022-7 | Adding or subtracting 2048 inside [4096, 8192) is exact in f32 | verified (format) |
+| I-022-1 | The home `.nhd` holds the travellers' Sim objects, not only descriptions | inferred, F0 item 3 |
+| I-022-2 | EA's travel save can be run with one member left in the travel household | inferred, F0 item 1, RG-3 |
+| I-022-3 | The far-Sim park mechanics freeze a household Sim object with no saved change | inferred, F0b, FZ-2 |
+| I-022-4 | In-game edits cannot change a seam (no terrain in saves, lot edges follow the world terrain) | inferred from [verified 018] + community |
+| I-022-5 | A world switch cannot lose its loading screen by threading: teardown, script world and lot loads are sim-thread work | inferred; thread map not traced |
+| I-022-6 | Every position holder is reachable by permute or shift at a 2048 m step | inferred, RB-0, RB-2 scan |
+| I-022-7 | Slide stall 0.15-0.6 s | inferred, RB-2 / RB-3 |
+| I-022-8 | Household task stacks are position-free often enough for the veto | inferred, RB-1 |
+| I-022-9 | EA tolerates saved lot state for lots the world file lacks (C1); has a fixup for a Sim outside the world (C2) | open, BK-0 |
+
+## 14. Method
+
+Docs read: 004 §3, 009 §7-8, 019 (§0, §H, §1, §3, §4), index lines of 005-021; s3 docs/361 (§0, §2.4, §6, §7),
+210 §1-2, 320 §7.7. Decompiled reads with `grep` and `sed` on the local decompile (line numbers are of that
+decompile). Counts of §1 rows 9-10 are regular-expression matches on declarations and miss multi-line
+signatures. Nothing was built or run. No scratch files were needed.

@@ -23,9 +23,13 @@ here; **[measured NNN]**; **[inferred]**.
     objects) with a region key added. It is seamless: no loading screen at a region edge.
   - **Level 2 = option (b), EA's world switch between such worlds**, with neighbours drawn as baked proxy
     objects. It is the only route past 8192 m, and it is already plan B of docs/012 (O8). It has a loading screen.
-  - **Option (c), a floating origin, is dropped as its own option.** Nothing needs it below 16 km (f32 step
-    1 mm), a live rebase is not possible in the closed exe, and a rebase at a load is option (b) with local
-    coordinates.
+  - **Option (c), a floating origin, is not needed below 8192 m and is a design of its own past it.** Nothing
+    needs it below 16 km for precision (f32 step 1 mm), and a rebase at a load is option (b) with local
+    coordinates. **Corrected 2026-11-26 (Rodney): a live rebase is in scope, since we patch in memory. The
+    design is docs/022 §8** (sliding window in the top binade, shift by 2048 m, tables permuted, transforms and
+    managed vectors shifted in place). It is the seamless route past 8192 m; option (b) stays its fallback.
+  - **Storage and run modes (docs/022, Rodney's Q6):** one 2048 m world file per region with the main world at
+    grid (0, 0) and a manifest; the same files serve the switch mode (b), the block mode (a) and the window mode.
 - **Region-local indices pay off in one place only, and that place is already designed that way**: the docs/010
   portal hooks rebuild a chunk from 14 stored bits relative to the portal's own position. Paint gains nothing
   from a region-local index (§2.2). The physics root is one data write. Float precision is not a cap.
@@ -258,7 +262,14 @@ base page packs. Both ids come from the 256 m cell scheme. Where the text below 
   proxy objects outside the world bounds. Crossing is EA's world switch.
 - **(c) Floating origin.** One world whose coordinates are re-centred when the active region changes.
 
-### 1.1 Why (c) is dropped
+### 1.1 Why (c) is not used below 8192 m (a live rebase needs the design of docs/022 §8)
+
+**Correction 2026-11-26.** The second point below ended in "not feasible live". That was a missing design, not a
+limit of the exe: detours, data writes and our own replacements are all available. docs/022 §8 gives the design:
+a census of position holders with a method for each (permute grid tables at a 2048 m step, shift transforms and
+managed vectors in place), a window in [4096, 8192) where every shift is exact in f32, a scan of the vacated
+range as the list of holders this section said does not exist, and a veto for positions in the locals of
+household Sims' yielded tasks. The points below stand as the reasons why (c) is not the first choice.
 
 - Positions are f32 everywhere and no fixed-point world coordinate exists (docs/006 rows 13-15 [verified 006
   grep, inferred "everywhere"]): the step is 0.5 mm at 8192 m and 1 mm at 16 km. There is nothing to win below
@@ -267,7 +278,8 @@ base page packs. Both ids come from the 256 m cell scheme. Where the text below 
   positions, the water grid, the terrain cells and every managed field that holds a `Vector3`. The routing graph
   has no origin of its own: chunk positions are world origin + chunk corner, and the cost functions omit the
   origin altogether (s3 docs/99 §27, §352 [verified 99]; "agree only when the origin is 0" [inferred there]).
-  There is no list of position holders to walk. [inferred: not feasible live]
+  There is no ready list of position holders to walk. [inferred; corrected: needs the design of docs/022 §8,
+  which builds that list by a scan]
 - A re-centre at a world load is free (each world file is authored at (0, 0), docs/006 world rule) and is
   exactly option (b).
 
@@ -449,6 +461,14 @@ freezes the Sims at home.
   point (2) of "New against EA" above and replaces it with: run EA's return for one Sim, and hold that member out
   of the main world while the placement stands (s3 docs/361 S3, Q7). The frozen world still holds its lots and
   NPCs as saved. If S3 fails, the fallback is unchanged: the household crosses together.
+- **Frozen and exact (Rodney's Q7 decision 2026-11-26, docs/022 §6; replaces the paragraph above where they
+  differ).** The left-behind Sim is frozen: no aging, needs or other change until fetched. Method: two records,
+  one truth. The Sim **stays live in the frozen region's `.nhd`** (EA's own freeze of a world that is not
+  loaded; point (2) of "New against EA" is back and RG-3 must show it). The main world keeps EA's own home copy
+  of the traveller [verified docs/022 fact 3], which the mod holds still while the main world runs and which a
+  no-mod load shows on the home lot. EA's travel return is **not** run for the Sim at the switch: its export
+  runs before the travel save and would change the truth. EA's Free Vacation and boarding-school states are not
+  reusable as the freeze (both keep aging). First check F0, hold census F0b (docs/022 §11).
 
 ## 5. Caps beaten, per option
 
