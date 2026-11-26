@@ -494,7 +494,8 @@ the store's gate like TP-3), `native/atlas-oop/paint.inl` in `atlas-oop.dll`, pr
 
 - Nine sites, bytes compared first, all or none: free `0xC21B60`, set `0xC21C20`, alloc `0xC21BC0` (first: our blocks
   never reach EA's delete), readers P1 `0xC22360`, P2 `0xC23800`, P3 `0xC22EF0`, P4 `0xC21FF0`, saver `0xC22A70`, loader
-  `0xC238E0` (last). `[Terrain] PaintPager=2` hooks only the four readers (watch arm, nothing paged).
+  `0xC238E0` (last). `[Terrain] PaintPager=2` hooks only the four readers and the loader (watch arm: hash only,
+  nothing paged).
 - **Load:** the loader wrapper holds the lock for the load; the blocks of that load come from our 1 MB pieces. On
   return: all-zero blocks become entry 0 (what P2 and the saver do to them anyway; the oracle shows every reader gives
   the same result), every other block goes to the host (`PaintPut`, 1,008 blocks per call) and to the sidecar (a temp
@@ -518,7 +519,8 @@ the store's gate like TP-3), `native/atlas-oop/paint.inl` in `atlas-oop.dll`, pr
   `fetch of gen ... failed`; `BUG`; and at every drop `summary (why): hits, misses (read-ahead), fills, calls, fill
   p50 / p99 / worst us, evicted, overflow, commits, staged, EA allocs, rollbacks (refilled), sentinel faults`. With
   `[Terrain] PaintHash=1` also `hash (why): P1 n h, P2 n h, P3 n h, P4 n h` (per reader: the call count and the sum
-  of per-call FNV-1a hashes over inputs and outputs, so call order does not matter; see 8.8).
+  of per-call FNV-1a hashes over inputs and outputs, so call order does not matter; see 8.8), logged at every paint
+  load (`hash (load)`), at every drop and every 60 s (`hash (periodic)`): the repros have no world quit.
 - Versions: protocol 4, `kAtlasOopPluginVersion` 3, `OOP_CLIENT_VERSION` 3, start line `oop=3 ... tiles=1 paint=1`.
 
 **Checks [verified offline]:**

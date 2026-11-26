@@ -2,7 +2,7 @@
 // tile per layer, about 140 MB at 8192 m, resident in EA's heap for the whole session) live in the region store host
 // (atlas-oop.dll, paint.inl) instead; the game keeps an 8 MB cache of blocks for the four play readers.
 //
-// Switch: [Terrain] PaintPager=0 (default off; 2 = watch arm: readers hooked and hashed, nothing paged).
+// Switch: [Terrain] PaintPager=0 (default off; 2 = watch arm: readers and loader hooked for the hash, nothing paged).
 // [Terrain] PaintBudgetMb=8 (2..64). [Terrain] PaintHash=0 (1: fold every reader call into a per-reader hash).
 // Mode 1 needs the region store armed ([PagedLots] Oop=1, docs/025 §6.1): installed through AtlasPatchRegister.
 //
@@ -387,9 +387,14 @@ static uint32_t Fnv(uint32_t h, const void* p, size_t n) {
   for (size_t i = 0; i < n; i++) h = (h ^ ((const BYTE*)p)[i]) * 16777619u;
   return h;
 }
-static void Fold(int k, uint32_t h) {
+static void Summary(const char* why);
+static DWORD g_hashAt;
+static void Fold(int k, uint32_t h) {  // the running hash also goes to the log every 60 s (the repros have no world quit)
   EnterCriticalSection(&g_cs);
   g_hc[k]++, g_hs[k] += h;
+  const DWORD now = GetTickCount();
+  if (!g_hashAt) g_hashAt = now;
+  if (now - g_hashAt >= 60000) g_hashAt = now, Summary("periodic");
   LeaveCriticalSection(&g_cs);
 }
 
@@ -579,7 +584,11 @@ static void Commit(PaintObj* o) {
   if (!paged) Drop("nothing to page");
 }
 static uint32_t __fastcall Load(PaintObj* o, void*, uint32_t a1) {
-  if (g_mode != 1 || g_dead) return g_load(o, NULL, a1);
+  if (g_mode != 1 || g_dead) {  // the watch arm wraps the loader only for its hash line
+    const uint32_t r = g_load(o, NULL, a1);
+    if (g_hashOn) { EnterCriticalSection(&g_cs); Summary("load"); LeaveCriticalSection(&g_cs); }
+    return r;
+  }
   Scope sc;
   if (g_obj) Unpage(g_obj == o ? "reload" : "another paint map loads", false);  // the old map is resident until EA frees it
   g_obj = o, g_loadObj = o, g_loadTid = GetCurrentThreadId();
@@ -587,6 +596,7 @@ static uint32_t __fastcall Load(PaintObj* o, void*, uint32_t a1) {
   g_loadObj = NULL;
   if (r & 0xFF) Commit(o);
   else { LOGKEY(kKeyLoad, "load: EA's loader failed, blocks stay in process"); g_obj = NULL; }
+  if (g_hashOn) Summary("load");
   return r;
 }
 // "Save World" (docs/015 P7): the saver reads every block. The map goes resident and stays so until the next load.
@@ -657,31 +667,33 @@ bool AtlasPaintPagerInstall(const char* ini) {
   g_slotsWant = g_budgetMb * kPerPiece;
   if (mode != 1 && mode != 2) { Log("off ([Terrain] PaintPager=0)"); return false; }
   if (mode == 1 && GetPrivateProfileIntA("PagedLots", "Oop", 0, ini) != 1) { Log("off: needs the region store ([PagedLots] Oop=1, docs/025)"); return false; }
-  const int first = mode == 2 ? 3 : 0, last = mode == 2 ? 7 : kSites;  // watch arm: only the four readers
-  for (int i = first; i < last; i++)
-    if (memcmp((void*)(DWORD_PTR)g_sites[i].at, g_sites[i].expect, g_sites[i].n)) {
+  auto use = [mode](int i) { return mode == 1 || (i >= 3 && i != 7); };  // watch arm: the four readers and the loader
+  for (int i = 0; i < kSites; i++)
+    if (use(i) && memcmp((void*)(DWORD_PTR)g_sites[i].at, g_sites[i].expect, g_sites[i].n)) {
       Log("SKIP: bytes at 0x%08X differ (not Steam 1.67, or another mod patched it): nothing patched", g_sites[i].at);
       return false;
     }
   BYTE* tr = (BYTE*)VirtualAlloc(NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
   if (!tr || !Setup()) { Log("SKIP: setup failed (error %lu): nothing patched", GetLastError()); return false; }
-  for (int i = first; i < last; i++) {  // trampoline: the original first bytes, then jmp back
+  for (int i = 0; i < kSites; i++) {  // trampoline: the original first bytes, then jmp back
+    if (!use(i)) continue;
     BYTE* t = tr + 32 * i;
     memcpy(t, g_sites[i].expect, g_sites[i].n);
     Rel(t + g_sites[i].n, (uint32_t)(DWORD_PTR)(t + g_sites[i].n), (void*)(DWORD_PTR)(g_sites[i].at + g_sites[i].n), 5);
     *g_sites[i].tramp = t;
   }
-  for (int i = first; i < last; i++) {
+  for (int i = 0; i < kSites; i++) {
+    if (!use(i)) continue;
     BYTE p[8];
     Rel(p, g_sites[i].at, g_sites[i].to, g_sites[i].n);
     if (!Write(g_sites[i].at, p, g_sites[i].n)) {
-      for (int j = first; j <= i; j++) Write(g_sites[j].at, g_sites[j].expect, g_sites[j].n);
+      for (int j = 0; j <= i; j++) if (use(j)) Write(g_sites[j].at, g_sites[j].expect, g_sites[j].n);
       Log("SKIP: write at 0x%08X failed: every site restored", g_sites[i].at);
       return false;
     }
   }
   g_mode = mode;
-  if (mode == 2) Log("watch: readers P1 0xC22360, P2 0xC23800, P3 0xC22EF0, P4 0xC21FF0 hooked, nothing paged (PaintPager=2)%s", g_hashOn ? ", hashed" : "");
+  if (mode == 2) Log("watch: readers P1 0xC22360, P2 0xC23800, P3 0xC22EF0, P4 0xC21FF0 and loader 0xC238E0 hooked, nothing paged (PaintPager=2)%s", g_hashOn ? ", hashed" : "");
   else
     Log("on: 9 sites (free 0xC21B60, set 0xC21C20, alloc 0xC21BC0, readers 0xC22360 0xC23800 0xC22EF0 0xC21FF0, saver 0xC22A70, loader 0xC238E0), cache %u MB, "
         "sentinel 0x%08X%s", g_budgetMb, g_S, g_hashOn ? ", hashed" : "");
