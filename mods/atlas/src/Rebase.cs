@@ -76,6 +76,7 @@ namespace Atlas
         {
             if (sInstance != null) { sInstance.mRunning = false; sInstance = null; try { CommandSystem.UnregisterCommand("rebase"); } catch (Exception) { } }
             try { RebaseNative.Drain(2); } catch (Exception) { } // world quit: park released, leak check line
+            Rebase.ForgetTypes();
         }
 
         public override void Simulate()
@@ -192,6 +193,9 @@ namespace Atlas
                     if (c != -11) return Refuse("native precheck (code " + c + ")");
                     int unclassified = Walk(dx, dz, 0, true).Unclassified;
                     if (unclassified > 0) return Refuse("one-way-unmapped-script: " + unclassified + " script fields of unknown meaning hold positions in the window");
+                    // the drain and the walk took ticks: a household Sim may have walked into the dropped column meanwhile
+                    string again = SlideRefusal(dx, dz);
+                    if (again != null) return Refuse(again + " (second check, right before the slide)");
                     r = RebaseNative.Slide(dx, dz, 0);
                     // shortcut: the typed list is empty, so the script half has nothing to move after a native PASS; a
                     // typed list moves its fields here, before this task yields
@@ -276,19 +280,27 @@ namespace Atlas
 
         static string SafeName(Sim s) { try { return s.FullName; } catch (Exception) { return "?"; } }
 
-        // after a PASS: the paged-out lot whose centre is now in the entered column comes back through "loadA" (EA's
-        // path when [PagedLots] LoaderA=0)
+        // the entered column by region slot: the strip of the window the slide leaves behind it (dx > 0: [x0, x0 + dx);
+        // dx < 0: [x1 + dx, x1); the same for z), in the window's own coordinates after the slide
+        internal static bool InEnteredSlot(float[] b, float x, float z, int dx, int dz)
+        {
+            if (!InBox(b, x, z)) return false;
+            return (dx > 0 && x < b[0] + dx) || (dx < 0 && x >= b[1] + dx) || (dz > 0 && z < b[2] + dz) || (dz < 0 && z >= b[3] + dz);
+        }
+
+        // after a PASS: a paged-out lot in the entered slot is not paged in yet. Its routing chunks are EA's empty chunk
+        // (count 0) until a column routing build exists, and page records are EA object records (0xC6F520) with
+        // world-absolute transforms [inferred, docs/007 finding 8], so a page written before the slide would load in the old
+        // frame. Logged only.
         static string PageInEntered(int dx, int dz)
         {
             ulong id = PagedLots.DroppedLot();
             if (id == 0) return "entered column: no paged-out lot";
             Lot lot = PagedLots.FindLot(id);
             if (lot == null) return "entered column: paged-out lot 0x" + id.ToString("X16") + " not found";
-            float[] b = Box(); Vector3 c = lot.Position;
-            bool entered = InBox(b, c.x, c.z) && !InBox(b, c.x - dx, c.z - dz);
-            if (!entered) return "entered column: paged-out lot 0x" + id.ToString("X16") + " is elsewhere";
-            string r = PagedLots.Run(PagedLots.kCmdLoadA, id);
-            return "entered column: lot 0x" + id.ToString("X16") + " paged in: " + r;
+            Vector3 c = lot.Position;
+            if (!InEnteredSlot(Box(), c.x, c.z, dx, dz)) return "entered column: paged-out lot 0x" + id.ToString("X16") + " is elsewhere";
+            return "entered column: lot 0x" + id.ToString("X16") + " page-in deferred (column routing not rebuilt; page records world-absolute)";
         }
 
         // ---- Rd: the script-held positions ----
@@ -304,6 +316,7 @@ namespace Atlas
         }
 
         static Dictionary<Type, List<FieldInfo>> sFields = new Dictionary<Type, List<FieldInfo>>();
+        internal static void ForgetTypes() { sFields.Clear(); }
         static List<FieldInfo> Vec3Fields(Type t)
         {
             List<FieldInfo> r;
