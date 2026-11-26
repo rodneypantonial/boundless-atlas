@@ -305,6 +305,47 @@ expected-bytes patch helper), `native/atlas/atlas.cpp` (`AtlasPatchesApply`: pat
 
 Effort for TP-3: 1.5-2 h build plus the self-check; the TP-4 queue 30-45 min after it (§3).
 
+- 2026-11-26 (second session): rebased onto Atlas main `d0be788` (internal-call fix, `AtlasNative.Groups`), clean.
+  Versions bumped for protocol 3: `kAtlasOopPluginVersion` 2, `OOP_CLIENT_VERSION` 2, start-line `oop=2` (queues
+  that read back `oop=1` must be repinned at merge), new start-line integer `tiles=1`.
+- 2026-11-26: **TP-3 built.** `native/atlas/terrainpager.cpp` in `atlas.asi`, registered as install
+  `terrain-pager` (`AtlasPatchRegister`: with `[PagedLots] Oop=1` it goes in only when the store's gate arms; with
+  Oop=0 it logs `off: needs the region store` and patches nothing). `[Terrain] TilePager=0`, `TileBudgetMb=16`,
+  `Verbose=0` in `atlas.ini`. As in the handoff, with these choices:
+  - all five sites' bytes are compared before any write; loads are written first, entries last; a failed write
+    restores every site;
+  - O1 builds in the host on the calling thread (Begin retried up to 2 s while the host finishes an old search, rows
+    15 per call, Build polled every 5 ms up to 30 s); an earlier EA block of the same object is freed with EA's
+    delete `0x4E3F70`; only one object is ours at a time (a second one is served by EA's code, counted `vanilla`);
+  - **rollback** (Begin / Put / Build / threshold / fetch failure, store not armed, or a box that will not stay
+    resident): our side is dropped, `TerEnd` sent, `rows` and `N` cleared, then EA's own `0xC883E0` (trampoline) builds
+    the copy in process from the saved height map arguments; the object is vanilla from then on and every site
+    serves it through EA's code;
+  - reads: shared SRW lock, table lookup, clock `used` bit; a miss fetches the whole chunk box (`[+0x28]`,
+    `[+0x2C]`, `[+0x20]` as `0xC888F0` leaves them) on the reader's thread; tiles a reader asked for start `used`,
+    prefetched ones not (first to go);
+  - prefetch thread every 100 ms: chunk boxes around the rings' viewer points (`AtlasRingsViewers`, new in
+    rings.cpp: camera target, household and selected Sims, square centres) and around the last 8 missed chunks,
+    at most half the cache per pass; shortcut: 1 m per vertex;
+  - sentinel: `[+0x00]` points at a table whose entry 0 is a 64 KB `PAGE_NOACCESS` range; a vectored handler logs
+    `SENTINEL FAULT ... eip` (first 5) and counts it, then lets the fault go on as EA's null read would;
+  - world quit (`AtlasOopWorldQuit` calls `AtlasTilePagerWorldQuit` first) and O10 drop the cache and send `TerEnd`;
+  - log lines `atlas:tiles`: `on` / `off` / `SKIP`, `build gen G: N n count c flag f: upload U ms, host build H ms,
+    total T ms`, `threshold ...` (first 5, or all with Verbose=1), `rollback ...`, `SENTINEL FAULT ...`, and
+    `summary (why): hits, misses, tiles (prefetched), calls, evicted, fetch p50 / p99 / worst us, builds (upload,
+    host build, total ms), thresholds (ms), rollbacks, vanilla copies, sentinel faults` at every drop.
+  - **Self-check** `native/atlas/test-tiles/` (`build.cmd`, x86): fake store host and fake EA functions with EA's
+    semantics, N 1025, cache 1 MB (64 slots against 289 tiles): every index of all 16 chunk boxes through both
+    stubs with registers and `xmm0` / `xmm7` checked, a second reader thread meanwhile, threshold and every field,
+    the sentinel fault, rollback on a failed fetch (values stay exact, then the vanilla object through the stubs and
+    EA's threshold), rebuild then free, Begin refused (Edit Town keeps working on EA's copy), store not armed, shape
+    refusal, world quit, trampoline and call encoding: **23 / 23 checks pass, 0 wrong words in about 2.2 M reads,
+    0 register faults** [verified offline]. Not run in the game. `atlas.asi` builds clean with `/W4 /WX`.
+  - Not done: Steam 1.67 only (EA 1.69 sites not mapped, docs/034); host-loss rollback reads the saved height
+    pointer, valid while the copy exists because EA frees both in one unload job [inferred, s3 360 §4]; the
+    `+0x34` byte can differ from vanilla after a failed first build (EA's resize clears it) [inferred harmless: no
+    reader found in the class]. Next: TP-4 queue.
+
 ## 6. Claims
 
 | ID | Claim | Based on | Tag |

@@ -6,7 +6,7 @@
 
 static const uint32_t kAtlsTag = 0x534C5441;       // 'ATLS'
 static const uint32_t kAtlasOopProto = 3;          // bump on any change below (2: Hello carries the page root, Forget all, erased; 3: terrain store ops 9-14)
-static const uint32_t kAtlasOopPluginVersion = 1;
+static const uint32_t kAtlasOopPluginVersion = 2;   // 2: terrain copy store (protocol 3, docs/044)
 
 enum AtlasOp : uint32_t {
   kAoHello = 0,    // AoHelloIn -> AoHelloOut
