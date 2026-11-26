@@ -82,6 +82,7 @@ static class AtlasCawHost
             AddVectoredExceptionHandler(1, sVeh);
             if (sGameDir != null) HookInstallDir(dir);
             HookD3D(dir);
+            LoadB7();
             string testPipe = System.Environment.GetEnvironmentVariable("ATLAS_CAW_TEST_PIPE");
             if (!string.IsNullOrEmpty(testPipe)) StartTestPipe(testPipe);
             AppDomain.CurrentDomain.UnhandledException += delegate(object s, UnhandledExceptionEventArgs e) { Log("exception", "unhandled", "text", Short(e.ExceptionObject)); };
@@ -162,6 +163,12 @@ static class AtlasCawHost
                 detail = Info();
                 return world != null;
             case "lot": return PlaceLot(world, a, out detail);
+            case "road": return Road(world, a, out detail);
+            case "routing":
+                // Tools > Rebuild Routing Data (what the menu item does); a save also runs it when routing is marked dirty
+                Call(world, "RebuildRoutingData");
+                detail = "rebuilt=1 dirtyAfter=" + ((bool)Call(world, "RoutingDataNeedsRebuild") ? 1 : 0);
+                return true;
             case "layer":
             {
                 // World Layers panel > right click the world > Add Layer, then make the new layer the active one (lots go to the active layer)
@@ -381,6 +388,130 @@ static class AtlasCawHost
         return true;
     }
 
+    // docs/032: the CAW patch DLL (native/caw-b7, built as winmm.dll) loaded by full path once the engine DLL is in, so its
+    // DllMain patches this process as the proxy does in a player's CAW folder. caw-copy stays stock. Its own log names each patch.
+    static void LoadB7()
+    {
+        string p = System.Environment.GetEnvironmentVariable("ATLAS_CAW_B7_DLL");
+        if (string.IsNullOrEmpty(p)) return;
+        DateTime t = DateTime.Now;
+        IntPtr h = LoadLibrary(p);
+        int err = h == IntPtr.Zero ? Marshal.GetLastWin32Error() : 0;
+        // the DLL's DllMain does nothing; AtlasCawInit reads its ini, logs its start line and installs (harness path, docs/032)
+        IntPtr init = h == IntPtr.Zero ? IntPtr.Zero : GetProcAddress(h, "AtlasCawInit");
+        if (init != IntPtr.Zero) ((B7Init)Marshal.GetDelegateForFunctionPointer(init, typeof(B7Init)))();
+        Log("b7", h == IntPtr.Zero || init == IntPtr.Zero ? "fail" : "load", "path", p, "ms", (long)(DateTime.Now - t).TotalMilliseconds, "error", err, "init", init == IntPtr.Zero ? 0 : 1);
+    }
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate void B7Init();
+
+    // Road splines and junctions in the world, summed over the road texture sets (what the road panel lists).
+    static string RoadCounts(object world)
+    {
+        object terrain = Call(world, "GetTerrain");
+        if (terrain == null) return "roads=0 junctions=0";
+        int n = (int)Convert.ToUInt32(Call(terrain, "GetRoadTextureArraySize")), splines = 0, junctions = 0;
+        for (int i = 0; i < n; i++)
+        {
+            ICollection s = (ICollection)Call(terrain, "GetRoadTextureSetRoadSplines", (ushort)i), j = (ICollection)Call(terrain, "GetRoadTextureSetRoadIntersections", (ushort)i);
+            if (s != null) splines += s.Count;
+            if (j != null) junctions += j.Count;
+        }
+        return "roads=" + splines + " junctions=" + junctions;
+    }
+
+    // A road along a path, the way CAW's New Road tool lays one (NewRoadTool.MouseDown) but without the mouse: one
+    // CmdCreateRoadSpline per piece through the form's undo stack, knots where the tool puts them (start, 40 % and 60 % of
+    // the piece, end; a later piece starts at the previous end with a mirrored tangent), each piece's port 0 joined to the
+    // previous piece's port 1 (CmdConnectRoadPorts). path = "x,z;x,z;..." in metres; legs longer than seg (default 32 m) are
+    // split. junction = start|end|both puts a junction (CmdCreateRoadIntersection, rotation junctionRot radians, default the
+    // road's heading) at that end first. Then both road ends snap to a free junction port in CAW's snap range as the tool
+    // snaps its last piece (knot to the port, the next knot 15 m out along the port normal, ports joined): a gate at a seam
+    // (docs/022 §3.3) is a road that ends in a junction on the seam line.
+    static bool Road(object world, Dictionary<string, string> a, out string detail)
+    {
+        if (world == null) { detail = "no world"; return false; }
+        if (!(bool)Call(world, "TryEdit")) { detail = "world not editable (TryEdit false)"; return false; }
+        object terrain = Call(world, "GetTerrain");
+        ConstructorInfo sc = sCaw.GetType("WorldBuilderCS.CmdCreateRoadSpline", true).GetConstructors()[0];
+        Type v2 = sc.GetParameters()[2].ParameterType;
+        List<float[]> pts = new List<float[]>();
+        foreach (string p in a["path"].Split(';'))
+        {
+            string[] xz = p.Split(',');
+            if (xz.Length != 2) { detail = "path: x,z;x,z;... expected, got " + p; return false; }
+            pts.Add(new float[] { float.Parse(xz[0], System.Globalization.CultureInfo.InvariantCulture), float.Parse(xz[1], System.Globalization.CultureInfo.InvariantCulture) });
+        }
+        if (pts.Count < 2) { detail = "path: two points at least"; return false; }
+        float seg = Num(a, "seg", 32f), len = 0;
+        List<float[]> p2 = new List<float[]>();
+        p2.Add(pts[0]);
+        for (int i = 1; i < pts.Count; i++)
+        {
+            float dx = pts[i][0] - pts[i - 1][0], dz = pts[i][1] - pts[i - 1][1], l = (float)Math.Sqrt(dx * dx + dz * dz);
+            int n = Math.Max(1, (int)Math.Ceiling(l / seg));
+            for (int k = 1; k <= n; k++) p2.Add(new float[] { pts[i - 1][0] + dx * k / n, pts[i - 1][1] + dz * k / n });
+            len += l;
+        }
+        bool sidewalk = a.ContainsKey("sidewalk") && a["sidewalk"] == "1";
+        string junction = a.ContainsKey("junction") ? a["junction"] : "";
+        int junctions = 0;
+        if (junction == "start" || junction == "both") { if (!Junction(terrain, v2, p2[0], p2[1], a, sidewalk)) { detail = "junction at the start refused"; return false; } junctions++; }
+        if (junction == "end" || junction == "both") { if (!Junction(terrain, v2, p2[p2.Count - 1], p2[p2.Count - 2], a, sidewalk)) { detail = "junction at the end refused"; return false; } junctions++; }
+        Type connT = sCaw.GetType("WorldBuilderCS.CmdConnectRoadPorts", true);
+        object first = null, prev = null;
+        int pieces = 0, joined = 0;
+        for (int i = 1; i < p2.Count; i++)
+        {
+            float[] k0, k1, e = p2[i];
+            if (prev == null) { k0 = p2[0]; k1 = Lerp(k0, e, 0.4f); }
+            else { k0 = Knot(prev, 3); float[] k2p = Knot(prev, 2); k1 = new float[] { 2 * k0[0] - k2p[0], 2 * k0[1] - k2p[1] }; }
+            object cmd = sc.Invoke(new object[] { false, terrain, V2(v2, k0), V2(v2, k1), V2(v2, Lerp(k0, e, 0.6f)), V2(v2, e), sidewalk, false });
+            if (!(bool)Call(sForm, "SubmitUndoCommand", cmd)) { detail = "piece " + i + " refused by CAW (" + k0[0] + "," + k0[1] + " to " + e[0] + "," + e[1] + ") after " + pieces + " pieces"; return false; }
+            object sp = GetP(cmd, "NewRoadSpline");
+            if (prev != null && (bool)Call(sForm, "SubmitUndoCommand", Activator.CreateInstance(connT, new object[] { true, prev, 1u, sp, 0u }))) joined++;
+            if (first == null) first = sp;
+            prev = sp;
+            pieces++;
+        }
+        int snapped = Snap(terrain, v2, first, 0u) + Snap(terrain, v2, prev, 1u);
+        detail = "pieces=" + pieces + " joined=" + joined + " junctionsMade=" + junctions + " snapped=" + snapped + " lengthM=" + len.ToString("0") + " " + RoadCounts(world);
+        if (junctions > snapped) { detail += " reason=a_junction_end_did_not_snap"; return false; }
+        return pieces > 0 && joined == pieces - 1;
+    }
+
+    static float[] Lerp(float[] a, float[] b, float t) { return new float[] { a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t }; }
+    static object V2(Type t, float[] p) { object v = Activator.CreateInstance(t); t.GetField("x").SetValue(v, p[0]); t.GetField("y").SetValue(v, p[1]); return v; }
+    static float[] XY(object v) { return new float[] { (float)v.GetType().GetField("x").GetValue(v), (float)v.GetType().GetField("y").GetValue(v) }; }
+    static float[] Knot(object spline, int i) { return XY(Call(spline, "GetKnot", i)); }
+
+    static bool Junction(object terrain, Type v2, float[] at, float[] from, Dictionary<string, string> a, bool sidewalk)
+    {
+        float rot = a.ContainsKey("junctionRot") ? Num(a, "junctionRot", 0f) : (float)Math.Atan2(at[0] - from[0], at[1] - from[1]);
+        object cmd = Activator.CreateInstance(sCaw.GetType("WorldBuilderCS.CmdCreateRoadIntersection", true), new object[] { false, terrain, V2(v2, at), rot, sidewalk, false });
+        return (bool)Call(sForm, "SubmitUndoCommand", cmd) && GetP(cmd, "NewRoadIntersection") != null;
+    }
+
+    // NewRoadTool's end snap, for either end of the road: 1 when that end now joins a junction port.
+    static int Snap(object terrain, Type v2, object spline, uint port)
+    {
+        if (spline == null) return 0;
+        MethodInfo can = Method(terrain.GetType(), "CanSnapRoadObjectToAnyEmptyPort", 4);
+        object[] args = new object[] { spline, port, null, 0u };
+        if (!(bool)can.Invoke(terrain, args) || args[2] == null) return 0;
+        string kind = Call(args[2], "GetObjectType").ToString();
+        if (kind != "RoadIntersection" && kind != "FootpathIntersection") return 0;
+        uint fp = (uint)args[3];
+        float[] pos = XY(Call(args[2], "GetPortPosition", fp)), nrm = XY(Call(args[2], "GetPortNormal", fp));
+        int end = port == 1 ? 3 : 0, next = port == 1 ? 2 : 1;
+        float[] ke = Knot(spline, end), kn = Knot(spline, next);
+        object move = Activator.CreateInstance(sCaw.GetType("WorldBuilderCS.CmdTranslateSplineKnots", true), new object[] { true });
+        Call(move, "AddMove", spline, end, V2(v2, new float[] { pos[0] - ke[0], pos[1] - ke[1] }));
+        Call(move, "AddMove", spline, next, V2(v2, new float[] { pos[0] + nrm[0] * 15f - kn[0], pos[1] + nrm[1] * 15f - kn[1] }));
+        Call(sForm, "SubmitUndoCommand", move);
+        Type connT = sCaw.GetType("WorldBuilderCS.CmdConnectRoadPorts", true);
+        return (bool)Call(sForm, "SubmitUndoCommand", Activator.CreateInstance(connT, new object[] { true, spline, port, args[2], fp })) ? 1 : 0;
+    }
+
     static object V3(Type t, float x, float y, float z)
     {
         object v = Activator.CreateInstance(t);
@@ -452,7 +583,7 @@ static class AtlasCawHost
         float cx = (float)c.GetType().GetField("x").GetValue(c), cz = (float)c.GetType().GetField("z").GetValue(c);
         // centre x 2 = world size in metres (inferred from the name; the first live run checks it against the PNG size)
         return "sizeX=" + (cx * 2) + " sizeZ=" + (cz * 2) + " seaLevel=" + SeaLevel(world) + " centerH=" + Call(world, "GetTerrainHeight", cx, cz)
-            + " lots=" + ((ICollection)Call(sForm, "GetAllLots")).Count + " modified=" + Call(world, "IsModified")
+            + " lots=" + ((ICollection)Call(sForm, "GetAllLots")).Count + " " + RoadCounts(world) + " modified=" + Call(world, "IsModified")
             + " file=" + Call(world, "GetSaveFilePath");
     }
 
@@ -861,6 +992,7 @@ static class AtlasCawHost
     [DllImport("advapi32.dll", CharSet = CharSet.Unicode)] static extern int RegQueryValueExW(IntPtr key, string name, IntPtr reserved, IntPtr type, IntPtr data, IntPtr size);
     [DllImport("advapi32.dll", CharSet = CharSet.Unicode)] static extern int RegQueryValueExW(IntPtr key, string name, IntPtr reserved, out int type, IntPtr data, ref int size);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr LoadLibrary(string path);
+    [DllImport("kernel32.dll", CharSet = CharSet.Ansi)] static extern IntPtr GetProcAddress(IntPtr module, string name);
     [DllImport("kernel32.dll")] static extern bool VirtualProtect(IntPtr addr, UIntPtr size, uint prot, out uint old);
 
     // ---- close hang: the engine's pipe listener ----

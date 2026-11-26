@@ -1,0 +1,36 @@
+{
+  "id": "stitched-4096-gates",
+  "note": "docs/032 §2 and docs/022 §3.3: a gate on the seam z 2048 between Great Sunset Valley and Champs Les Sims (the dry seam: 3.5% of the line under water at sea 29, docs/009 §10.4). The stitched 4096 m terrain with the four lots of stitched-4096-lots; road A from beside the q2 lot (3196, 1224) north to a junction at (3100, 2048) on the seam; road B from that junction north to beside the q4 lot (2990, 2997), its start snapped to a free port of the same junction. Routing rebuilt, saved; reopened, sea 29, saved again. Then, offline: world-pack, world-stitch.ts split (it refuses a piece crossing a seam; the junction on the seam is the gate). The q1 and q3 seams lie under water at sea 29, so no gate there. Needs a quiet machine.",
+  "readyTimeoutS": 300,
+  "timeoutMin": 60,
+  "runs": [
+    { "steps": [
+      { "op": "new", "image": "${modernization}/game-copy/worlds/stitched/stitched-4096.png", "heightScale": 300, "timeoutS": 1800 },
+      { "op": "info", "expect": { "sizeX": 4096, "sizeZ": 4096, "lots": 0, "roads": 0 } },
+      { "op": "layer" },
+      { "op": "lot", "x": 723, "z": 1388, "w": 20, "h": 30 },
+      { "op": "lot", "x": 3196, "z": 1224, "w": 30, "h": 20 },
+      { "op": "lot", "x": 621, "z": 3689, "w": 30, "h": 30 },
+      { "op": "lot", "x": 2990, "z": 2997, "w": 40, "h": 40 },
+      { "op": "road", "path": "3196,1260;3100,1600;3100,2048", "junction": "end", "expect": { "junctionsMade": 1, "snapped": 1, "junctions": 1 } },
+      { "op": "road", "path": "3100,2048;3100,2600;2990,2960", "expect": { "snapped": 1, "junctions": 1 } },
+      { "op": "routing", "timeoutS": 1800, "expect": { "dirtyAfter": 0 } },
+      { "op": "camera", "x": 3100, "y": 500, "z": 1700, "tx": 3100, "ty": 60, "tz": 2048 },
+      { "op": "wait", "s": 5 },
+      { "op": "screenshot", "path": "${out}/gate.png" },
+      { "op": "save", "path": "${out}/Stitched4096G.world", "timeoutS": 1800 },
+      { "op": "close" }
+    ] },
+    { "steps": [
+      { "op": "open", "path": "${out}/Stitched4096G.world", "timeoutS": 1800 },
+      { "op": "info", "expect": { "sizeX": 4096, "sizeZ": 4096, "lots": 4, "junctions": 1 } },
+      { "op": "sea", "level": 29, "timeoutS": 1200, "expect": { "seaLevel": 29 } },
+      { "op": "save", "timeoutS": 1800 },
+      { "op": "close" }
+    ] }
+  ],
+  "expect": {
+    "files": [{ "path": "${out}/Stitched4096G.world", "minBytes": 1000000 }],
+    "maxPeakVirtMB": 3800
+  }
+}

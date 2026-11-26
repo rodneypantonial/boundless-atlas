@@ -1,0 +1,28 @@
+{
+  "id": "player-path-b7",
+  "note": "docs/032 §3: the B7 patch DLL on the player path. The runner copies the CAW copy to <out>\\caw-player (never into caw-copy), puts the DLL there as winmm.dll with atlascaw.ini beside it and runs from there with no ATLAS_CAW_B7_* env: the loader maps it as the engine DLL's winmm before the engine's init, as for a player, and the deferred init runs at the first winmm call. Judged: start line 'init from first winmm call', every switch installed (install path direct or load notification, both logged), no FAILED. Small flat 2048 m world, a lot, a short road, save, reopen: the patched paint code on a v3 map (65,536 tiles at most is not wide). Needs a quiet machine, about 10 min plus a 294 MB copy.",
+  "readyTimeoutS": 300,
+  "timeoutMin": 45,
+  "b7": { "SizeList": 1, "PaintIndex": 1, "PhysicsRoot": 1, "Verbose": 1 },
+  "playerPath": true,
+  "heightmaps": [{ "file": "flat-2048.png", "size": 2048 }],
+  "runs": [
+    { "steps": [
+      { "op": "new", "image": "${out}/flat-2048.png", "heightScale": 100, "timeoutS": 1800 },
+      { "op": "info", "expect": { "sizeX": 2048, "sizeZ": 2048, "lots": 0 } },
+      { "op": "layer" },
+      { "op": "lot", "x": 500, "z": 500, "w": 30, "h": 40 },
+      { "op": "road", "path": "540,500;540,1500", "seg": 32 },
+      { "op": "save", "path": "${out}/AtlasPlayerPath.world", "timeoutS": 1800 },
+      { "op": "close" }
+    ] },
+    { "steps": [
+      { "op": "open", "path": "${out}/AtlasPlayerPath.world", "timeoutS": 1800 },
+      { "op": "info", "expect": { "sizeX": 2048, "sizeZ": 2048, "lots": 1 } },
+      { "op": "close" }
+    ] }
+  ],
+  "expect": {
+    "files": [{ "path": "${out}/AtlasPlayerPath.world", "minBytes": 100000 }]
+  }
+}

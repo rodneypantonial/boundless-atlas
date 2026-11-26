@@ -1,0 +1,46 @@
+{
+  "id": "mr2-regions",
+  "note": "docs/022 MR-2 (§3.4 step 4): each region file of a world-stitch.ts split output (branch feature/region-files-1126) opened in stock CAW, routing rebuilt (split writes routing R empty), saved as a CAW source world; one CAW start per region. Vars: --var regions=<root>/InstalledWorlds --var set=<Set> for a 2 x 2 split (<Set>.world, <Set>_r01_00, <Set>_r00_01, <Set>_r01_01). The inputs are copied into the job folder first; the split output is never opened in place. Then, offline: world-pack.ts per saved region, world-stitch.ts check on the manifest. Needs a quiet machine, about 5 min per region (timeoutMin 100 is per run, one run per region).",
+  "readyTimeoutS": 300,
+  "timeoutMin": 100,
+  "copyFiles": ["${regions}/${set}.world", "${regions}/${set}_r01_00.world", "${regions}/${set}_r00_01.world", "${regions}/${set}_r01_01.world"],
+  "runs": [
+    { "steps": [
+      { "op": "open", "path": "${out}/${set}.world", "timeoutS": 1800 },
+      { "op": "info", "expect": { "sizeX": 2048, "sizeZ": 2048 } },
+      { "op": "routing", "timeoutS": 1800, "expect": { "dirtyAfter": 0 } },
+      { "op": "save", "path": "${out}/routed-${set}.world", "timeoutS": 1800 },
+      { "op": "close" }
+    ] },
+    { "steps": [
+      { "op": "open", "path": "${out}/${set}_r01_00.world", "timeoutS": 1800 },
+      { "op": "info", "expect": { "sizeX": 2048, "sizeZ": 2048 } },
+      { "op": "routing", "timeoutS": 1800, "expect": { "dirtyAfter": 0 } },
+      { "op": "save", "path": "${out}/routed-${set}_r01_00.world", "timeoutS": 1800 },
+      { "op": "close" }
+    ] },
+    { "steps": [
+      { "op": "open", "path": "${out}/${set}_r00_01.world", "timeoutS": 1800 },
+      { "op": "info", "expect": { "sizeX": 2048, "sizeZ": 2048 } },
+      { "op": "routing", "timeoutS": 1800, "expect": { "dirtyAfter": 0 } },
+      { "op": "save", "path": "${out}/routed-${set}_r00_01.world", "timeoutS": 1800 },
+      { "op": "close" }
+    ] },
+    { "steps": [
+      { "op": "open", "path": "${out}/${set}_r01_01.world", "timeoutS": 1800 },
+      { "op": "info", "expect": { "sizeX": 2048, "sizeZ": 2048 } },
+      { "op": "routing", "timeoutS": 1800, "expect": { "dirtyAfter": 0 } },
+      { "op": "save", "path": "${out}/routed-${set}_r01_01.world", "timeoutS": 1800 },
+      { "op": "close" }
+    ] }
+  ],
+  "expect": {
+    "files": [
+      { "path": "${out}/routed-${set}.world", "minBytes": 100000 },
+      { "path": "${out}/routed-${set}_r01_00.world", "minBytes": 100000 },
+      { "path": "${out}/routed-${set}_r00_01.world", "minBytes": 100000 },
+      { "path": "${out}/routed-${set}_r01_01.world", "minBytes": 100000 }
+    ],
+    "maxPeakVirtMB": 3800
+  }
+}

@@ -1,0 +1,38 @@
+{
+  "id": "strip-road-4096",
+  "note": "docs/032 §2: the road the 8192 m strip world lacks (docs/026 §9.4). Flat 4096 m world with the four lots of the strip template, one road from beside the lot at (500, 500) north past z 2048 (chunk row 64: chunks above 16,383 once the generator grows the world to 8192 m), east, then north to the 64 x 64 lot at (4000, 4000); routing rebuilt, saved, reopened and read back. Then, offline: tools/world-pack.ts on the save, and tools/world-empty.ts build <packed> AtlasStripRoad_8192.world --size 8192 --strip. Pieces at seg 32 m: 96 + 109 + 12 = 217. Needs a quiet machine (no game).",
+  "readyTimeoutS": 300,
+  "timeoutMin": 60,
+  "heightmaps": [{ "file": "flat-4096.png", "size": 4096 }],
+  "runs": [
+    { "steps": [
+      { "op": "new", "image": "${out}/flat-4096.png", "heightScale": 100, "timeoutS": 1800 },
+      { "op": "info", "expect": { "sizeX": 4096, "sizeZ": 4096, "lots": 0, "roads": 0 } },
+      { "op": "layer" },
+      { "op": "lot", "x": 500, "z": 500, "w": 30, "h": 40 },
+      { "op": "lot", "x": 3500, "z": 500, "w": 30, "h": 40 },
+      { "op": "lot", "x": 500, "z": 3500, "w": 30, "h": 40 },
+      { "op": "lot", "x": 4000, "z": 4000, "w": 64, "h": 64, "type": "Commercial" },
+      { "op": "road", "path": "540,500;540,3560;4000,3560;4000,3920", "seg": 32, "expect": { "pieces": 217, "joined": 216, "roads": 217 } },
+      { "op": "routing", "timeoutS": 1800, "expect": { "dirtyAfter": 0 } },
+      { "op": "camera", "x": 540, "y": 400, "z": 1700, "tx": 540, "ty": 30, "tz": 2100 },
+      { "op": "wait", "s": 5 },
+      { "op": "screenshot", "path": "${out}/road-z2048.png" },
+      { "op": "save", "path": "${out}/AtlasStripRoad4096.world", "timeoutS": 1800 },
+      { "op": "info", "expect": { "sizeX": 4096, "lots": 4, "roads": 217 } },
+      { "op": "close" }
+    ] },
+    { "steps": [
+      { "op": "open", "path": "${out}/AtlasStripRoad4096.world", "timeoutS": 1800 },
+      { "op": "info", "expect": { "sizeX": 4096, "sizeZ": 4096, "lots": 4, "roads": 217 } },
+      { "op": "camera", "x": 4000, "y": 400, "z": 3200, "tx": 4000, "ty": 30, "tz": 3700 },
+      { "op": "wait", "s": 5 },
+      { "op": "screenshot", "path": "${out}/reopened-east.png" },
+      { "op": "close" }
+    ] }
+  ],
+  "expect": {
+    "files": [{ "path": "${out}/AtlasStripRoad4096.world", "minBytes": 1000000 }],
+    "maxPeakVirtMB": 3800
+  }
+}

@@ -27,7 +27,7 @@
 
 // 0.<minor>.<patch>, no feature tag (docs/031 §5.2): main bumps <patch> once per merged branch. Each feature keeps
 // its own integer, all printed on the start line; queues read back the feature integer plus "atlas 0\.3\.\d+".
-#define ATLAS_VERSION "0.3.1"
+#define ATLAS_VERSION "0.3.2"
 extern const int g_verP1, g_verW8192;  // pagedlots.cpp, world8192.cpp
 
 void World8192Install(const char* ini, DWORD stamp);  // world8192.cpp

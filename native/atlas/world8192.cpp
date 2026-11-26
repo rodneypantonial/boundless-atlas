@@ -251,9 +251,10 @@ static bool PlayerSaveName(const wchar_t* p) {
 }
 // shortcut: a 4096 m or smaller routing graph also forces version 3 (review rule), even with a paint map past 65,536
 // tiles; no such world exists, upgrade only if one is built.
+static bool g_caw;  // CAW's engine (World8192InstallCaw): it saves world files only, and has no routing world at these addresses
 static DWORD __stdcall SaveTag(DWORD tiles) {
   DWORD tag = SaveTagFor(tiles);
-  if (tag == 0xA5FF0400) {
+  if (tag == 0xA5FF0400 && !g_caw) {
     const BYTE* rw = *g_ppRouteWorld; const BYTE* wm = *g_ppWorldMgr;
     const unsigned __int64 chunks = rw ? (unsigned __int64)*(const DWORD*)(rw + 0x54) * *(const DWORD*)(rw + 0x58) : 0;
     if (chunks <= 16384) { tag = 0xA5FF0300; InterlockedIncrement(&g_ptTagSmallGraph); }
@@ -697,6 +698,11 @@ static bool SelfCheck() {
   rwP = NULL; Seed(); s_in[EDI] = (DWORD)(DWORD_PTR)map; s_fn = TagThunk1; Harness();
   Chk(s_tag == 0xA5FF0300u, "save guard: no routing world keeps version 3");
   Chk(g_ptTagSmallGraph - p0[6] == 2 && g_ptTagPlayerSave - p0[7] == 4, "save guard counters");
+  g_caw = true; map[6] = 262144; Seed(); s_in[EDI] = (DWORD)(DWORD_PTR)map; s_fn = TagThunk1; Harness();
+  Chk(s_tag == 0xA5FF0400u, "CAW mode: a wide map gets version 4 with no routing world (CAW writes world files only)");
+  map[6] = 65536; Seed(); s_in[ESI] = (DWORD)(DWORD_PTR)map; s_fn = TagThunk2; Harness();
+  Chk(s_tag == 0xA5FF0300u, "CAW mode: a 4096 m map stays version 3");
+  g_caw = false;
   g_ppRouteWorld = savedRw; g_ppWorldMgr = savedWm;
   t_saveWide = 0;
   g_readByte = savedRead; g_writeByte = savedWrite;
@@ -758,4 +764,42 @@ void World8192Install(const char* ini, DWORD stamp) {
     done += InstallGroup("PaintIndex", g_paint, 7, NULL);
   }
   if (done) { HANDLE t = CreateThread(NULL, 0, Counters, NULL, 0, NULL); if (t) CloseHandle(t); }
+}
+
+// ---- CAW (docs/008 B7, docs/032): the same paint stubs in CAW's engine ----
+// Sims3Common.dll of CAW 1.0.5004.18610 has the game's paint code with the same stack layout at every site (docs/032 §3:
+// reader 1 0x101F3190, reader 2 0x101F3560, header check 0x101EFB50, header writers 0x101F10E0 / 0x101F12A0, per-layer
+// writer 0x101F0DE0), so PaintStub1/2, TagStub1/2 and SaveFlagWrap are reused as they are; only the addresses differ.
+// Addresses are RVAs from the module base (preferred 0x10000000). Called from the CAW patch DLL (native/caw-b7).
+static const DWORD kCawStamp = 0x52334CBE, kCawSize = 0x00CF9000;  // Sims3Common.dll of CAW 1.0.5004.18610
+static const DWORD kCawSiteRva[7] = { 0x1F3484, 0x1F37FA, 0x1EFBB5, 0x1F110B, 0x1F12C4, 0x1F0F4C, 0x1F0F75 };
+static const DWORD kCawReadRva = 0x1D7960, kCawWriteRva = 0x911800, kCawFail1Rva = 0x1F3525, kCawFail2Rva = 0x1F3881;
+// thiscall read(ctx, &byte): reads through [ctx + 8], ANDs the result into ctx + 0x14 (as the game's 0x5FE380)
+static const BYTE kCawReadWant[13] = { 0x8B, 0x44, 0x24, 0x04, 0x56, 0x8B, 0xF1, 0x8B, 0x4E, 0x08, 0x50, 0x51, 0xE8 };
+static Site g_cawPaint[7];
+
+// s3c = Sims3Common.dll's base in this process. Returns the number of sites installed (0 or 7).
+int World8192InstallCaw(const char* ini, BYTE* s3c) {
+  if (!GetPrivateProfileIntA("CawB7", "PaintIndex", 0, ini)) { Log("caw PaintIndex: off (PaintIndex=0)"); return 0; }
+  if (!s3c || !Readable((DWORD_PTR)s3c, 0x400)) { Log("caw PaintIndex: SKIP Sims3Common.dll not loaded"); return 0; }
+  const BYTE* nt = s3c + *(const LONG*)(s3c + 0x3C);
+  const DWORD stamp = *(const DWORD*)(nt + 8), size = *(const DWORD*)(nt + 0x50), B = (DWORD)(DWORD_PTR)s3c;
+  if (stamp != kCawStamp || size != kCawSize) {
+    Log("caw PaintIndex: SKIP not CAW 1.0.5004 Sims3Common.dll (link stamp 0x%08lX, image size 0x%08lX)", stamp, size);
+    return 0;
+  }
+  if (!Readable(B + kCawReadRva, sizeof kCawReadWant) || memcmp((const void*)(DWORD_PTR)(B + kCawReadRva), kCawReadWant, sizeof kCawReadWant)) {
+    Log("caw PaintIndex: SKIP read helper 0x%08lX: bytes differ", B + kCawReadRva);
+    return 0;
+  }
+  if (!SelfCheck()) { Log("caw PaintIndex: SKIP self-check failed"); return 0; }
+  for (int i = 0; i < 7; i++) { g_cawPaint[i] = g_paint[i]; g_cawPaint[i].addr = B + kCawSiteRva[i]; }
+  for (int i = 5; i < 7; i++) Rel32(g_cawPaint[i].want + 4, g_cawPaint[i].addr, (DWORD_PTR)(B + kCawWriteRva));
+  g_readByte = (ReadByteFn)(DWORD_PTR)(B + kCawReadRva);
+  g_writeByte = (WriteByteFn)(DWORD_PTR)(B + kCawWriteRva);
+  g_paintFail1 = B + kCawFail1Rva; g_paintFail2 = B + kCawFail2Rva;
+  g_caw = true;
+  const int done = InstallGroup("caw PaintIndex", g_cawPaint, 7, NULL);
+  if (done) { HANDLE t = CreateThread(NULL, 0, Counters, NULL, 0, NULL); if (t) CloseHandle(t); }
+  return done;
 }
