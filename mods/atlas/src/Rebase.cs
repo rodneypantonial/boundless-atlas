@@ -175,8 +175,8 @@ namespace Atlas
         {
             string[] w = text.Split(new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
             int ex, ez, en;
-            if (w.Length == 4 && w[0] == "rebase" && w[1] == "walk" && int.TryParse(w[2], out ex) && int.TryParse(w[3], out ez)) return WalkCommand(ex, ez);
-            if (w.Length == 5 && w[0] == "rebase" && w[1] == "hhwatch" && int.TryParse(w[2], out en) && int.TryParse(w[3], out ex) && int.TryParse(w[4], out ez)) return HhWatch(Math.Max(1, Math.Min(en, 100000)), ex, ez);
+            if (w.Length == 4 && w[0] == "rebase" && w[1] == "walk" && int.TryParse(w[2], out ex) && int.TryParse(w[3], out ez)) return Said(WalkCommand(ex, ez));
+            if (w.Length == 5 && w[0] == "rebase" && w[1] == "hhwatch" && int.TryParse(w[2], out en) && int.TryParse(w[3], out ex) && int.TryParse(w[4], out ez)) return Said(HhWatch(Math.Max(1, Math.Min(en, 100000)), ex, ez));
             bool slide = w.Length == 4 && w[1] == "slide";
             int at = slide ? 2 : 1, dx, dz;
             if (w.Length != at + 2 || w[0] != "rebase" || !int.TryParse(w[at], out dx) || !int.TryParse(w[at + 1], out dz))
@@ -438,6 +438,8 @@ namespace Atlas
             }
             return "RESULT PASS rebase hhwatch " + ticks + ": clean ticks " + clean + ", dirty " + dirty;
         }
+
+        static string Said(string line) { Say("hub: " + line); return line; }
 
         static string Refuse(string why)
         {
