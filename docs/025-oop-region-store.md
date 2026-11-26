@@ -333,6 +333,8 @@ store adds no decision of its own about what may be paged; it only carries bytes
 **2026-11-26:** Apex Launcher and restart-host behaviour for worlds and saves, and the rules Atlas follows there:
 docs/027. PR-A / PR-B are open upstream as Apex PRs #157 / #158, so V-025-3 is out of date.
 
+**2026-11-26:** whether the host should also do world loads between regions (switch mode, window slides): docs/033. Short answer: not for EA's switch (1-4% of 36-43 s, all but I/O and decode is game-thread work); yes for the read-ahead (`Warm`, op 9) and for holding window-mode column staging (20-40 MB) out of the game.
+
 - Apex owns the wrapper and the bridge; this design changes neither's behaviour for a player who lists no plugin:
   empty list, no table entries, the restart-host-only path is today's.
 - Reusing their process (Rodney's decision) costs one generic PR and removes a third process, a second channel
