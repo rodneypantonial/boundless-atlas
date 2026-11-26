@@ -520,6 +520,14 @@ static int __cdecl IcLoadAAbort() { return LoadAAbort(); }
 static int __cdecl IcLoadAPath() { return la.path; }
 static int __cdecl IcLoadAStatus() { return LoadAStatus(); }
 static int HurryImpl(const void* why) { char w[160]; Str(why, w, sizeof w); return LoadAHurry(w); }
+// The save guard's shared block list (branch feature/rings-fog-1126, rings.cpp, docs/029; source 2 = "loadA"): a
+// normal save is refused at 0x742A50 while a source is set; a travel save cannot be refused there. Same name and
+// signature as there; until that branch is merged the linker falls back to LaSaveBlockNone (no refuse, logged).
+void AtlasSaveBlock(int src, const char* why);
+void LaSaveBlockNone(int, const char* why) { if (why && *why) Log("atlas:loadA save-block lot=0x%016I64X no save guard in this build: %s", la_lotId(), why); }
+#pragma comment(linker, "/alternatename:?AtlasSaveBlock@@YAXHPBD@Z=?LaSaveBlockNone@@YAXHPBD@Z")
+static const int kSaveSrcLoadA = 2;
+
 // Released nodes EA has not initialised yet: present and at state 0 (not moved yet) or 1 (in the init map). Leaves
 // e.done alone (Pending's bookkeeping).
 static int Uninit(DWORD H) {
@@ -531,10 +539,15 @@ static int Uninit(DWORD H) {
 
 // The prefix on LoadSaveManager.SaveGame / SaveTravel (docs/023 §9.10.1). phase -1: is loader A on (0) or not (-1);
 // 1: latch "saving" (no new park, no call), release everything, return the uninit count (-2 when nothing is in flight);
-// 2: the uninit count after a yield; 0: unlatch.
+// 2: the uninit count after a yield; 3: the drain timed out, block normal saves (save guard); 0: unlatch and unblock.
 static int LoadASaveDrain(int phase) {
   if (phase == -1) return g_loaderA && g_laShape ? 0 : -1;
-  if (phase == 0) { la.saving = false; return 0; }
+  if (phase == 0) { la.saving = false; AtlasSaveBlock(kSaveSrcLoadA, NULL); return 0; }
+  if (phase == 3) {
+    char w[160]; _snprintf(w, sizeof w, "loader A save drain incomplete: %d released nodes not initialised", la.state >= 3 ? Uninit(la.host) : 0); w[sizeof w - 1] = 0;
+    AtlasSaveBlock(kSaveSrcLoadA, w);
+    return 0;
+  }
   if (phase == 1) {
     la.saving = true;
     if (la.state < 2) return -2;

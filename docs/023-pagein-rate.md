@@ -762,7 +762,8 @@ object unless `[PagedLots] Verbose=1`; each code prints its first 5 lines per se
 | `script-result` / `script-summary` | script half after each `loadA` | native code, path, ticks, wall ms / saves started, hurries, first hurry reason |
 | `world-quit` / `save-hook` / `save-hook-failed` | script half; `save-hook` once at start when the save prefix went in (§9.10.1) | |
 | `save-drain` | the save prefix, only when loader A is in flight: `passes=N left=M (save / travel save)` | passes, nodes left |
-| `save-drain-timeout` / `save-drain-failed` | 10 passes and still uninit nodes / a yield threw; the save goes on | count |
+| `save-drain-timeout` / `save-drain-failed` | 10 passes and still uninit nodes (a normal save is then refused by the save guard) / a yield threw | count |
+| `save-block` | only without the save guard branch: the block that would have been set | reason |
 
 Faults inside the call keep the probe's `p1: native fault .. in LoadA, step '..'` line. The call itself still logs the
 probe's `p1 time in:` line (`file` = W1 on the worker).
@@ -857,18 +858,20 @@ yields one step earlier in both `SaveGameSynchronous` and `SwitchWorlds` (GameSt
 hit: log `release-all .. save-uninit N` and count it. Keep the `ObjectGroupSaving` net as the last line; a parked
 node found there means the prefix was bypassed. Order: this prefix runs before s3 docs/353 H2, which must not yield.
 
-**Built (2026-11-26, not run):** `SaveDrainHook` in `mods/atlas/src/PagedLots.cs` swaps the two forwarders the way
-ts3fixes installs its hooks (`Fixes.SwapMethod`: the target's MonoMethod header to the `*Orig` stub, the hook's
-header to the target, name word and access bits kept, the stub only called directly), only with `LoaderA=1` and a
-passed shape check (native `LoadASaveDrain(-1)`), and only before the first call (code pointer `+0x14` still 0).
-`SaveGameHook` / `SaveTravelHook` call `LoadASaveDrain(1)` (latch `saving`: no new park, the state-2 call waits;
-release all), then `Simulator.Sleep(0)` and `LoadASaveDrain(2)` until no released node is present at state 0 or 1,
-at most 10 passes, log `atlas:loadA save-drain lot=.. passes=N left=M`, and `save-drain-timeout` when M > 0; the
-latch is dropped in `finally` after EA's body. State 1 counts as not done although `0xD7FE80` runs the init map in
-the same pass: one extra pass, no reading of when the node leaves state 1 needed. Self-check: `Uninit` counts 0 and
-1 and is 0 once the nodes moved on (20 checks). `ObjectGroupSaving` stays as the last net. Open: whether EA's save
-writes the save task's own frames (our hook's frame is on its stack during the yields) is not read; a stacked hook on
-the same forwarders (s3 docs/353 H2, not built) chains, the later swap runs first.
+**Built (2026-11-26, not run):** one shared save bracket, `mods/atlas/src/SaveBracket.cs`: the only swap of the two
+forwarders in the Atlas script mod (`FreezeSwap.Patch`, the ts3fixes mechanism, copied unchanged from
+`feature/frozen-sim-1126`), with ordered `Pre` / `Post` handler lists; the swap goes in on the first `Register`, so
+nothing is swapped while every feature that needs it is off. Loader A registers order 10 (before the freeze's release
+at 20) only with `LoaderA=1` and a passed shape check (native `LoadASaveDrain(-1)`). Its `Pre` calls
+`LoadASaveDrain(1)` (latch `saving`: no new park, the state-2 call waits; release all), then `Simulator.Sleep(0)` and
+`LoadASaveDrain(2)` until no released node is present at state 0 or 1, at most 10 passes, logs `atlas:loadA
+save-drain lot=.. passes=N left=M (save / travel-save)`, and when M > 0 `save-drain-timeout` and
+`AtlasSaveBlock(2, ..)`: the save guard of `feature/rings-fog-1126` (docs/029) then refuses a normal save at
+`0x742A50`; a travel save cannot be refused there and goes on. Its `Post` drops the latch and the block. Until that
+branch is merged, `AtlasSaveBlock` links to a logging no-op (`/alternatename`, same name and signature). State 1
+counts as not done although `0xD7FE80` runs the init map in the same pass: one extra pass. Self-check: `Uninit` counts
+0 and 1 and is 0 once the nodes moved on (20 checks). `ObjectGroupSaving` stays as the last net. Open: whether EA's
+save writes the save task's own frames (the bracket's frame is on its stack during the yields) is not read.
 
 Forcing the pass synchronously (no yield) is possible but not proposed: with `ecx = H`, call `0xD80620`,
 `0xD80BC0(0)` and `0xD7FE80` (plus `0xD74800`, `0xD7F8B0` when the word at interface `+0xA2C` is <= 0), as
