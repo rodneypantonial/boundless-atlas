@@ -1319,6 +1319,54 @@ assumed while building it:
   refuses (`main-not-running`). Unproven: a long main-thread frame that is not waiting on the sim thread would race a
   sim-side slice. The 30 s ceiling and the rollback bound the damage.
 
+#### 8.8.11 P2 build notes (branch `feature/rebase-p2-1126`, 2026-11-26)
+
+Built: passes V, T and M natively, Rd in the script half (lag shim), the camera velocities, the one-way command
+`rebase slide dx dz` with its column load, page-in and household refusal (native/atlas/rebase.cpp `RB_VERSION 3`,
+mods/atlas/src/Rebase.cs build tag `rebase-3`). Offline self-check 278 checks. Static reads (capstone on the Steam 1.67
+copy, three RE passes), per holder:
+
+| Pass | Holder | Where | Method | Tag |
+|---|---|---|---|---|
+| V | root scene models | SOM `[0x11D1CF8]` (getter `0x6FDE10`), 0x409 buckets at SOM+4 (corrects s3 docs/48 §2.2: +0), node at model+8, id +0x10, root when `[model+0x100]` = 0 | EA's writer (vtable +0x20 = `0x6F51C0`, compare then `0x6FCF50`; thiscall, aligned matrix, ret 4) with a copy of +0x80..+0xBF, translation +0xB0 / +0xB8; target from the gate value | verified |
+| V | attached models | parent list +0x194 (`0x6FC9E0`) | EA's writer redoes them | verified |
+| T | rail track table | hash at `[0x11D9140]`+0: buckets +4, count +8, node key +0 (track number, not a position), vector +4 / +8, next +0x14; 32-byte records, point +0x00 / +0x08, x copy +0x0C | S | verified; writer `0x841410` (RailPath.ini reload) rewrites it unshifted, not run inside the gate |
+| T | road splines | RN = `[WM+0x5C]` lists +0x30 +0x40 +0x54 +0x64; points +0x30..+0x64 (lane 0 x, lane 1 z) | S, then vtable +0x44 `0xB76020` (thiscall, ret) | verified |
+| T | intersections, stickers | lists +0x78 +0x88 +0x9C +0xAC, +0xD0 +0xE0; +0x30 (stickers also +0x40) | S, then +0x44 `0xB71860` | verified (sticker +0x40 inferred) |
+| T | bridges | lists +0xF0 +0x100 | +0x44 `0xB767C0` from the bridge object; once more after O on the way back | verified |
+| T | road partitions, road meshes | RN+0x50 / +0x74 / +0x98 / +0xBC (key from the box cell, `0xB80600`), terrain road records RN+0x1C | dirty bytes +0xC (lazy rebuild `0xB85078`) | verified |
+| T | ponds | WM+0x100 list; seed +0x230, lookup rect +0x524..+0x530, int rect +0x21C..+0x228; lookup nodes G+0x5C (0x28 bytes, rect +0..+0xC) | S | verified; node rects inferred; lookup +0x8C..+0x9C / +0xB8 and the terrain registration unmapped |
+| M | rail bodies | agents of `[0x11D9140]`+0x40 (circular, link +0x40, live `[agent+0x10]`), body `[agent+0x30]`, vtable `0x1027690`; target +0x100 (x, y, z, x copy) | S (recomputed each tick from the table; shifted so the next heading is not a 32 m jump) | verified |
+| M | stairs motion rows | vtable `0x1027390` (0x160 body); +0xD0 and +0xF0 positions, +0xE0 / +0x100 rotations, +0x110 animation keys | S on +0xD0 / +0xF0 lanes 0, 2, 3 | verified |
+| M | paddle boat, simple body | write +0xD0..+0xF4 (`0x855942`, `0x8566D8`) | counted, unmapped | - |
+| Rd | script-held Vector3 fields | every live GameObject, class chain | lag shim: moved after the native passes in the same task; typed list empty, so every field in the window is unclassified | design inferred |
+| L | camera velocities | controller +0x7E0 / +0x7F0 | zeroed on a one-way slide; the bounds box +0x840 / +0x850 stays | verified slots |
+| Rt | entered column | R+8 offsets into R+0xC, no empty sentinel; a chunk with 0 waypoints is a u16 count 0 (`0x8107E0`); no per-chunk builder exists (whole world `0x8349C0`, `0x810720` reallocates R) | after the rotation the wrapped chunks get count 0, then EA's flood `0x66CE10` (this R+0x14, ret 4) | verified; safety inferred (below) |
+
+Claims:
+
+- V-022-58 the model writer reached through vtable +0x20 stores the four rows as given and recomputes the sphere,
+  scene tree hang, dirty bit, children and part spheres from them; `0x6F51C0` skips a matrix equal to +0x80 when
+  +0x1F8 / +0x1FC is non-empty, so the pass passes a modified copy, never an in-place edit.
+- V-022-59 EA's interpolation (`0x957D80`, call at `0x958417`) rewrites a streamed model from the two queued
+  FrameDatabase frames each frame, so a shifted model can be written back between slices. The pass computes every
+  target from the gate value; the rollback rewrites models through the writer.
+- V-022-60 road partitions key elements by their box cell from the window origin and rebuild only when their dirty
+  byte is set; no lock (sim stopped in the gate).
+- V-022-61 the A* neighbour decode `0x67659B` reads chunk c + dz * w + dx with no bounds check and no count check.
+- I-022-39 a count-0 wrapped chunk is safe: content at the window edge has no neighbour across it, so after the
+  rotation no live chunk refers into the wrapped column, and a position lookup in it finds no waypoint.
+- I-022-40 the queued FrameDatabase frames carry pre-slide positions for at most two frames after a one-way slide,
+  under the black layer; the next published frames carry the moved transforms (pass O). Unmapped: a one-way slide is
+  refused while it is.
+- I-022-41 the Rd lag shim needs no boundary translation: the script half runs right after the native gate in the same
+  cooperative task.
+
+One-way slides stay refused: the static list `kUnmapped` (terrain tables; routing world-lot tree, polygons, portals,
+paths; queued frames; effects; scene maps) is never empty in P2, and the script half refuses while unclassified fields
+hold positions in the window. The dry run (`Slide(dx, dz, 1)`) logs the full list without writing. Round trips run every
+built pass and stay exact.
+
 ## 9. Phases and effort
 
 Wall-clock for Claude with agents. CAW jobs run with no game; game jobs on Apex + bridge. No 4096 m game loads
