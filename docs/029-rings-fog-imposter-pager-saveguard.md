@@ -13,16 +13,19 @@ docs/021, not re-read; **[inferred]**.
 | Switch | What it does | Hook |
 |---|---|---|
 | `[Rings] Fog=1` | writes EA's fog distance inputs on the sky object each time they differ from ours: start `(D1Rings - 1) x SquareM`, end `D1Rings x SquareM` (1536 / 2048 m at the defaults); restores EA's values at world quit and when the switch is set back to 0 in `atlas.ini` during play (re-read every 200 sim ticks) | none (data writes from the sim-thread tick) |
-| `[Rings] ImposterPager=1` | veto at the entry of the imposter show path for lots whose 512 m square is D0; a shown imposter is freed with EA's `0xAD9C00`; the veto lifts when the square comes back within `D1Rings` and EA shows it again | entry jump at `0xAD9F80` (6 bytes) |
-| `[PagedLots] SaveGuard=1` | (a) `World.RegenImposter` of a paged lot is blocked and owed, the script half runs it after page-in; (b) a normal save is refused while a block is set (P1 damaged, P1 page-out cycle open, loader A, harness test), code `4281420`; a travel save cannot be refused, it runs and is logged; (c) during any save a paged lot's `lot+0xBA` is held at 0 and put back after | entry jumps at `0xAC3680` (10 bytes) and `0x742A50` (6 bytes) |
+| `[Rings] ImposterPager=1` | veto at the entry of the imposter show path for lots whose 512 m square is D0, only when the caller is `LotRenderer_Update` (return address `0xAEB35F`; the other callers `0xADA542`, `0xAE60F8`, `0xAE6356`, `0xAEA5DB` always take EA's path, and the next frame's update frees a D0 imposter one of them showed); a shown imposter is freed with EA's `0xAD9C00`; the veto lifts when the square comes back within `D1Rings` and EA shows it again | entry jump at `0xAD9F80` (6 bytes) |
+| `[PagedLots] SaveGuard=1` | (a) `World.RegenImposter` of a paged lot is blocked and owed, the script half runs it after page-in; (b) a normal save is refused while a block is set (P1 damaged, P1 page-out cycle open, loader A, harness test, paged-lot list full), code `4281420`, and the script half shows a notification (reason, "your last save is intact"); blocks belong to one world: cleared at world load and world quit; before an allowed save runs the veto set is lifted (every imposter back to EA) and the script clears the clouds when the save flag rises; a travel save cannot be refused, it runs and is logged; (c) during any save a paged lot's `lot+0xBA` is held at 0 and put back after | entry jumps at `0xAC3680` (10 bytes) and `0x742A50` (6 bytes) |
 | `[Rings] EdgeClouds=1`, `MaxClouds=48` | script half only: Island Paradise's hidden-island cloud effect (first name of `UnchartedIslandMarker.kEffectNames`, about 100 m; docs/028) at up to `MaxClouds` points along the D1 / D0 border around the camera's square, inside the world bounds (`WM+0xB4..+0xC0`); rebuilt when the camera changes square; cleared outside live mode, in map view, during saves and travel, at world quit and on switch-off. No `World_SetUnchartedLot` (radius never shrinks, discovery hands the lot over). Without Island Paradise: one SKIP line, nothing placed | none |
 | `[Rings] SquareM=512`, `D1Rings=4`, `Verbose=0` | ring geometry (docs/019 §T.1); verbose = a set line per pager update and a fog read-back per minute | - |
 
 Pager viewer points (script half, every 30 sim ticks): camera target, every Sim of the active household, the
 selected Sim, every Sim with no household or no description (unknown scope counts as household). Exempt lots: the
-household's home lot and the active lot; natively also any lot with `lot+0xC1` set, EA's build running
+active lot, every lot the household owns (home and `RealEstateManager` property), and for each of those Sims its
+current lot, home lot, the lot of its head interaction's target and the lot its current route ends on; a Sim whose
+lots cannot be read lifts the whole update (nothing vetoed). Natively also any lot with `lot+0xC1` set, EA's build running
 (`imposter+0x15`) or a rebuild pending (`+0x24`). No active household = no viewer = nothing vetoed. Lifted (empty
 set, EA shows everything) outside live mode, in map view, during a save, during travel, at world quit, on switch-off.
+A fault turns a feature off for the session: a later `atlas.ini` re-read never turns it back on.
 
 ## 2. Offsets verified in this pass
 
@@ -31,6 +34,7 @@ set, EA shows everything) outside live mode, in map view, during a save, during 
 | Fog config store | `0xC12E66..0xC12E85` in `0xC128C0` | `FogDistances (a, b, c, d)` becomes `sky+0x840 = (a, c, a, a)` (near start, end) and `sky+0x850 = (b, d, b, b)` (far); `FogCurveModifier` broadcast to `+0x860` and `+0x870` | [verified] |
 | Fog per-frame read | `0xC1335F`, `0xC13386`, `0xC13378`, `0xC1339A` in `0xC13310` | near = `minps(weather +0x790, +0x840)`, `lerp(near, +0x850, t)`; curves from `+0x860` / `+0x870` with `maxps`; switch `sky+0x982` | [verified] |
 | Sky pointer | `0xC6D825` `mov ecx, [esi+0x64]` | `WorldManager+0x64` | [verified] |
+| Per-frame show call | `0xAEB35A` `E8 21 EC FE FF`, return site `0xAEB35F` `5F` (pop edi) | the only caller the pager vetoes (`LotRenderer_Update`); both are shape checks | [verified with capstone] |
 | FogParams | `sky+0x7A0` | written in `0xC13310` (`0xC13526..0xC13639`); decode used for the read-back: range = -1 / p0, end = p1 x range | [verified writes; formula verified 021] |
 | Show path entry | `0xAD9F80` `83 EC 44 56 8B F1` | thiscall (ecx = imposter = `LotRenderer+0x370`), no stack args, plain `ret`; lot id at `+0x30/+0x34`; when `+0x08` is set it only re-attaches (`0xAD9B60`) | [verified] |
 | Who calls show | `0xAEB35A` in `LotRenderer_Update` | every frame for mask 0 (`+0x2C`) and no detailed view (`+0x1E`), gated by `0x7E94E0`; also `0xADA542`, `0xAE60F8`, `0xAE6356`, `0xAEA5DB` | [verified] |
@@ -63,8 +67,8 @@ set, EA shows everything) outside live mode, in map view, during a save, during 
 | Line | When |
 |---|---|
 | `atlas:rings start version 1 Fog=.. ImposterPager=.. SaveGuard=.. Verbose=.. SquareM=.. D1Rings=.. fog S-E m shape N/M self-check PASS: fog on, pager on, saveguard on` | start (or `: off`, `: SKIP <why>`) |
-| `atlas:rings self-check PASS (34 checks, 0 failed)` | start, and `rundll32 atlas.asi,AtlasSelfCheckRings` |
-| `atlas:rings icalls 15 registered`, `atlas:rings script ready (rings-1) live=N` | script host up, world loaded |
+| `atlas:rings self-check PASS (39 checks, 0 failed)` | start, and `rundll32 atlas.asi,AtlasSelfCheckRings` |
+| `atlas:rings icalls 19 registered`, `atlas:rings script ready (rings-1) live=N` | script host up, world loaded |
 | `atlas:fog apex=present|absent ...` | start with Fog on |
 | `atlas:fog apply why=first|config-reread sky=.. near a-b far c-d -> S-E` | each write |
 | `atlas:fog readback sky=.. FogParams start=.. end=.. want=S-E match|differs (...)` | 30 ticks after a write, on every `Atlas.Rings.Status`; verbose every 3600 ticks |
@@ -72,7 +76,11 @@ set, EA shows everything) outside live mode, in map view, during a save, during 
 | `atlas:imp veto lot=0x.. why=D0 ring>4`, `atlas:imp reshow lot=0x.. why=left-D0|<lift>` | set change per lot |
 | `atlas:imp drop lot=0x.. imposter freed (D0)`, `atlas:imp shown lot=0x.. EA show path runs again (left D0)` | main thread, per lot |
 | `atlas:imp set why=ok|not-live|map-view|no-household|save|world-quit|switch-off|travel d0=N [+a -r] viewers=V` | lift reason change, or a set change |
-| `atlas:saveguard block src=.. set why=..|cleared`, `paged lot=0x.. on|off` | block / paged changes |
+| `atlas:saveguard block src=.. set why=..|cleared`, `paged lot=0x.. on|off` | block / paged changes (only while SaveGuard is live, or verbose) |
+| `atlas:saveguard notify src=N shown` | the script half showed the refused-save notification |
+| `atlas:saveguard FAULT step=paged-list lot=0x.. list full (16)` | 17th paged lot: block `paged-list-full` set |
+| `atlas:clouds left-at-save n=..` | a save ran while the script still held cloud effects (finding) |
+| `atlas:rings ini-set <switch>=0|1 written|FAILED` | harness switch-off step (`Atlas.Rings.IniSet`) |
 | `atlas:saveguard refuse src=.. why=.. code=4281420 ...`, `allow travel=.. paged=.. dirty-held=.. result=..`, `travel-unrefusable ...`, `dirty-held lot=0x..`, `regen-blocked lot=0x..`, `regen-owed lot=0x..` | per save / regen |
 | `atlas:clouds effect=<name>` or `atlas:clouds SKIP no effect name ...`, `atlas:clouds placed n=.. square=x,z cap=..`, `atlas:clouds cleared n=.. why=..`, `atlas:clouds switch EdgeClouds=..` | first update, each placement, each clear |
 | `atlas:rings summary tag=periodic|world-quit|status ...` | every 5 min, world quit, `Atlas.Rings.Status` |
@@ -80,17 +88,17 @@ set, EA shows everything) outside live mode, in map view, during a save, during 
 
 Per-kind lines are rate-limited (first 20, then `quiet=` in the summary); nothing is logged per frame.
 
-## 5. Self-check (offline, 34 checks)
+## 5. Self-check (offline, 39 checks)
 
 Fog vectors and FogParams decode; square floor and Chebyshev ring (ring 4 D1, ring 5 D0, negative side, exempt, a
 second nearer viewer, no viewer, full viewer list); id set add / duplicate / delete with backward shift after growth;
 veto on a fake imposter and lot (not D0, D0 shown = freed once and remembered, build running, rebuild pending, active
 lot, left D0 = shown once, pager off); save guard with a fake save (no block runs, block refuses a normal save, travel
 save runs, paged dirty lot held at 0 during the save and put back, RegenImposter blocked while paged and owed after
-page-in, not paged runs); hook write on a buffer (jmp rel32, no-ops, no second match); rate limit (20 then counted).
-Result: PASS 34 / 34; P1 29 / 29 and W8192 210 / 210 unchanged.
+page-in, not paged runs, the refusal source read once, the veto set lifted before an allowed save, a full paged list blocks and refuses, world start clears blocks / list / refusal); hook write on a buffer (jmp rel32, no-ops, no second match); rate limit (20 then counted).
+Result: PASS 39 / 39; P1 29 / 29 and W8192 210 / 210 unchanged.
 
-Not covered offline: the EdgeClouds border placement (C#, no self-check; the `placed n=` line and screenshots check it), the Mono internal-call ABI (positions passed as whole metres to avoid float args), the three
+Not covered offline: the EdgeClouds border placement (C#, no self-check; the `placed n=` line and screenshots check it), the return-address filter (`ImpStub` compares `[esp]` with `0xAEB35F`; the return site `5F` pop edi is a shape check, verified with capstone), the exemption walk (C#), the Mono internal-call ABI (positions passed as whole metres to avoid float args), the three
 jumps in the real image, EA's dialog after a refused save, what Apex draws.
 
 ## 6. Claims
@@ -107,4 +115,6 @@ jumps in the real image, EA's dialog after a refused save, what Apex draws.
 ## 7. Test
 
 Queue `atlas-rings-fog-1126` on the sims3-modernization branch `feature/atlas-rings-fog-1126` (needs
-`extraAsi` from `feature/atlas-p0-load-1126`), dry-run only. Not run.
+`extraAsi` from `feature/atlas-p0-load-1126`), dry-run only. Not run. It also reloads the save made with a paged lot
+(imposters back, no leftover effects) and writes the three `[Rings]` switches off at runtime (fog restored, veto
+lifted, clouds cleared).

@@ -4,16 +4,19 @@
 // registered only then; the first call throws and the task never starts).
 //
 // Household Sims: every Sim of the active household, the selected Sim and every Sim of unknown scope (no household or
-// no description) is a viewer point, so their squares are never D0; the household's home lot and the active lot are
-// sent exempt. No active household = no viewer point = nothing vetoed. The pager only hides a far lot's picture: no Sim
+// no description) is a viewer point, so their squares are never D0. Exempt lots (never vetoed): the active lot, every
+// lot the household owns (home and property), and for each of those Sims its current lot, home lot, the lot of its
+// head interaction's target and the lot its route ends on. A Sim whose lots cannot be read lifts the whole veto. No active household = no viewer point = nothing vetoed. The pager only hides a far lot's picture: no Sim
 // changes. [Experimental] HouseholdToo does not apply (nothing here is household-exempt work).
 using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using Sims3.Gameplay;
+using Sims3.Gameplay.Abstracts;
 using Sims3.Gameplay.Actors;
 using Sims3.Gameplay.CAS;
 using Sims3.Gameplay.Core;
+using Sims3.Gameplay.Interactions;
 using Sims3.Gameplay.Utilities;
 using Sims3.SimIFace;
 
@@ -45,6 +48,14 @@ namespace Atlas
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int D1Rings();
         // world bounds in whole metres (WorldManager+0xB4..+0xC0, docs/021 §8): 0 min x, 1 min z, 2 max x, 3 max z
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int Bound(int what);
+        // world load: clears the save blocks, the paged list and the veto set of a previous world
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern void WorldStart();
+        // block source of a refused save since the last call, -1 none
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int Refused();
+        // how many cloud effects the script holds (native logs any left when a save runs)
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern void Clouds(int n);
+        // harness: write a [Rings] switch into atlas.ini (0 Fog, 1 ImposterPager, 2 EdgeClouds); live within 200 ticks
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int IniSet(int which, int value);
     }
 
     public class RingsTask : Task
@@ -59,6 +70,8 @@ namespace Atlas
             int live;
             try { live = RingsNative.Tick(); } catch (Exception) { return; } // native half absent or every switch off
             if (live == 0) return;
+            Rings.CloudsClear(null);
+            try { RingsNative.WorldStart(); } catch (Exception e) { Rings.Fault("world-start", e); }
             sInstance = new RingsTask();
             Simulator.AddObject(sInstance);
             Rings.Say("atlas:rings script ready (" + Rings.kBuild + ") live=" + live);
@@ -73,7 +86,9 @@ namespace Atlas
         {
             bool was = sInstance != null;
             Halt();
-            if (was) { Rings.CloudsClear("world-quit"); try { RingsNative.Quit(); } catch (Exception) { } }
+            if (!was) return;
+            try { Rings.CloudsClear("world-quit"); } catch (Exception) { }
+            try { RingsNative.Quit(); } catch (Exception) { }
         }
 
         public override void Simulate()
@@ -84,6 +99,7 @@ namespace Atlas
                 int live = 0;
                 try { live = RingsNative.Tick(); }
                 catch (Exception e) { Rings.Fault("tick", e); }
+                Rings.EveryTick();
                 if (++n % kPagerEvery == 0)
                 {
                     if ((live & 2) != 0) Rings.PagerUpdate();
@@ -128,7 +144,62 @@ namespace Atlas
             return kOk;
         }
 
+        static readonly string[] kRefuseWhy = { "the paged-lot world is damaged", "a lot page-out is still open", "a lot load is still releasing", "a test block is on", "too many paged lots to hold their pictures" };
+
+        // every sim tick: clouds go before a save writes anything; a refused save tells the player
+        public static void EveryTick()
+        {
+            try
+            {
+                if (sClouds.Count > 0 && SaveInProgress()) CloudsClear("save");
+                int src = RingsNative.Refused();
+                if (src < 0) return;
+                string why = src < kRefuseWhy.Length ? kRefuseWhy[src] : "source " + src;
+                Say("atlas:saveguard notify src=" + src + " shown");
+                Sims3.UI.StyledNotification.Show(new Sims3.UI.StyledNotification.Format("Boundless Atlas refused this save: " + why + ". Your last save is intact. Quit to the menu and load it, or try again later.", Sims3.UI.StyledNotification.NotificationStyle.kSystemMessage));
+            }
+            catch (Exception e) { Fault("every-tick", e); }
+        }
+
         static void Viewer(Vector3 p) { RingsNative.Viewer((int)Math.Floor(p.x), (int)Math.Floor(p.z)); }
+
+        // viewer points: camera target, selected Sim, household Sims, Sims of unknown scope
+        static List<Vector3> Viewers(Household hh, List<Sim> sims)
+        {
+            List<Vector3> v = new List<Vector3>();
+            v.Add(CameraController.GetTarget());
+            if (Sim.ActiveActor != null) { v.Add(Sim.ActiveActor.Position); sims.Add(Sim.ActiveActor); }
+            foreach (Sim s in hh.AllActors) if (s != null) { v.Add(s.Position); sims.Add(s); }
+            foreach (Sim s in Sims3.Gameplay.Queries.GetObjects<Sim>())
+                if (s != null && (s.SimDescription == null || s.Household == null)) { v.Add(s.Position); sims.Add(s); } // unknown scope counts as household
+            return v;
+        }
+
+        static void Exempt(Dictionary<ulong, bool> ids, Lot lot) { if (lot != null) ids[lot.LotId] = true; }
+
+        // lots a household, selected or unknown-scope Sim stands on, lives on, targets or routes to, and the household's
+        // own lots. Throws when a Sim cannot be read: the caller lifts the veto (unknown counts as household).
+        static Dictionary<ulong, bool> ExemptLots(Household hh, List<Sim> sims)
+        {
+            Dictionary<ulong, bool> ids = new Dictionary<ulong, bool>();
+            Exempt(ids, LotManager.ActiveLot);
+            Exempt(ids, hh.LotHome);
+            if (hh.RealEstateManager != null)
+                foreach (Sims3.UI.IPropertyData p in hh.RealEstateManager.AllProperties) ids[p.LotId] = true;
+            foreach (Sim s in sims)
+            {
+                if (s.HasBeenDestroyed) continue;
+                Exempt(ids, s.LotCurrent);
+                Exempt(ids, s.LotHome);
+                InteractionInstance head = s.InteractionQueue == null ? null : s.InteractionQueue.GetHeadInteraction();
+                GameObject t = head == null ? null : head.Target as GameObject;
+                if (t != null && !t.HasBeenDestroyed) Exempt(ids, t.LotCurrent);
+                Route r = s.SimRoutingComponent == null ? null : s.SimRoutingComponent.GetCurrentRoute();
+                Vector3 dest;
+                if (r != null && r.GetDestPoint(out dest)) Exempt(ids, LotManager.GetLotAtPoint(dest));
+            }
+            return ids;
+        }
 
         public static void PagerUpdate()
         {
@@ -137,26 +208,28 @@ namespace Atlas
             {
                 Household hh = Household.ActiveHousehold;
                 int why = LiftWhy(hh);
+                List<Sim> sims = new List<Sim>();
+                List<Vector3> views = why == kOk ? Viewers(hh, sims) : null;
+                Dictionary<ulong, bool> exempt = why == kOk ? ExemptLots(hh, sims) : null;
                 RingsNative.Begin();
                 if (why == kOk)
                 {
-                    Viewer(CameraController.GetTarget());
-                    if (Sim.ActiveActor != null) Viewer(Sim.ActiveActor.Position);
-                    foreach (Sim s in hh.AllActors) if (s != null) Viewer(s.Position);
-                    foreach (Sim s in Sims3.Gameplay.Queries.GetObjects<Sim>())
-                        if (s != null && (s.SimDescription == null || s.Household == null)) Viewer(s.Position); // unknown scope counts as household
-                    Lot active = LotManager.ActiveLot, home = hh.LotHome;
+                    foreach (Vector3 p in views) Viewer(p);
                     foreach (object o in LotManager.AllLots)
                     {
                         Lot lot = o as Lot;
                         if (lot == null || lot.IsWorldLot) continue;
                         Vector3 c = lot.GetCenterPosition();
-                        RingsNative.Lot(lot.LotId, (int)Math.Floor(c.x), (int)Math.Floor(c.z), lot == active || lot == home ? 1 : 0);
+                        RingsNative.Lot(lot.LotId, (int)Math.Floor(c.x), (int)Math.Floor(c.z), exempt.ContainsKey(lot.LotId) ? 1 : 0);
                     }
                 }
                 RingsNative.Commit(why);
             }
-            catch (Exception e) { Fault("pager", e); }
+            catch (Exception e)
+            {
+                Fault("pager", e);
+                try { RingsNative.Commit(kNotLive); } catch (Exception) { } // nothing vetoed on a half-read update
+            }
         }
 
         // ---- EdgeClouds: Island Paradise's hidden-island cloud effect along the D1 / D0 border around the camera ----
@@ -182,6 +255,7 @@ namespace Atlas
                 try { e.Stop(VisualEffect.TransitionType.HardTransition); e.Dispose(); } catch (Exception) { }
             sClouds.Clear();
             sCloudX = int.MinValue;
+            try { RingsNative.Clouds(0); } catch (Exception) { }
             if (n > 0 && why != null) Say("atlas:clouds cleared n=" + n + " why=" + why);
         }
 
@@ -207,6 +281,12 @@ namespace Atlas
                 float x0 = (sx - d1) * sq, x1 = (sx + d1 + 1) * sq, z0 = (sz - d1) * sq, z1 = (sz + d1 + 1) * sq;
                 float w = x1 - x0, h = z1 - z0, step = 2 * (w + h) / max;
                 int bx0 = RingsNative.Bound(0), bz0 = RingsNative.Bound(1), bx1 = RingsNative.Bound(2), bz1 = RingsNative.Bound(3);
+                // shortcut: viewer squares are read when the camera changes square only; a Sim walking into the border later
+                // keeps its clouds until the next camera square change
+                List<int> vsq = new List<int>();
+                Household hh = Household.ActiveHousehold;
+                if (hh != null)
+                    foreach (Vector3 p in Viewers(hh, new List<Sim>())) { vsq.Add((int)Math.Floor(p.x / sq)); vsq.Add((int)Math.Floor(p.z / sq)); }
                 for (int i = 0; i < max; i++)
                 {
                     float d = i * step, x, z;
@@ -215,6 +295,7 @@ namespace Atlas
                     else if (d < 2 * w + h) { x = x1 - (d - w - h); z = z1; }
                     else { x = x0; z = z1 - (d - 2 * w - h); }
                     if (x < bx0 || z < bz0 || x > bx1 || z > bz1) continue; // the world ends before the border there
+                    if (InsideD1(vsq, x, z, sq, d1)) continue;                 // inside another viewer's D1 box: no fog there
                     VisualEffect e = VisualEffect.Create(sCloudName);
                     if (e == null) continue;
                     e.SetPosAndOrient(new Vector3(x, World.GetTerrainHeight(x, z), z), Vector3.UnitX, Vector3.UnitY);
@@ -222,9 +303,18 @@ namespace Atlas
                     sClouds.Add(e);
                 }
                 sCloudX = sx; sCloudZ = sz;
+                RingsNative.Clouds(sClouds.Count);
                 Say("atlas:clouds placed n=" + sClouds.Count + " square=" + sx + "," + sz + " cap=" + max);
             }
             catch (Exception e) { Fault("clouds", e); CloudsClear("fault"); }
+        }
+
+        // strictly inside a viewer's D1 box (squares v - d1 .. v + d1); a point on the camera's own border is not inside
+        static bool InsideD1(List<int> vsq, float x, float z, int sq, int d1)
+        {
+            for (int i = 0; i + 1 < vsq.Count; i += 2)
+                if (x > (vsq[i] - d1) * sq && x < (vsq[i] + d1 + 1) * sq && z > (vsq[i + 1] - d1) * sq && z < (vsq[i + 1] + d1 + 1) * sq) return true;
+            return false;
         }
 
         // PagedLots: the session is damaged (source 0); harness: TestBlock (source 3)
@@ -270,6 +360,21 @@ namespace Atlas
         {
             RingsNative.SaveBlock(3, on ? "harness test block" : null);
             return on ? "blocked" : "cleared";
+        }
+
+        // harness switch-off step: 0 Fog, 1 ImposterPager, 2 EdgeClouds
+        public static string IniSet(int which, int value)
+        {
+            return RingsNative.IniSet(which, value) == 1 ? "written" : "failed";
+        }
+
+        // harness reload check: cloud effects held by the script (0 after a reload) and lots vetoed now
+        public static Dictionary<string, object> Leftovers()
+        {
+            Dictionary<string, object> r = new Dictionary<string, object>();
+            r["clouds"] = sClouds.Count;
+            try { r["d0"] = RingsNative.Count(100); r["shown"] = RingsNative.Count(5); } catch (Exception e) { r["error"] = e.GetType().Name; }
+            return r;
         }
     }
 }

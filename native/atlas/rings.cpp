@@ -86,6 +86,8 @@ static char g_ini[MAX_PATH];
 static bool g_fogLive, g_impLive, g_guardLive;  // switch on, shape matched, hooks in
 static bool g_fogOk, g_impHooked;               // what Reread may turn back on
 static bool g_cloudsLive;                       // EdgeClouds: script only (effects), native keeps the switch
+static bool g_impFaulted, g_fogFaulted;          // sticky for the session: after a fault Reread never turns the feature back on
+static volatile LONG g_cloudCount;              // effects the script half holds (left-at-save check)
 
 static const DWORD kHostStamp = 0x52DEC247, kHostSize = 0x00E5A000;
 static const DWORD kWorldMgrPP = 0x011ECBC4, kLotVtable = 0x01065268;
@@ -266,9 +268,14 @@ static int __fastcall ImpVeto(BYTE* imp) {
   if (!g_impLive) return 0;
   const char* step = "enter";
   __try { return ImpVetoBody(imp, &step); }
-  __except (Fault("imp", step, GetExceptionInformation())) { g_impLive = false; Log("atlas:imp FAULT pager off for the session (fallback: EA shows every imposter)"); return 0; }
+  __except (Fault("imp", step, GetExceptionInformation())) { g_impLive = false; g_impFaulted = true; Log("atlas:imp FAULT pager off for the session (fallback: EA shows every imposter)"); return 0; }
 }
+// Veto only when called from LotRenderer_Update (return address 0xAEB35F, the per-frame call). The other callers
+// (0xADA542 right after a rebuild, 0xAE60F8, 0xAE6356, 0xAEA5DB) always take EA's path; a D0 lot one of them shows
+// is freed again by the next frame's update call.
 static __declspec(naked) void ImpStub() { __asm {
+  cmp dword ptr [esp], 0x00AEB35F
+  jne pass
   push ecx
   call ImpVeto
   pop ecx
@@ -285,6 +292,7 @@ pass:
 
 static void Commit(int why) {
   if (why) SetClear(&g_build);
+  if (why == 5 || why == 6) g_droppedClear = 1;  // world quit, switch-off: the main thread forgets what it freed
   DWORD added = 0, removed = 0;
   for (DWORD i = 0; i < g_build.cap; i++) {
     u64 k = g_build.keys[i];
@@ -305,8 +313,9 @@ static void Commit(int why) {
 
 // ---- save guard ----
 static CRITICAL_SECTION g_cs;
-static const int kSources = 4;
-static const char* const kSrc[kSources] = { "p1-damaged", "p1-pageout-open", "loadA", "harness-test" };
+static const int kSources = 5;
+static const char* const kSrc[kSources] = { "p1-damaged", "p1-pageout-open", "loadA", "harness-test", "paged-list-full" };
+static volatile LONG g_refusePending = -1;  // source of the last refusal, read by the script half for its notification
 static char g_block[kSources][160];
 struct Paged { u64 id; DWORD lot; bool owed; };
 static Paged g_paged[16]; static int g_pagedN;
@@ -321,19 +330,25 @@ void AtlasSaveBlock(int src, const char* why) {
   bool was = g_block[src][0] != 0, now = why && *why;
   if (now) { strncpy(g_block[src], why, sizeof g_block[src] - 1); g_block[src][sizeof g_block[src] - 1] = 0; } else g_block[src][0] = 0;
   LeaveCriticalSection(&g_cs);
-  if (was != now) Log("atlas:saveguard block src=%s %s%s", kSrc[src], now ? "set why=" : "cleared", now ? why : "");
+  if (was != now && (g_guardLive || g_verbose)) Log("atlas:saveguard block src=%s %s%s", kSrc[src], now ? "set why=" : "cleared", now ? why : "");
 }
 // P1 calls this after a drop (on = 1) and after the page-in (on = 0).
 void AtlasPagedLot(u64 id, DWORD lot, int on) {
   EnterCriticalSection(&g_cs);
   int i = 0;
   while (i < g_pagedN && g_paged[i].id != id) i++;
-  if (on && i == g_pagedN && g_pagedN < 16) { g_paged[g_pagedN].id = id; g_paged[g_pagedN].lot = lot; g_paged[g_pagedN].owed = false; g_pagedN++; }
-  else if (!on && i < g_pagedN) {
-    if (g_paged[i].owed && g_owedN < 16) g_owed[g_owedN++] = id;
+  bool full = false;
+  if (on && i == g_pagedN) {
+    if (g_pagedN < 16) { g_paged[g_pagedN].id = id; g_paged[g_pagedN].lot = lot; g_paged[g_pagedN].owed = false; g_pagedN++; } else full = true;
+  } else if (!on && i < g_pagedN) {
+    if (g_paged[i].owed) { if (g_owedN < 16) g_owed[g_owedN++] = id; else full = true; }
     g_paged[i] = g_paged[--g_pagedN];
   }
   LeaveCriticalSection(&g_cs);
+  if (full) {  // a lot we cannot track could bake an empty imposter into the save: refuse saves for this world
+    Log("atlas:saveguard FAULT step=paged-list lot=0x%016I64X list full (16)", id);
+    AtlasSaveBlock(4, "the paged-lot list is full: a lot's imposter bake could not be held");
+  }
   if (g_guardLive || g_verbose) Log("atlas:saveguard paged lot=0x%016I64X %s", id, on ? "on (imposter rebuild and save bake held)" : "off");
 }
 static bool Paged_(u64 id) { for (int i = 0; i < g_pagedN; i++) if (g_paged[i].id == id) return true; return false; }
@@ -387,10 +402,14 @@ static DWORD __cdecl SaveEntry(DWORD handle, DWORD travelSave, DWORD traveling) 
   char why[160] = ""; int src = BlockReason(why, sizeof why);
   if (src >= 0 && !travel) {
     InterlockedIncrement(&g_refused);
+    InterlockedExchange(&g_refusePending, src);
     Log("atlas:saveguard refuse src=%s why=%s code=%lu (EA's save-failed dialog; the file on disk is untouched)", kSrc[src], why, kRefuseCode);
     return kRefuseCode;
   }
   if (src >= 0) { InterlockedIncrement(&g_travel); Log("atlas:saveguard travel-unrefusable src=%s why=%s: saved anyway", kSrc[src], why); }
+  // the save writes no vetoed state: every imposter goes back to EA for the save (the next pager update vetoes again)
+  if (g_impLive) __try { Commit(4); } __except (Fault("imp", "save-lift", GetExceptionInformation())) { g_impLive = false; g_impFaulted = true; }
+  if (g_cloudCount > 0) Log("atlas:clouds left-at-save n=%ld (the script half clears them when the save flag rises)", g_cloudCount);
   DWORD held[16]; u64 heldId[16]; int nHeld = 0, nPaged;
   EnterCriticalSection(&g_cs);
   nPaged = g_pagedN;
@@ -423,6 +442,7 @@ static const Shape kFogShape[] = {
   { "fog far read 0xC13386", 0x00C13386, 7, { 0x0F, 0x28, 0x9E, 0x50, 0x08, 0x00, 0x00 } },
   { "sky 0xC6D825", 0x00C6D825, 3, { 0x8B, 0x4E, 0x64 } } };
 static const Shape kImpShape[] = { { "show call 0xAEB35A", 0x00AEB35A, 5, { 0xE8, 0x21, 0xEC, 0xFE, 0xFF } },
+                                   { "show return 0xAEB35F", 0x00AEB35F, 1, { 0x5F } },
                                    { "free 0xAD9C00", 0x00AD9C00, 6, { 0x56, 0x8B, 0xF1, 0x8B, 0x46, 0x08 } } };
 static const Shape kGuardShape[] = { { "regen call 0x784F74", 0x00784F74, 5, { 0xE8, 0x07, 0xE7, 0x33, 0x00 } },
                                      { "save slot 0x11601E0", 0x011601E0, 4, { 0x50, 0x2A, 0x74, 0x00 } } };
@@ -465,6 +485,7 @@ static DWORD g_fakeSaveCalls; static BYTE* g_fakeLot;
 static BYTE g_seenBA;
 static DWORD __cdecl FakeSave(DWORD, DWORD, DWORD) { g_fakeSaveCalls++; g_seenBA = g_fakeLot[0xBA]; return 0; }
 
+static void __cdecl IcWorldStart(); static int __cdecl IcRefused();
 static bool SelfCheck() {
   g_checks = g_fails = 0; g_selfTest = true;
   int sq = g_squareM, d1 = g_d1Rings; g_squareM = 512; g_d1Rings = 4;
@@ -523,6 +544,7 @@ static bool SelfCheck() {
   Chk(SaveEntry(1, 0, 0) == 0 && g_fakeSaveCalls == 1, "no block: the save runs");
   AtlasSaveBlock(3, "self-check");
   Chk(SaveEntry(1, 0, 0) == kRefuseCode && g_fakeSaveCalls == 1, "block set: normal save refused with our code");
+  Chk(IcRefused() == 3 && IcRefused() == -1, "refusal: the script half reads its source once");
   Chk(SaveEntry(1, 1, 0) == 0 && g_fakeSaveCalls == 2, "block set: travel save still runs");
   AtlasSaveBlock(3, NULL);
   AtlasPagedLot(0x1122334455667788ull, (DWORD)(DWORD_PTR)lot, 1);
@@ -533,6 +555,14 @@ static bool SelfCheck() {
   Chk(g_owedN == 1 && g_owed[0] == 0x1122334455667788ull, "page-in: the blocked rebuild is owed");
   g_owedN = 0;
   Chk(RegenGuard((DWORD)(DWORD_PTR)lot) == 0, "not paged: RegenImposter runs");
+  bool il = g_impLive; g_impLive = true; SetAdd(&g_d0, 0x99ull);
+  Chk(SaveEntry(1, 0, 0) == 0 && g_d0.n == 0, "save: the veto set is lifted before EA's save runs");
+  g_impLive = il;
+  for (u64 k = 1; k <= 17; k++) AtlasPagedLot(k, 0, 1);
+  Chk(g_pagedN == 16 && g_block[4][0], "paged list full: saves blocked (source paged-list-full)");
+  Chk(SaveEntry(1, 0, 0) == kRefuseCode, "paged list full: normal save refused");
+  IcWorldStart();
+  Chk(g_pagedN == 0 && !g_block[4][0] && IcRefused() == -1, "world start: blocks, paged list and refusal cleared");
   g_saveOrig = realSave; g_guardLive = guard;
   // hook write on a buffer
   BYTE* buf = (BYTE*)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
@@ -586,8 +616,8 @@ static void Reread() {  // runtime switch-off (and back on) of Fog and ImposterP
   int fog = (int)GetPrivateProfileIntA("Rings", "Fog", 0, g_ini), imp = (int)GetPrivateProfileIntA("Rings", "ImposterPager", 0, g_ini);
   int clouds = (int)GetPrivateProfileIntA("Rings", "EdgeClouds", 0, g_ini);
   if (g_cloudsOn == 1 && (clouds == 1) != g_cloudsLive) { g_cloudsLive = clouds == 1; Log("atlas:clouds switch EdgeClouds=%d", clouds); }
-  if (g_fogOk && (fog == 1) != g_fogLive) { g_fogLive = fog == 1; Log("atlas:fog switch Fog=%d", fog); if (!g_fogLive) FogRestore("switch-off"); }
-  if (g_impHooked && (imp == 1) != g_impLive) { g_impLive = imp == 1; Log("atlas:imp switch ImposterPager=%d", imp); if (!g_impLive) Commit(6); }
+  if (g_fogOk && !g_fogFaulted && (fog == 1) != g_fogLive) { g_fogLive = fog == 1; Log("atlas:fog switch Fog=%d", fog); if (!g_fogLive) FogRestore("switch-off"); }
+  if (g_impHooked && !g_impFaulted && (imp == 1) != g_impLive) { g_impLive = imp == 1; Log("atlas:imp switch ImposterPager=%d", imp); if (!g_impLive) Commit(6); }
 }
 static int __cdecl IcTick() {
   __try {
@@ -596,7 +626,7 @@ static int __cdecl IcTick() {
     ULONGLONG now = GetTickCount64();
     if (now - g_lastSummary > 300000) { g_lastSummary = now; Summary("periodic"); }
     if (g_verbose && g_fogLive && g_ticks % 3600 == 0 && g_fog.have) FogReadback(g_fog.sky);
-  } __except (Fault("fog", "tick", GetExceptionInformation())) { g_fogLive = false; Log("atlas:fog FAULT fog writes off for the session"); }
+  } __except (Fault("fog", "tick", GetExceptionInformation())) { g_fogLive = false; g_fogFaulted = true; Log("atlas:fog FAULT fog writes off for the session"); }
   return (g_fogLive ? 1 : 0) | (g_impLive ? 2 : 0) | (g_guardLive ? 4 : 0) | (g_cloudsLive ? 8 : 0);
 }
 static int __cdecl IcMaxClouds() { return g_maxClouds; }
@@ -622,11 +652,32 @@ static int __cdecl IcLot(DWORD lo, DWORD hi, int x, int z, int exempt) {
 static int __cdecl IcCommit(int why) {
   if (!g_impLive) return 0;
   if (why < 0 || why >= (int)(sizeof kLiftWhy / sizeof kLiftWhy[0])) why = 1;
-  __try { Commit(why); } __except (Fault("imp", "commit", GetExceptionInformation())) { g_impLive = false; Log("atlas:imp FAULT pager off for the session"); }
+  __try { Commit(why); } __except (Fault("imp", "commit", GetExceptionInformation())) { g_impLive = false; g_impFaulted = true; Log("atlas:imp FAULT pager off for the session"); }
   return (int)g_d0.n;
+}
+static void ClearBlocks() { for (int i = 0; i < kSources; i++) AtlasSaveBlock(i, NULL); InterlockedExchange(&g_refusePending, -1); }
+// world load: nothing of a previous world's veto set, paged list or save blocks survives
+static void __cdecl IcWorldStart() {
+  __try {
+    ClearBlocks();
+    EnterCriticalSection(&g_cs); g_pagedN = 0; g_owedN = 0; LeaveCriticalSection(&g_cs);
+    g_droppedClear = 1; g_cloudCount = 0;
+    if (g_impLive) Commit(1);
+  } __except (Fault("rings", "world-start", GetExceptionInformation())) {}
+}
+static int __cdecl IcRefused() { return (int)InterlockedExchange(&g_refusePending, -1); }  // source of a refusal since the last call, -1 none
+static void __cdecl IcClouds(int n) { g_cloudCount = n; }
+// a switch write into atlas.ini, as a player edits it (harness switch-off step); Reread picks it up within 200 ticks
+static int __cdecl IcIniSet(int which, int value) {
+  static const char* const k[] = { "Fog", "ImposterPager", "EdgeClouds" };
+  if (which < 0 || which > 2) return 0;
+  BOOL ok = WritePrivateProfileStringA("Rings", k[which], value ? "1" : "0", g_ini);
+  Log("atlas:rings ini-set %s=%d %s", k[which], value ? 1 : 0, ok ? "written" : "FAILED");
+  return ok ? 1 : 0;
 }
 static void __cdecl IcQuit() {
   __try {
+    ClearBlocks();
     FogRestore("world-quit");
     if (g_impLive) Commit(5);
     g_droppedClear = 1;
@@ -714,7 +765,9 @@ static DWORD WINAPI Boot(LPVOID) {
     { "Atlas.RingsNative::Say", (const void*)IcSay }, { "Atlas.RingsNative::SaveBlock", (const void*)IcSaveBlock },
     { "Atlas.RingsNative::RegenOwed", (const void*)IcRegenOwed }, { "Atlas.RingsNative::Count", (const void*)IcCount },
     { "Atlas.RingsNative::MaxClouds", (const void*)IcMaxClouds }, { "Atlas.RingsNative::D1Rings", (const void*)IcD1Rings },
-    { "Atlas.RingsNative::Bound", (const void*)IcBound } };
+    { "Atlas.RingsNative::Bound", (const void*)IcBound }, { "Atlas.RingsNative::WorldStart", (const void*)IcWorldStart },
+    { "Atlas.RingsNative::Refused", (const void*)IcRefused }, { "Atlas.RingsNative::Clouds", (const void*)IcClouds },
+    { "Atlas.RingsNative::IniSet", (const void*)IcIniSet } };
   for (int i = 0; i < (int)(sizeof kIcs / sizeof kIcs[0]); i++) ((void(__cdecl*)(const char*, const void*))(DWORD_PTR)0x00E82550)(kIcs[i].name, kIcs[i].fn);
   Log("atlas:rings icalls %d registered", (int)(sizeof kIcs / sizeof kIcs[0]));
   return 0;

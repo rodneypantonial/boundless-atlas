@@ -728,10 +728,10 @@ static DWORD g_dirtyLot;
 static int g_inCount;
 static int Imposter(u64 lotId, int op) {
   DWORD lot = FindLot(lotId);
-  if (!lot) return -1;
+  if (!lot) { if (op == 2) AtlasPagedLot(lotId, 0, 0); return -1; }  // the page-in is over either way: no longer paged
   BYTE now = RB(lot + 0xBA);
   if (op == 0) { if (lot != g_dirtyLot) g_inCount = 0; /* memory reuse is compared per lot */ g_dirtyWas = now; g_dirtyLot = lot; Log("p1 imposter: lot+0xBA (imposter dirty) is %d before page-out", now); return now; }
-  if (lot != g_dirtyLot) return -1;
+  if (lot != g_dirtyLot) { if (op == 2) AtlasPagedLot(lotId, lot, 0); return -1; }
   if (now != g_dirtyWas) RB(lot + 0xBA) = g_dirtyWas;
   AtlasPagedLot(lotId, lot, op == 1);  // [PagedLots] SaveGuard holds the imposter rebuild while the lot is empty
   Log("p1 imposter: lot+0xBA %d %s, %s %d", now, op == 1 ? "after drop" : "after page-in", now != g_dirtyWas ? "put back to" : "unchanged from", g_dirtyWas);

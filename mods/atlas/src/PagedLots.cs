@@ -71,8 +71,8 @@ namespace Atlas
 
         static Instantiator()
         {
-            World.OnWorldLoadFinishedEventHandler += delegate { PollTask.Start(); RingsTask.Start(); };
-            World.OnWorldQuitEventHandler += delegate { PollTask.Halt(); PagedLots.WorldQuit(); RingsTask.Quit(); };
+            World.OnWorldLoadFinishedEventHandler += delegate { try { PollTask.Start(); } catch (Exception) { } try { RingsTask.Start(); } catch (Exception) { } };
+            World.OnWorldQuitEventHandler += delegate { try { PollTask.Halt(); } catch (Exception) { } try { PagedLots.WorldQuit(); } catch (Exception) { } try { RingsTask.Quit(); } catch (Exception) { } }; // each runs even if one throws
         }
     }
 
