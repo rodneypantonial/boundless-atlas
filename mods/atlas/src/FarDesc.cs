@@ -80,6 +80,7 @@ namespace Atlas
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int Clean();
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int FacetLoad(string key, ulong group);
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern ulong FacetWord(int i, int w);
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int Quit();  // world quit: the 64-bit host drops its copy (protocol 5)
     }
 
     public static class FarDesc
@@ -1323,6 +1324,7 @@ namespace Atlas
         static void OnQuit()
         {
             if (sTask != null) { sTask.Running = false; sTask = null; }
+            if (sEnable >= 1 && sEnable <= 3) { try { FarDescNative.Quit(); } catch (Exception) { } }  // registered with the store
             IndexReset(); sKey = null; sLastPass = "none"; sLines.Reset(); sRestore = false; Holders.Reset();
             Inc("mhQuitReset");
         }
