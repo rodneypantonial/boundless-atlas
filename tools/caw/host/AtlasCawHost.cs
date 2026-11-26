@@ -165,10 +165,16 @@ static class AtlasCawHost
             case "lot": return PlaceLot(world, a, out detail);
             case "road": return Road(world, a, out detail);
             case "routing":
+            {
+                // never above 4096 m: CAW's routing writers keep 14 bits of the portal chunk (16,384 chunks = 4096 m), so a
+                // larger world would be built with wrapped chunks (docs/047 §1.4, H-3). force=1 only for a test of that.
+                float side = WorldSide(world);
+                if (side > 4096f && !a.ContainsKey("force")) { detail = "refused: world " + side + " m is over 4096 m, CAW routing would wrap the 14-bit portal chunk (docs/047 §1.4)"; return false; }
                 // Tools > Rebuild Routing Data (what the menu item does); a save also runs it when routing is marked dirty
                 Call(world, "RebuildRoutingData");
                 detail = "rebuilt=1 dirtyAfter=" + ((bool)Call(world, "RoutingDataNeedsRebuild") ? 1 : 0);
                 return true;
+            }
             case "layer":
             {
                 // World Layers panel > right click the world > Add Layer, then make the new layer the active one (lots go to the active layer)
@@ -182,8 +188,10 @@ static class AtlasCawHost
                 object added = after.Find(delegate(object n) { return !before.Contains(n); });
                 if (added == null) { detail = "no new layer node (layer nodes: " + after.Count + ")"; return false; }
                 Call(ctl, "SetActiveLayer", added);
+                // name=<text>: what a label edit of the node does (RenameObjMgr; a layer is an object manager)
+                if (a.ContainsKey("name") && !(bool)Call(ctl, "RenameObjMgr", added, a["name"])) { detail = "rename to " + a["name"] + " refused"; return false; }
                 detail = "layerNodes=" + after.Count + " active=" + GetP(added, "Text");
-                return GetF(ctl, "mActiveLayer") == added;
+                return GetF(ctl, "mActiveLayer") == added && (!a.ContainsKey("name") || (string)GetP(added, "Text") == a["name"]);
             }
             case "call":
             {
@@ -216,6 +224,25 @@ static class AtlasCawHost
                 detail = "camX=" + gx.ToString("0.0") + " camY=" + gy.ToString("0.0") + " camZ=" + gz.ToString("0.0")
                     + " targetX=" + ((float)v3.GetField("x").GetValue(got[1])).ToString("0.0") + " targetY=" + ((float)v3.GetField("y").GetValue(got[1])).ToString("0.0") + " targetZ=" + ((float)v3.GetField("z").GetValue(got[1])).ToString("0.0");
                 return Math.Abs(gx - Num(a, "x", 0f)) < 5 && Math.Abs(gz - Num(a, "z", 0f)) < 5;
+            }
+            case "undo": return Undo(world, a, out detail);
+            case "packages":
+                // the engine's resource registration for a folder of .package files (CSHostWrap SharedInitialization), so
+                // CAW's object creator finds our far stand-ins (docs/041) by key [inferred: not run yet, docs/047 CW-2]
+                Method(FindType("Sims3.CSHost.SharedInitialization"), "RegisterResourcePackages", 1).Invoke(null, new object[] { a["dir"] });
+                detail = "registered=" + a["dir"];
+                return true;
+            case "standin": return StandIn(a, out detail);
+            case "standin-clear":
+            {
+                // the World Layers panel's delete of one layer by name (a layer node's tag is an object manager)
+                object ctl = GetF(sForm, "mWorldLayersControl");
+                object node = Call(ctl, "GetLayerNodeByName", a["layer"]);
+                if (node == null) { detail = "removed=0 absent=1"; return true; }
+                Call(ctl, "DeleteNodeTag", node, false);
+                bool gone = Call(ctl, "GetLayerNodeByName", a["layer"]) == null;
+                detail = "removed=" + (gone ? 1 : 0) + " absent=0";
+                return gone;
             }
             case "quadrants": detail = Quadrants(world, (int)Num(a, "step", 32f)); return true;
             case "seam": detail = Seam(world, a); return true;
@@ -587,6 +614,64 @@ static class AtlasCawHost
             + " file=" + Call(world, "GetSaveFilePath");
     }
 
+    // A far stand-in (docs/041 bake, OBJK key) placed the way CAW's object tool adds an asset (PlaceNewObjectTool.AddNewAssetInstance:
+    // CmdAddDatabaseObject with an OBJK resource key, CreateGameObject), then moved to x, y, z. It lands in the active layer
+    // [inferred]. The position is read back: CAW may refuse or clamp a point outside the world square (docs/047 §3.2, I-047-3).
+    static bool StandIn(Dictionary<string, string> a, out string detail)
+    {
+        Type keyT = FindType("Sims3.CSHost.ResourceKey"), cmdT = sCaw.GetType("WorldBuilderCS.CmdAddDatabaseObject", true);
+        ulong inst = Convert.ToUInt64(a["instance"].Replace("0x", ""), 16);
+        uint group = a.ContainsKey("group") ? Convert.ToUInt32(a["group"].Replace("0x", ""), 16) : 0u;
+        object key = Activator.CreateInstance(keyT, new object[] { 0x02DC343Fu /* OBJK */, group, inst });
+        object kind = Enum.Parse(cmdT.GetNestedType("KeyType", BF), "kResourceKey");
+        object cmd = Activator.CreateInstance(cmdT, BF, null, new object[] { key, kind, a.ContainsKey("name") ? a["name"] : "AtlasStandIn", false }, null);
+        if (!(bool)Call(cmd, "CreateGameObject")) { detail = "created=0 (no object for OBJK 0x" + inst.ToString("X16") + ": package not registered?)"; return false; }
+        object go = GetF(cmd, "mGameObject");
+        float x = Num(a, "x", 0f), y = Num(a, "y", 0f), z = Num(a, "z", 0f);
+        SetP(go, "PositionX", x); SetP(go, "PositionY", y); SetP(go, "PositionZ", z);
+        float gx = (float)GetP(go, "PositionX"), gz = (float)GetP(go, "PositionZ");
+        detail = "created=1 posX=" + gx.ToString("0.0") + " posZ=" + gz.ToString("0.0") + " instance=0x" + inst.ToString("X16");
+        return Math.Abs(gx - x) < 1 && Math.Abs(gz - z) < 1;
+    }
+
+    static float WorldSide(object world)
+    {
+        object c = Call(world, "GetCenter");
+        return 2 * Math.Max((float)c.GetType().GetField("x").GetValue(c), (float)c.GetType().GetField("z").GetValue(c));
+    }
+
+    // Terrain undo memory (docs/047 §1.2, CW-1): undoLimit=n calls the terrain's SetUndoStackLimit as CAW's scene init does
+    // (with the B7 UndoLimit switch on, the patched native function clamps it); strokes=n runs n sculpt-stroke backups (the
+    // two calls CAW's brush command makes around a stroke: each copies the whole heightmap). The detail reads the limit the
+    // native heightmap holds back ([[[native+0x64]+8]+0x3C], -999 when a pointer is null) and private memory around the strokes.
+    static bool Undo(object world, Dictionary<string, string> a, out string detail)
+    {
+        if (world == null) { detail = "no world"; return false; }
+        object terrain = Call(world, "GetTerrain");
+        if (terrain == null) { detail = "no terrain"; return false; }
+        if (a.ContainsKey("undoLimit")) Call(terrain, "SetUndoStackLimit", a["undoLimit"]);
+        int strokes = a.ContainsKey("strokes") ? int.Parse(a["strokes"]) : 0;
+        Process me = Process.GetCurrentProcess();
+        long before = me.PrivateMemorySize64 >> 20;
+        for (int i = 0; i < strokes; i++) { Call(terrain, "BackupCurrentHeightData"); Call(terrain, "BackupUpdatedHeightData"); }
+        me.Refresh();
+        long after = me.PrivateMemorySize64 >> 20;
+        int w, h, lim = NativeUndo(terrain, out w, out h);
+        detail = "limitNative=" + lim + " samples=" + w + "x" + h + " strokes=" + strokes + " privBeforeMB=" + before + " privAfterMB=" + after
+            + " deltaMB=" + (after - before) + " virtMB=" + (me.VirtualMemorySize64 >> 20) + " peakVirtMB=" + (me.PeakVirtualMemorySize64 >> 20);
+        return lim != -999;
+    }
+    static int NativeUndo(object terrain, out int w, out int h)
+    {
+        w = h = 0;
+        IntPtr obj = (IntPtr)GetF(GetF(terrain, "mTerrainWrap"), "mNativeObj");
+        IntPtr t = obj == IntPtr.Zero ? IntPtr.Zero : Marshal.ReadIntPtr(obj, 0x64);
+        IntPtr map = t == IntPtr.Zero ? IntPtr.Zero : Marshal.ReadIntPtr(t, 8);
+        if (map == IntPtr.Zero) return -999;
+        w = Marshal.ReadInt32(map, 0x14); h = Marshal.ReadInt32(map, 0x18);
+        return Marshal.ReadInt32(map, 0x3C);
+    }
+
     // ---- reflection helpers ----
 
     static MethodInfo Method(Type t, string name, int nargs)
@@ -635,6 +720,12 @@ static class AtlasCawHost
     static object GetF(object o, string name) { return Field(o, name).GetValue(o); }
     static void SetF(object o, string name, object v) { Field(o, name).SetValue(o, v); }
     static object GetP(object o, string name) { return o.GetType().GetProperty(name, BF).GetValue(o, null); }
+    static void SetP(object o, string name, object v) { o.GetType().GetProperty(name, BF).SetValue(o, v, null); }
+    static Type FindType(string name)
+    {
+        foreach (Assembly asm in AppDomain.CurrentDomain.GetAssemblies()) { Type t = asm.GetType(name, false); if (t != null) return t; }
+        throw new TypeLoadException(name + " in no loaded assembly");
+    }
     static float Num(Dictionary<string, string> a, string k, float d) { return a.ContainsKey(k) ? float.Parse(a[k], System.Globalization.CultureInfo.InvariantCulture) : d; }
     static string Short(object e) { string s = e == null ? "" : e.ToString(); return s.Length > 3000 ? s.Substring(0, 3000) : s; }
 

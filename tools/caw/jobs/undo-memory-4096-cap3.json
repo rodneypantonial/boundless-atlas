@@ -1,0 +1,25 @@
+{
+  "id": "undo-memory-4096-cap3",
+  "note": "docs/047 CW-1, arm B (B7 UndoLimit=3, regions above 2048 m only): same steps as undo-memory-4096-stock; the patched SetUndoStackLimit passes 3 for the scene init call and for the step's 10 (two 'clamped' lines in run1-caw-b7.log). Expected [inferred]: deltaMB about 201, limitNative 3. Run 2 reopens the save: the scene init on the open path is clamped too (limitNative 3 with no undoLimit key). Needs a quiet machine (no TS3W), about 15 min.",
+  "readyTimeoutS": 300,
+  "timeoutMin": 45,
+  "b7": { "UndoLimit": 3, "Verbose": 1 },
+  "heightmaps": [{ "file": "flat-4096.png", "size": 4096 }],
+  "runs": [
+    { "steps": [
+      { "op": "new", "image": "${out}/flat-4096.png", "heightScale": 100, "timeoutS": 1800 },
+      { "op": "info", "expect": { "sizeX": 4096, "sizeZ": 4096 } },
+      { "op": "undo", "undoLimit": 10, "strokes": 20, "timeoutS": 600, "expect": { "limitNative": 3, "samples": "4097x4097" } },
+      { "op": "layer" },
+      { "op": "lot", "x": 500, "z": 500, "w": 30, "h": 40 },
+      { "op": "save", "path": "${out}/AtlasUndo4096.world", "timeoutS": 1800 },
+      { "op": "close" }
+    ] },
+    { "steps": [
+      { "op": "open", "path": "${out}/AtlasUndo4096.world", "timeoutS": 1800 },
+      { "op": "undo", "expect": { "limitNative": 3 } },
+      { "op": "close" }
+    ] }
+  ],
+  "expect": { "files": [{ "path": "${out}/AtlasUndo4096.world", "minBytes": 1000000 }], "maxPeakVirtMB": 3800 }
+}

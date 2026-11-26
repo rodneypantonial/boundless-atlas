@@ -13,7 +13,9 @@ import { COPY, ROOT } from './caw-setup.ts';
 
 export const B7_DIR = join(ROOT, 'native', 'caw-b7');
 export const B7_DLL = join(B7_DIR, 'out', 'winmm.dll');
-export const B7_SWITCHES = ['SizeList', 'PaintIndex', 'PhysicsRoot', 'Verbose'] as const;
+export const B7_SWITCHES = ['SizeList', 'PaintIndex', 'PhysicsRoot', 'UndoLimit', 'UndoAboveM', 'Verbose'] as const;
+// on/off switches take 0|1; UndoLimit takes a stroke count (0 = off), UndoAboveM metres (default 2048: regions keep the stock 10)
+export const B7_NUMERIC: Record<string, { min: number; max: number; def: number }> = { UndoLimit: { min: 0, max: 100, def: 0 }, UndoAboveM: { min: 256, max: 32768, def: 2048 } };
 const SYS_WINMM = join(process.env.SystemRoot ?? 'C:\\Windows', 'SysWOW64', 'winmm.dll');
 
 // ---- PE exports (pure) ----
@@ -68,19 +70,30 @@ export function forwardsHeader(ex: Export[], source: string): string {
 // ---- log judge (pure): the patch DLL's lines for the switches a job turned on ----
 export function b7Judge(log: string, on: Record<string, number>): string[] {
   const why: string[] = [];
-  const start = /caw-b7 (\S+) start: .*switches read back SizeList=(\d) PaintIndex=(\d) PhysicsRoot=(\d)/.exec(log);
+  const start = /caw-b7 (\S+) start: .*switches read back SizeList=(\d) PaintIndex=(\d) PhysicsRoot=(\d)(?: UndoLimit=(-?\d+) UndoAboveM=(-?\d+))?/.exec(log);
   if (!start) return ['patch DLL: no start line in its log (not loaded?)'];
-  const back: Record<string, string> = { SizeList: start[2], PaintIndex: start[3], PhysicsRoot: start[4] };
-  for (const k of ['SizeList', 'PaintIndex', 'PhysicsRoot']) if (String(on[k] ?? 0) !== back[k]) why.push(`patch DLL: ${k} read back ${back[k]}, job set ${on[k] ?? 0}`);
+  // a 0.2 DLL has no undo fields: it reads back 0 / the default, so a job that sets UndoLimit fails on the read-back
+  const back: Record<string, string> = { SizeList: start[2], PaintIndex: start[3], PhysicsRoot: start[4], UndoLimit: start[5] ?? '0', UndoAboveM: start[6] ?? '2048' };
+  const want = (k: string) => String(on[k] ?? B7_NUMERIC[k]?.def ?? 0);
+  for (const k of ['SizeList', 'PaintIndex', 'PhysicsRoot', 'UndoLimit', 'UndoAboveM']) if (want(k) !== back[k]) why.push(`patch DLL: ${k} read back ${back[k]}, job set ${want(k)}`);
   const fwd = /winmm forwards (\d+) of (\d+)/.exec(start[0] + log.slice(start.index));
   if (fwd && fwd[1] !== fwd[2]) why.push(`patch DLL: winmm forwards ${fwd[1]} of ${fwd[2]} resolved`);
   if (on.SizeList && !/caw SizeList: (installed|already in place)/.test(log)) why.push(`patch DLL: SizeList not installed (${/caw SizeList: .*/.exec(log)?.[0] ?? 'no line'})`);
   if (on.PhysicsRoot && !/caw PhysicsRoot: (installed|already 8192)/.test(log)) why.push(`patch DLL: PhysicsRoot not installed (${/caw PhysicsRoot: .*/.exec(log)?.[0] ?? 'no line'})`);
+  if (on.UndoLimit && !/caw UndoLimit: (installed|already in place)/.test(log)) why.push(`patch DLL: UndoLimit not installed (${/caw UndoLimit: .*/.exec(log)?.[0] ?? 'no line'})`);
   if (on.PaintIndex && !/w8192 caw PaintIndex: 7 of 7 sites installed/.test(log)) why.push(`patch DLL: PaintIndex not installed (${/(w8192 )?caw PaintIndex: .*/.exec(log)?.[0] ?? 'no line'})`);
   for (const m of log.matchAll(/^.*(FAILED|self-check: FAIL|PARTIAL).*$/gm)) why.push(`patch DLL: ${m[0].slice(24)}`);
   return why;
 }
-export const b7Ini = (on: Record<string, number>) => `[CawB7]\n${B7_SWITCHES.map(k => `${k}=${on[k] ? 1 : 0}`).join('\n')}\n`;
+// UndoHook's per-call lines (the effective undo limit read back from the DLL), pure
+export const undoLines = (log: string) => [...log.matchAll(/caw UndoLimit: SetUndoStackLimit\((-?\d+)\) on a (\d+)x(\d+)-sample world -> (-?\d+) \(([^)]*)\)/g)]
+  .map(m => ({ asked: +m[1], w: +m[2], h: +m[3], got: +m[4], why: m[5] }));
+export const b7Ini =(on: Record<string, number>) => `[CawB7]\n${B7_SWITCHES.map(k => `${k}=${B7_NUMERIC[k] ? (on[k] ?? B7_NUMERIC[k].def) : on[k] ? 1 : 0}`).join('\n')}\n`;
+// a job's b7 values, problems as text (caw-run.ts validateJob)
+export const b7Problems = (on: Record<string, number>) => Object.entries(on).flatMap(([k, v]) =>
+  !(B7_SWITCHES as readonly string[]).includes(k) ? [`b7: ${k} is not a switch (${B7_SWITCHES.join(', ')})`]
+    : B7_NUMERIC[k] ? (Number.isInteger(v) && v >= B7_NUMERIC[k].min && v <= B7_NUMERIC[k].max ? [] : [`b7: ${k}=${v} (whole number ${B7_NUMERIC[k].min}..${B7_NUMERIC[k].max})`])
+      : v === 0 || v === 1 ? [] : [`b7: ${k}=${v} (0 or 1)`]);
 
 function build(): void {
   const ex = peExports(readFileSync(SYS_WINMM));
@@ -106,7 +119,7 @@ function check(caw: string): void {
   process.stdout.write(text.split('\n').filter(l => !/w8192 check /.test(l)).join('\n'));
   // the missing-export case logs its FAILED line on purpose; its own case line says whether it behaved
   const judged = text.replace(/^.*winmm forward AtlasCawNoSuchExportTest .*FAILED.*$/m, '');
-  const why = [...(/caw-b7 self-check: PASS/.test(text) ? [] : ['no self-check PASS line']), ...b7Judge(judged.replace(/switches read back SizeList=\d PaintIndex=\d PhysicsRoot=\d/, 'switches read back SizeList=1 PaintIndex=1 PhysicsRoot=1'), { SizeList: 1, PaintIndex: 1, PhysicsRoot: 1 })];
+  const why = [...(/caw-b7 self-check: PASS/.test(text) ? [] : ['no self-check PASS line']), ...b7Judge(judged, { SizeList: 1, PaintIndex: 1, PhysicsRoot: 1, UndoLimit: 3 })];
   rmSync(log, { force: true });
   for (const w of why) console.log(`  ${w}`);
   console.log(why.length ? 'FAIL: caw-b7 check' : 'PASS: caw-b7 check');
@@ -146,7 +159,23 @@ function selfCheck(): void {
   assert.match(b7Judge(good + `\n${T}caw-b7 winmm forward mciFoo (ordinal 9): FAILED, the system winmm has no such export; raising 0xE0CA7B01`, { SizeList: 1, PaintIndex: 1, PhysicsRoot: 1 }).join('|'), /mciFoo .*FAILED/);
   assert.equal(gameRunning('Image Name\nTS3W.exe   1234 Console'), 'TS3W.exe');
   assert.equal(gameRunning('INFO: No tasks are running which match the specified criteria.'), null);
-  assert.equal(b7Ini({ PaintIndex: 1 }), '[CawB7]\nSizeList=0\nPaintIndex=1\nPhysicsRoot=0\nVerbose=0\n');
+  assert.equal(b7Ini({ PaintIndex: 1 }), '[CawB7]\nSizeList=0\nPaintIndex=1\nPhysicsRoot=0\nUndoLimit=0\nUndoAboveM=2048\nVerbose=0\n');
+  assert.equal(b7Ini({ UndoLimit: 3, UndoAboveM: 4096 }), '[CawB7]\nSizeList=0\nPaintIndex=0\nPhysicsRoot=0\nUndoLimit=3\nUndoAboveM=4096\nVerbose=0\n');
+  assert.deepEqual(b7Problems({ UndoLimit: 3, PaintIndex: 1 }), []);
+  assert.equal(b7Problems({ UndoLimit: 1.5, UndoAboveM: 100, SizeList: 2, Paint: 1 }).length, 4);
+  // UndoLimit (docs/047 CW-1): read back from the 0.3 start line, installed line, the clamp line format of UndoHook
+  const g3 = good.replace('PhysicsRoot=1 Verbose=0', 'PhysicsRoot=1 UndoLimit=3 UndoAboveM=2048 Verbose=0').replace('0.2.0-caw-b7', '0.3.0-caw-b7')
+    + `\n${T}caw UndoLimit: installed at RVA 0x995460 (entry bytes matched; cap 3 strokes on worlds above 2048 m; read back ok)`
+    + `\n${T}caw UndoLimit: SetUndoStackLimit(10) on a 4097x4097-sample world -> 3 (clamped)`;
+  assert.deepEqual(b7Judge(g3, { SizeList: 1, PaintIndex: 1, PhysicsRoot: 1, UndoLimit: 3 }), []);
+  assert.match(b7Judge(good, { SizeList: 1, PaintIndex: 1, PhysicsRoot: 1, UndoLimit: 3 })[0], /UndoLimit read back 0, job set 3/, 'a 0.2 DLL fails a job that sets UndoLimit');
+  assert.match(b7Judge(g3.replace(/caw UndoLimit: installed.*\n/, `caw UndoLimit: SKIP bytes differ at RVA 0x995460 (E9 00 00 00 00 90)\n`), { SizeList: 1, PaintIndex: 1, PhysicsRoot: 1, UndoLimit: 3 })[0], /UndoLimit not installed \(caw UndoLimit: SKIP bytes differ/);
+  assert.match(b7Judge(g3, { SizeList: 1, PaintIndex: 1, PhysicsRoot: 1 })[0], /UndoLimit read back 3, job set 0/);
+  assert.deepEqual(b7Judge(g3.replace('caw UndoLimit: installed', 'caw UndoLimit: already in place (cap 3 above 2048 m)\nx'), { SizeList: 1, PaintIndex: 1, PhysicsRoot: 1, UndoLimit: 3 }), []);
+  assert.deepEqual(undoLines(g3), [{ asked: 10, w: 4097, h: 4097, got: 3, why: 'clamped' }]);
+  assert.deepEqual(undoLines(`${T}caw UndoLimit: SetUndoStackLimit(-1) on a 0x0-sample world -> 3 (clamped)\n${T}caw UndoLimit: SetUndoStackLimit(10) on a 2049x2049-sample world -> 10 (region size, stock limit)`),
+    [{ asked: -1, w: 0, h: 0, got: 3, why: 'clamped' }, { asked: 10, w: 2049, h: 2049, got: 10, why: 'region size, stock limit' }]);
+  assert.deepEqual(undoLines('caw UndoLimit: SetUndoStackLimit(x) on a world'), []);
   console.log('caw-b7 self-check: OK');
 }
 
