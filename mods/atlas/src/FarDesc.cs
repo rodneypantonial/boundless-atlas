@@ -36,9 +36,10 @@
 // the copy loses nothing. Save As: Post (order 50) copies the store to the new game guid. At world load work\ = save\.
 // Stood down (self-check, hooks, NRaas StoryProgression found later, a failed commit, damage): stored groups load back
 // one per tick, nothing moves out. Household list changes keep List._version (QuietList), so an EA walk over it
-// does not throw. Open: the relationship dictionary has no such guard (a Find miss inside a walk over it), and
-// holders outside R's roots (situations, opportunities, memories) are not enumerated: mhEvictLeft shows them after
-// the fact; Enable=1 stays blocked until MH-6 and a soak with mhEvictLeft 0. Leaks: every index is dropped at quit.
+// does not throw; RelGuard does the same for the relationship dictionaries, and the holder scan (FarDescHolders.cs)
+// pins descriptions held outside R's roots (mhEvictLeft is the check after the fact). All 64 class (b) sites are
+// covered (FarDescSites*.cs: 35 proven by the pin rules, 29 swapped), so Enable=1 arms when every swap goes in; it
+// stays default 0 until a game soak shows mhEvictLeft 0. Leaks: every index is dropped at quit.
 // Log (atlas.log, tag atlas:fd): start line, stand-down line with reason, one line per move, refusal (reason code),
 // fault; per-item lines only with Verbose=1 (first 5 per kind). State() and Census() for the harness.
 using System;
@@ -735,7 +736,9 @@ namespace Atlas
         static FarDescCore.Facets FacetsOf(SimDescription d, Household h)
         {
             FarDescCore.Facets f = new FarDescCore.Facets();
-            f.Id = d.SimDescriptionId; f.HomeLot = h.LotHome != null ? h.LotHome.LotId : 0;
+            f.Id = d.SimDescriptionId;
+            // a stored household has no home lot: w1 holds its funds and the Sim's blood-relation root bits (townie sites)
+            f.HomeLot = h.LotHome != null ? h.LotHome.LotId : FarDescRulesTownie.PackW1(h.FamilyFunds, FarDescSitesTownie.RootBits(d));
             f.AgeGenderSpecies = (uint)d.Age | (uint)d.Gender | (uint)d.Species;
             try { f.Occult = (uint)d.OccultManager.CurrentOccultTypes; } catch (Exception) { }
             Occupation o = d.Occupation;
@@ -746,6 +749,7 @@ namespace Atlas
             if (d.IsPregnant) f.Flags |= FarDescCore.kFPregnant;
             if (d.IsDead) f.Flags |= FarDescCore.kFDead;
             if (d.IsFemale) f.Flags |= FarDescCore.kFFemale;
+            try { if (Sims3.Gameplay.Roles.Role.IsSimValidForAnyRole(d)) f.Flags |= FarDescRulesTownie.kFRoleValid; } catch (Exception) { f.Flags |= FarDescRulesTownie.kFRoleValid; }  // unknown: may be valid
             f.World = FarDescCore.Key32(d.HomeWorld.ToString());
             f.HouseholdKey = (uint)h.HouseholdId;  // low 32 bits; sHhGroup is keyed the same way (HhKey)
             f.Stamp = SimClock.CurrentTicks;
@@ -806,10 +810,15 @@ namespace Atlas
                 // live game resolves partner, genealogy and career links to the live Sims by id, and EA's Dispose of that
                 // copy would clear them (ClearPartner, LeaveAllJobs) and send disposed events [verified, static].
                 string before = GroupCensus(gc.Hh);
+                // the group's share of EA's demographics (FarDescSitesDemo), while it is still resident; it rides in the
+                // facet section as share rows (word 0 = 0), so LoadIndex gets it with the facets, never reading the record
+                Dictionary<uint, double> share = FarDescSitesDemo.ComputeShare(gc.Hh);
+                if (share == null) { Verbose("demo", "no story-progression demographics now: group stays"); return FarDescCore.kMExport; }
+                List<ulong> facetSection = new List<ulong>(facets); facetSection.AddRange(FarDescDemo.EncodeRows(share));
                 FarDescCore.Record rec = new FarDescCore.Record(); rec.GroupId = gid; rec.Stamp = SimClock.CurrentTicks;
                 rec.WorldKey = FarDescCore.Key32(GameUtils.GetCurrentWorld().ToString());
                 rec.Add(FarDescCore.kSecSims, FarDescCore.U64s(simIds));
-                rec.Add(FarDescCore.kSecFacets, FarDescCore.U64s(facets));
+                rec.Add(FarDescCore.kSecFacets, FarDescCore.U64s(facetSection));
                 rec.Add(FarDescCore.kSecHousehold, FarDescCore.HouseholdSection(gid, keys, ids, script));
                 rec.Add(FarDescCore.kSecUpkeep, FarDescCore.U64s(hhIds));
                 rec.Add(FarDescCore.kSecCensus, System.Text.Encoding.UTF8.GetBytes(before));
@@ -828,6 +837,7 @@ namespace Atlas
                 try { Dispose(gc.Hh, true); }
                 catch (Exception e) { sDamaged = true; Error("evict-remove", e); StandDown("damaged: evict removal threw (group " + gid.ToString("x16") + ", record kept)"); }
                 IndexAdd(gid, simIds, hhIds, facets);
+                FarDescSitesDemo.ShareSet(gid, share);
                 Inc("mhEvict"); Inc("mhEvictSims", simIds.Count);
                 Say("atlas:fd evict group=" + gid.ToString("x16") + " households=" + hhIds.Count + " sims=" + simIds.Count + " bytes=" + bytes.Length);
                 return sDamaged ? FarDescCore.kMRemove : FarDescCore.kOk;
@@ -876,8 +886,11 @@ namespace Atlas
                 for (int w = 0; w < 8; w++) sFacetWords[row * 8 + w] = facets[i * 8 + w];
             }
             foreach (ulong h in hhs) sHhGroup[HhKey(h)] = gid;
-            sC["mhStoreRecords"] = CountGroups();
+            sC["mhStoreRecords"] = CountGroups(); IndexVersion++;
         }
+
+        // bumped on every index change (site caches built from the facet rows key on it)
+        internal static int IndexVersion;
 
         static ulong HhKey(ulong householdId) { return (uint)householdId; }  // the facet row holds 32 bits of it
 
@@ -889,7 +902,8 @@ namespace Atlas
             gone.Clear();
             foreach (KeyValuePair<ulong, ulong> kv in sHhGroup) if (kv.Value == gid) gone.Add(kv.Key);
             foreach (ulong h in gone) sHhGroup.Remove(h);
-            sC["mhStoreRecords"] = CountGroups();
+            FarDescSitesDemo.ShareDrop(gid);
+            sC["mhStoreRecords"] = CountGroups(); IndexVersion++;
         }
 
         static FieldInfo fHhId, fHhCounter;
@@ -1159,6 +1173,9 @@ namespace Atlas
         internal static int SiteIndex(string key) { return Array.IndexOf(kPickSites, key); }
         internal static void Count(string counter) { Inc(counter); }
         internal static void Count(string counter, long n) { Inc(counter, n); }
+        internal static bool SiteHooked(string key) { int i = SiteIndex(key); return i >= 0 && sPickHooked[i]; }
+        // a swap a site needs besides its own (counted in hooks n/m); true when it went in
+        internal static bool Swap(Type target, string method, Type[] args, Type hook, string repl, string stub) { int before = sHooksOk; Hook(target, method, args, hook, repl, stub); return sHooksOk > before; }
 
         // Loads the stored Sim's group if needed; the Sim, or null when it cannot come back now
         internal static SimDescription LoadFar(ulong id)
@@ -1209,10 +1226,17 @@ namespace Atlas
             for (int i = 0; i < n; i++) gids.Add(FarDescNative.ScanId(i));  // ScanId reads the list Scan made; FacetLoad does not touch it
             foreach (ulong gid in gids)
             {
-                int sims = FarDescNative.FacetLoad(sKey, gid);
-                if (sims <= 0) { bad++; continue; }
-                List<ulong> ids = new List<ulong>(), facets = new List<ulong>();
-                for (int s = 0; s < sims; s++) { ids.Add(FarDescNative.FacetWord(s, 0)); for (int w = 0; w < 8; w++) facets.Add(FarDescNative.FacetWord(s, w)); }
+                int rows = FarDescNative.FacetLoad(sKey, gid);
+                if (rows <= 0) { bad++; continue; }
+                List<ulong> ids = new List<ulong>(), facets = new List<ulong>(), shareRows = new List<ulong>();
+                for (int s = 0; s < rows; s++)
+                {
+                    ulong w0 = FarDescNative.FacetWord(s, 0);
+                    if (w0 == 0) { for (int w = 0; w < 8; w++) shareRows.Add(FarDescNative.FacetWord(s, w)); continue; }  // demographic share row
+                    ids.Add(w0); for (int w = 0; w < 8; w++) facets.Add(FarDescNative.FacetWord(s, w));
+                }
+                int sims = ids.Count;
+                if (sims == 0) { bad++; continue; }
                 bool live = false;
                 foreach (ulong id in ids) if (ResidentFind(id) != null) { live = true; break; }
                 if (live) { resident++; if (FarDescNative.Drop(sKey, gid) != 0) Inc("mhStoreFail"); continue; }
@@ -1231,6 +1255,9 @@ namespace Atlas
                 List<ulong> hh = new List<ulong>();
                 for (int s = 0; s < sims; s++) { ulong k = facets[s * 8 + 6] >> 32; if (!hh.Contains(k)) hh.Add(k); }
                 IndexAdd(gid, ids, hh, facets);
+                Dictionary<uint, double> share = FarDescDemo.DecodeRows(shareRows);
+                if (share == null || share.Count == 0) { Inc("mhDemoNoShare"); Verbose("demo", "group " + gid.ToString("x16") + " has no demographic share (older record): Collect leaves it out"); }
+                else FarDescSitesDemo.ShareSet(gid, share);
                 stampOf[gid] = stamp;
                 loaded++;
             }
@@ -1289,6 +1316,7 @@ namespace Atlas
         static void IndexReset()
         {
             sSimGroup.Clear(); sHhGroup.Clear(); sFacetRow.Clear(); sFacetWords.Clear(); sFreeRows.Clear(); sEvicted.Clear(); sKept.Clear(); sRestoreFailed.Clear();
+            FarDescSitesDemo.ShareReset(); IndexVersion++;
             sC["mhStoreRecords"] = 0;
         }
 

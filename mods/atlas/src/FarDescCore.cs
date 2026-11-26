@@ -99,6 +99,8 @@ namespace Atlas
 
         // ---- facet row (64 bytes = 8 words, docs/045 §3.4 item 1) ----
         //   w0 Sim id            w1 home lot id        w2 traits 0-63       w3 traits 64-127
+        //   (a stored Sim has no home lot: w1 = its household's family funds, low 32 | blood-relation root bits, high 32;
+        //   FarDescRulesTownie.PackW1. Flags bit 15 = FarDescRulesTownie.kFRoleValid)
         //   w4 age|gender|species flags (EA's CASAgeGenderFlags, low 32) | occult bits (high 32)
         //   w5 career key (low 32) | career level (8) | celebrity level (8) | flags (16)
         //   w6 home world (low 32) | household key low 32 (high 32)
@@ -519,6 +521,7 @@ namespace Atlas
             "mhRollback", "mhStorePut", "mhStoreGet", "mhStoreFail", "mhStoreBytes", "mhStoreRecords", "mhFindMiss", "mhFindLoad",
             "mhFindGated", "mhMiniFind", "mhMiniMade", "mhPick", "mhPickFar", "mhPickFarRejected", "mhPickFallback", "mhUnhookedPick",
             "mhUpkeepDays", "mhUpkeepPairs", "mhUpkeepCareer", "mhSaveWrites", "mhSaveFail", "mhMinis", "mhErrors", "mhFidelityFail", "mhHookRefused", "mhLeakDropped",
-            "mhQuitReset" };
+            "mhDemoShared", "mhDemoUnshared", "mhDemoNoShare", "mhDemoPromLoads",
+            "mhQuitReset", "mhTowniePick", "mhTownieFacetSkip", "mhSiteCareer", "mhCareerCreate" };
     }
 }
