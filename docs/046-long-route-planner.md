@@ -8,7 +8,7 @@ committed; methods are named and paraphrased, no code is quoted). EA 1.69 not ch
 
 Tags: **[verified]** = read in the disassembly or the decompile in this pass; **[verified NN]** = verified in that
 doc, not re-read; **[inferred]** = reasoned from verified facts, with the test that settles it; **[community]** =
-player or modder report. Claims are numbered V-046-n / I-046-n (§8); gaps are G-493..G-506 and G-519 (§9, docs/030).
+player or modder report. Claims are numbered V-046-n / I-046-n (§8); gaps are G-493..G-506 and G-519..G-524 (§9, docs/030).
 
 ## 0. Verdict
 
@@ -501,6 +501,100 @@ allocator tags; what each middle pass builds is [inferred] from those tags.
   `W+0xC0`. Harmless in the dev round trip (sim parked, tables restored before anything plans); a one-way slide
   and LR-3 need both, beside the FindClosest mark.
 
+### 4.8 Build: LR-9, LR-2, LR-4, LR-5 (2026-11-27, branch `feature/long-route-build-1127`, no game run)
+
+Built on Atlas main 0.3.15 plus this doc's research branch. Every part is off by default and checked offline only.
+
+**LR-9, cut module** (`tools/lr-cut.ts`, self-check 31 checks; a mutation of the seam-link test fails it):
+`cut <manifest.json> --out <dir>` reads each region's own graph and the square seam windows (`.world` or a raw RTData
+file). A window bands every side of every region that it reaches past along the whole side with `--kmax` to spare
+(`seam-band.ts` `chooseBand` per window and region). Each band chunk comes from the window that holds it farthest from
+its own edge. Then **every reference** is gated: it must land inside the block, on an existing waypoint, on the chunk
+its own build had there (exact, and stricter than the ring rule). A failed reference fails the run and only
+`lr-cut.json` is written. Seams with no crossing reference are reported as walled. The block is cut into LRT1 tiles and
+re-entered into an empty graph (the one code path of both outputs, compared byte for byte), then `tiles.lrts` (LRS1
+store) and `block.rtdata` (in the inputs' RTData version) are written. `fixture <out.lrts>` writes a 2048 m walk grid
+for the C++ checks. Format: header comment of `tools/lr-cut.ts` (docs/022 §8.9.1 without the layout hash). Connectivity,
+entrances and distance tables are not stored: the host derives them from the records on every insert, so there is one
+implementation. Version-1 inputs get the surface byte by rtdata-decode's rule (G-524).
+Finding [inferred from the auto rule, G-520]: with one ring check per (window, region), a window that covers only part
+of a region's neighbouring side makes that job fail at the region's corners. 4096 m windows aligned on region corners
+(2 x 2 regions, one exact build with no seam inside) are the layout the rule handles cleanly. The first real LR-9 run
+shows whether the checkerboard count of §4.7.2 holds.
+
+**LR-4, host tile store and graph** (`native/atlas-oop/longroute.inl`, protocol 6):
+
+| Op | Request -> answer |
+|---|---|
+| 28 `LrPut` | `AoLrPutIn` (tile, epoch, total, offset) + bytes -> `AoLrAck`; the tile goes in on its last piece, answered with its FNV-1a |
+| 29 `LrLoad` | path of an `.lrts` under the page root -> nothing; read and built on the plugin's own thread, poll `LrStatus`; results of an older Load or of a world quit are dropped (generation) |
+| 30 `LrStatus` | -> `AoLrStatus` (state, tiles, entrances per mode, load ms, refused, queries, worst query us, MB) |
+| 31 `LrRoute` | `AoLrRouteIn` (mode walk / car, start and goal in world metres) -> `AoLrRouteOut` + `AoLrHop[]` (entrances in order) |
+| 32 `LrDrop` | one tile, or arg 1: all |
+| 33 `LrGet` | tile + offset -> `AoLrGetOut` + bytes (LR-3's enter reads a tile back) |
+
+Every tile is checked byte by byte before it replaces an older copy: magic, sizes, hash, every chunk and record inside
+its area, every in-tile reference on an existing waypoint. Graph per mode: walk = every edge byte but 0 into a waypoint
+that is not blocked, at 10 x m; car = byte 3 only, at 1 x m (EA's modes 1 and 2 base factors; G-523). Entrances per
+(side, component, 128 m segment), with the member nearest the mean standing for the group; one Dijkstra per entrance.
+A seam edge is the real path entrance -> reference -> target entrance, so a route's cost is never below the true
+shortest path on this metric. Route: Dijkstra in the start and goal tiles, then A* over entrances, at most 2,000,000
+expansions. It runs synchronously on the host worker (300-370 us for 9 tiles in the self-check; measure on a full world
+before LR-6 relies on it). World quit (`Forget` all) drops every tile.
+
+**LR-2, pack and send** (`native/atlas/longroute.cpp`, `[LongRoute] Pack=0`, needs `[PagedLots] Oop=1`):
+`AtlasLrLeave(cx0, cz0, tx, tz, epoch)` packs the 16 x 16 chunks of one slot from the live R (`[0x11D9128] + 0x54`;
+`0x8292D0` -> `0x836200` is `mov eax, [0x11D9128]` [verified]). It first checks every chunk block and record against
+R's area, copies them byte for byte, lists the references that leave the tile, sends the tile in pieces of the 256 KB
+channel, and returns 1 only when the host's hash equals ours (docs/025 verify-before-drop). Caller: LR-3's leave, under
+the routing lock with the sim thread parked. Nothing calls it before LR-3.
+
+**LR-5, native guard** (`[LongRoute] Guard=0`): the call of `Route_PlanLocked 0x82C6E0` at `0x760DE1` inside
+`Route_PlanCommon 0x7606E0` (`e8 fa b8 0c 00` [verified, Steam 1.67]) goes through `Guard`. ts3native detours
+`0x82C6E0` at its entry, so the call site is free and that detour still runs. Arguments as in s3 docs/15 §2: 1 = route +
+0xE0 (path list), 2 = starts, 3 = goals (64-byte points, x at +0, z at +8). When **every** goal of a plan lies outside
+R's box (origin `WM+0xB4` / `+0xB8`, w x h chunks) or in a slot marked not live (`AtlasLrSlotLive`; 16 x 16 slots, the
+16-bit chunk id limit), the plan is not searched. `Guard` returns 0 with the list empty, so `Route_PlanCommon` takes
+EA's own early-out (mType 2 Failed, no blocker). Each refusal counts `lrUnrouted`; the first 5 are logged with the
+follower id. **Deviation from §3.2:** EA's early-out is `Failed`, not `FailedBecauseNoDestinationSpecified`; both reach
+the script as a failed plan (§2.1). Household Sims are not exempt, on purpose: a household cross-window trip belongs
+to the leg driver (LR-6) and must never reach this point, and the alternative is EA's straight leg into unloaded land
+(§1), which is never a vanilla result. In-window plans pass with one bounds test per goal (no slot test while every
+slot is live). Mixed plans pass to EA and count `lrMixed` (G-521). World quit marks every slot live again.
+
+Checks: `native/atlas/test-longroute/build.cmd` runs x86 with the host .inl behind a fake channel and a fake EA-layout R
+of 64 x 64 chunks (a wall with one gap, roads on every fourth row): PASS 68 checks (pack, hash, pieces, damaged and
+out-of-order puts, read back, 9-tile routes equal to a full Dijkstra, car walls, drop, store load incl. the lr-cut
+fixture, guard pass / refuse / mixed / NaN / world quit). A mutation of the slot test fails 6 checks. The x64
+`native/atlas-oop/test` unit check loads the fixture through the real export (op 29), routes, Puts in 4 KB pieces and
+checks the world quit: PASS 110. `atlas.asi` and `atlas-oop.dll` build clean (`/W4 /WX`).
+
+**For the merge:** protocol 6, plugin version 5 and ops 28-33 assume the far description store keeps protocol 5,
+plugin version 4 and ops 19-27 (`feature/far-desc-host-1127`). `atlas_oop.h` and `plugin.cpp` overlap with it (the
+version lines, one comment line in the enum, one include and one dispatch line). `oop.cpp` `AtlasOopWorldQuit` gains one
+call. The start line gains `lr=1` between `heights=` and `built`, so queue regexes that read `heights=1 built` need
+`heights=1 lr=1 built` when repinned. `tools/seam-band.ts` now runs its CLI only when started directly (`lr-cut.ts`
+imports it).
+
+**Design check of the waiting packages** (no code; they wait for game proof of the rebase P3 seams):
+- LR-3 (enter): reads the tile with op 33, re-keys the records into the slot (record room (a) or (b) is still open, LR-1
+  remainder), restores seam links through the P3 stash, runs the 0.3.15 `RouteRedo` (closed-list init, `W+0xC0`) and
+  the FindClosest reset, then calls `AtlasLrSlotLive(sx, sz, true)`. Leave = `AtlasLrLeave`, P3 compaction, then
+  `AtlasLrSlotLive(.., false)`. Offline tiles carry rule surface bytes (G-524). Slot -> world tile needs the window
+  origin in tiles (docs/022 R-1). Fits what is built.
+- LR-6 (walk legs): asks op 31 from the script through a new internal call (not built). Hops are tile-border entrances
+  in world metres, converted to the window frame by the window origin. A leg goal must sit 3 chunks inside the window,
+  so LR-6 picks the last hop that does, else plans to the window-side entrance and waits for the slide. Legs are
+  in-window plans, so the guard passes them; `lrUnrouted` > 0 in T-L5 means a far goal escaped the driver. The H-2 hold
+  uses the slide's existing P2 refusal. Fits.
+- LR-7 (car legs): the car graph (byte 3) is EA's mode-2 graph, so car entrances are road entrances. A car trip whose
+  start or goal tile has no road waypoint answers `kLrNoWaypoint` and falls back to walking (decided in LR-7). Fits.
+- LR-8 (far-Sim arrival): route cost / factor = metres along the corridor (walk 10, car 1); arrival = metres / EA's
+  speed. The cost is an upper estimate of EA's own cost on one graph (G-523). Fits.
+
+Queues: none written. Nothing here can be measured before LR-3 marks a slot not live. With every slot live, the guard
+only meets goals that EA's own bounds test already rejects, and T-L1 needs a window smaller than the world.
+
 ## 5. Hard stops
 
 | Candidate | Result | Tag |
@@ -522,14 +616,14 @@ no realistic big-world judgments yet).
 |---|---|---|---|
 | LR-0 | census of R on Sunset Valley and an Atlas test world (waypoints per chunk, refs, seam links per 512 m tile); freeze the tile format; read the band width of `0x654790` per try | 2-3 | 1 (census dump) |
 | LR-1 | static: record room (a) vs (b) (left); `0x6735C0` call contract, `W+0xC0` clear, world-lot tree keys, walk / car choice (**done 2026-11-26, §4.6**) | 3-5 (about 1 h left) | 0 |
-| LR-2 | compact-on-leave into a tile, host protocol (put, verify-before-drop) | 4-6 | 0 (offline) |
+| LR-2 | compact-on-leave into a tile, host protocol (put, verify-before-drop) (**pack and send built 2026-11-27, §4.8**; the compaction is P3's) | 4-6 | 0 (offline) |
 | LR-3 | re-key-on-enter incl. §4.4 steps 3-7, `[RouteSnap]` discard | 5-8 | 1 (T-L2) |
-| LR-4 | host tile graph: entrances, per-tile distance tables, per-mode graphs, query | 4-6 | 0 (offline vs full A*) |
-| LR-5 | native guard (option B): far goal refused + counter | 1-2 | 0 |
+| LR-4 | host tile graph: entrances, per-tile distance tables, per-mode graphs, query (**built 2026-11-27, §4.8**) | 4-6 | 0 (offline vs full A*) |
+| LR-5 | native guard (option B): far goal refused + counter (**built 2026-11-27, §4.8**) | 1-2 | 0 |
 | LR-6 | script leg driver for walking (decision, leg loop, failure pass-through, household test) | 7-11 | 2 (T-L4, T-L5) |
 | LR-7 | car and service-vehicle legs, off-screen exits handed to far-sim | 7-11 | 2 (T-L6) |
 | LR-8 | far-Sim arrival times from the tile graph into the far-sim state machine | 3-5 | 1 |
-| LR-9 | cut module (region graph -> tiles, seam links), seam bands from square CAW window builds cut by the ring rule (`tools/seam-band.ts`, built 2026-11-27), block output shared with docs/047 CW-4 (CW-4's join becomes this module's output A) | 3-5 | 0 (+1 CAW job per window: 8 for a 4 x 4 block, checkerboard, §4.7.2) |
+| LR-9 | (**built 2026-11-27, §4.8**) cut module (region graph -> tiles, seam links), seam bands from square CAW window builds cut by the ring rule (`tools/seam-band.ts`, built 2026-11-27), block output shared with docs/047 CW-4 (CW-4's join becomes this module's output A) | 3-5 | 0 (+1 CAW job per window: 8 for a 4 x 4 block, checkerboard, §4.7.2) |
 | **total** | | **41-65** (was 32-51) | **7** (+2 reruns; +1 CAW job per seam window, 8 for a 4 x 4 block) |
 
 Order: LR-0 and LR-1 first (static, no build), then LR-9 (it feeds LR-2/3/4 and docs/047 CW-4), then LR-2/3 with
@@ -589,4 +683,5 @@ G-504 (**closed 2026-11-27**, §4.7.1) region seams walled by a re-map-only join
 builds: the builder is not local, band width by the ring rule (**rule built**, LR-9 runs it on real windows, §4.7.2);
 G-506 FindClosest cached areas across a re-key (**read and invalidation built**, T-L3 left, §4.7.3); G-519 rebase Rt
 pass without the closed-list re-init and the `W+0xC0` clear (needed for a one-way slide and LR-3, §4.7.3); G-500 NPC hand-off at EA's off-screen exits (LR-7); G-501 native walk / car choice (LR-1); G-502 (closed by decision) save during a
-cross-window trip (LR-6); G-503 bike and horse choice (LR-7).
+cross-window trip (LR-6); G-503 bike and horse choice (LR-7); G-520..G-524 from the build (§4.8: band jobs at region corners, mixed plans past
+the guard, store file cap, coarse cost factors, rule surface bytes in offline tiles).

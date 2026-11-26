@@ -54,6 +54,8 @@ Resume point after a context reset. Standards: sims3-modernization (see AGENTS.m
 
 - Terrain tile pager (docs/044, branch `feature/terrain-tile-pager-1126`): census and approach done; the host owns the 8192 m optimizer copy (TP-1 exact port, TP-2 store, TP-3 game side behind `[Terrain] TilePager=0`, all checked offline, not run in the game); TP-4 queue next, then the paint pager (TP-6).
 
+- **Long routes (docs/046 §4.8) built 2026-11-27, not run, branch `feature/long-route-build-1127`:** LR-9 cut tool `tools/lr-cut.ts` (region graphs + square seam windows -> 512 m tiles and the joined block, one code path, every reference gated), LR-4 host tile store and tile graph (protocol 6, ops 28-33), LR-2 pack and send of a leaving tile (`[LongRoute] Pack=0`, caller LR-3), LR-5 guard on the `Route_PlanLocked` call `0x760DE1` (`[LongRoute] Guard=0`, `lrUnrouted`). Offline checks PASS (lr-cut 31, x86 68, x64 unit 110). LR-3, LR-6, LR-7, LR-8 design-checked, wait for game proof of the rebase P3 seams. Merge notes in §4.8 (protocol numbers next to far-desc, start line `lr=1`).
+
 ## Next tasks
 
 0. WS-0 stage A (docs/003 accepted): the heightmap generator (docs/003 §5 item 1), then his CAW build (WS-0c), then the world file check and ring report.
