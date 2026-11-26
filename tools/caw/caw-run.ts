@@ -8,7 +8,7 @@
 //     heightmaps?: [{ file, size, level?: 10652 }]     flat 16-bit grayscale PNGs written to the job folder before the first start
 //     copyWorlds?: ["Sunset Valley_Lite"]              worlds copied from the CAW copy's UserToolData/Worlds into the job folder
 //     copyFiles?: ["${regions}/Set.world"]             files or folders (variables expanded) copied into the job folder by name
-//     b7?: { SizeList?, PaintIndex?, PhysicsRoot?, Verbose?: 0|1 }   load the CAW patch DLL (docs/032, node tools/caw/caw-b7.ts build)
+//     b7?: { SizeList?, PaintIndex?, PhysicsRoot?, Verbose?: 0|1, UndoLimit?: strokes (0 off), UndoAboveM?: m (2048) }   load the CAW patch DLL (docs/032, node tools/caw/caw-b7.ts build)
 //                                                      in every run with these switches; its log (runN-caw-b7.log) is judged too.
 //                                                      The host loads it after the engine DLL and calls AtlasCawInit (harness path)
 //     playerPath?: true                                with b7: the player path instead. The runner copies the CAW copy to
@@ -17,12 +17,18 @@
 //                                                      engine DLL's winmm before the engine's init, as for a player. Its log
 //                                                      (atlascaw.log beside it) must say "init from first winmm call". Quiet machine
 //     runs: [{ steps: [{ op, ...args, timeoutS?, expect?: { key: value } }] }]   one CAW start per run; a `close` step is added when missing
+//     interactive?: true                               one run, no close step: after the steps CAW stays open for the creator and
+//                                                      the run lasts until CAW exits (or timeoutMin). tools/caw/region-chain.ts open
 //     expect?: { files?: [{ path, minBytes? }], maxPeakVirtMB?: n } }
 //   Steps (AtlasCawHost.cs): new {image, heightScale?} | open {path} | save {path?} | info | layer (add a layer and make it active; lots need one) | lot {x, z, w?, h?, rot?, type?}
-//     | sea {level} | camera {x, y, z, tx, ty, tz} | quadrants {step?} (heights per world quadrant) | seam {axis, at, from?, to?, d?}
+//     | undo {undoLimit?: -1..100, strokes?: 0..200} (terrain undo memory, docs/047 CW-1: limitNative = the native heightmap's
+//       limit read back, deltaMB = private memory the strokes added) | sea {level} | camera {x, y, z, tx, ty, tz} | quadrants {step?} (heights per world quadrant) | seam {axis, at, from?, to?, d?}
 //     | call {target: world|form|terrain, method, a0?, a1?...} | wait {s} | screenshot {path} | close
 //     | road {path: "x,z;x,z;...", seg?: 32, junction?: start|end|both, junctionRot?, sidewalk?: 0|1} (CAW's road tool path;
-//       detail pieces, joined, snapped, roads, junctions) | routing (Rebuild Routing Data; a save also rebuilds when routing is dirty)
+//       detail pieces, joined, snapped, roads, junctions) | routing {force?} (Rebuild Routing Data; a save also rebuilds when routing is
+//       dirty; refused on a world over 4096 m, docs/047 §1.4) | layer {name?} | packages {dir} (register a folder of .package files)
+//     | standin {instance: OBJK hex, group?, x, z, y?, name?} (docs/041 far stand-in placed by CAW's object creator; posX/posZ read
+//       back) | standin-clear {layer} (delete that layer by name; removed=1, or absent=1)
 //   ${out} = the job folder (probe-out/caw/<id>-<stamp>/), ${caw} = the CAW copy, ${modernization} = the sims3-modernization
 //   checkout (TS3_MODERNIZATION, default: the folder beside this repo); more with --var name=value. step.expect compares key=value pairs of the step's result.
 // Verdicts: PASS; FAIL = CAW misbehaved (failed step, unexpected dialog, hang, crash, missed expectation); VOID = the harness
@@ -35,12 +41,12 @@ import { homedir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
 import { crc32, deflateSync, inflateSync } from 'node:zlib';
 import { COPY, HOST_EXE, ROOT, buildHost, copyProblem, sha256 } from './caw-setup.ts';
-import { B7_DLL, B7_SWITCHES, b7Ini, b7Judge } from './caw-b7.ts';
+import { B7_DLL, b7Ini, b7Judge, b7Problems } from './caw-b7.ts';
 
 type Step = { op: string; timeoutS?: number; expect?: Record<string, string | number>; [k: string]: unknown };
 type Job = {
   id: string; note?: string; readyTimeoutS?: number; timeoutMin?: number; dismiss?: string; cawArgs?: string[]; closeTimeoutS?: number;
-  heightmaps?: { file: string; size: number; level?: number }[]; copyWorlds?: string[]; copyFiles?: string[]; b7?: Record<string, number>; playerPath?: boolean;
+  heightmaps?: { file: string; size: number; level?: number }[]; copyWorlds?: string[]; copyFiles?: string[]; b7?: Record<string, number>; playerPath?: boolean; interactive?: boolean;
   runs: { steps: Step[] }[]; expect?: { files?: { path: string; minBytes?: number }[]; maxPeakVirtMB?: number };
 };
 type Line = { at: string; kind: string; what: string; kv: Record<string, string> };
@@ -54,7 +60,7 @@ type RunLog = {
   peak: { privMB: number; virtMB: number; wsMB: number };
 };
 
-const OPS: Record<string, string[]> = { new: ['image'], open: ['path'], save: [], info: [], layer: [], lot: ['x', 'z'], road: ['path'], routing: [], call: ['target', 'method'], sea: ['level'], camera: ['x', 'y', 'z', 'tx', 'ty', 'tz'], quadrants: [], seam: ['axis', 'at'], wait: ['s'], screenshot: ['path'], close: [] };
+const OPS: Record<string, string[]> = { new: ['image'], open: ['path'], save: [], info: [], layer: [], lot: ['x', 'z'], road: ['path'], routing: [], call: ['target', 'method'], sea: ['level'], camera: ['x', 'y', 'z', 'tx', 'ty', 'tz'], quadrants: [], seam: ['axis', 'at'], undo: [], packages: ['dir'], standin: ['instance', 'x', 'z'], 'standin-clear': ['layer'], wait: ['s'], screenshot: ['path'], close: [] };
 
 // ---- host log (pure) ----
 
@@ -141,9 +147,19 @@ export function validateJob(j: Job): string[] {
   for (const h of j.heightmaps ?? []) if (!h.file || !(h.size > 0) || h.size % 256) e.push(`heightmap ${h.file}: size must be a multiple of 256`);
   if (j.dismiss) try { new RegExp(j.dismiss); } catch { e.push('dismiss: not a regex'); }
   if (j.playerPath !== undefined && (j.playerPath !== true || !j.b7)) e.push('playerPath: true, and only with b7');
-  for (const [k, v] of Object.entries(j.b7 ?? {})) if (!(B7_SWITCHES as readonly string[]).includes(k) || (v !== 0 && v !== 1)) e.push(`b7: ${k}=${v} (switches ${B7_SWITCHES.join(', ')}, 0 or 1)`);
+  if (j.interactive !== undefined && (j.interactive !== true || j.runs.length !== 1 || j.runs[0].steps?.some?.(s => s.op === 'close'))) e.push('interactive: true, one run, no close step');
+  // docs/047 §1.4 (H-3): CAW's routing build keeps 14 bits of the portal chunk; never rebuild routing above 4096 m in CAW
+  j.runs.forEach((run, ri) => {
+    if (!Array.isArray(run.steps)) return;
+    const big = Math.max(0, ...(j.heightmaps ?? []).filter(h => run.steps.some(s => s.op === 'new' && String(s.image).endsWith(h.file))).map(h => h.size),
+      ...run.steps.filter(s => s.op === 'info').flatMap(s => [Number(s.expect?.sizeX ?? 0), Number(s.expect?.sizeZ ?? 0)]));
+    if (big > 4096 && run.steps.some(s => s.op === 'routing' && s.force === undefined)) e.push(`run ${ri + 1}: routing on a ${big} m world (over 4096 m the portal chunk wraps, docs/047 §1.4)`);
+  });
+  e.push(...b7Problems(j.b7 ?? {}));
   j.runs.forEach((run, ri) => run.steps.forEach((s, si) => {
     if (s.op === 'road' && !/^-?[\d.]+,-?[\d.]+(;-?[\d.]+,-?[\d.]+)+$/.test(String(s.path))) e.push(`run ${ri + 1} step ${si + 1} (road): path "x,z;x,z;..." with two points at least`);
+    const whole = (k: string, lo: number, hi: number) => s[k] !== undefined && !(Number.isInteger(s[k]) && (s[k] as number) >= lo && (s[k] as number) <= hi) && e.push(`run ${ri + 1} step ${si + 1} (${s.op}): ${k} must be a whole number ${lo}..${hi}`);
+    if (s.op === 'undo') { whole('undoLimit', -1, 100); whole('strokes', 0, 200); }
     if (s.op === 'road' && s.junction !== undefined && !['start', 'end', 'both'].includes(String(s.junction))) e.push(`run ${ri + 1} step ${si + 1} (road): junction start|end|both`);
   }));
   return e;
@@ -153,8 +169,8 @@ export function validateJob(j: Job): string[] {
 const expand = (v: unknown, vars: Record<string, string>) => { const s = String(v); return s.includes('${') ? s.replace(/\$\{(\w+)\}/g, (m, k) => vars[k] ?? m).replaceAll('/', sep) : s; };
 
 // the step file the host reads: op<TAB>key=value...; a close step is added when the run has none
-export function stepsTsv(steps: Step[], vars: Record<string, string>): string {
-  const all = steps.at(-1)?.op === 'close' ? steps : [...steps, { op: 'close' }];
+export function stepsTsv(steps: Step[], vars: Record<string, string>, interactive = false): string {
+  const all = steps.at(-1)?.op === 'close' || interactive ? steps : [...steps, { op: 'close' }];
   return all.map(s => [s.op, ...Object.entries(s).filter(([k]) => k !== 'op' && k !== 'expect').map(([k, v]) => `${k}=${expand(v, vars)}`)].join('\t')).join('\n') + '\n';
 }
 
@@ -269,7 +285,7 @@ async function runOnce(job: Job, ri: number, out: string, vars: Record<string, s
   const script = join(out, `run${ri + 1}-steps.tsv`), log = join(out, `run${ri + 1}-host.log`);
   const cawDir = job.playerPath ? join(out, 'caw-player') : COPY, b7Log = job.playerPath ? join(cawDir, 'atlascaw.log') : join(out, `run${ri + 1}-caw-b7.log`);
   if (job.playerPath) rmSync(b7Log, { force: true });
-  writeFileSync(script, stepsTsv(job.runs[ri].steps, vars));
+  writeFileSync(script, stepsTsv(job.runs[ri].steps, vars, job.interactive));
   // host options go through the environment: the engine reads the command line itself (AtlasCawHost.cs Main)
   const env = { ...process.env, ATLAS_CAW_CLOSE_TIMEOUT_S: String(job.closeTimeoutS ?? 60), ATLAS_CAW_SCRIPT: script, ATLAS_CAW_LOG: log, ATLAS_CAW_DISMISS: job.dismiss ?? '', ATLAS_CAW_GAME_DIR: gameDir,
     ...(job.b7 && !job.playerPath ? { ATLAS_CAW_B7_DLL: B7_DLL, ATLAS_CAW_B7_INI: join(out, 'atlascaw.ini'), ATLAS_CAW_B7_LOG: b7Log } : {}) };
@@ -314,7 +330,7 @@ async function main(): Promise<void> {
   const vars: Record<string, string> = { out, caw: COPY, modernization: process.env.TS3_MODERNIZATION ?? join(ROOT, '..', 'sims-3-modernization') };
   argv.forEach((a, i) => { const m = argv[i - 1] === '--var' && /^(\w+)=(.*)$/.exec(a); if (m) vars[m[1]] = m[2]; });
   if (argv.includes('--dry-run')) {
-    job.runs.forEach((run, i) => console.log(`run ${i + 1}:\n${stepsTsv(run.steps, vars).replace(/\t/g, '  ')}`));
+    job.runs.forEach((run, i) => console.log(`run ${i + 1}${job.interactive ? ' (interactive: CAW stays open for the creator)' : ''}:\n${stepsTsv(run.steps, vars, job.interactive).replace(/\t/g, '  ')}`));
     const missing = (job.copyFiles ?? []).map(f => expand(f, vars)).filter(f => !existsSync(f));
     console.log(`dry run: job ok, copy: ${copyProblem() || 'ok'}${job.b7 ? `, b7 ${JSON.stringify(job.b7)}${job.playerPath ? ' on the player path (copy to <out>\\caw-player, DLL beside CAW.exe as winmm.dll)' : ''}: DLL ${existsSync(B7_DLL) ? 'built' : 'NOT BUILT (node tools/caw/caw-b7.ts build)'}` : ''}${job.copyFiles ? `, copyFiles: ${missing.length ? `MISSING ${missing.join(', ')}` : 'all present'}` : ''}`);
     return;
@@ -472,6 +488,19 @@ function selfCheck(): void {
   t('b7 judged per run', judge({ ...job, b7: { PaintIndex: 1 } }, [{ ...good, stopped: '', processExit: 0, b7Log: b7good }], []).verdict === 'PASS'
     && judge({ ...job, b7: { PaintIndex: 1 } }, [{ ...good, stopped: '', processExit: 0, b7Log: '' }], []).why[0] === 'run 1: patch DLL: no start line in its log (not loaded?)'
     && judge({ ...job, b7: { PaintIndex: 1, PhysicsRoot: 1 } }, [{ ...good, stopped: '', processExit: 0, b7Log: b7good }], []).why[0].includes('PhysicsRoot read back 0, job set 1'));
+  t('validate undo', validateJob({ id: 'a', runs: [{ steps: [{ op: 'undo', undoLimit: 10, strokes: 20 }] }], b7: { UndoLimit: 3 } }).length === 0
+    && validateJob({ id: 'a', runs: [{ steps: [{ op: 'undo', undoLimit: 1.5, strokes: 900 }] }], b7: { UndoLimit: -2 } }).length === 3);
+  const undo = readRun(log(['host start version=1', 'host ready ms=1 title=CAW', 'step begin n=1 op=undo', 'step end n=1 op=undo ok=1 ms=900 detail="limitNative=3 samples=4097x4097 strokes=20 privBeforeMB=900 privAfterMB=1102 deltaMB=202 virtMB=1700 peakVirtMB=1710"']));
+  t('undo detail', detailKv(undo.steps[0].detail).limitNative === '3' && detailKv(undo.steps[0].detail).deltaMB === '202' && detailKv(undo.steps[0].detail).samples === '4097x4097');
+  t('validate interactive', validateJob({ id: 'a', interactive: true, runs: [{ steps: [{ op: 'open', path: 'x' }, { op: 'standin', instance: '0x1', x: -1024, z: 1024 }] }] }).length === 0
+    && validateJob({ id: 'a', interactive: true, runs: [{ steps: [{ op: 'close' }] }, { steps: [{ op: 'info' }] }] }).length === 1
+    && stepsTsv([{ op: 'info' }], {}, true) === 'info\n');
+  t('validate routing size rule', !!validateJob({ id: 'a', heightmaps: [{ file: 'f8.png', size: 8192 }], runs: [{ steps: [{ op: 'new', image: '${out}/f8.png' }, { op: 'routing' }] }] })[0]?.includes('8192 m world')
+    && validateJob({ id: 'a', runs: [{ steps: [{ op: 'open', path: 'x' }, { op: 'info', expect: { sizeX: 8192 } }, { op: 'routing' }] }] }).length === 1
+    && validateJob({ id: 'a', runs: [{ steps: [{ op: 'open', path: 'x' }, { op: 'info', expect: { sizeX: 4096 } }, { op: 'routing' }] }] }).length === 0
+    && validateJob({ id: 'a', runs: [{ steps: [{ op: 'open', path: 'x' }, { op: 'info', expect: { sizeX: 8192 } }, { op: 'routing', force: 1 }] }] }).length === 0);
+  const placed = readRun(log(['host start version=1', 'host ready ms=1 title=CAW', 'step begin n=1 op=standin', 'step end n=1 op=standin ok=1 ms=12 detail="created=1 posX=-1024.0 posZ=1024.0 instance=0x00000000000000AB"']));
+  t('standin detail', detailKv(placed.steps[0].detail).posX === '-1024.0' && detailKv(placed.steps[0].detail).instance === '0x00000000000000AB');
   const road = readRun(log(['host start version=1', 'host ready ms=1 title=CAW', 'step begin n=1 op=road', 'step end n=1 op=road ok=1 ms=40 detail="pieces=94 joined=93 junctionsMade=1 snapped=1 lengthM=3000 roads=94 junctions=1"']));
   t('road detail', detailKv(road.steps[0].detail).pieces === '94' && detailKv(road.steps[0].detail).junctions === '1');
   const tsv = stepsTsv([{ op: 'new', image: '${out}/f.png', timeoutS: 900, expect: { sizeX: 1 } }], { out: 'C:\\o' });

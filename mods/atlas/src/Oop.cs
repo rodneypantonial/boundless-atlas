@@ -46,6 +46,7 @@ namespace Atlas
 
         public static void Report(bool wait)
         {
+            if (!AtlasNative.Decided("oop", AtlasNative.kOop, delegate { Report(wait); })) return; // not known yet (docs/031 §16.2): retried
             if (!AtlasNative.Has(AtlasNative.kOop)) return; // never call a missing internal call (AtlasNative.cs)
             try { Native.OopState(); }
             catch (Exception) { return; } // Oop=0, no asi, or the calls are not registered yet: nothing swapped

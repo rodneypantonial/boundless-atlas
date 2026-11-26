@@ -106,14 +106,19 @@ namespace Atlas
         {
             try { OwnReader.Install("instantiator"); } catch (Exception) { } // before the first world load compiles BeginLoadObjects
             World.OnStartupAppEventHandler += delegate { try { OwnReader.Install("startup-app"); } catch (Exception) { } };
-            World.OnWorldLoadStartedEventHandler += delegate { try { OwnReader.Install("world-load-started"); } catch (Exception) { } };
             Freeze.Boot();  // [Regions] FreezeLeftBehind (Freeze.cs): swaps go in here, before the game compiles the methods
             try { Oop.Report(false); } catch (Exception) { } // docs/025 D6 (Oop.cs): idle unless [PagedLots] Oop=1; script load reports a pass only
             SeedSims.Boot();  // [Regions] SeedSims (SeedSims.cs): event handlers only; the switch is read at world load
             FarDesc.Boot();  // [FarDesc] Enable (FarDesc.cs, docs/045): by-id swaps go in here, before the game compiles the methods
             World.OnStartupAppEventHandler += delegate { Freeze.BootLate(); FarDesc.BootLate(); };
+            World.OnStartupAppEventHandler += delegate { try { AtlasNative.Pump("startup-app"); } catch (Exception) { } }; // boots waiting for registration (docs/031 §16.2)
             World.OnWorldLoadStartedEventHandler += delegate { try { Oop.Report(true); } catch (Exception) { } }; // first: with Oop=1 the held boots run here
+            // after Oop.Report: with Oop=1 loader A installs at the release, and OwnReader(5) stays 0 until then
+            World.OnWorldLoadStartedEventHandler += delegate { try { OwnReader.Install("world-load-started"); } catch (Exception) { } };
             World.OnWorldLoadStartedEventHandler += delegate { Freeze.BootLate(); };
+            World.OnWorldLoadStartedEventHandler += delegate { try { AtlasNative.Pump("world-load-started"); } catch (Exception) { } };
+            World.OnWorldLoadFinishedEventHandler += delegate { try { AtlasNative.WorldLoaded(); } catch (Exception) { } }; // in-world wait task and timeout
+            World.OnWorldQuitEventHandler += delegate { try { AtlasNative.WorldQuit(); } catch (Exception) { } };
             World.OnWorldLoadFinishedEventHandler += delegate { try { Oop.NoticeIfNeeded(); } catch (Exception) { } try { PollTask.Start(); } catch (Exception) { } try { RingsTask.Start(); } catch (Exception) { } try { RebaseTask.Start(); } catch (Exception) { } };
             World.OnWorldQuitEventHandler += delegate { try { PollTask.Halt(); } catch (Exception) { } try { PagedLots.WorldQuit(); } catch (Exception) { } try { Oop.WorldQuit(); } catch (Exception) { } try { RingsTask.Quit(); } catch (Exception) { } try { RebaseTask.Halt(); } catch (Exception) { } }; // each runs even if one throws
         }
@@ -129,6 +134,7 @@ namespace Atlas
         public static void Start()
         {
             Halt();
+            if (!AtlasNative.Decided("p1", AtlasNative.kP1, Start) || !AtlasNative.Decided("born", AtlasNative.kBorn, Start)) return; // not known yet (docs/031 §16.2)
             if (!AtlasNative.Has(AtlasNative.kP1)) return; // never call a missing internal call (AtlasNative.cs)
             try { if (Native.Version() <= 0) return; } catch (Exception) { return; }
             sInstance = new PollTask();
@@ -602,6 +608,10 @@ namespace Atlas
                     if (i != null && On(i.Target, lot)) return "queued interaction";
             return null;
         }
+
+        // live rebase P2 (Rebase.cs): the lot whose page is out and dropped, else 0; its Lot object stays in the world
+        public static ulong DroppedLot() { return sStage == kDropped ? sLot : 0; }
+        public static Lot FindLot(ulong id) { return Find(id); }
 
         internal static Lot Find(ulong id)
         {

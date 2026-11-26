@@ -88,7 +88,7 @@ replaces this inferred band with a measured slope.
 3. **Headroom between collections.** Live data is 80-93 MB (marked bytes), yet heap minus free is about 195 MB: the
    rest is unswept garbage of one collection cycle [measured s3 199]. Heap needed is roughly live + 100-170 MB, so
    the heap leaves its 352 MB start size once live data passes about 180-250 MB [inferred from those two
-   measurements; the growth rule is not read, G-487].
+   measurements; the growth rule is not read, G-521].
 4. **EA walks the whole graph.** 72 methods read `sHouseholdList` (91 sites), `Relationship.DecayAll` walks every pair
    daily, `SimDescription.Find` walks every household (633 call sites) [verified s3 356, counted here]. That is CPU,
    and it also makes garbage per walk (lists built by `EverySimDescription` and friends), which feeds point 3.

@@ -138,7 +138,9 @@ namespace Atlas
         public static void Boot()
         {
             if (sBooted) return;
-            if (!AtlasNative.Has(AtlasNative.kFarDesc)) return;  // never call a missing internal call (AtlasNative.cs); BootLate asks again
+            // not known yet (docs/031 §16.2): BootLate runs once group 11 is decided (a late boot finds Find compiled: hooks n/m)
+            if (!AtlasNative.Decided("fd", AtlasNative.kFarDesc, BootLate)) return;
+            if (!AtlasNative.Has(AtlasNative.kFarDesc)) return;  // decided off: never call a missing internal call (AtlasNative.cs)
             try { sEnable = FarDescNative.Switch("Enable"); sVerbose = FarDescNative.Switch("Verbose"); sMaxGroup = FarDescNative.Switch("MaxGroupSims"); sPerTick = FarDescNative.Switch("MovesPerTick"); }
             catch (Exception) { return; }
             sBooted = true;

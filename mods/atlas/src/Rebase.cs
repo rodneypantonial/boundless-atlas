@@ -1,21 +1,42 @@
-// Boundless Atlas script half of the live rebase, package P1 (docs/022 §8.8). It does nothing unless atlas.asi runs
-// with [Rebase] Enable=1: without it the internal calls below are not registered, the first one throws and the task
-// is not started.
+// Boundless Atlas script half of the live rebase, packages P1, P2 and P3 (docs/022 §8.8). It does nothing unless atlas.asi
+// runs with [Rebase] Enable=1: without it the internal calls below are not registered, the first one throws and the
+// task is not started.
 //
-// The one command is the dev check "rebase dx dz" (cheat console, Atlas.Rebase.Command, or Atlas.Rebase.Start / State
-// for the harness): dx = dz = 0 is the identity run, anything else a round trip inside one gate (slide, slide back,
-// compare every holder bit for bit). The native half (native/atlas/rebase.cpp) owns the gate and every pass.
+// Commands (cheat console, Atlas.Rebase.Command, or Atlas.Rebase.Start / State for the harness):
+//   "rebase dx dz"        dev check: dx = dz = 0 is the identity run, anything else a round trip inside one gate (slide,
+//                         slide back, compare every holder bit for bit), then the script half's own round trip (Rd).
+//   "rebase slide dx dz"  one-way slide (P2). Refused, nothing written, when [PagedLots] Probe is off (paging-off), when
+//                         a household, selected or unknown-scope Sim stands in the dropped column, when the native dry
+//                         run refuses (a holder unmapped, the dropped column occupied, the binade rule), or when script
+//                         fields of unknown meaning hold positions in the window, or in Edit Town. After a PASS the
+//                         paged-out lot of the entered column is only logged (page-in deferred).
+//   "rebase walk dx dz"   P3 dry run of the heap walk (RebaseWalk.cs): the census of script-held positions, nothing written.
+//   "rebase hhwatch n dx dz" P3 T3: n ticks of household counts (Sims and household-held positions in the dropped column).
+// The native half (native/atlas/rebase.cpp) owns the gate and every native pass.
+//
+// Rd, the lag shim (§8.5): script-held positions move after the native passes, in this same task, before it yields.
+// The script scheduler is cooperative, so no other script runs between the two halves and no script-to-native call
+// sees them in different frames: the boundary needs no translation [inferred: one task on the sim thread]. P3: the walk
+// is RebaseWalk, a bounded heap walk from every live GameObject and the statics of the script assemblies, with a
+// classification table (shift / leave / refuse); an unclassified or refuse key, an unread static or a truncated walk
+// refuses a one-way slide. The window shift goes to the sidecar after every EA save (SaveBracket handler "rebase",
+// order 30) and is checked after a load.
 //
 // Order in the slide hub (§8.8.2): EA's black layer (UIManager.BlackBackground, as EA's own world states use it), two
 // ticks so it is drawn, the route worker of sims3-modernization parked (polled once per tick so a job in flight can
 // finish its managed calls), the native gate, then release, black layer off. Not built here: the household task-stack
-// veto (§8.5), the audio duck and the modal input blocker; the dev command never leaves a value moved, so none of them
-// is needed for it.
+// veto (§8.5), the audio duck and the modal input blocker.
 //
-// Household Sims: the dev command ends with every value as it was, proved bit for bit; a refusal writes nothing.
+// Household Sims: a round trip ends with every value as it was, proved bit for bit; a refusal writes nothing; a slide
+// never runs with a household, selected or unknown-scope Sim in the dropped column (they are never dropped).
 using System;
 using System.Collections.Generic;
+using System.Reflection;
 using System.Runtime.CompilerServices;
+using Sims3.Gameplay.Abstracts;
+using Sims3.Gameplay.Actors;
+using Sims3.Gameplay.CAS;
+using Sims3.Gameplay.Core;
 using Sims3.SimIFace;
 using Sims3.UI;
 
@@ -31,7 +52,14 @@ namespace Atlas
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int Drain(int op);
         // the gate; blocks this thread until the run is done: 1 pass, 0 fail, < 0 refused, -99 fault
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int Run(int dx, int dz);
+        // one-way slide; check 1 = dry run (lists and precheck only, nothing written): -11 when it would run
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int Slide(int dx, int dz, int check);
+        // the window box in metres: 0 x0, 1 x1, 2 z0, 3 z1
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern float Window(int i);
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int Damaged();
+        // P3: the window shift beside the save (sidecar <key>.rebase.jsonl); 0 written, 2 = the save holds a shift (damaged)
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int WindowSave(string key);
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int WindowCheck(string key);
     }
 
     public class RebaseTask : Task
@@ -42,19 +70,23 @@ namespace Atlas
         public static void Start()
         {
             Halt();
+            if (!AtlasNative.Decided("rebase", AtlasNative.kRebase, Start)) return; // not known yet (docs/031 §16.2): retried
             if (!AtlasNative.Has(AtlasNative.kRebase)) return; // never call a missing internal call (AtlasNative.cs)
             try { if (RebaseNative.Version() <= 0) return; } catch (Exception) { return; }
             sInstance = new RebaseTask();
             Simulator.AddObject(sInstance);
-            try { CommandSystem.RegisterCommand("rebase", "Atlas: rebase dx dz (dev check: 0 0 identity, else a round trip)", new CommandHandler(Rebase.OnCheat)); } catch (Exception) { }
+            try { CommandSystem.RegisterCommand("rebase", "Atlas: rebase dx dz (0 0 identity, else a round trip) | rebase slide dx dz | rebase walk dx dz | rebase hhwatch ticks dx dz", new CommandHandler(Rebase.OnCheat)); } catch (Exception) { }
             Rebase.RegisterGate();
-            Rebase.Say("script half ready (rebase-2), native version " + RebaseNative.Version());
+            Rebase.RegisterWindow();
+            try { Rebase.CheckWindow(); } catch (Exception e) { Rebase.Say("window check threw " + e.GetType().Name); }
+            Rebase.Say("script half ready (rebase-4), native version " + RebaseNative.Version());
         }
 
         public static void Halt()
         {
             if (sInstance != null) { sInstance.mRunning = false; sInstance = null; try { CommandSystem.UnregisterCommand("rebase"); } catch (Exception) { } }
             if (AtlasNative.Has(AtlasNative.kRebase)) { try { RebaseNative.Drain(2); } catch (Exception) { } } // world quit: park released, leak check line
+            Rebase.ForgetTypes();
         }
 
         public override void Simulate()
@@ -75,27 +107,6 @@ namespace Atlas
         static bool sBusy;
 
         public static void Say(string line) { if (AtlasNative.Has(AtlasNative.kRebase)) { try { RebaseNative.Log(line); } catch (Exception) { } } }
-
-        // SaveBracket gate "rebase" (order 20, after rings): a damaged session refuses every normal save until restart
-        // (g_damaged is sticky; rings' block list is reset at world load, this gate is not). The owner notifies the player.
-        static bool sGate;
-        internal static void RegisterGate()
-        {
-            if (sGate) return;
-            sGate = true;
-            string why = SaveBracket.RegisterGate("rebase", 20, delegate(string kind, LoadSaveFileInfo info, bool travelling)
-            {
-                if (RebaseNative.Damaged() == 0) return 0;
-                if (kind == "save")
-                {
-                    Say("save refused by the gate: the session is damaged (an earlier fault or a failed rollback)");
-                    try { StyledNotification.Show(new StyledNotification.Format("Boundless Atlas refused this save: a world move (rebase) may have damaged the world. Your last save is intact. Quit to the menu and load it.", StyledNotification.NotificationStyle.kSystemMessage)); }
-                    catch (Exception) { }
-                }
-                return SaveBracket.kRefuseCode;
-            });
-            if (why != null) Say("save gate not active: " + why + " (the native backstop still refuses)");
-        }
 
         public static int OnCheat(object[] p)
         {
@@ -142,30 +153,99 @@ namespace Atlas
             finally { sBusy = false; }
         }
 
-        // "rebase dx dz" in metres, whole routing chunks (32 m)
+        // SaveBracket gate "rebase" (order 20, after rings): a damaged session refuses every normal save until restart
+        // (g_damaged is sticky; rings' block list is reset at world load, this gate is not). The owner notifies the player.
+        static bool sGate;
+        internal static void RegisterGate()
+        {
+            if (sGate) return;
+            sGate = true;
+            string why = SaveBracket.RegisterGate("rebase", 20, delegate(string kind, LoadSaveFileInfo info, bool travelling)
+            {
+                if (RebaseNative.Damaged() == 0) return 0;
+                if (kind == "save")
+                {
+                    Say("save refused by the gate: the session is damaged (an earlier fault or a failed rollback)");
+                    try { StyledNotification.Show(new StyledNotification.Format("Boundless Atlas refused this save: a world move (rebase) may have damaged the world. Your last save is intact. Quit to the menu and load it.", StyledNotification.NotificationStyle.kSystemMessage)); }
+                    catch (Exception) { }
+                }
+                return SaveBracket.kRefuseCode;
+            });
+            if (why != null) Say("save gate not active: " + why + " (the native backstop still refuses)");
+        }
+
+        // "rebase dx dz" or "rebase slide dx dz" in metres, whole routing chunks (32 m)
         static string Execute(string text)
         {
             string[] w = text.Split(new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
-            int dx, dz;
-            if (w.Length != 3 || w[0] != "rebase" || !int.TryParse(w[1], out dx) || !int.TryParse(w[2], out dz))
-                return Refuse("command (use: rebase dx dz)");
+            int ex, ez, en;
+            if (w.Length == 4 && w[0] == "rebase" && w[1] == "walk" && int.TryParse(w[2], out ex) && int.TryParse(w[3], out ez)) return Said(WalkCommand(ex, ez));
+            if (w.Length == 5 && w[0] == "rebase" && w[1] == "hhwatch" && int.TryParse(w[2], out en) && int.TryParse(w[3], out ex) && int.TryParse(w[4], out ez)) return Said(HhWatch(Math.Max(1, Math.Min(en, 100000)), ex, ez));
+            bool slide = w.Length == 4 && w[1] == "slide";
+            int at = slide ? 2 : 1, dx, dz;
+            if (w.Length != at + 2 || w[0] != "rebase" || !int.TryParse(w[at], out dx) || !int.TryParse(w[at + 1], out dz))
+                return Refuse("command (use: rebase dx dz | rebase slide dx dz)");
             if (RebaseNative.Damaged() != 0) return Refuse("damaged (an earlier fault; do not save)");
+            if (Sims3.Gameplay.GameStates.IsEditTownState) return Refuse("edit-town (Edit Town holds its own copies of lot positions)");
+            if (slide)
+            {
+                string why = SlideRefusal(dx, dz);
+                if (why != null) return Refuse(why);
+            }
             Say("hub: '" + text + "' black layer on, draining the route worker");
             bool black = false;
             int r = -1;
+            string tail = "";
             try
             {
                 UIManager.BlackBackground(true); black = true;
                 Simulator.Sleep(1); Simulator.Sleep(1);   // the layer is drawn by the main thread before the gate
-                int d = 1, polls = 0;
-                for (; polls < 3000; polls++)
+                int d = Drain();
+                if (d != 0) return Refuse(d == 1 ? "route-worker-busy" : "drain " + d);
+                if (slide)
                 {
-                    d = RebaseNative.Drain(1);
-                    if (d != 1) break;
-                    Simulator.Sleep(1);
+                    // the native dry run first: its refusal names every unmapped holder; nothing is written
+                    int c = RebaseNative.Slide(dx, dz, 1);
+                    if (c != -11) return Refuse("native precheck (code " + c + ")");
+                    // Rd census in slices under the black layer: unclassified, refuse-class, unread statics, truncation or a
+                    // shift position in the dropped column keep the slide refused. The heap can change between slices, so the
+                    // recorded shift holders and the set of live objects are checked again in this tick, right before the
+                    // slide (no yield between here and the native call); a change restarts the census, three tries.
+                    RebaseWalk pre = null;
+                    string block = "heap-changed between the walk's slices (3 tries)";
+                    for (int tries = 1; tries <= 3; tries++)
+                    {
+                        long print = RootPrint();
+                        pre = Walk(dx, dz, 0, "precheck", true);
+                        string b = pre.Block();
+                        if (b != null) { block = b; break; }
+                        if (RootPrint() == print && pre.Validate()) { block = null; break; }
+                        Say("pass Rd precheck: the heap changed between slices (try " + tries + "), census again");
+                    }
+                    if (block != null) return Refuse("one-way-unmapped-script: " + block);
+                    // the drain and the walk took ticks: a household Sim may have walked into the dropped column meanwhile
+                    string again = SlideRefusal(dx, dz);
+                    if (again != null) return Refuse(again + " (second check, right before the slide)");
+                    r = RebaseNative.Slide(dx, dz, 0);
+                    // the shift rows move right after the native PASS, before this task yields
+                    if (r == 1)
+                    {
+                        int moved = pre.Apply();
+                        tail = ", script half: shifted " + moved + " of " + pre.Recorded + " recorded holders, " + PageInEntered(dx, dz);
+                        if (moved != pre.Recorded || pre.Errors > 0) { r = 0; Say("MISMATCH script half after a one-way slide: shifted " + moved + " of " + pre.Recorded + ", errors " + pre.Errors + " (native side already moved: session damaged)"); }
+                    }
                 }
-                if (d != 0) return Refuse(d == 1 ? "route-worker-busy (no idle in " + polls + " ticks)" : "drain " + d);
-                r = RebaseNative.Run(dx, dz);
+                else
+                {
+                    r = RebaseNative.Run(dx, dz);
+                    if (r == 1)
+                    {
+                        RebaseWalk m = Walk(dx, dz, dx != 0 || dz != 0 ? 2 : 0, "round trip");
+                        tail = ", script half: " + m.Line();
+                        // a walk that did not finish under the fade checked only part of the heap
+                        if (m.Mismatches > 0 || m.Truncated) r = 0;
+                    }
+                }
             }
             finally
             {
@@ -173,11 +253,231 @@ namespace Atlas
                 if (black) try { UIManager.BlackBackground(false); } catch (Exception) { }
             }
             // -5: the binade or physics-root precheck (nothing written; allowed for a round trip on a 2048 m world)
-            string line = r == 1 ? "RESULT PASS " + text : r == 0 ? "RESULT FAIL " + text : r == -99 ? "RESULT FAIL fault (damaged)"
+            string line = r == 1 ? "RESULT PASS " + text + tail : r == 0 ? "RESULT FAIL " + text + tail : r == -99 ? "RESULT FAIL fault (damaged)"
                 : r == -5 ? "RESULT REFUSED binade (code -5)" : "RESULT REFUSED code " + r;
             Say("hub: " + line + ", black layer off");
             return line;
         }
+
+        static int Drain()
+        {
+            int d = 1;
+            for (int polls = 0; polls < 3000; polls++)
+            {
+                d = RebaseNative.Drain(1);
+                if (d != 1) break;
+                Simulator.Sleep(1);
+            }
+            return d;
+        }
+
+        // ---- slide rules of the script half ----
+
+        static float[] Box() { float[] b = new float[4]; for (int i = 0; i < 4; i++) b[i] = RebaseNative.Window(i); return b; }
+        static bool InBox(float[] b, float x, float z) { return x >= b[0] && x < b[1] && z >= b[2] && z < b[3]; }
+        // the dropped column: in the window now, out of it after the slide
+        static bool Dropped(float[] b, Vector3 p, int dx, int dz) { return InBox(b, p.x, p.z) && !InBox(b, p.x + dx, p.z + dz); }
+
+        // household, selected and unknown-scope Sims count as household (sims3-modernization PlayerSims.cs rule, no lift)
+        static bool HouseholdScope(Sim s)
+        {
+            try
+            {
+                if (s == null || s.HasBeenDestroyed) return true;
+                SimDescription d = s.SimDescription;
+                if (d == null || s == PlumbBob.SelectedActor || s.IsSelectable) return true;
+                Household h = d.Household, act = Household.ActiveHousehold;
+                return h == null || act == null || h == act;
+            }
+            catch (Exception) { return true; }
+        }
+
+        static string SlideRefusal(int dx, int dz)
+        {
+            int pv = 0;
+            try { pv = Native.Version(); } catch (Exception) { pv = 0; }
+            if (pv <= 0) { Say("hub: slide check: paging off ([PagedLots] Probe=0 or the probe absent)"); return "paging-off"; }
+            float[] b = Box();
+            int simsIn = 0, hhIn = 0; string first = null;
+            foreach (Sim s in Sims3.Gameplay.Queries.GetObjects<Sim>())
+            {
+                if (s == null) continue;
+                Vector3 p;
+                try { p = s.Position; } catch (Exception) { continue; }
+                if (!Dropped(b, p, dx, dz)) continue;
+                simsIn++;
+                if (HouseholdScope(s)) { hhIn++; if (first == null) first = SafeName(s) + " at (" + p.x + ", " + p.z + ")"; }
+            }
+            Say("hub: slide check: window x [" + b[0] + ", " + b[1] + ") z [" + b[2] + ", " + b[3] + "), Sims in the dropped column " + simsIn + " (household scope " + hhIn + "), paging on");
+            if (hhIn > 0) return "household-in-dropped-column: " + hhIn + " household, selected or unknown-scope Sims, first " + first;
+            return null;
+        }
+
+        static string SafeName(Sim s) { try { return s.FullName; } catch (Exception) { return "?"; } }
+
+        // the entered column by region slot: the strip of the window the slide leaves behind it (dx > 0: [x0, x0 + dx);
+        // dx < 0: [x1 + dx, x1); the same for z), in the window's own coordinates after the slide
+        internal static bool InEnteredSlot(float[] b, float x, float z, int dx, int dz)
+        {
+            if (!InBox(b, x, z)) return false;
+            return (dx > 0 && x < b[0] + dx) || (dx < 0 && x >= b[1] + dx) || (dz > 0 && z < b[2] + dz) || (dz < 0 && z >= b[3] + dz);
+        }
+
+        // after a PASS: a paged-out lot in the entered slot is not paged in yet. Its routing chunks are EA's empty chunk
+        // (count 0) until a column routing build exists, and page records are EA object records (0xC6F520) with
+        // world-absolute transforms [inferred, docs/007 finding 8], so a page written before the slide would load in the old
+        // frame. Logged only.
+        static string PageInEntered(int dx, int dz)
+        {
+            ulong id = PagedLots.DroppedLot();
+            if (id == 0) return "entered column: no paged-out lot";
+            Lot lot = PagedLots.FindLot(id);
+            if (lot == null) return "entered column: paged-out lot 0x" + id.ToString("X16") + " not found";
+            Vector3 c = lot.Position;
+            if (!InEnteredSlot(Box(), c.x, c.z, dx, dz)) return "entered column: paged-out lot 0x" + id.ToString("X16") + " is elsewhere";
+            return "entered column: lot 0x" + id.ToString("X16") + " page-in deferred (column routing not rebuilt; page records world-absolute)";
+        }
+
+        // ---- Rd: the script-held positions (P3: RebaseWalk, a bounded heap walk from the live objects and the statics) ----
+
+        static List<Type> sStaticTypes;
+        internal static void ForgetTypes() { sStaticTypes = null; RebaseWalk.Forget(); if (sClock != null) { try { sClock.Dispose(); } catch (Exception) { } sClock = null; } }
+
+        // EA's microsecond StopWatch for the walk's slices (the game's System.dll has no Stopwatch); freed at Halt
+        static StopWatch sClock;
+        static long ClockUs()
+        {
+            if (sClock == null) { sClock = StopWatch.Create(StopWatch.TickStyles.Microseconds); sClock.Start(); }
+            return (long)sClock.GetElapsedTime();
+        }
+
+        // the static roots: every non-generic type of the game and mod script assemblies (System ones left out)
+        static List<Type> StaticTypes()
+        {
+            if (sStaticTypes != null) return sStaticTypes;
+            List<Type> l = new List<Type>();
+            foreach (Assembly a in AppDomain.CurrentDomain.GetAssemblies())
+            {
+                string n = a.GetName().Name;
+                if (n == "mscorlib" || n == "System" || n.StartsWith("System.") || n.StartsWith("Mono.")) continue;
+                Type[] ts;
+                try { ts = a.GetTypes(); } catch (ReflectionTypeLoadException e) { ts = e.Types; } catch (Exception) { continue; }
+                foreach (Type t in ts) if (t != null && !t.ContainsGenericParameters && t != typeof(RebaseWalk)) l.Add(t);
+            }
+            sStaticTypes = l;
+            return l;
+        }
+
+        // the live object set, for the check after a sliced census: count and the sum of the object ids
+        // shortcut: a holder created and dropped inside one census with the same object set is not seen; a per-object
+        // generation counter would catch it, once a census hit shows one
+        static long RootPrint()
+        {
+            long n = 0, sum = 0;
+            foreach (GameObject o in Sims3.Gameplay.Queries.GetObjects<GameObject>()) if (o != null) { n++; sum += (long)o.ObjectId.Value; }
+            return sum ^ (n << 48);
+        }
+
+        static List<object> Roots()
+        {
+            List<object> l = new List<object>();
+            foreach (GameObject o in Sims3.Gameplay.Queries.GetObjects<GameObject>()) if (o != null) l.Add(o);
+            return l;
+        }
+
+        // a Sim root: household, selected or unknown scope; every other live object counts as not household (its own
+        // Sims are roots of their own); statics count as household inside RebaseWalk
+        static bool RootScope(object r) { Sim s = r as Sim; return s != null && HouseholdScope(s); }
+
+        // mode 0 count, 1 one-way shift rows, 2 round trip; only the "dry run" command yields (a precheck must not: the
+        // world may change between the census and the slide)
+        // slices: 8 ms of walking per tick, at most 20 s in all (the black layer stays on for the round trip and the
+        // precheck); the dry run command walks the same way with the world running
+        const int kSliceMs = 8;
+        static RebaseWalk Walk(int dx, int dz, int mode, string what) { return Walk(dx, dz, mode, what, false); }
+        static RebaseWalk Walk(int dx, int dz, int mode, string what, bool record)
+        {
+            float[] b = Box();
+            RebaseWalk w = new RebaseWalk();
+            w.X0 = b[0]; w.X1 = b[1]; w.Z0 = b[2]; w.Z1 = b[3]; w.Dx = dx; w.Dz = dz; w.Mode = mode;
+            w.Record = record; w.BudgetMs = kSliceMs; w.NowUs = ClockUs; w.Yield = delegate { Simulator.Sleep(0); };
+            w.Run(Roots(), RootScope, StaticTypes());
+            Say("pass Rd " + what + " (script half): " + w.Line());
+            int n = 0;
+            foreach (RebaseWalk.Row r in w.Sorted())
+            {
+                if (++n > 40) { Say("Rd row: and " + (w.Rows.Count - 40) + " more keys"); break; }
+                Say("Rd row: " + r.Kind.ToString().ToLowerInvariant() + " " + r.Key + " hits " + r.Hits + " (household scope " + r.Household + ", dropped column " + r.Dropped
+                    + ", inexact " + r.Inexact + ") first (" + r.X + ", " + r.Z + ")");
+            }
+            return w;
+        }
+
+        // "rebase walk dx dz": the census of the script-held positions for that step, nothing written
+        static string WalkCommand(int dx, int dz)
+        {
+            RebaseWalk w = Walk(dx, dz, 0, "dry run");
+            string why = w.Block();
+            return "RESULT PASS rebase walk " + dx + " " + dz + ": " + w.Line() + "; one-way " + (why == null ? "not blocked by the script half" : "blocked: " + why);
+        }
+
+        // ---- the window in the sidecar (docs/038 §7 T1): saved in window coordinates, the shift beside the save ----
+
+        static string sBracket;
+        static string GameKey() { try { return LoadSaveManager.GetCurrentGameGuid().ToString("x16"); } catch (Exception) { return null; } }
+
+        internal static void RegisterWindow()
+        {
+            if (sBracket != null) return;
+            sBracket = SaveBracket.Register("rebase", 30, null, delegate(object token, string kind, uint result)
+            {
+                if (result != 0) return;   // EA's save failed: the old sidecar line still matches the old file
+                string k = GameKey();
+                int r = k == null ? -1 : RebaseNative.WindowSave(k);
+                if (r != 0) Say("window save: " + (k == null ? "no game key" : "code " + r));
+            }) ?? "ok";
+            if (sBracket != "ok") Say("window save not active: " + sBracket);
+        }
+
+        // after a world load: a sidecar line with a shift this build cannot restore marks the session damaged
+        internal static void CheckWindow()
+        {
+            string k = GameKey();
+            if (k == null) return;
+            int r = RebaseNative.WindowCheck(k);
+            if (r == 2) Say("window check: the save was written after a slide; restore not built, session marked damaged (saves refused)");
+        }
+
+        // ---- T3: household watch, counts only ----
+
+        // "rebase hhwatch N": N ticks, each the slide check's household count and a dry-run walk over household roots;
+        // a tick is clean when both are 0 (no household Sim in the dropped column, no household-held script position there)
+        static string HhWatch(int ticks, int dx, int dz)
+        {
+            int clean = 0, dirty = 0;
+            float[] b = Box();
+            for (int i = 0; i < ticks; i++)
+            {
+                int hh = 0;
+                List<object> roots = new List<object>();
+                foreach (Sim s in Sims3.Gameplay.Queries.GetObjects<Sim>())
+                {
+                    if (s == null || !HouseholdScope(s)) continue;
+                    roots.Add(s);
+                    Vector3 p; try { p = s.Position; } catch (Exception) { hh++; continue; }
+                    if (Dropped(b, p, dx, dz)) hh++;
+                }
+                RebaseWalk w = new RebaseWalk();
+                w.X0 = b[0]; w.X1 = b[1]; w.Z0 = b[2]; w.Z1 = b[3]; w.Dx = dx; w.Dz = dz; w.Mode = 0; w.MaxDepth = 3;
+                w.Run(roots, delegate(object r) { return true; }, null);
+                int held = 0; foreach (RebaseWalk.Row r in w.Rows.Values) held += r.Dropped;
+                if (hh == 0 && held == 0) clean++; else { dirty++; if (dirty <= 5) Say("hhwatch tick " + i + ": household Sims in the dropped column " + hh + ", household-held positions there " + held); }
+                Simulator.Sleep(1);
+            }
+            return "RESULT PASS rebase hhwatch " + ticks + ": clean ticks " + clean + ", dirty " + dirty;
+        }
+
+        static string Said(string line) { Say("hub: " + line); return line; }
 
         static string Refuse(string why)
         {

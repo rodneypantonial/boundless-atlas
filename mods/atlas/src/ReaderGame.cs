@@ -42,7 +42,8 @@ namespace Atlas
         public static void Install(string where)
         {
             if (sHook != null) return;
-            if (!AtlasNative.Has(AtlasNative.kReader)) return; // group 9 not registered (yet): never call a missing internal call (AtlasNative.cs); try later
+            if (!AtlasNative.Decided("reader", AtlasNative.kReader, delegate { Install("ready"); })) return; // not known yet (docs/031 §16.2): retried
+            if (!AtlasNative.Has(AtlasNative.kReader)) { sHook = "off"; return; } // decided off: never call a missing internal call (AtlasNative.cs)
             try { if (Native.OwnReader(5) == 0) return; sMode = Native.OwnReader(0); } catch (Exception) { return; } // native half not registered or its switches not read yet (loader A installs late): try later
             if (sMode == 0) { sHook = "off"; Say("hook", 0, "OwnReader=0: nothing installed (" + kBuild + ")"); return; }
             CtorRules(Native.OwnReader(6));

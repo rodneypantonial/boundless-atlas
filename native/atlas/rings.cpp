@@ -213,6 +213,13 @@ static int RingOf(int sx, int sz) {
   }
   return best;
 }
+// Viewer points as square centres in metres, for the terrain pager's prefetch (terrainpager.cpp). Read without a lock:
+// a torn list only moves a prefetch, never a result. 0 when the rings are off or no viewer is set.
+int AtlasRingsViewers(float* xm, float* zm, int max) {
+  int n = g_viewers < max ? g_viewers : max;
+  for (int i = 0; i < n; i++) { xm[i] = (g_vx[i] + 0.5f) * (float)g_squareM; zm[i] = (g_vz[i] + 0.5f) * (float)g_squareM; }
+  return n;
+}
 // 1 = the lot's square is D0 (veto); never with no viewer point, an overflowed viewer list, or an exempt lot
 static int LotIsD0(float x, float z, int exempt) {
   if (exempt || !g_viewers || g_viewerOverflow) return 0;

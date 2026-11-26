@@ -71,6 +71,7 @@ namespace Atlas
         {
             Halt();
             int live;
+            if (!AtlasNative.Decided("rings", AtlasNative.kRings, Start)) return; // not known yet (docs/031 §16.2): retried
             if (!AtlasNative.Has(AtlasNative.kRings)) return; // never call a missing internal call (AtlasNative.cs)
             try { live = RingsNative.Tick(); } catch (Exception) { return; } // native half absent or every switch off
             if (live == 0) return;

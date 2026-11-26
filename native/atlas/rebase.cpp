@@ -1,11 +1,16 @@
-// Live rebase, package P1 (docs/022 §8, multi-frame form §8.8): the framework and the passes for the verified holders.
-// Compiled into atlas.asi beside atlas.cpp. Test use only: the one command is the dev check `rebase dx dz`.
+// Live rebase, packages P1, P2 and P3 (docs/022 §8, multi-frame form §8.8): the framework and the passes for the mapped
+// holders. Compiled into atlas.asi beside atlas.cpp. Test use only: the commands are the dev checks `rebase dx dz` and
+// `rebase slide dx dz`.
 //
 // Switch: [Rebase] Enable=0 in atlas.ini (default off). Off: one log line, nothing registered. On, and only on TS3W.exe
-// Steam 1.67 (link stamp, image size, 47 code sites and the 32 m chunk constant: 48 checks; an entry ts3native detours
+// Steam 1.67 (link stamp, image size, 91 code, vtable and data sites and the 32 m chunk constant: 92 checks; an entry ts3native detours
 // with its own 5-byte jmp passes when the bytes after the jmp still match): runs the offline self-check,
 // waits for the script host and registers the internal calls of Atlas.RebaseNative (mods/atlas/src/Rebase.cs).
-// Other switches: SliceMs (8; 0 = the whole run in one main-thread job), FallbackMs (200), Verbose (0).
+// Other switches: SliceMs (8; 0 = the whole run in one main-thread job), FallbackMs (200), Verbose (0),
+// FindClosestReset (0; 1 = after every move of R's chunk table, under the routing lock, mark W+0xE0's cached
+// closest-waypoint search areas stale: Atlas docs/046 §4.7, G-506; the hook point LR-3's tile enter and a one-way slide reuse).
+// Always after a move of R's chunk table (G-519, docs/046 §4.7.3): EA's closed-list init 0x6735C0 runs again and W+0xC0
+// is emptied, under the routing lock with the sim thread parked (RouteRedo).
 //
 // What `rebase dx dz` does (the script half calls in from its own task on the sim thread, under EA's black layer):
 //   dx = dz = 0  identity: every pass runs with a step of 0 (bits written back as read), then every holder is compared
@@ -13,7 +18,15 @@
 //   otherwise    round trip inside one gate: slide by (dx, dz), slide back by (-dx, -dz), compare. dx and dz must be
 //                whole routing chunks (32 m). Refused before any write when one value of any holder would not come back
 //                bit-exact (the binade rule of §8.1), or when an item outside the window would be caught on the way back.
-// A one-way slide is not offered: the managed walk, the household stack veto and the render passes are not built.
+//   slide        one-way slide by (dx, dz), 0 < |d| <= 2048, whole chunks, and no slide back (P2). Refused before any
+//                write when an item of the window would leave it (dropped-column-occupied: page it out first), when any
+//                holder is still unmapped (one-way-unmapped: the static list kUnmapped plus live unmapped bodies and
+//                ponds; while that list is not empty every one-way slide is refused, so only round trips run), or by
+//                the binade rule. The script half refuses first when paging is off or a household, selected or
+//                unknown-scope Sim stands in the dropped column, and pages in a paged-out lot of the entered column
+//                after the slide (P1 / loader A path). Rt then clears the wrapped column (EA's empty chunk) and floods
+//                the colours; L zeroes the camera velocities +0x7E0 / +0x7F0. Verify compares every slot with its
+//                old value plus the step.
 //
 // Window: the world box from the routing graph (origin WM+0xB4 / +0xB8, w x h chunks of 32 m) [verified s3 99]. In the
 // top-binade design (§8.1) it is [4096, 8192); the dev command works on the loaded world's own box.
@@ -45,11 +58,28 @@
 //       lot-to-world translation +0x1E0 / +0x1E8, then EA's lot-moved call 0xAB8CF0 (stores +0x1B0, posts 0x41F88AC),
 //       then the index dirty byte WM+0x1CC = 1 (EA rebuilds at the next query). Camera: glue = [[0x11E9400] + 0x14],
 //       controllers glue +0x94 / +0x98 / +0xB0 of vtable 0x1045CF8, vec4 slots +0x650 +0x670 +0x6A0 +0x770 +0x780
-//       +0x7A0 +0x7B0 +0x840 +0x850 +0x870 (§8.7.8 item 6; +0x820 is [inferred] and left out). Velocities are not
-//       zeroed: the dev command only makes exact round trips.
-// Not built (stubs that log "not built"): rig pose root, steering notice and field reset, render copy (V), scene sweep,
-// table moves (T), routing portals / world-lot tree / polygons / finished paths / lot planner matrices, managed walk
-// (M), roads and ponds (Rd), camera copies and speed ring, terrain cell and paint tables, effects, audio duck.
+//       +0x7A0 +0x7B0 +0x840 +0x850 +0x870 (§8.7.8 item 6; +0x820 is [inferred] and left out; the bounds box
+//       +0x840 / +0x850 is the world box and stays on a one-way slide). Velocities +0x7E0 / +0x7F0 are zeroed on a
+//       one-way slide only (a round trip leaves them as they were).
+// P2 passes (capstone on the Steam 1.67 copy, 2026-11-26; per holder [verified] unless marked):
+//   V   root scene models of the scene object manager [0x11D1CF8] through EA's writer (vtable +0x20, 0x6F51C0 ->
+//       0x6FCF50) with a copy of the matrix +0x80, translation +0xB0 / +0xB8; target from the gate value (EA's
+//       interpolation may write a streamed model back between slices; queued FrameDatabase frames are unmapped).
+//   T   rail track table (hash at [0x11D9140]+0, 32-byte records, point +0x00 / +0x08 / x copy +0x0C); road elements
+//       ([WM+0x5C] lists: spline points +0x30..+0x64, intersection +0x30, sticker +0x30 and +0x40 [inferred]) then
+//       the element's own recompute (vtable +0x44); bridges recomputed from their object (after O on the way back);
+//       the four road partitions and the terrain road records marked dirty; ponds (WM+0x100): seed +0x230, lookup
+//       rect +0x524..+0x530, int rect +0x21C..+0x228 and the lookup nodes (rect +0x00..+0x0C [inferred]).
+//   M   locomotion bodies of the agent list [0x11D9140]+0x40: rail target +0x100 / +0x108 / +0x10C, stairs motion
+//       rows +0xD0 and +0xF0 (x, z and the x copy in lane 3). Other body kinds are counted (unmapped).
+//   Rd  nothing native: the script half shifts script-held positions after the gate (lag shim, Rebase.cs).
+// P3 (rebase-p3.inl): seam-link compaction and the bounds scan in Rt of a one-way slide (R-3), EA's whole-world rebuild
+// detected and WM+0x46 refused (R-6), the window shift in the sidecar and the load hook at 0xC6CF80 (R-1, T1), the G map
+// re-keys ([Rebase] GridKeys), a T5 hash compare after every round trip; switches GridKeys and InferredSlots, default 0.
+// R-7 (rebase-r7.inl, [Rebase] CellKeys, default 0): terrain cells (holder in pass T) move their integer x / z, and seven
+// I-patches at the play-time key builds keep each cell's resource keys at its source x / z (side table).
+// Not built: steering notice, scene sweep, terrain tables, routing portals / world-lot tree / polygons / finished
+// paths / lot planner matrices, camera copies and speed ring, effects, audio duck (the kUnmapped list).
 //
 // Household Sims: the dev command changes no state for good. Every value it moves comes back bit-exact (proved before
 // the first write and compared after), so a household Sim's position, lot and route are the same as before.
@@ -59,6 +89,7 @@
 // mismatches: holder, id, old and new value, the first 20 and then a count; per-slice lines only with Verbose=1.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <tlhelp32.h>
 #include <stdio.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -67,7 +98,7 @@
 #include "atlas_icall.h"
 #include <malloc.h>
 
-#define RB_VERSION 2
+#define RB_VERSION 6
 extern const int g_verRb = RB_VERSION;  // atlas.cpp start line
 typedef unsigned __int64 u64;
 typedef void* P;
@@ -75,7 +106,10 @@ typedef void* P;
 // ---- log ----
 
 static wchar_t g_dir[MAX_PATH];
-static int g_verbose, g_quiet;   // g_quiet: the self-check's own runs log nothing but its FAIL and result lines
+static int g_verbose, g_quiet;
+// [Rebase] InferredSlots (default 0): the sticker's second point +0x40 and the pond lookup nodes are [inferred] slots;
+// off = not shifted, and a one-way slide with stickers or ponds present is refused (Unmapped)
+static int g_inferred;   // g_quiet: the self-check's own runs log nothing but its FAIL and result lines
 void AtlasLogV(const char* fmt, va_list a);  // atlas.cpp: the one writer of atlas.log
 static void Log(const char* fmt, ...) {
   if (g_quiet && strncmp(fmt, "self-check", 10)) return;
@@ -104,9 +138,12 @@ static bool Exact(float v, float d) {
 
 // ---- holders, items, slots ----
 
-enum { H_OBJ, H_SHAPE, H_LOT, H_CAM, H_N };
-static const char* const kHolder[H_N] = { "object", "physics shape", "lot", "camera" };
-struct Item { DWORD p, a; u64 id; BYTE holder; };        // p = holder block; a = realm (shape) or slot offset (camera)
+enum { H_OBJ, H_SHAPE, H_LOT, H_CAM, H_MODEL, H_TRACK, H_ROAD, H_BRIDGE, H_POND, H_PNODE, H_BODY, H_CELL, H_N };
+static const char* const kHolder[H_N] = { "object", "physics shape", "lot", "camera", "scene model", "rail track point",
+  "road element", "road bridge", "pond", "pond lookup node", "locomotion body", "terrain cell" };
+// p = holder block; a = realm (shape), slot offset (camera) or kind (road: 0 spline, 1 intersection, 2 sticker; body:
+// 0 rail, 1 stairs); ox / oz = a scene model's translation x, z read at the gate (its writer target, see Apply)
+struct Item { DWORD p, a; u64 id; BYTE holder; DWORD ox, oz; };
 struct SlotRef { DWORD addr; BYTE axis, isInt; WORD off; };  // axis 0 = x, 1 = z; off = field offset for the log
 // slots of an item; [0] and [1] are its key point (x, z) for the window test
 static int Slots(const Item& it, SlotRef* s) {
@@ -122,11 +159,34 @@ static int Slots(const Item& it, SlotRef* s) {
       S(0x1E0, 0, 0); S(0x1E8, 1, 0);                                   // lot-to-world translation row
       break;
     case H_CAM:   S(it.a, 0, 0); S(it.a + 8, 1, 0); break;
+    case H_MODEL: S(0xB0, 0, 0); S(0xB8, 1, 0); break;               // translation row of the world matrix +0x80..+0xBF
+    case H_TRACK: S(0x00, 0, 0); S(0x08, 1, 0); S(0x0C, 0, 0); break;  // record point (x, y, z, x copy)
+    case H_ROAD:                                                      // 2D points: lane 0 x, lane 1 z
+      S(0x30, 0, 0); S(0x34, 1, 0);
+      if (it.a == 0) { S(0x40, 0, 0); S(0x44, 1, 0); S(0x50, 0, 0); S(0x54, 1, 0); S(0x60, 0, 0); S(0x64, 1, 0); }
+      if (it.a == 2 && g_inferred) { S(0x40, 0, 0); S(0x44, 1, 0); }  // sticker second point [inferred]
+      break;
+    case H_BRIDGE: break;                                             // no stored position: EA's recompute from its object
+    case H_POND:
+      S(0x230, 0, 0); S(0x234, 1, 0);                                 // flood seed (key)
+      S(0x524, 0, 0); S(0x528, 1, 0); S(0x52C, 0, 0); S(0x530, 1, 0);  // lookup rect x0 z0 x1 z1
+      S(0x21C, 0, 1); S(0x220, 1, 1); S(0x224, 0, 1); S(0x228, 1, 1);  // int rect x0 z0 x1 z1
+      break;
+    case H_PNODE: S(0x00, 0, 0); S(0x04, 1, 0); S(0x08, 0, 0); S(0x0C, 1, 0); break;
+    case H_BODY:
+      if (it.a == 0) { S(0x100, 0, 0); S(0x108, 1, 0); S(0x10C, 0, 0); }                 // rail: point (x, y, z, x copy)
+      else { S(0xD0, 0, 0); S(0xD8, 1, 0); S(0xDC, 0, 0); S(0xF0, 0, 0); S(0xF8, 1, 0); S(0xFC, 0, 0); } // stairs A, B
+      break;
+    case H_CELL: S(0x04, 0, 1); S(0x08, 1, 1); break;               // R-7: x, z in whole metres (also the resource key)
   }
 #undef S
   return n;
 }
 static const int kMaxSlots = 16;
+// a key point coordinate: float, or whole metres (terrain cell)
+static float KeyF(const SlotRef& s) { return s.isInt ? (float)(int)RD(s.addr) : RF(s.addr); }
+static volatile LONG g_r7Shifted;
+static void R7Moved(DWORD cell);
 
 // EA calls behind pointers so the self-check runs them on fakes
 static void (*g_reinsert)(DWORD realm, DWORD shape);
@@ -136,19 +196,42 @@ static void (*g_lockLeave)(DWORD lock);
 static double (*g_now)();
 static void (*g_beforeL)();   // main thread, right before L of the first direction: camera values read again
 static void (*g_afterL)();    // main thread, right after L of the last direction: camera compared in the same slice
+static void (*g_modelWrite)(DWORD model, const float* m16);  // scene model writer, vtable +0x20 (0x6F51C0 -> 0x6FCF50)
+static void (*g_elemFix)(DWORD elem);                        // road element recompute, vtable +0x44 (0xB76020, 0xB71860, 0xB767C0)
+static void (*g_flood)(DWORD R);                             // routing colour flood 0x66CE10 (this = R + 0x14, R)
+static void (*g_closedInit)(DWORD W);                        // G-519 H-1: closed-list init 0x6735C0 (ecx = W+0x18; R = [W+0x10], G = [W+0x14]; ret 8)
+static void (*g_fpClear)(DWORD W);                           // G-519: W+0xC0 footprint hash emptied as EA's W reset 0x657EA0 does
 
 struct Stats { int items, shifted; double ms; int slices; };
+static Win g_modelWin;   // window of the first direction: a model's key is its gate value (ox, oz)
+static int g_modelBack;  // 1 in the second direction of a round trip: models go back to their gate value
 
+// one-way: the camera bounds box +0x840 / +0x850 (0xAB4040) is the world box, which the slide does not move
+static bool CamFixed(int holder, DWORD off);
 // shifts one item when its key point is in the window, then EA's follow-up call. Returns 1 when shifted.
 static int Apply(const Item& it, const Win& w, float dx, float dz) {
+  if (CamFixed(it.holder, it.a)) return 0;
+  if (it.holder == H_BRIDGE) { if (g_elemFix) g_elemFix(it.p); return 1; }  // derived from its object (O before it)
+  if (it.holder == H_MODEL) {
+    // through EA's writer with a copy (it skips a matrix equal to +0x80); the target comes from the gate value, not the
+    // live one: EA's interpolation (0x957D80 -> +0x20 at 0x958417) may write a streamed model back between slices
+    if (!In(g_modelWin, Flt(it.ox), Flt(it.oz))) return 0;
+    __declspec(align(16)) float m[16];
+    memcpy(m, (const void*)(DWORD_PTR)(it.p + 0x80), 64);
+    m[12] = g_modelBack ? Flt(it.ox) : Sh(Flt(it.ox), dx); m[14] = g_modelBack ? Flt(it.oz) : Sh(Flt(it.oz), dz);
+    if (g_modelWrite) g_modelWrite(it.p, m);
+    return 1;
+  }
   SlotRef s[kMaxSlots]; int n = Slots(it, s);
-  if (!In(w, RF(s[0].addr), RF(s[1].addr))) return 0;
+  if (!In(w, KeyF(s[0]), KeyF(s[1]))) return 0;
   for (int i = 0; i < n; i++) {
     float d = s[i].axis ? dz : dx;
     if (s[i].isInt) *(volatile int*)(DWORD_PTR)s[i].addr += (int)d;
     else RF(s[i].addr) = Sh(RF(s[i].addr), d);
   }
   if (it.holder == H_SHAPE && g_reinsert && RD(it.p + 0x48)) g_reinsert(it.a, it.p);  // only shapes that are in the tree
+  if (it.holder == H_ROAD && g_elemFix) g_elemFix(it.p);   // box, curve terms, samples or corners again from the points
+  if (it.holder == H_CELL) { R7Moved(it.p); g_r7Shifted++; }   // the key sites keep the source key (R-7)
   if (it.holder == H_LOT && g_lotMoved) {
     __declspec(align(16)) float m[16];
     memcpy(m, (const void*)(DWORD_PTR)(it.p + 0x1B0), 64);
@@ -166,7 +249,90 @@ static void Rotate(DWORD* t, DWORD* tmp, int w, int h, int dcx, int dcz) {
   for (int z = 0; z < h; z++)
     for (int x = 0; x < w; x++) t[((z + sz) % h) * w + (x + sx) % w] = tmp[z * w + x];
 }
-struct Route { DWORD R, lock; int w, h; DWORD* tabCopy; DWORD* idxCopy; DWORD* tmp; int idxN; };
+struct Route { DWORD R, lock; int w, h; DWORD* tabCopy; DWORD* idxCopy; DWORD* tmp; int idxN; WORD* cnt; int nCnt; DWORD W; };
+
+// ---- FindClosest search-area cache (Atlas docs/046 §4.7, G-506) ----
+// W = [routing world +0x960]; W+0xE0 is an EASTL list {next, prev} of nodes {next, prev, block} (reset 0x654110, init
+// 0x652C50 appends 10 blocks). 0x652D80 reuses a block when mode, chunk key +0x28 (absolute chunk index of the query
+// point), sub-chunk bands +0x14 / +0x1C, radii +0x18 / +0x20 and arg +0x24 match; only a miss sets flag 0x400 in +0x2C,
+// which makes 0x6595B0 run the gather 0x654790 again. The kept candidates (32 bytes in +0x30 / +0x34) hold the absolute
+// chunk (+0x16), the waypoint (+0x14), the world x, z (+0x0C / +0x10) and a raw pointer into R's record area (+0x18)
+// [verified]. After R's chunk table moves, a hit would hand back another place's waypoints, so every block gets a key
+// no query computes (+0x28 = 0x7FFFFFFF: misses, the LRU block is re-keyed and gathered fresh) and an empty candidate
+// vector. Blocks and their buffers stay (no free, no EA call). Caller holds the routing lock world+0x918.
+// Returns the blocks marked; -1 = the list did not close within 64 nodes (nothing past that point was touched).
+static int g_fcReset;              // [Rebase] FindClosestReset, default 0
+static long g_fcCalls, g_fcBlocks; // light key counters for the result line
+static int FcInvalidate(DWORD W) {
+  if (!W) return 0;
+  const DWORD F = W + 0xE0; DWORD n = RD(F); int k = 0, seen = 0;
+  for (; n && n != F && seen < 64; n = RD(n), seen++) {
+    DWORD b = RD(n + 8); if (!b) continue;
+    RD(b + 0x28) = 0x7FFFFFFF; RD(b + 0x34) = RD(b + 0x30); k++;
+  }
+  return n == F ? k : -1;
+}
+static void FcAfterMove(DWORD W, const char* where) {
+  if (!g_fcReset) return;
+  int k = FcInvalidate(W); g_fcCalls++; if (k > 0) g_fcBlocks += k;
+  if (k < 0) Log("FindClosest: cache list of W 0x%08X did not close (%s); blocks marked up to the cap", W, where);
+  else if (g_fcCalls <= 4) Log("FindClosest: %d cached search areas marked stale (%s)", k, where);
+}
+
+// ---- G-519: what the world planner derives from R's chunk table (docs/046 §4.6 items 1-2, §4.7.3) ----
+// W keeps two per-index structures built from R: the closed-list container W+0x18 (offset table of per-chunk prefix
+// sums of R's u16 waypoint counts plus a bitset, 0x673500 via 0x6735C0 [verified]) and the footprint hash W+0xC0 (filled
+// per chunk from R's outline rings, refilled lazily on the next closest-waypoint test). A rotation, a one-way column
+// clear and the rollback's copy change the counts per index, so both are redone after every move: H-1 again, and W+0xC0
+// swapped with EA's empty bucket array as EA's own W reset does (0x657F87..0x657FDB: buckets 0x114C900, count 1, size 0,
+// load 1.0 from 0x107A538, growth 2.0 from 0xF98A58, next resize 0), then the old nodes freed by 0x657650 (thiscall,
+// buckets, count; ret 8) and the old bucket array by 0x4E3F70 when count > 1 (0x65809A). The caller holds the routing
+// lock world+0x918; the sim thread is parked at the rebase gate and the s3 route worker drained, so no search holds the
+// container's old buffers. W must hold this R at +0x10 (0x654060 stores it there), else nothing is done.
+static long g_redoCalls, g_redoSkips;
+static int RouteRedo(DWORD W, DWORD R, const char* where) {
+  if (!W || RD(W + 0x10) != R) {
+    g_redoSkips++;
+    if (g_redoSkips <= 4) Log("G-519: SKIP %s: W 0x%08X holds R 0x%08X, not 0x%08X: closed list and footprint hash left", where, W, W ? RD(W + 0x10) : 0, R);
+    return 0;
+  }
+  if (g_closedInit) g_closedInit(W);
+  if (g_fpClear) g_fpClear(W);
+  g_redoCalls++;
+  if (g_redoCalls <= 4) Log("G-519: closed list rebuilt from R and footprint hash emptied (%s)", where);
+  return 1;
+}
+// W+0xC0 swap with empty; returns the old buckets and count for the caller's frees (split out for the self-check)
+static void FpSwap(DWORD W, DWORD empty, DWORD loadBits, DWORD growBits, DWORD* oldB, DWORD* oldN) {
+  *oldB = RD(W + 0xC4); *oldN = RD(W + 0xC8);
+  RD(W + 0xC4) = empty; RD(W + 0xC8) = 1; RD(W + 0xCC) = 0;
+  RD(W + 0xD0) = loadBits; RD(W + 0xD4) = growBits; RD(W + 0xD8) = 0;
+}
+static void RouteAfterMove(const Route& rt, const char* where) { FcAfterMove(rt.W, where); RouteRedo(rt.W, rt.R, where); }
+
+// One-way slide only: the columns (and rows) that wrapped around in Rotate hold the dropped content; their chunks get a
+// waypoint count of 0 (u16 at the chunk start, 0x8107E0 [verified]), which is EA's own form of an empty chunk. Safe
+// because the A* decode 0x67659B reads a neighbour as chunk c + dz * w + dx with no bounds check [verified]: content
+// at the window edge had no neighbour across it, so no live chunk refers into the wrapped ones, and nothing reaches a
+// count-0 chunk's records [inferred]. The old counts are kept for the rollback. Returns the number of chunks cleared.
+static bool Wrapped(int x, int z, int w, int h, int dcx, int dcz) {
+  return (dcx > 0 && x < dcx) || (dcx < 0 && x >= w + dcx) || (dcz > 0 && z < dcz) || (dcz < 0 && z >= h + dcz);
+}
+static int ColumnClear(Route& rt, int dcx, int dcz) {
+  const DWORD* t = (const DWORD*)(DWORD_PTR)RD(rt.R + 8); DWORD rec = RD(rt.R + 0xC); int n = 0;
+  for (int z = 0; z < rt.h; z++) for (int x = 0; x < rt.w; x++) {
+    if (!Wrapped(x, z, rt.w, rt.h, dcx, dcz)) continue;
+    volatile WORD* c = (volatile WORD*)(DWORD_PTR)(rec + t[z * rt.w + x]);
+    if (rt.cnt && n < rt.nCnt) rt.cnt[n] = *c;
+    *c = 0; n++;
+  }
+  return n;
+}
+static void ColumnRestore(Route& rt, int dcx, int dcz) {  // the table must already be back in its rotated form
+  const DWORD* t = (const DWORD*)(DWORD_PTR)RD(rt.R + 8); DWORD rec = RD(rt.R + 0xC); int n = 0;
+  for (int z = 0; z < rt.h; z++) for (int x = 0; x < rt.w; x++)
+    if (Wrapped(x, z, rt.w, rt.h, dcx, dcz)) { if (rt.cnt && n < rt.nCnt) *(volatile WORD*)(DWORD_PTR)(rec + t[z * rt.w + x]) = rt.cnt[n]; n++; }
+}
 
 // ---- enumerators (sim thread at the gate; also run on fakes by the self-check) ----
 
@@ -235,25 +401,164 @@ static int EnumCams(DWORD camSvc, DWORD camVt, Item* out, int cap) {
   return n;
 }
 
+// V: scene object manager SOM = [0x11D1CF8] (getter 0x6FDE10): 0x409 bucket heads at SOM+4, node embedded at model+8,
+// next link [node], model = node - 8, 64-bit id at model+0x10 (0x6FDFB0, 0x6FE3D9) [verified]. Root models only
+// ([model+0x100] == 0): EA's writer redoes attached ones from their parent's list +0x194 (0x6FC9E0) [verified].
+static int EnumModels(DWORD som, Item* out, int cap, int* attached) {
+  int n = 0; *attached = 0;
+  if (!som) return 0;
+  for (int b = 0; b < 0x409; b++) {
+    int guard = 0;
+    for (DWORD node = RD(som + 4 + 4 * b); node; node = RD(node)) {
+      if (++guard > 1000000) return -2;
+      DWORD m = node - 8;
+      if (RD(m + 0x100)) { (*attached)++; continue; }
+      if (out) { if (n >= cap) return -3; out[n].p = m; out[n].a = 0; out[n].id = RD(m + 0x10) | (u64)RD(m + 0x14) << 32; out[n].holder = H_MODEL; out[n].ox = RD(m + 0xB0); out[n].oz = RD(m + 0xB8); }
+      n++;
+    }
+  }
+  return n;
+}
+// T: rail track table = hash at the locomotion manager LM = [0x11D9140] +0x00: buckets +4, count +8; node: key +0
+// (track number from RailPath.ini, not a position), vector of 32-byte records begin +4 / end +8, next +0x14; record
+// point (x, y, z, x copy) at +0x00 (0x83CE90, 0xD4E55D, 0x83F854) [verified]. Writer 0x841410 (reload of
+// RailPath.ini) rewrites it unshifted [verified]; no reload runs inside the gate.
+static int EnumTracks(DWORD lm, Item* out, int cap) {
+  if (!lm) return 0;
+  DWORD bk = RD(lm + 4), nb = RD(lm + 8);
+  if (!bk || !nb) return 0;
+  if (nb > 0x100000) return -1;
+  int n = 0;
+  for (DWORD b = 0; b < nb; b++) {
+    int guard = 0;
+    for (DWORD node = RD(bk + 4 * b); node && node != RD(bk + 4 * nb); node = RD(node + 0x14)) {
+      if (++guard > 100000) return -2;
+      DWORD rb = RD(node + 4), re = RD(node + 8);
+      if (re < rb || (re - rb) % 32 || (re - rb) / 32 > 100000) return -1;
+      for (DWORD r = rb; r < re; r += 32) {
+        if (out) { if (n >= cap) return -3; out[n].p = r; out[n].a = 0; out[n].id = (u64)RD(node) << 32 | (r - rb) / 32; out[n].holder = H_TRACK; }
+        n++;
+      }
+    }
+  }
+  return n;
+}
+// T: road network RN = [WM+0x5C] (ctor 0xB7BD60): vectors of element pointers (begin +0, end +4) [verified, loader
+// 0xB80E40]: splines +0x30 +0x40 +0x54 +0x64 (0x1B0, control points +0x30..+0x64), intersections +0x78 +0x88 +0x9C
+// +0xAC (0xC0, position +0x30), stickers +0xD0 +0xE0 (0xA0, +0x30 [verified] and +0x40 [inferred]), bridges +0xF0
+// +0x100 (0x70, no stored position). Bridges are listed last.
+static const WORD kRoadLists[] = { 0x30, 0x40, 0x54, 0x64, 0x78, 0x88, 0x9C, 0xAC, 0xD0, 0xE0, 0xF0, 0x100 };
+static const BYTE kRoadKind[] = { 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3 };
+static int EnumRoads(DWORD rn, Item* out, int cap) {
+  if (!rn) return 0;
+  int n = 0;
+  for (int pass = 0; pass < 2; pass++)                 // elements first, bridges after them
+    for (int l = 0; l < 12; l++) {
+      if ((kRoadKind[l] == 3) != (pass == 1)) continue;
+      DWORD b = RD(rn + kRoadLists[l]), e = RD(rn + kRoadLists[l] + 4);
+      if (!b) continue;
+      if (e < b || ((e - b) & 3) || (e - b) / 4 > 200000) return -1;
+      for (DWORD q = b; q < e; q += 4) {
+        DWORD el = RD(q); if (!el) continue;
+        if (out) { if (n >= cap) return -3; out[n].p = el; out[n].a = kRoadKind[l] == 3 ? 0 : kRoadKind[l]; out[n].id = (u64)kRoadLists[l] << 32 | (q - b) / 4; out[n].holder = (BYTE)(kRoadKind[l] == 3 ? H_BRIDGE : H_ROAD); }
+        n++;
+      }
+    }
+  return n;
+}
+// T: ponds, WM+0x100 / +0x104 vector of pond pointers (0xC6AFE6) [verified]; per pond its lookup's node vector
+// (lookup G = pond+0x480, nodes G+0x5C / +0x60, 0x28 bytes, rect +0x00..+0x0C) [inferred world space, 0xB611B0].
+static int EnumPonds(DWORD wm, Item* out, int cap) {
+  if (!wm) return 0;
+  DWORD b = RD(wm + 0x100), e = RD(wm + 0x104);
+  if (!b) return 0;
+  if (e < b || ((e - b) & 3) || (e - b) / 4 > 10000) return -1;
+  int n = 0;
+  for (DWORD q = b; q < e; q += 4) {
+    DWORD pd = RD(q); if (!pd) continue;
+    if (out) { if (n >= cap) return -3; out[n].p = pd; out[n].a = 0; out[n].id = (q - b) / 4; out[n].holder = H_POND; }
+    n++;
+    DWORD nb = RD(pd + 0x480 + 0x5C), ne = RD(pd + 0x480 + 0x60);
+    if (!nb || !g_inferred) continue;  // lookup nodes [inferred]: only with InferredSlots=1
+    if (ne < nb || (ne - nb) % 0x28 || (ne - nb) / 0x28 > 100000) return -1;
+    for (DWORD k = nb; k < ne; k += 0x28) {
+      if (out) { if (n >= cap) return -3; out[n].p = k; out[n].a = 0; out[n].id = (u64)((q - b) / 4) << 32 | (k - nb) / 0x28; out[n].holder = H_PNODE; }
+      n++;
+    }
+  }
+  return n;
+}
+// M: locomotion agents, circular list with its head node at LM+0x40, link agent+0x40, agent = node - 0x40, live when
+// [agent+0x10] (0x83CEF3..0x83CF40); body = [agent+0x30] (0x839D75); rail body vtable 0x1027690, stairs (the 0x160
+// motion object) 0x1027390 [verified]. Other bodies (paddle boat, simple body) also write +0xD0..+0xF4 (0x855942,
+// 0x8566D8) and are not mapped: counted in *other.
+static const DWORD kVtRail = 0x01027690, kVtStairs = 0x01027390;
+static int EnumBodies(DWORD lm, Item* out, int cap, int* other) {
+  *other = 0;
+  if (!lm) return 0;
+  int n = 0, guard = 0;
+  for (DWORD node = RD(lm + 0x40); node && node != lm + 0x40; node = RD(node)) {
+    if (++guard > 1000000) return -2;
+    DWORD ag = node - 0x40;
+    if (!RD(ag + 0x10)) continue;
+    DWORD body = RD(ag + 0x30); if (!body) continue;
+    DWORD vt = RD(body);
+    if (vt != kVtRail && vt != kVtStairs) { (*other)++; continue; }
+    if (out) { if (n >= cap) return -3; out[n].p = body; out[n].a = vt == kVtRail ? 0 : 1; out[n].id = ag; out[n].holder = H_BODY; }
+    n++;
+  }
+  return n;
+}
+// T follow-up: the four road partitions RN+0x50 / +0x74 / +0x98 / +0xBC (pointers, 0x38 bytes) key elements by their
+// box cell (0xB80600, key from position) and rebuild lazily when their dirty byte +0xC is set (0xB85078, 0xB852F6);
+// the terrain road records RN+0x1C (16 bytes, dirty byte +0xC) rebuild the road meshes [verified].
+static int RoadsDirty(DWORD rn) {
+  if (!rn) return 0;
+  int n = 0;
+  static const WORD kPart[4] = { 0x50, 0x74, 0x98, 0xBC };
+  for (int i = 0; i < 4; i++) { DWORD p = RD(rn + kPart[i]); if (p) { *(volatile BYTE*)(DWORD_PTR)(p + 0xC) = 1; n++; } }
+  DWORD b = RD(rn + 0x1C), e = RD(rn + 0x20);
+  if (b && e > b && !((e - b) & 15) && (e - b) / 16 < 1000000) for (DWORD r = b; r < e; r += 16) { *(volatile BYTE*)(DWORD_PTR)(r + 0xC) = 1; n++; }
+  return n;
+}
+
 // ---- the run: passes, cursors, slices ----
 
 enum { PS_O, PS_P, PS_V, PS_T, PS_RT, PS_M, PS_RD, PS_L, PS_N };
 static const struct { const char* tag; const char* name; int built, atomic; } kPass[PS_N] = {
   { "O", "object transforms", 1, 0 }, { "P", "physics shapes", 1, 0 },
-  { "V", "render copy (scene models, closing sweep), rig pose root, steering notice and field reset", 0, 0 },
-  { "T", "table moves (heights, footprint and water grids, type map)", 0, 0 },
-  { "Rt", "routing chunk table and colour index", 1, 1 },
-  { "M", "managed typed walk, position-keyed dictionaries, finished paths, portals, world-lot tree and polygons", 0, 0 },
-  { "Rd", "roads and ponds", 0, 0 },
+  { "V", "render copy: root scene models through EA's writer", 1, 0 },
+  { "T", "rail track table, road elements, road bridges, ponds", 1, 0 },
+  { "Rt", "routing chunk table and colour index (one-way: wrapped column cleared, colour flood)", 1, 1 },
+  { "M", "locomotion bodies: rail target point, stairs motion rows", 1, 0 },
+  { "Rd", "script-held positions: the script half shifts them after the gate (lag shim), nothing native", 0, 0 },
   { "L", "lots and camera controllers", 1, 1 } };
+
+// Holders a one-way slide would leave in the old frame (not mapped yet). A round trip is exact without them (each
+// returns to where it was); a one-way slide is refused while any is present (§8.8.10 P2 notes). Live ones are counted.
+static const char* const kUnmapped[] = {
+  "terrain tables (heights, footprint and water grids, type map, paint tables; the cell x / z +4 / +8 and their resource keys move only with [Rebase] CellKeys=1, R-7)",
+  "routing world-lot tree, footprint polygons, portals, finished paths, lot planner matrices",
+  "FrameDatabase queued frames (positions of streamed models)",
+  "unparented effects and Swarm particles",
+  "scene maps SceneObjectLocationMap, regional fog map, lot scene node map",
+  "window restore at load (R-1: the shift is saved beside the save and checked; a load of a shifted save is marked damaged, the compose at 0xC6CF80 only resets)",
+  "water grid payload trees and the G maps with GridKeys=0 (shorelineMap / blockedNodeMap keys move only with [Rebase] GridKeys=1)",
+  // P3: R-3 (seam compaction and the bounds scan) and R-6 (WM+0x46 pending refused live, a rebuilt graph drops the
+  // stash) are mapped in rebase-p3.inl; Edit Town is refused by the script half
+};
+static int g_stubsMapped;   // self-check only: the static list counts as mapped
 
 struct RunState {
   // plan
   int nDirs; float d[2][2]; Win win[2]; int dcx, dcz;
-  // items per pass (O, P, L); routing
+  int oneWay;          // 1: slide (dx, dz) and stay; 0: identity or round trip
+  // items per pass (O, P, V, T, M, L); routing
   Item* items[PS_N]; int n[PS_N];
   Route rt;
   DWORD wm;            // for the lot index dirty byte (0 in the self-check unless faked)
+  DWORD rn;            // road network (T follow-up)
+  int cleared, velZeroed; BYTE velOld[3][32]; DWORD velCam[3];  // one-way: Rt chunks cleared, camera velocities
   // cursor
   int dir, step, cursor; volatile LONG done, fault;
   Stats st[2][PS_N];
@@ -262,22 +567,58 @@ struct RunState {
   int slices, slicesMain, reposts; double worstMs; int worstPass;
   int stubLogged[PS_N];
   int camSkip, camMis, camSlots, workerWoke;
-  int wrote, simSlices, rollingBack; const char* abortWhy; volatile LONG rbDone, rbOk, rbFault;
+  int wrote, simSlices, rollingBack, rbMainWait; const char* abortWhy;
+  // P3: seam compaction (one-way), bounds scan before / after, records restored; G re-key per direction; T5 hashes
+  int seamRecs, seamRefs, seamBad0, seamBad, seamAlias, seamBack; DWORD G; int gridDone[2], gridShore, gridBlocked; volatile LONG rbDone, rbOk, rbFault;
 };
 static RunState g_r;
+static bool CamFixed(int holder, DWORD off) { return g_r.oneWay && holder == H_CAM && (off == 0x840 || off == 0x850); }
 
 static int PassAt(int dir, int step) { return dir == 0 ? step : PS_N - 1 - step; }
 
-// 0 = the routing lock world+0x918 was not taken by its deadline: nothing rotated
-static int RouteApply(const RunState& r, float dx, float dz) {
+#include "rebase-r7.inl"
+#include "rebase-p3.inl"
+
+// 0 = the routing lock world+0x918 was not taken by its deadline: nothing rotated; 2 = one-way: the seam scan found
+// references the flood or A* would decode into an empty chunk (nothing flooded, the rollback restores); 3 = out of memory
+static int RouteApply(RunState& r, float dx, float dz) {
   if (!r.rt.R || !RD(r.rt.R + 8)) return 1;
-  int dcx = (int)(dx / 32.0f), dcz = (int)(dz / 32.0f);
+  int dcx = (int)(dx / 32.0f), dcz = (int)(dz / 32.0f), rc = 1; bool moved = false;
   if (g_lockEnter && g_lockEnter(r.rt.lock) <= 0) return 0;
   __try {
-    Rotate((DWORD*)(DWORD_PTR)RD(r.rt.R + 8), r.rt.tmp, r.rt.w, r.rt.h, dcx, dcz);
-    if (r.rt.idxN == r.rt.w * r.rt.h) Rotate((DWORD*)(DWORD_PTR)RD(r.rt.R + 0x18), r.rt.tmp, r.rt.w, r.rt.h, dcx, dcz);
+    // R-3: kept records next to the dropped column lose their references into it (stashed), before the rotation
+    if (r.oneWay && SeamCompact(r.rt.R, r.rt.w, r.rt.h, dcx, dcz, &r.seamRecs, &r.seamRefs) < 0) rc = 3;
+    if (rc == 1) { Rotate((DWORD*)(DWORD_PTR)RD(r.rt.R + 8), r.rt.tmp, r.rt.w, r.rt.h, dcx, dcz); moved = true; }
+    if (rc == 1 && r.oneWay) {
+      // the column load (no wraparound): the entered column is EA's empty chunk; then EA's flood rebuilds the
+      // per-chunk prefix +0x18 and the colours from the counts (0x66CE10, unconditional [verified])
+      r.cleared = ColumnClear(r.rt, dcx, dcz);
+      int now[2] = { g_shift[0] + (int)dx, g_shift[1] + (int)dz };
+      r.seamBack = SeamRestore(r.rt.R, r.rt.w, r.rt.h, now);
+      SeamScan(r.rt.R, r.rt.w, r.rt.h, &r.seamBad, &r.seamAlias);
+      if (r.seamBad > r.seamBad0) rc = 2;
+      else if (g_flood) g_flood(r.rt.R);
+      // G keys of the kept column move with it (no entry sits in the dropped column: refused at the precheck)
+      if (rc == 1 && r.G) { if (GridApply(r.G, r.rt.w, r.rt.h, dx, dz, &r.gridShore, &r.gridBlocked)) r.gridDone[0] = 1; else rc = 3; }
+    } else if (rc == 1 && r.G && !r.oneWay) {
+      if (GridApply(r.G, r.rt.w, r.rt.h, dx, dz, &r.gridShore, &r.gridBlocked)) r.gridDone[r.dir] = 1; else rc = 3;
+      if (r.rt.idxN == r.rt.w * r.rt.h) Rotate((DWORD*)(DWORD_PTR)RD(r.rt.R + 0x18), r.rt.tmp, r.rt.w, r.rt.h, dcx, dcz);
+    } else if (rc == 1 && r.rt.idxN == r.rt.w * r.rt.h) Rotate((DWORD*)(DWORD_PTR)RD(r.rt.R + 0x18), r.rt.tmp, r.rt.w, r.rt.h, dcx, dcz);
+    if (moved) RouteAfterMove(r.rt, "Rt");  // G-506, G-519: the table moved (also when the seam scan refuses: the rollback redoes it)
   } __finally { if (g_lockLeave) g_lockLeave(r.rt.lock); }
-  return 1;
+  return rc;
+}
+// one-way only, inside L: camera velocities +0x7E0 / +0x7F0 (§8.7.8 item 6) zeroed so the controller does not carry
+// the old frame's motion into the new one; the old bytes are kept for the rollback
+static void CamVelZero(RunState& r) {
+  for (int i = 0; i < r.n[PS_L]; i++) {
+    const Item& it = r.items[PS_L][i];
+    if (it.holder != H_CAM || r.velZeroed >= 3) continue;
+    bool seen = false; for (int k = 0; k < r.velZeroed; k++) seen |= r.velCam[k] == it.p;
+    if (seen) continue;
+    r.velCam[r.velZeroed] = it.p; memcpy(r.velOld[r.velZeroed], (const void*)(DWORD_PTR)(it.p + 0x7E0), 32);
+    memset((void*)(DWORD_PTR)(it.p + 0x7E0), 0, 32); r.velZeroed++;
+  }
 }
 // the lot index dirty byte under EA's WM+0x228 lock (the rebuild 0xC68680 clears it under that lock); 0 = lock not taken
 static int MarkLotsDirty(DWORD wm) {
@@ -311,11 +652,17 @@ static int Slice(double budgetMs) {
       if (r.cursor == 0) Log("pass %s start dir %d step (%g, %g): %d items", kPass[p].tag, r.dir, dx, dz, p == PS_RT ? 1 : r.n[p]);
       st.slices++;
       if (p == PS_RT) {
-        if (!RouteApply(r, dx, dz)) { r.abortWhy = "routing-lock-timeout"; Log("ERROR routing lock world+0x918 not taken in 2 s: pass Rt dir %d not run", r.dir); return 0; }
+        int ra = RouteApply(r, dx, dz);
+        if (!ra) { r.abortWhy = "routing-lock-timeout"; Log("ERROR routing lock world+0x918 not taken in 2 s: pass Rt dir %d not run", r.dir); return 0; }
+        if (ra == 2) { r.abortWhy = "seam-refs-unsafe"; Log("ERROR seam scan: %d bad references after the clear (%d before the slide), %d aliasing; not flooded", r.seamBad, r.seamBad0, r.seamAlias); return 0; }
+        if (ra == 3) { r.abortWhy = "rt-p3-memory-or-shape"; Log("ERROR pass Rt: seam stash out of memory or a G map of unexpected shape (dir %d)", r.dir); return 0; }
+        if (r.oneWay) Log("seam: %d records compacted (%d references into the dropped column stashed), %d restored, bounds scan bad %d (before %d), aliasing %d", r.seamRecs, r.seamRefs, r.seamBack, r.seamBad, r.seamBad0, r.seamAlias);
+        else if (r.G) Log("grid keys dir %d: shoreline keys %d, blocked nodes %d re-keyed", r.dir, r.gridShore, r.gridBlocked);
         st.items = 1; st.shifted = r.rt.R ? 1 : 0; r.cursor = 1;
       }
       else {
         Item* it = r.items[p]; int n = r.n[p], k = 0;
+        g_modelWin = r.win[0]; g_modelBack = r.nDirs == 2 && r.dir == 1;
         while (r.cursor < n) {
           const Item& x = it[r.cursor];
           if (!(p == PS_L && x.holder == H_CAM && r.camSkip)) st.shifted += Apply(x, r.win[r.dir], dx, dz);
@@ -323,6 +670,15 @@ static int Slice(double budgetMs) {
           if (!kPass[p].atomic && budgetMs > 0 && (++k & 255) == 0 && g_now() - t0 >= budgetMs) break;
         }
         if (p == PS_L && r.cursor >= n && !MarkLotsDirty(r.wm)) { r.abortWhy = "lot-index-lock-timeout"; Log("ERROR lot index lock WM+0x228 not taken in 2 s after pass L dir %d", r.dir); return 0; }
+        if (p == PS_L && r.cursor >= n && r.oneWay) CamVelZero(r);
+        if (p == PS_T && r.cursor >= n) RoadsDirty(r.rn);
+        // the way back runs T before O: a bridge recomputed there read its still-moved object, so all bridges are
+        // recomputed once more after O of the last direction
+        if (p == PS_O && r.cursor >= n && r.nDirs == 2 && r.dir == 1) {
+          int b = 0;
+          for (int i = 0; i < r.n[PS_T]; i++) if (r.items[PS_T][i].holder == H_BRIDGE) { if (g_elemFix) g_elemFix(r.items[PS_T][i].p); b++; }
+          if (b) { RoadsDirty(r.rn); Log("bridges recomputed after O: %d", b); }
+        }
       }
       st.ms += g_now() - ps; worked = 1;
       if (kPass[p].atomic) r.lastAtomic = p;
@@ -338,7 +694,12 @@ static int Slice(double budgetMs) {
 
 // ---- snapshot, precheck, verify ----
 
-struct Snap { DWORD addr, old; u64 id; BYTE holder, isInt; WORD off; };
+// one-way: the value a slot must hold after the slide (exact by the precheck); a round trip ends where it began
+static DWORD WantOf(DWORD old, int axis, int isInt) {
+  float d = g_r.d[0][axis ? 1 : 0];
+  return isInt ? (DWORD)((int)old + (int)d) : Bits(Sh(Flt(old), d));
+}
+struct Snap { DWORD addr, old, want; u64 id; BYTE holder, isInt; WORD off; };  // want: the value after the run
 static Snap* g_snap; static int g_nSnap, g_capSnap;
 
 static int SnapTake(const Item* it, int n, int only) {
@@ -349,24 +710,38 @@ static int SnapTake(const Item* it, int n, int only) {
       if (g_nSnap >= g_capSnap) return -1;
       Snap& x = g_snap[g_nSnap++];
       x.addr = s[j].addr; x.old = RD(s[j].addr); x.id = it[i].id; x.holder = it[i].holder; x.isInt = s[j].isInt; x.off = s[j].off;
+      x.want = x.old;
+      if (g_r.oneWay && !CamFixed(it[i].holder, it[i].a) && In(g_r.win[0], KeyF(s[0]), KeyF(s[1]))) x.want = WantOf(x.old, s[j].axis, s[j].isInt);
     }
   }
   return 0;
 }
 // camera values are re-read right before L (main-thread state, moved by frames between the gate and L)
-static void SnapReread(int holder) { for (int i = 0; i < g_nSnap; i++) if (g_snap[i].holder == holder) g_snap[i].old = RD(g_snap[i].addr); }
+static void SnapReread(int holder) {
+  for (int i = 0; i < g_nSnap; i++) if (g_snap[i].holder == holder) g_snap[i].want = g_snap[i].old = RD(g_snap[i].addr);
+  if (!g_r.oneWay) return;
+  for (int i = 0; i + 1 < g_nSnap; i++)  // camera snaps come in (x, z) pairs
+    if (g_snap[i].holder == holder && holder == H_CAM && g_snap[i + 1].addr == g_snap[i].addr + 8) {
+      if (!CamFixed(H_CAM, g_snap[i].off) && In(g_r.win[0], Flt(g_snap[i].old), Flt(g_snap[i + 1].old))) { g_snap[i].want = WantOf(g_snap[i].old, 0, 0); g_snap[i + 1].want = WantOf(g_snap[i + 1].old, 1, 0); }
+      i++;
+    }
+}
 
-struct Pre { int exact, inexact, caught, outside; const Item* first; DWORD firstOff; float firstV; };
+struct Pre { int exact, inexact, caught, outside, dropped; const Item* first; DWORD firstOff; float firstV; const Item* firstDrop; };
 // round-trip proof before any write: shifted items come back bit-exact; unshifted ones are not caught by the way back
 static void Precheck(const Item* it, int n, const Win& w, float dx, float dz, int only, Pre* pr) {
   Win back = Moved(w, dx, dz);
   for (int i = 0; i < n; i++) {
     if (only >= 0 && it[i].holder != only) continue;
     SlotRef s[kMaxSlots]; int k = Slots(it[i], s);
-    float kx = RF(s[0].addr), kz = RF(s[1].addr);
+    if (!k) continue;
+    float kx = KeyF(s[0]), kz = KeyF(s[1]);
+    // one-way: an item the slide would push out of the window sits in the dropped column (it must be paged out first);
+    // camera slots are not content (the bounds box +0x840 starts at the window corner)
+    if (g_r.oneWay && it[i].holder != H_CAM && In(w, kx, kz) && !In(w, Sh(kx, dx), Sh(kz, dz))) { pr->dropped++; if (!pr->firstDrop) pr->firstDrop = &it[i]; }
     if (!In(w, kx, kz)) {
       pr->outside++;
-      if (dx != 0.0f || dz != 0.0f) if (In(back, kx, kz)) { pr->caught++; if (!pr->first) { pr->first = &it[i]; pr->firstOff = s[0].off; pr->firstV = kx; } }
+      if ((dx != 0.0f || dz != 0.0f) && !g_r.oneWay) if (In(back, kx, kz)) { pr->caught++; if (!pr->first) { pr->first = &it[i]; pr->firstOff = s[0].off; pr->firstV = kx; } }
       continue;
     }
     for (int j = 0; j < k; j++) {
@@ -393,9 +768,22 @@ static int Verify(int holderMask, int* slots) {
     if (!(holderMask & (1 << s.holder))) continue;
     (*slots)++;
     DWORD now = RD(s.addr);
-    if (now != s.old) Mismatch(kHolder[s.holder], s.id, s.off, s.old, now, s.isInt != 0);
+    if (now != s.want) Mismatch(kHolder[s.holder], s.id, s.off, s.want, now, s.isInt != 0);
   }
-  if ((holderMask & 0x100) && g_r.rt.R && g_r.rt.tabCopy) {
+  if ((holderMask & 0x100) && g_r.rt.R && g_r.rt.tabCopy && g_r.oneWay && !g_r.rollingBack) {
+    // one-way (not after a rollback, which puts both tables back as on a round trip): the table is the gate copy rotated by the step, the wrapped chunks hold a count of 0; the colour
+    // index was rebuilt by EA's flood (not compared)
+    Route& rt = g_r.rt; int n = rt.w * rt.h, dcx = (int)(g_r.d[0][0] / 32.0f), dcz = (int)(g_r.d[0][1] / 32.0f);
+    DWORD* want = (DWORD*)malloc((size_t)n * 4);
+    if (!want) { Mismatch("routing chunk table", 0, 0x08, 0, 0, true); return g_mis - before; }
+    memcpy(want, rt.tabCopy, (size_t)n * 4); Rotate(want, rt.tmp, rt.w, rt.h, dcx, dcz);
+    const DWORD* t = (const DWORD*)(DWORD_PTR)RD(rt.R + 8); DWORD rec = RD(rt.R + 0xC);
+    for (int c = 0; c < n; c++, (*slots)++) {
+      if (t[c] != want[c]) Mismatch("routing chunk table", (u64)c, 0x08, want[c], t[c], true);
+      else if (Wrapped(c % rt.w, c / rt.w, rt.w, rt.h, dcx, dcz) && *(const WORD*)(DWORD_PTR)(rec + t[c])) Mismatch("routing wrapped chunk count", (u64)c, 0x0C, 0, *(const WORD*)(DWORD_PTR)(rec + t[c]), true);
+    }
+    free(want);
+  } else if ((holderMask & 0x100) && g_r.rt.R && g_r.rt.tabCopy) {
     const DWORD* t = (const DWORD*)(DWORD_PTR)RD(g_r.rt.R + 8); int n = g_r.rt.w * g_r.rt.h;
     for (int c = 0; c < n; c++, (*slots)++) if (t[c] != g_r.rt.tabCopy[c]) Mismatch("routing chunk table", (u64)c, 0x08, g_r.rt.tabCopy[c], t[c], true);
     if (g_r.rt.idxCopy) {
@@ -411,15 +799,33 @@ static int Verify(int holderMask, int* slots) {
 // 1 = done; 0 = the routing lock was not taken (tables left as they are)
 static int RollbackBody() {
   RunState& r = g_r; int wrote = 0;
-  for (int i = 0; i < g_nSnap; i++) if (RD(g_snap[i].addr) != g_snap[i].old) { RD(g_snap[i].addr) = g_snap[i].old; wrote++; }
+  // scene models go back through EA's writer below (it skips a matrix equal to the one stored)
+  for (int i = 0; i < g_nSnap; i++) if (g_snap[i].holder != H_MODEL && RD(g_snap[i].addr) != g_snap[i].old) { RD(g_snap[i].addr) = g_snap[i].old; wrote++; }
+  for (int i = 0; i < r.n[PS_T]; i++) if (r.items[PS_T][i].holder == H_CELL) R7Moved(r.items[PS_T][i].p);   // R-7: the side table follows
   int ok = 1;
   if (r.rt.R && r.rt.tabCopy && RD(r.rt.R + 8)) {
     if (g_lockEnter && g_lockEnter(r.rt.lock) <= 0) ok = 0;
     else __try {
+      if (r.oneWay && r.cleared) ColumnRestore(r.rt, (int)(r.d[0][0] / 32.0f), (int)(r.d[0][1] / 32.0f));  // through the rotated table
       memcpy((void*)(DWORD_PTR)RD(r.rt.R + 8), r.rt.tabCopy, (size_t)r.rt.w * r.rt.h * 4);
-      if (r.rt.idxCopy && (int)((RD(r.rt.R + 0x1C) - RD(r.rt.R + 0x18)) / 4) == r.rt.idxN) memcpy((void*)(DWORD_PTR)RD(r.rt.R + 0x18), r.rt.idxCopy, (size_t)r.rt.idxN * 4);
+      if (r.oneWay) { int u = SeamUndoRun(r.rt.R); if (u) Log("rollback: seam records written back %d", u); }
+      for (int d = 1; d >= 0; d--) if (r.gridDone[d] && r.G) { int a, b; if (GridApply(r.G, r.rt.w, r.rt.h, -r.d[d][0], -r.d[d][1], &a, &b)) r.gridDone[d] = 0; else ok = 0; }
+      if (r.oneWay && r.cleared) { if (g_flood) g_flood(r.rt.R); r.cleared = 0; }
+      else if (r.rt.idxCopy && (int)((RD(r.rt.R + 0x1C) - RD(r.rt.R + 0x18)) / 4) == r.rt.idxN) memcpy((void*)(DWORD_PTR)RD(r.rt.R + 0x18), r.rt.idxCopy, (size_t)r.rt.idxN * 4);
+      RouteAfterMove(r.rt, "rollback");
     } __finally { if (g_lockLeave) g_lockLeave(r.rt.lock); }
   }
+  int models = 0, roads = 0;
+  for (int i = 0; i < r.n[PS_V]; i++) {
+    const Item& it = r.items[PS_V][i];
+    if (RD(it.p + 0xB0) == it.ox && RD(it.p + 0xB8) == it.oz) continue;
+    __declspec(align(16)) float m[16]; memcpy(m, (const void*)(DWORD_PTR)(it.p + 0x80), 64);
+    m[12] = Flt(it.ox); m[14] = Flt(it.oz); if (g_modelWrite) g_modelWrite(it.p, m); models++;
+  }
+  for (int i = 0; i < r.n[PS_T]; i++) { const Item& it = r.items[PS_T][i]; if ((it.holder == H_ROAD || it.holder == H_BRIDGE) && g_elemFix) { g_elemFix(it.p); roads++; } }
+  if (roads) RoadsDirty(r.rn);
+  for (int k = 0; k < r.velZeroed; k++) memcpy((void*)(DWORD_PTR)(r.velCam[k] + 0x7E0), r.velOld[k], 32);
+  r.velZeroed = 0;
   int shapes = 0, lots = 0;
   for (int i = 0; i < r.n[PS_P]; i++) { const Item& it = r.items[PS_P][i]; if (g_reinsert && RD(it.p + 0x48)) { g_reinsert(it.a, it.p); shapes++; } }
   for (int i = 0; i < r.n[PS_L]; i++) {
@@ -428,18 +834,34 @@ static int RollbackBody() {
     __declspec(align(16)) float m[16]; memcpy(m, (const void*)(DWORD_PTR)(it.p + 0x1B0), 64); g_lotMoved(it.p, m); lots++;
   }
   if (!MarkLotsDirty(r.wm)) ok = 0;
-  Log("rollback: %d slots written back of %d, %d shapes reinserted, %d lots reposted, routing tables %s", wrote, g_nSnap, shapes, lots, ok ? "restored" : "NOT restored (lock)");
+  Log("rollback: %d slots written back of %d, %d models rewritten, %d road elements recomputed, %d shapes reinserted, %d lots reposted, routing tables %s",
+      wrote, g_nSnap, models, roads, shapes, lots, ok ? "restored" : "NOT restored (lock)");
   return ok;
 }
 
 // ---- command text (the script half passes dx, dz; people type "rebase dx dz") ----
 
-// 1 = ok; *why names the refusal
-static int CheckStep(int dx, int dz, const char** why) {
+// 1 = ok; *why names the refusal. A one-way slide is at most 2048 m (one top-binade step, §8.1) and not 0.
+static int CheckStep(int dx, int dz, const char** why, int oneWay = 0) {
   *why = "";
   if (dx % 32 || dz % 32) { *why = "step-not-chunk"; return 0; }
   if (dx < -4096 || dx > 4096 || dz < -4096 || dz > 4096) { *why = "step-too-large"; return 0; }
+  if (oneWay && !dx && !dz) { *why = "slide-zero"; return 0; }
+  if (oneWay && (dx < -2048 || dx > 2048 || dz < -2048 || dz > 2048)) { *why = "slide-beyond-binade-step"; return 0; }
   return 1;
+}
+// one-way: the holders still unmapped (static list) plus live unmapped ones; writes a list, returns how many
+static int Unmapped(int otherBodies, int ponds, int stickers, char* out, size_t cap) {
+  int n = 0; size_t o = 0; out[0] = 0;
+#define ADD(s) do { if (o < cap) o += _snprintf(out + o, cap - o, "%s%s", n ? "; " : "", s); n++; if (o >= cap) o = cap - 1; } while (0)
+  if (!g_stubsMapped) for (int i = 0; i < (int)(sizeof kUnmapped / sizeof kUnmapped[0]); i++) ADD(kUnmapped[i]);
+  char b[96];
+  if (otherBodies) { _snprintf(b, sizeof b, "%d locomotion bodies of other kinds (paddle boat, simple body)", otherBodies); b[95] = 0; ADD(b); }
+  if (ponds) { _snprintf(b, sizeof b, "%d ponds: lookup +0x8C..+0x9C / +0xB8 and the terrain registration", ponds); b[95] = 0; ADD(b); }
+  if (stickers && !g_inferred) { _snprintf(b, sizeof b, "%d road stickers: second point +0x40 [inferred] (InferredSlots=0)", stickers); b[95] = 0; ADD(b); }
+#undef ADD
+  out[cap - 1] = 0;
+  return n;
 }
 static int ParseRebase(const char* s, int* dx, int* dz) {
   char w[16] = ""; int a = 0, b = 0;
@@ -459,6 +881,15 @@ static void FakeLotMoved(DWORD, const float*) { g_fakeLotMoves++; }
 static int g_fakeLockFail;
 static int FakeLock(DWORD) { if (g_fakeLockFail) return -2; g_fakeLocks++; return 1; }
 static void FakeUnlock(DWORD) { g_fakeLocks--; }
+static int g_fakeModelWrites, g_fakeElemFixes, g_fakeFloods;
+static void FakeModelWrite(DWORD m, const float* mat) { memcpy((void*)(DWORD_PTR)(m + 0x80), mat, 64); g_fakeModelWrites++; }
+// stands in for EA's recompute: the element's box +0x10 / +0x14 from its first point (bridges: from their "object")
+static void FakeElemFix(DWORD e) {
+  g_fakeElemFixes++;
+  DWORD src = RD(e + 0x1B8) ? RD(e + 0x1B8) : e + 0x30;  // fake bridge: +0x1B8 points at its object's x, z
+  RF(e + 0x10) = RF(src); RF(e + 0x14) = RF(src + 4);
+}
+static void FakeFlood(DWORD) { g_fakeFloods++; }
 static BYTE* Z(size_t n) { BYTE* p = (BYTE*)_aligned_malloc(n, 16); if (p) memset(p, 0, n); return p; }
 #define A(p) ((DWORD)(DWORD_PTR)(p))
 
@@ -471,6 +902,11 @@ static int SiteOk(const BYTE* live, DWORD liveAddr, const BYTE* want, int n, boo
   return isTs3n && isTs3n(t) ? 2 : 0;
 }
 static void SelfCheckDrive(const Item* objItems, int nObj, const Win& w);
+static void SelfCheckP2(Item* objItems, int nObj, Item* shItems, int nSh, Item* lItems, int nLot, int nCam, DWORD R, DWORD* tab, DWORD* idx, DWORD wm, const Win& w, BYTE* ctl);
+static long g_fakeInits, g_fakeClears; static DWORD g_fakeW;
+static void FakeClosedInit(DWORD W) { g_fakeInits++; g_fakeW = W; }
+static void FakeFpClear(DWORD W) { g_fakeClears++; g_fakeW = W; }
+static int FakeLockFail(DWORD) { return -2; }
 static void ResetRun() { memset(&g_r, 0, sizeof g_r); g_r.lastAtomic = -1; g_nSnap = 0; g_mis = 0; }
 
 static bool SelfCheck() {
@@ -480,6 +916,7 @@ static bool SelfCheck() {
   g_beforeL = NULL; g_afterL = NULL;
   g_now = FakeNow; g_reinsert = FakeReinsert; g_lotMoved = FakeLotMoved; g_lockEnter = FakeLock; g_lockLeave = FakeUnlock;
   int savedVerbose = g_verbose; g_verbose = 0; g_quiet = 1;
+  int savedInferred = g_inferred; g_inferred = 1;   // the fakes carry the inferred slots too
 
   // exactness (§8.1)
   Chk(Exact(4100.5f, 2048.0f), "exact: top binade +2048");
@@ -656,24 +1093,248 @@ static bool SelfCheck() {
     Chk(SiteOk(live, 0x6819B0, want, 9, FakeIsTs3n) == 0, "site: detour into another module refused");
     *(LONG*)(live + 1) = (LONG)(0x10001000 - (0x6819B0 + 5)); live[7] = 0x90;
     Chk(SiteOk(live, 0x6819B0, want, 9, FakeIsTs3n) == 0, "site: detour with a changed tail refused"); }
+  // FindClosest cache: 10 blocks as 0x652C50 leaves them plus a node without a block; every block re-keyed and emptied
+  { BYTE* W = Z(0x198); BYTE* nodes = Z(11 * 12); BYTE* blk = Z(10 * 0x48); BYTE* cand = Z(10 * 64);
+    DWORD F = A(W) + 0xE0, prev = F;
+    for (int i = 0; i < 11; i++) {
+      BYTE* n = nodes + i * 12; RD(prev) = A(n); RD(A(n) + 4) = prev; prev = A(n);
+      if (i == 4) continue;                                    // node without a block: skipped
+      int j = i < 4 ? i : i - 1; BYTE* b = blk + j * 0x48;
+      RD(A(n) + 8) = A(b); RD(A(b) + 0x28) = 100 + j; RD(A(b) + 0x30) = A(cand + j * 64); RD(A(b) + 0x34) = A(cand + j * 64) + 64;
+    }
+    RD(prev) = F; RD(F + 4) = prev;
+    Chk(FcInvalidate(A(W)) == 10, "FindClosest: ten blocks marked");
+    bool all = true;
+    for (int j = 0; j < 10; j++) { BYTE* b = blk + j * 0x48; all = all && RD(A(b) + 0x28) == 0x7FFFFFFF && RD(A(b) + 0x34) == RD(A(b) + 0x30) && RD(A(b) + 0x30) == A(cand + j * 64); }
+    Chk(all, "FindClosest: keys out of reach, candidates empty, buffers kept");
+    Chk(FcInvalidate(0) == 0, "FindClosest: no W, nothing done");
+    RD(A(nodes) + 10 * 12) = A(nodes);                        // last node loops back to the first: never closes
+    Chk(FcInvalidate(A(W)) == -1, "FindClosest: open list refused at the cap");
+    RD(A(nodes) + 10 * 12) = F;
+    // G-519 fakes: count the closed-list init and the footprint clear, remember the W they got
+    void (*ci)(DWORD) = g_closedInit; void (*fc)(DWORD) = g_fpClear;
+    g_closedInit = FakeClosedInit; g_fpClear = FakeFpClear; g_fakeInits = g_fakeClears = 0; g_fakeW = 0;
+    long rc0 = g_redoCalls, rs0 = g_redoSkips;
+    Chk(RouteRedo(0, A(R), "test") == 0 && g_fakeInits == 0 && g_redoSkips == rs0 + 1, "G-519: no W, nothing redone");
+    RD(A(W) + 0x10) = A(R) + 4;
+    Chk(RouteRedo(A(W), A(R), "test") == 0 && g_fakeInits == 0 && g_fakeClears == 0, "G-519: W holding another R is left alone");
+    RD(A(W) + 0x10) = A(R);
+    Chk(RouteRedo(A(W), A(R), "test") == 1 && g_fakeInits == 1 && g_fakeClears == 1 && g_fakeW == A(W), "G-519: closed list and footprint hash redone once");
+    // through the Rt pass: one round trip on the fake graph redoes twice (forward, back), FindClosest marks only with its switch
+    ResetRun(); RunState& r = g_r;
+    r.nDirs = 2; r.win[0] = w; r.d[0][0] = 32; r.win[1] = Moved(w, 32, 0); r.d[1][0] = -32;
+    r.rt.R = A(R); r.rt.w = r.rt.h = 64; r.rt.idxN = 64 * 64; r.rt.tmp = (DWORD*)malloc(64 * 64 * 4); r.rt.W = A(W);
+    long c0 = g_fcCalls; int sw = g_fcReset; g_fakeInits = g_fakeClears = 0;
+    g_fcReset = 0; Chk(RouteApply(r, 32, 0) == 1 && g_fcCalls == c0 && g_fakeInits == 1 && g_fakeClears == 1, "Rt pass: switch off leaves the cache, G-519 redo runs");
+    RD(A(blk) + 0x28) = 7; g_fcReset = 1;
+    Chk(RouteApply(r, -32, 0) == 1 && g_fcCalls == c0 + 1 && RD(A(blk) + 0x28) == 0x7FFFFFFF && g_fakeInits == 2, "Rt pass: switch on marks under the lock, G-519 redo again");
+    bool lockOk = true; { int (*lk)(DWORD) = g_lockEnter; g_lockEnter = FakeLockFail; lockOk = RouteApply(r, 32, 0) == 0 && g_fakeInits == 2; g_lockEnter = lk; }
+    Chk(lockOk, "Rt pass: lock not taken, nothing rotated, nothing redone");
+    g_fcReset = sw; g_fcCalls = c0; g_fcBlocks = 0; g_redoCalls = rc0; g_redoSkips = rs0;
+    g_closedInit = ci; g_fpClear = fc;
+    free(r.rt.tmp); ResetRun();
+    // the swap with empty as EA's W reset writes it; the frees get the old buckets and count
+    RD(A(W) + 0xC4) = 0x1234; RD(A(W) + 0xC8) = 37; RD(A(W) + 0xCC) = 12; RD(A(W) + 0xD0) = 5; RD(A(W) + 0xD4) = 6; RD(A(W) + 0xD8) = 77;
+    DWORD ob = 0, on = 0; FpSwap(A(W), 0x114C900, 0x3F800000, 0x40000000, &ob, &on);
+    Chk(ob == 0x1234 && on == 37 && RD(A(W) + 0xC4) == 0x114C900 && RD(A(W) + 0xC8) == 1 && RD(A(W) + 0xCC) == 0
+        && RD(A(W) + 0xD0) == 0x3F800000 && RD(A(W) + 0xD4) == 0x40000000 && RD(A(W) + 0xD8) == 0, "G-519: W+0xC0 swapped with EA's empty, policy as EA's reset");
+    _aligned_free(W); _aligned_free(nodes); _aligned_free(blk); _aligned_free(cand); }
   SelfCheckDrive(objItems, nObj, w);
   // mismatch report: one changed slot is found and named
   { ResetRun(); SnapTake(objItems, 3, H_OBJ);
     float keep = RF(objItems[2].p + 0x28); RF(objItems[2].p + 0x28) = keep + 1.0f;
     int vs = 0; Chk(Verify(1 << H_OBJ, &vs) == 1 && vs == 6, "verify: one mismatch of six slots");
     RF(objItems[2].p + 0x28) = keep; }
+  SelfCheckP2(objItems, nObj, shItems, nSh, lItems, nLot, nCam, A(R), tab, idx, A(wm), w, ctl);
+  { LONG c0 = g_seamTaken, c1 = g_seamRestored, c2 = g_seamDropped, c3 = g_seamUndone;
+    SelfCheckP3();
+    SelfCheckR7();
+    g_seamTaken = c0; g_seamRestored = c1; g_seamDropped = c2; g_seamUndone = c3; }
 
   free(objItems); free(shItems); free(lItems); free(g_snap); g_snap = NULL; g_capSnap = 0;
   _aligned_free(svc); _aligned_free(objs); _aligned_free(comps); _aligned_free(realm); _aligned_free(shapes); _aligned_free(vec);
   _aligned_free(wm); _aligned_free(lots); _aligned_free(lotVec); _aligned_free(camSvc); _aligned_free(glue); _aligned_free(ctl);
   _aligned_free(R); _aligned_free(tab); _aligned_free(idx);
   ResetRun();
-  g_now = now0; g_reinsert = ri; g_lotMoved = lm; g_lockEnter = le; g_lockLeave = ll; g_beforeL = bl; g_afterL = al; g_verbose = savedVerbose; g_quiet = 0;
+  g_now = now0; g_reinsert = ri; g_lotMoved = lm; g_lockEnter = le; g_lockLeave = ll; g_beforeL = bl; g_afterL = al; g_verbose = savedVerbose; g_quiet = 0; g_inferred = savedInferred;
   Log("self-check: %s (%d checks, %d failed)", g_fails ? "FAIL" : "PASS", g_checks, g_fails);
   return !g_fails;
 }
 #pragma comment(linker, "/EXPORT:AtlasRebaseSelfCheck=_AtlasRebaseSelfCheck@16")
 extern "C" void CALLBACK AtlasRebaseSelfCheck(HWND, HINSTANCE, LPSTR, int) { SelfCheck(); }
+
+// P2 passes on fakes: scene models (V), rail track table, road elements, bridges, ponds (T), locomotion bodies (M);
+// round trips with every pass, EA's interpolation writing a model back mid-run, a one-way slide with the column load,
+// the camera velocities and its rollback, the dropped-column and unmapped refusals
+static void SetRun(int nDirs, float dx, float dz, const Win& w, Item** it, int* n, DWORD R, DWORD wm, DWORD rn) {
+  ResetRun(); RunState& r = g_r;
+  r.nDirs = nDirs; r.win[0] = w; r.d[0][0] = dx; r.d[0][1] = dz; r.win[1] = Moved(w, dx, dz); r.d[1][0] = -dx; r.d[1][1] = -dz;
+  for (int p = 0; p < PS_N; p++) { r.items[p] = it[p]; r.n[p] = n[p]; }
+  r.rt.R = R; r.rt.w = r.rt.h = 64; r.rt.idxN = 64 * 64; r.rt.tmp = (DWORD*)malloc(64 * 64 * 4);
+  r.rt.tabCopy = (DWORD*)malloc(64 * 64 * 4); r.rt.idxCopy = (DWORD*)malloc(64 * 64 * 4);
+  memcpy(r.rt.tabCopy, (const void*)(DWORD_PTR)RD(R + 8), 64 * 64 * 4); memcpy(r.rt.idxCopy, (const void*)(DWORD_PTR)RD(R + 0x18), 64 * 64 * 4);
+  r.rt.nCnt = 2 * 64; r.rt.cnt = (WORD*)malloc(r.rt.nCnt * 2);
+  r.wm = wm; r.rn = rn;
+}
+static void FreeRunTest() { free(g_r.rt.tmp); free(g_r.rt.tabCopy); free(g_r.rt.idxCopy); free(g_r.rt.cnt); g_r.rt.tmp = g_r.rt.tabCopy = g_r.rt.idxCopy = NULL; g_r.rt.cnt = NULL; }
+static void SnapAll(Item** it, int* n) { g_nSnap = 0; for (int p = 0; p < PS_N; p++) if (it[p]) SnapTake(it[p], n[p], -1); }
+static void PrecheckAll(Item** it, int* n, const Win& w, float dx, float dz, Pre* pr) { memset(pr, 0, sizeof *pr); for (int p = 0; p < PS_N; p++) if (it[p]) Precheck(it[p], n[p], w, dx, dz, -1, pr); }
+
+static void SelfCheckP2(Item* objItems, int nObj, Item* shItems, int nSh, Item* lItems, int nLot, int nCam, DWORD R, DWORD* tab, DWORD*, DWORD wm, const Win& w, BYTE* ctl) {
+  void (*mw)(DWORD, const float*) = g_modelWrite; void (*ef)(DWORD) = g_elemFix; void (*fl)(DWORD) = g_flood;
+  g_modelWrite = FakeModelWrite; g_elemFix = FakeElemFix; g_flood = FakeFlood;
+  // V: scene manager with 300 models (every 6th attached), node at model+8
+  const int NM = 300;
+  BYTE* som = Z(0x1040); BYTE* models = Z((size_t)NM * 0x220);
+  for (int i = 0; i < NM; i++) {
+    BYTE* m = models + i * 0x220;
+    *(DWORD*)(m + 0x10) = 9000 + i; *(DWORD*)(m + 0x100) = (i % 6 == 5) ? 1 : 0;
+    float* mat = (float*)(m + 0x80); mat[0] = mat[5] = mat[10] = mat[15] = 1.0f;
+    mat[12] = 120.0f + i * 5.25f; mat[13] = 3.5f; mat[14] = 640.0f + i * 0.5f;
+    DWORD b = (9000 + i) % 0x409; *(DWORD*)(m + 8) = *(DWORD*)(som + 4 + 4 * b); *(DWORD*)(som + 4 + 4 * b) = A(m + 8);
+  }
+  int attached = 0, nV = EnumModels(A(som), NULL, 0, &attached);
+  Chk(nV == NM - NM / 6 && attached == NM / 6, "models: roots listed, attached left to the writer");
+  Item* vItems = (Item*)calloc(nV + 1, sizeof(Item)); EnumModels(A(som), vItems, nV, &attached);
+  Chk(vItems[0].holder == H_MODEL && vItems[0].ox == RD(vItems[0].p + 0xB0), "models: gate value kept");
+  // LM: rail track hash (7 buckets, 3 tracks of 4 records) and the agent list (rail, stairs, a dead one, another kind)
+  BYTE* lm = Z(0x60); DWORD* bk = (DWORD*)Z(8 * 4); BYTE* tnodes = Z(3 * 0x18); BYTE* recs = Z(3 * 4 * 32);
+  *(DWORD*)(lm + 4) = A(bk); *(DWORD*)(lm + 8) = 7; bk[7] = 0xFFFFFFFF;
+  for (int t = 0; t < 3; t++) {
+    BYTE* nd = tnodes + t * 0x18; *(DWORD*)nd = 10 + t;
+    *(DWORD*)(nd + 4) = A(recs + t * 128); *(DWORD*)(nd + 8) = A(recs + t * 128 + 128);
+    for (int k = 0; k < 4; k++) { float* rc = (float*)(recs + t * 128 + k * 32); rc[0] = rc[3] = 500.0f + t * 40 + k; rc[1] = 2.0f; rc[2] = 900.0f + k * 3.25f; }
+    DWORD b = (10 + t) % 7; *(DWORD*)(nd + 0x14) = bk[b]; bk[b] = A(nd);
+  }
+  BYTE* agents = Z(4 * 0x48); BYTE* bodies = Z(4 * 0x160);
+  static const DWORD kVt[4] = { kVtRail, kVtStairs, kVtRail, 0x01027000 };
+  for (int i = 0; i < 4; i++) {
+    BYTE* ag = agents + i * 0x48; BYTE* bd = bodies + i * 0x160;
+    *(DWORD*)(ag + 0x10) = i == 2 ? 0 : 1; *(DWORD*)(ag + 0x30) = A(bd); *(DWORD*)bd = kVt[i];
+    float* f = (float*)(bd + 0x100); if (kVt[i] == kVtRail) { f[0] = f[3] = 610.25f; f[1] = 1; f[2] = 700.5f; }
+    if (kVt[i] == kVtStairs) { float* a = (float*)(bd + 0xD0); a[0] = a[3] = 300.5f; a[2] = 310.0f; float* b2 = (float*)(bd + 0xF0); b2[0] = b2[3] = 301.5f; b2[2] = 311.0f; }
+    *(DWORD*)(ag + 0x40) = i < 3 ? A(agents + (i + 1) * 0x48 + 0x40) : A(lm + 0x40);
+  }
+  *(DWORD*)(lm + 0x40) = A(agents + 0x40);
+  int otherBodies = 0, nM = EnumBodies(A(lm), NULL, 0, &otherBodies);
+  Chk(nM == 2 && otherBodies == 1, "bodies: rail and stairs listed, dead skipped, other kind counted");
+  Item* mItems = (Item*)calloc(nM + 1, sizeof(Item)); EnumBodies(A(lm), mItems, nM, &otherBodies);
+  int nTr = EnumTracks(A(lm), NULL, 0);
+  Chk(nTr == 12, "tracks: 3 x 4 records listed");
+  // RN: one spline, one intersection, one sticker, one bridge (its "object" is object 1's transform), two partitions,
+  // two terrain road records; WM+0x100: one pond with two lookup nodes
+  BYTE* rn = Z(0x130); BYTE* els = Z(4 * 0x1C0); DWORD* lists = (DWORD*)Z(4 * 4); BYTE* parts = Z(2 * 0x38); BYTE* trr = Z(2 * 16);
+  for (int i = 0; i < 4; i++) { lists[i] = A(els + i * 0x1C0); }
+  static const WORD kL[4] = { 0x30, 0x78, 0xD0, 0xF0 };
+  for (int i = 0; i < 4; i++) { *(DWORD*)(rn + kL[i]) = A(&lists[i]); *(DWORD*)(rn + kL[i] + 4) = A(&lists[i]) + 4; }
+  for (int i = 0; i < 3; i++) { float* e = (float*)(els + i * 0x1C0 + 0x30); for (int k = 0; k < 16; k++) e[k] = 400.0f + i * 50 + k * 1.5f; }
+  *(DWORD*)(els + 3 * 0x1C0 + 0x1B8) = objItems[1].p + 0x20;  // bridge reads x at +0x20 and "z" at +0x24 of object 1
+  *(DWORD*)(rn + 0x50) = A(parts); *(DWORD*)(rn + 0x74) = A(parts + 0x38);
+  *(DWORD*)(rn + 0x1C) = A(trr); *(DWORD*)(rn + 0x20) = A(trr) + 32;
+  BYTE* pond = Z(0x560); BYTE* pnodes = Z(2 * 0x28); DWORD* pondVec = (DWORD*)Z(4);
+  pondVec[0] = A(pond); *(DWORD*)(wm + 0x100) = A(pondVec); *(DWORD*)(wm + 0x104) = A(pondVec) + 4;
+  *(float*)(pond + 0x230) = 800.5f; *(float*)(pond + 0x234) = 820.25f;
+  float* gr = (float*)(pond + 0x524); gr[0] = 780; gr[1] = 800; gr[2] = 830; gr[3] = 840;
+  int* ir = (int*)(pond + 0x21C); ir[0] = 780; ir[1] = 800; ir[2] = 830; ir[3] = 840;
+  *(DWORD*)(pond + 0x480 + 0x5C) = A(pnodes); *(DWORD*)(pond + 0x480 + 0x60) = A(pnodes) + 2 * 0x28;
+  for (int k = 0; k < 2; k++) { float* q = (float*)(pnodes + k * 0x28); q[0] = 790.0f + k; q[1] = 805.0f; q[2] = 795.0f + k; q[3] = 810.0f; }
+  int nRd = EnumRoads(A(rn), NULL, 0), nPd = EnumPonds(wm, NULL, 0);
+  Chk(nRd == 4 && nPd == 3, "roads 4 (bridge last), pond 1 with 2 nodes");
+  Item* tItems = (Item*)calloc(nTr + nRd + nPd + 1, sizeof(Item));
+  EnumTracks(A(lm), tItems, nTr); EnumRoads(A(rn), tItems + nTr, nRd); EnumPonds(wm, tItems + nTr + nRd, nPd);
+  Chk(tItems[nTr + 3].holder == H_BRIDGE && tItems[nTr].a == 0 && tItems[nTr + 1].a == 1 && tItems[nTr + 2].a == 2, "roads: kinds and bridge order");
+  int nT = nTr + nRd + nPd;
+  for (int i = 0; i < nRd; i++) FakeElemFix(tItems[nTr + i].p);   // derived boxes as EA would have them
+  float bridgeBox0 = RF(A(els + 3 * 0x1C0 + 0x10));
+
+  // a record area for the routing graph in s3 docs/99 §1.2 form (P3 walks it): per chunk a u16 waypoint count and
+  // count record offsets, all to one record with no reference at +20
+  BYTE* rec = Z(64 * 64 * 32 + 16); *(DWORD*)(R + 0xC) = A(rec); *(DWORD*)(R + 0x10) = 64 * 64 * 32;
+  for (int c = 0; c < 64 * 64; c++) {
+    tab[c] = (DWORD)c * 32; BYTE* ch = rec + tab[c]; WORD k = (WORD)(1 + c % 9);
+    *(WORD*)ch = k; for (int i = 0; i < k; i++) ((WORD*)(ch + 2))[i] = 20;
+  }
+
+  Item* it[PS_N] = { objItems, shItems, vItems, tItems, NULL, mItems, NULL, lItems };
+  int n[PS_N] = { nObj, nSh, nV, nT, 0, nM, 0, nLot + nCam };
+  free(g_snap); g_capSnap = (nObj + nSh + nV + nT + nM + nLot + nCam) * kMaxSlots + 16; g_snap = (Snap*)calloc(g_capSnap, sizeof(Snap));
+  const int all = ((1 << H_N) - 1) | 0x100;
+  static const int kSt[][2] = { { 0, 0 }, { 32, 0 }, { -64, 96 } };
+  static const double kBu[] = { 0.0, 0.05, 8.0 };
+  for (int si = 0; si < 3; si++) for (int bi = 0; bi < 3; bi++) {
+    float dx = (float)kSt[si][0], dz = (float)kSt[si][1];
+    SetRun(dx || dz ? 2 : 1, dx, dz, w, it, n, R, wm, A(rn)); SnapAll(it, n);
+    Pre pr; PrecheckAll(it, n, w, dx, dz, &pr);
+    Chk(pr.inexact == 0 && pr.caught == 0, "P2 precheck clean");
+    g_fakeModelWrites = g_fakeElemFixes = 0; memset(parts, 0, 2 * 0x38); memset(trr, 0, 32);
+    int guard = 0, poked = 0;
+    while (!Slice(kBu[bi]) && ++guard < 100000) {
+      // EA's interpolation writes a streamed model back to its frame position between two slices
+      if (!poked && g_r.dir == 0 && g_r.step > PS_V && (dx || dz)) { poked = 1; RD(vItems[3].p + 0xB0) = vItems[3].ox; }
+    }
+    int vs = 0, mis = Verify(all, &vs);
+    char what[120]; _snprintf(what, sizeof what, "P2 bit-identical, step (%g, %g), budget %g (%d mismatches)", dx, dz, kBu[bi], mis); what[119] = 0;
+    Chk(guard < 100000 && mis == 0 && vs > 0, what);
+    int dirs = g_r.nDirs;
+    Chk(g_fakeModelWrites == nV * dirs, "V: every root model through the writer once per direction");
+    Chk(g_fakeElemFixes == (nRd) * dirs + (dirs == 2 ? 1 : 0), "T: each road element recomputed per direction, bridges once more after O");
+    Chk(RF(A(els + 3 * 0x1C0 + 0x10)) == bridgeBox0, "T: bridge box back from its object");
+    Chk(parts[0xC] == 1 && parts[0x38 + 0xC] == 1 && trr[0xC] == 1 && trr[16 + 0xC] == 1, "T: partitions and road records dirty");
+    Chk(g_r.st[0][PS_M].shifted == nM && g_r.st[0][PS_T].shifted == nT, "M and T: every item in the window shifted");
+    FreeRunTest();
+  }
+  // one-way slide (-32, 0): every holder moves by the step, the column that wrapped is EA's empty chunk, colours flooded,
+  // camera velocities zeroed; then the rollback puts everything back
+  { float dx = -32.0f, dz = 0.0f;
+    for (int j = 0; j < 8; j++) *(float*)(ctl + 0x7E0 + 4 * j) = 1.5f + j;
+    SetRun(1, dx, dz, w, it, n, R, wm, A(rn)); g_r.oneWay = 1; SnapAll(it, n);
+    Pre pr; PrecheckAll(it, n, w, dx, dz, &pr);
+    Chk(pr.dropped == 0 && pr.inexact == 0, "slide precheck: nothing in the dropped column");
+    char list[1024];
+    g_stubsMapped = 0; Chk(Unmapped(0, 0, 0, list, sizeof list) == (int)(sizeof kUnmapped / sizeof kUnmapped[0]), "slide: static unmapped list counted");
+    Chk(Unmapped(1, 1, 0, list, sizeof list) == (int)(sizeof kUnmapped / sizeof kUnmapped[0]) + 2 && strstr(list, "paddle boat"), "slide: live unmapped bodies and ponds counted");
+    g_stubsMapped = 1; Chk(Unmapped(0, 0, 0, list, sizeof list) == 0, "slide: nothing unmapped when the list is mapped");
+    { int inf = g_inferred; g_inferred = 0; Chk(Unmapped(0, 0, 2, list, sizeof list) == 1 && strstr(list, "stickers"), "slide: stickers unmapped with InferredSlots=0");
+      g_inferred = 1; Chk(Unmapped(0, 0, 2, list, sizeof list) == 0, "slide: stickers mapped with InferredSlots=1"); g_inferred = inf; }
+    g_fakeFloods = 0;
+    DWORD x0 = RD(objItems[3].p + 0x20), m0 = vItems[5].ox, t0 = RD(tItems[0].p), pz = RD(A(pond) + 0x21C);
+    int guard = 0; while (!Slice(0.05) && ++guard < 100000) {}
+    int vs = 0, mis = Verify(all, &vs);
+    char what[120]; _snprintf(what, sizeof what, "slide: every slot at its want value (%d mismatches of %d)", mis, vs); what[119] = 0;
+    Chk(mis == 0 && vs > 0, what);
+    Chk(RF(objItems[3].p + 0x20) == Flt(x0) - 32.0f && RF(vItems[5].p + 0xB0) == Flt(m0) - 32.0f && RF(tItems[0].p) == Flt(t0) - 32.0f && *(int*)(pond + 0x21C) == (int)pz - 32,
+        "slide: object, model, track point and pond rect moved by the step");
+    bool cleared = true, kept = true; DWORD rb = RD(R + 0xC);
+    const DWORD* tt = (const DWORD*)(DWORD_PTR)RD(R + 8);
+    for (int z = 0; z < 64; z++) { cleared &= *(WORD*)(DWORD_PTR)(rb + tt[z * 64 + 63]) == 0; kept &= *(WORD*)(DWORD_PTR)(rb + tt[z * 64 + 10]) != 0; }
+    Chk(g_r.cleared == 64 && cleared && kept && g_fakeFloods == 1, "slide: entered column cleared (count 0), the rest kept, colours flooded once");
+    Chk(tt[5] == tab[5] && g_r.rt.tabCopy[6] == tt[5], "slide: table rotated by one chunk");
+    Chk(g_r.velZeroed == 1 && *(float*)(ctl + 0x7E0) == 0.0f && *(float*)(ctl + 0x7FC) == 0.0f, "slide: camera velocities zeroed");
+    Chk(RollbackBody() == 1, "slide rollback: done");
+    for (int i = 0; i < g_nSnap; i++) g_snap[i].want = g_snap[i].old;
+    g_r.rollingBack = 1; vs = 0; mis = Verify(all, &vs);
+    bool tabBack = !memcmp((const void*)(DWORD_PTR)RD(R + 8), g_r.rt.tabCopy, 64 * 64 * 4), cntBack = true;
+    for (int c = 0; c < 64 * 64; c++) cntBack &= *(WORD*)(rec + tab[c]) == (WORD)(1 + c % 9);
+    Chk(mis == 0 && tabBack && cntBack && g_fakeFloods == 2 && *(float*)(ctl + 0x7E0) == 1.5f, "slide rollback: slots, table, counts and velocities back, flooded again");
+    FreeRunTest(); g_stubsMapped = 0; }
+  // dropped column: an object 10 m from the window's low x edge blocks a slide of -32
+  { float keep = RF(objItems[4].p + 0x20); RF(objItems[4].p + 0x20) = 10.0f;
+    ResetRun(); g_r.oneWay = 1;
+    Pre pr; PrecheckAll(it, n, w, -32.0f, 0.0f, &pr);
+    Chk(pr.dropped == 1 && pr.firstDrop && pr.firstDrop->p == objItems[4].p, "slide precheck: dropped-column item found");
+    memset(&pr, 0, sizeof pr); g_r.oneWay = 0; PrecheckAll(it, n, w, -32.0f, 0.0f, &pr);
+    Chk(pr.dropped == 0, "round trip: no dropped-column test");
+    RF(objItems[4].p + 0x20) = keep; ResetRun(); }
+  { const char* why;
+    Chk(!CheckStep(0, 0, &why, 1) && !strcmp(why, "slide-zero") && !CheckStep(4096, 0, &why, 1) && !strcmp(why, "slide-beyond-binade-step")
+        && CheckStep(-2048, 32, &why, 1) && CheckStep(4096, 0, &why, 0), "slide step rules"); }
+  *(DWORD*)(R + 0xC) = 0; *(DWORD*)(wm + 0x100) = 0; *(DWORD*)(wm + 0x104) = 0;
+  free(vItems); free(mItems); free(tItems);
+  _aligned_free(som); _aligned_free(models); _aligned_free(lm); _aligned_free(bk); _aligned_free(tnodes); _aligned_free(recs);
+  _aligned_free(agents); _aligned_free(bodies); _aligned_free(rn); _aligned_free(els); _aligned_free(lists); _aligned_free(parts); _aligned_free(trr);
+  _aligned_free(pond); _aligned_free(pnodes); _aligned_free(pondVec); _aligned_free(rec);
+  g_modelWrite = mw; g_elemFix = ef; g_flood = fl;
+}
 
 // ---- game addresses (TS3W.exe Steam 1.67) ----
 
@@ -684,6 +1345,8 @@ static const DWORD kLotVt = 0x01065268, kCamVt = 0x01045CF8, kChunkM = 0x01020C7
 static const DWORD aDispatch = 0x007D98C0, aAddRef = 0x005044C0, aRelease = 0x00692720, aQuery = 0x007D9810;
 static const DWORD aPauseSet = 0x00594300, aPauseClear = 0x00594330, aReinsert = 0x00681E40, aLotMoved = 0x00AB8CF0;
 static const DWORD aLockEnter = 0x004E16F0, aLockLeave = 0x004E17B0;
+static const DWORD aClosedInit = 0x006735C0, aFpFreeNodes = 0x00657650, aEaFree = 0x004E3F70, aFpEmpty = 0x0114C900, aFpLoad = 0x0107A538, aFpGrow = 0x00F98A58;
+static const DWORD kSomPP = 0x011D1CF8, kLocoPP = 0x011D9140, aFlood = 0x0066CE10;
 
 // every code byte below was read with capstone on the Steam 1.67 copy (2026-11-26); a differing byte = SKIP
 static const struct { DWORD a; BYTE n; BYTE b[14]; const char* what; } kShape[] = {
@@ -721,6 +1384,21 @@ static const struct { DWORD a; BYTE n; BYTE b[14]; const char* what; } kShape[] 
   { 0x0082F9A1, 3, { 0x8D, 0x4E, 0x54 }, "graph at routing world +0x54" },
   { 0x00829374, 11, { 0x8D, 0xBE, 0x18, 0x09, 0x00, 0x00, 0x68, 0xF0, 0x1C, 0x02, 0x01 }, "routing lock +0x918, counter 0x1021CF0" },
   { 0x0066CE40, 6, { 0x8B, 0x4E, 0x04, 0x89, 0x2C, 0x81 }, "colour index, u32 per chunk" },
+  { 0x00829C0E, 6, { 0x8D, 0x81, 0x60, 0x09, 0x00, 0x00 }, "world planner W at routing world +0x960" },
+  { 0x006540FB, 6, { 0x8D, 0x8E, 0xE0, 0x00, 0x00, 0x00 }, "FindClosest object W+0xE0 (init call 0x654101)" },
+  { 0x00652EB7, 3, { 0x39, 0x48, 0x28 }, "FindClosest block chunk key +0x28" },
+  { 0x0065479F, 6, { 0x8B, 0x45, 0x30, 0x89, 0x45, 0x34 }, "FindClosest gather empties candidates +0x30 / +0x34" },
+  { 0x00654A57, 7, { 0x81, 0x65, 0x2C, 0xFF, 0xFB, 0xFF, 0xFF }, "FindClosest gather clears flag 0x400" },
+  { 0x006735C0, 8, { 0x83, 0xC1, 0x04, 0xE9, 0x38, 0xFF, 0xFF, 0xFF }, "G-519 closed-list init 0x6735C0: add ecx, 4; jmp 0x673500" },
+  { 0x006735BB, 3, { 0xC2, 0x08, 0x00 }, "G-519 closed-list init body ret 8" },
+  { 0x006540E9, 10, { 0x55, 0x57, 0x8D, 0x4E, 0x18, 0xE8, 0xCD, 0xF4, 0x01, 0x00 }, "G-519 W init calls 0x6735C0(W+0x18; R, G)" },
+  { 0x00657F8D, 10, { 0xC7, 0x86, 0xC4, 0x00, 0x00, 0x00, 0x00, 0xC9, 0x14, 0x01 }, "G-519 W reset: W+0xC4 = empty buckets 0x114C900" },
+  { 0x00658091, 9, { 0x8D, 0x4C, 0x24, 0x18, 0xE8, 0xB6, 0xF5, 0xFF, 0xFF }, "G-519 W reset frees the old footprint nodes via 0x657650" },
+  { 0x00657650, 10, { 0x51, 0x33, 0xC0, 0x39, 0x44, 0x24, 0x0C, 0x89, 0x04, 0x24 }, "G-519 footprint node free 0x657650 (buckets, count)" },
+  { 0x006576D4, 3, { 0xC2, 0x08, 0x00 }, "G-519 footprint node free ret 8" },
+  { 0x004E3F70, 8, { 0x8B, 0x44, 0x24, 0x04, 0x85, 0xC0, 0x74, 0x0C }, "G-519 EA free 0x4E3F70 (cdecl)" },
+  { 0x0107A538, 4, { 0x00, 0x00, 0x80, 0x3F }, "G-519 footprint hash load factor 1.0" },
+  { 0x00F98A58, 4, { 0x00, 0x00, 0x00, 0x40 }, "G-519 footprint hash growth 2.0" },
   { 0x004E16F0, 8, { 0x53, 0x55, 0x56, 0x8B, 0xF1, 0x80, 0x7E, 0x24 }, "lock enter" },
   { 0x004E17B0, 8, { 0x83, 0x41, 0x20, 0xFF, 0x80, 0x79, 0x24, 0x00 }, "lock leave" },
   { 0x00C686CB, 12, { 0x8B, 0x83, 0xA0, 0x00, 0x00, 0x00, 0x8B, 0xB3, 0x9C, 0x00, 0x00, 0x00 }, "lot list WM+0x9C / +0xA0" },
@@ -736,7 +1414,49 @@ static const struct { DWORD a; BYTE n; BYTE b[14]; const char* what; } kShape[] 
   { 0x0096B551, 6, { 0x8B, 0x8E, 0xB0, 0x00, 0x00, 0x00 }, "camera edit +0xB0" },
   { 0x00973B62, 6, { 0xC7, 0x06, 0xF8, 0x5C, 0x04, 0x01 }, "camera controller vtable" },
   { 0x00971629, 7, { 0x0F, 0x28, 0x81, 0x70, 0x07, 0x00, 0x00 }, "camera target +0x770" },
+  // P2 (capstone, Steam 1.67 copy, 2026-11-26)
+  { 0x006FDE10, 6, { 0xA1, 0xF8, 0x1C, 0x1D, 0x01, 0xC3 }, "scene object manager global 0x11D1CF8" },
+  { 0x006FE3C0, 3, { 0x8D, 0x4E, 0x04 }, "scene buckets at SOM+4" },
+  { 0x006FE3D9, 3, { 0x83, 0xC0, 0xF8 }, "scene node at model+8" },
+  { 0x006FCF50, 9, { 0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF0, 0x8B, 0x45, 0x08 }, "scene model writer 0x6FCF50 (matrix arg)" },
+  { 0x00FF9818, 4, { 0xC0, 0x51, 0x6F, 0x00 }, "model vtable 0xFF97F8 +0x20 = 0x6F51C0" },
+  { 0x006F51C0, 8, { 0x8B, 0x81, 0xF8, 0x01, 0x00, 0x00, 0x3B, 0x81 }, "model writer compare entry" },
+  { 0x00654D83, 6, { 0x8B, 0x0D, 0x40, 0x91, 0x1D, 0x01 }, "locomotion manager global 0x11D9140" },
+  { 0x0083CEA7, 6, { 0x8B, 0x56, 0x08, 0x8B, 0x4E, 0x04 }, "rail track hash count +8, buckets +4" },
+  { 0x00D4E575, 3, { 0x8B, 0x40, 0x14 }, "rail track hash next +0x14" },
+  { 0x0083CEF3, 3, { 0x8D, 0x4B, 0x40 }, "locomotion agent list head +0x40" },
+  { 0x0083CF2C, 3, { 0x8B, 0x42, 0x40 }, "locomotion agent link +0x40" },
+  { 0x00839D75, 3, { 0x89, 0x41, 0x28 }, "locomotion body slot agent+0x30" },
+  { 0x00857236, 6, { 0xC7, 0x06, 0x90, 0x76, 0x02, 0x01 }, "rail body vtable 0x1027690" },
+  { 0x0085761C, 7, { 0x0F, 0x29, 0x86, 0x00, 0x01, 0x00, 0x00 }, "rail body point +0x100" },
+  { 0x00854BB8, 6, { 0xC7, 0x06, 0x90, 0x73, 0x02, 0x01 }, "stairs body vtable 0x1027390" },
+  { 0x00C625CC, 3, { 0x8D, 0x7E, 0x5C }, "road network WM+0x5C" },
+  { 0x0106EF6C, 4, { 0x20, 0x60, 0xB7, 0x00 }, "spline vtable +0x44 = 0xB76020" },
+  { 0x0106EE8C, 4, { 0x60, 0x18, 0xB7, 0x00 }, "intersection vtable +0x44 = 0xB71860" },
+  { 0x0106EEF4, 4, { 0x60, 0x18, 0xB7, 0x00 }, "sticker vtable +0x44 = 0xB71860" },
+  { 0x0106EDEC, 4, { 0xC0, 0x67, 0xB7, 0x00 }, "bridge vtable +0x44 = 0xB767C0" },
+  { 0x00B76020, 9, { 0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF0, 0x81, 0xEC, 0xD4 }, "spline recompute (thiscall, ret)" },
+  { 0x00B71860, 10, { 0x56, 0x8B, 0xF1, 0x8B, 0x06, 0x8B, 0x50, 0x4C, 0xFF, 0xD2 }, "intersection recompute (thiscall, ret)" },
+  { 0x00B767C0, 9, { 0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF0, 0x81, 0xEC, 0x74 }, "bridge recompute (thiscall, ret)" },
+  { 0x00B85078, 4, { 0x80, 0x7E, 0x0C, 0x00 }, "road partition dirty byte +0xC" },
+  { 0x00C6AFE6, 6, { 0x8B, 0x86, 0x04, 0x01, 0x00, 0x00 }, "pond list WM+0x100" },
+  { 0x0066CE10, 8, { 0x83, 0xEC, 0x38, 0x53, 0x55, 0x56, 0x57, 0x8B }, "routing colour flood 0x66CE10 (ret 4)" },
+  // P3, R-6: the world dirty byte WM+0x46 (set 0xC645F6, cleared 0xC6C072, tested at the head of 0xC6BCC0)
+  { 0x00C645F0, 9, { 0x8A, 0x44, 0x24, 0x04, 0x84, 0xC0, 0x88, 0x41, 0x46 }, "WM+0x46 set (0xC645F0)" },
+  { 0x00C6C06F, 7, { 0x8D, 0x7B, 0x48, 0xC6, 0x43, 0x46, 0x00 }, "WM+0x46 clear (0xC6C072)" },
+  { 0x00C6BCCA, 8, { 0x8B, 0xD9, 0x80, 0x7B, 0x46, 0x00, 0x56, 0x57 }, "WM+0x46 test before the rebuild (0xC6BCCC)" },
 };
+// P3 sites checked on their own: a mismatch turns that piece off, not the rebase
+static const BYTE kLoadEntry[8] = { 0x81, 0xEC, 0x10, 0x05, 0x00, 0x00, 0x53, 0x55 };   // WorldManager_LoadWorld 0xC6CF80: sub esp,0x510; push ebx; push ebp (thiscall, ret 8)
+static const DWORD aLoadWorld = 0x00C6CF80;
+static const struct { DWORD a; BYTE n; BYTE b[14]; const char* what; } kShapeGrid[] = {
+  { 0x0066F8E4, 9, { 0x89, 0x54, 0x24, 0x10, 0x8D, 0x6A, 0x30, 0x74, 0x17 }, "shoreline find: anchor G+0x30" },
+  { 0x0066F8F0, 13, { 0x8D, 0x49, 0x00, 0x39, 0x48, 0x10, 0x72, 0x07, 0x8B, 0xE8, 0x8B, 0x40, 0x04 }, "shoreline find: key +0x10, left +4" },
+  { 0x00D38B08, 14, { 0x8B, 0x30, 0x33, 0xD2, 0x57, 0x8B, 0x79, 0x08, 0x8B, 0xC6, 0xF7, 0xF7, 0x8B, 0x49 }, "blocked find: key mod count +0x364, buckets +0x360" },
+  { 0x00D38B1F, 13, { 0x74, 0x0B, 0x3B, 0x30, 0x74, 0x2E, 0x8B, 0x40, 0x08, 0x85, 0xC0, 0x75, 0xF5 }, "blocked find: key +0, next +8" },
+  { 0x0066FC44, 13, { 0x8B, 0x49, 0x04, 0x8B, 0x7E, 0x08, 0x0F, 0xAF, 0xC8, 0x03, 0x4C, 0x24, 0x0C }, "G cell index z * width (+4) + x" },
+};
+static int g_gridShape;
 static const int kShapeN = (int)(sizeof kShape / sizeof kShape[0]);
 
 static bool Readable(DWORD addr, SIZE_T n) { return AtlasReadable((DWORD_PTR)addr, n); }  // atlas_mem.h: every region the range spans
@@ -764,6 +1484,18 @@ static int ShapeCheck(const char** first) {
 #define T2(f, s, a, b)     ((DWORD(__fastcall*)(P, P, DWORD, DWORD))(DWORD_PTR)(f))((P)(s), 0, (DWORD)(a), (DWORD)(b))
 static void EaReinsert(DWORD realm, DWORD shape) { T1(aReinsert, realm, shape); }
 static void EaLotMoved(DWORD lot, const float* m) { T1(aLotMoved, lot, (DWORD)(DWORD_PTR)m); }
+// virtual calls: the model's own vtable +0x20 (0x6F51C0 / 0x6FCF50 [verified]; thiscall, aligned matrix, ret 4) and the
+// road element's +0x44 (0xB76020 / 0xB71860 / 0xB767C0 [verified]; thiscall, no argument, ret)
+static void EaModelWrite(DWORD m, const float* mat) { T1(RD(RD(m) + 0x20), m, (DWORD)(DWORD_PTR)mat); }
+static void EaElemFix(DWORD e) { ((DWORD(__fastcall*)(P, P))(DWORD_PTR)RD(RD(e) + 0x44))((P)(DWORD_PTR)e, 0); }
+static void EaFlood(DWORD R) { T1(aFlood, R + 0x14, R); }
+static void EaClosedInit(DWORD W) { T2(aClosedInit, W + 0x18, RD(W + 0x10), RD(W + 0x14)); }
+static void EaFpClear(DWORD W) {
+  DWORD b, n;
+  FpSwap(W, aFpEmpty, RD(aFpLoad), RD(aFpGrow), &b, &n);
+  T2(aFpFreeNodes, W + 0xC0, b, n);
+  if (n > 1) ((void(__cdecl*)(DWORD))(DWORD_PTR)aEaFree)(b);
+}
 // EA's 0x4E16F0 takes a pointer to an absolute GetTickCount deadline (EA passes 0x1021CF0 = -1, no deadline); ours is 2 s.
 // Called through the entry, so ts3native's [RouteAsync] / [Verify] detour of it runs as for EA's own callers.
 static int EaLockEnter(DWORD lock) { DWORD deadline = GetTickCount() + 2000; return (int)T1(aLockEnter, lock, (DWORD)(DWORD_PTR)&deadline); }
@@ -865,6 +1597,18 @@ static const volatile LONG* MonoState() {
   return p && p[0] >= 8 ? p : NULL;
 }
 static bool MonoBusy() { const volatile LONG* p = MonoState(); return p && p[0x38 / 4] == 3; }
+// the slice the sim thread would claim needs the main thread: pass V or T next in a run, or V / T items to restore in a
+// rollback
+static bool MainOnlyPending() {
+  const RunState& r = g_r;
+  if (r.rollingBack) {
+    for (int d = 0; d < 2; d++) if (r.st[d][PS_V].slices || r.st[d][PS_T].slices) return true;
+    return false;
+  }
+  if (r.dir >= r.nDirs) return false;
+  int p = PassAt(r.dir, r.step);
+  return (p == PS_V && r.n[PS_V]) || (p == PS_T && r.n[PS_T]);
+}
 static int Drive() {
   RunState& r = g_r;
   double t0 = g_now(), tFrame = t0; LONG fr = g_frame();
@@ -885,6 +1629,14 @@ static int Drive() {
       if (InterlockedCompareExchange(&g_job, 3, 1) != 1 && InterlockedCompareExchange(&g_job, 3, 0) != 0) continue;
       if (late) { Log("ERROR ceiling: %.0f ms in the %s without finishing, at dir %d pass %s cursor %d", now - t0, r.rollingBack ? "rollback" : "run", r.dir, PassTag(), r.cursor); return 2; }
       if (!r.wrote && !r.rollingBack) return 1;
+      // V and T call EA's main-thread writers (model writer, road recompute): never on the sim thread. A run stops and
+      // rolls back; a rollback that has V or T work waits for the main thread (the ceiling marks the session damaged)
+      if (MainOnlyPending()) {
+        InterlockedExchange(&g_job, 0);
+        if (!r.rollingBack) { r.abortWhy = "main-only-pass-on-sim"; Log("ERROR fallback refused: pass %s needs the main thread (dir %d cursor %d); rolling back", PassTag(), r.dir, r.cursor); break; }
+        if (!r.rbMainWait++) Log("rollback waits for the main thread: scene models or road elements to rewrite (no sim-thread fallback)");
+        Sleep(1); break;
+      }
       sim = true; break;
     }
     if (sim) {
@@ -928,12 +1680,17 @@ static const char* Workers(int* code) {
 // refused. Drain(0): release. Drain(2): world quit (release, then the leak check line). Called from the script task on the
 // sim thread, one poll per tick, so a running job can finish.
 static LONG g_runs;
-static Item* g_items[3]; // O, P, L lists of the current run
+static Item* g_items[6]; // O, P, L, V, T, M lists of the current run
 static int DrainImpl(int op) {
   if (op == 2) {
     DrainImpl(0);
-    int live = (g_items[0] != NULL) + (g_items[1] != NULL) + (g_items[2] != NULL) + (g_snap != NULL) + (g_r.rt.tmp != NULL) + (g_r.rt.tabCopy != NULL) + (g_r.rt.idxCopy != NULL);
+    int live = (g_snap != NULL) + (g_r.rt.tmp != NULL) + (g_r.rt.tabCopy != NULL) + (g_r.rt.idxCopy != NULL) + (g_r.rt.cnt != NULL);
+    for (int i = 0; i < 6; i++) live += g_items[i] != NULL;
     Log("world quit: runs %ld, live lists %d, snapshot slots %d, park mapping %s, busy %ld", g_runs, live, g_nSnap, g_park ? "held" : "released", g_busy);
+    Log("world quit P3: seam stash %d records (taken %ld, restored %ld, dropped %ld, undone %ld), shift (%d, %d), epoch %ld, R-6 rebuilds seen %ld, load resets %ld",
+        g_nSeam, g_seamTaken, g_seamRestored, g_seamDropped, g_seamUndone, g_shift[0], g_shift[1], g_epoch, g_r6Seen, g_loadResets);
+    SeamFreeAll("world quit"); g_shift[0] = g_shift[1] = 0; g_epoch = 0; g_fpSet = 0;
+    if (g_r7On) { R7Counters("world quit"); R7Reset("world quit"); }
     return live;
   }
   if (!op) {
@@ -958,15 +1715,16 @@ static int DrainImpl(int op) {
 }
 
 static void FreeRun() {
-  for (int i = 0; i < 3; i++) { free(g_items[i]); g_items[i] = NULL; }
+  for (int i = 0; i < 6; i++) { free(g_items[i]); g_items[i] = NULL; }
   free(g_snap); g_snap = NULL; g_capSnap = g_nSnap = 0;
-  free(g_r.rt.tmp); free(g_r.rt.tabCopy); free(g_r.rt.idxCopy);
+  free(g_r.rt.tmp); free(g_r.rt.tabCopy); free(g_r.rt.idxCopy); free(g_r.rt.cnt);
   memset(&g_r, 0, sizeof g_r);
 }
 
 // 1 pass, 0 fail, < 0 refused (nothing written), -99 fault (world may be damaged)
-static int Session(int dx, int dz) {
-  RunState& r = g_r; memset(&r, 0, sizeof r); r.lastAtomic = -1; g_mis = 0; g_nSnap = 0;
+// oneWay: 0 identity or round trip, 1 slide, 2 slide dry run (stops after the precheck)
+static int Session(int dx, int dz, int oneWay) {
+  RunState& r = g_r; memset(&r, 0, sizeof r); r.lastAtomic = -1; g_mis = 0; g_nSnap = 0; r.oneWay = oneWay;
   const char* why = NULL;
   double t0 = g_now(); LONG f0 = Frame();
   DWORD wm = RD(kWorldMgrPP), rw = RD(kRoutingWorldPP), svc = RD(kObjSvcPP), pw = RD(kPhysWorldPP), cs = RD(kCamSvcPP), bit = RD(kTransformBitP);
@@ -982,33 +1740,69 @@ static int Session(int dx, int dz) {
   if (w <= 0 || h <= 0 || w > 1024 || h > 1024 || w != h) { Log("RESULT REFUSED graph-shape w %d h %d (square only, docs/99 §1.2 quirk)", w, h); return -1; }
   float ox = RF(wm + 0xB4), oz = RF(wm + 0xB8);
   Win win = { ox, ox + 32.0f * w, oz, oz + 32.0f * h };
-  r.nDirs = (dx || dz) ? 2 : 1;
+  r.nDirs = oneWay ? 1 : (dx || dz) ? 2 : 1;
   r.win[0] = win; r.d[0][0] = (float)dx; r.d[0][1] = (float)dz;
   r.win[1] = Moved(win, (float)dx, (float)dz); r.d[1][0] = (float)-dx; r.d[1][1] = (float)-dz;
   r.wm = wm;
-  Log("gate in: mode %s step (%d, %d) window x [%g, %g) z [%g, %g), frame %ld, SliceMs %d", r.nDirs == 2 ? "roundtrip" : "identity", dx, dz,
+  r.G = g_gridKeys && g_gridShape ? rw + 0x8C : 0;   // water and footprint grid G (s3 docs/100 §2)
+  Log("gate in: mode %s step (%d, %d) window x [%g, %g) z [%g, %g), frame %ld, SliceMs %d", oneWay == 2 ? "slide-check" : oneWay ? "slide" : r.nDirs == 2 ? "roundtrip" : "identity", dx, dz,
       win.x0, win.x1, win.z0, win.z1, f0, g_sliceMs);
   // lists
-  int nonRoot = 0, other = 0;
+  int nonRoot = 0, other = 0, attached = 0, otherBodies = 0;
+  DWORD som = RD(kSomPP), lm = RD(kLocoPP), rn = RD(wm + 0x5C);
+  r.rn = rn;
   int nO = EnumObjects(svc, bit, NULL, 0, &nonRoot), nP = EnumShapes(realm, NULL, 0), nL = EnumLots(wm, kLotVt, NULL, 0, &other), nC = EnumCams(cs, kCamVt, NULL, 0);
-  if (nO < 0 || nP < 0 || nL < 0 || nC < 0) { Log("RESULT REFUSED list-shape objects %d shapes %d lots %d camera %d", nO, nP, nL, nC); return -1; }
+  int nV = EnumModels(som, NULL, 0, &attached), nTr = EnumTracks(lm, NULL, 0), nRd = EnumRoads(rn, NULL, 0), nPd = EnumPonds(wm, NULL, 0), nM = EnumBodies(lm, NULL, 0, &otherBodies);
+  // R-7: terrain cells join T only with every key site on; the owner comes from the key builds (0 = none seen yet)
+  DWORD cellOwner = g_r7On ? g_r7Owner : 0;
+  int nCe = 0;
+  if (g_r7On) {
+    nCe = EnumCells(cellOwner, NULL, 0);
+    if (nCe < 0 || !cellOwner) { g_r7Refused++; Log("R-7: terrain cells not shifted this run (%s, owner 0x%08lX)", cellOwner ? R7CellWhy(nCe) : "r7-no-owner", cellOwner); nCe = 0; cellOwner = 0; }
+  }
+  if (nO < 0 || nP < 0 || nL < 0 || nC < 0 || nV < 0 || nTr < 0 || nRd < 0 || nPd < 0 || nM < 0) {
+    Log("RESULT REFUSED list-shape objects %d shapes %d lots %d camera %d models %d tracks %d roads %d ponds %d bodies %d", nO, nP, nL, nC, nV, nTr, nRd, nPd, nM); return -1; }
   g_items[0] = (Item*)calloc(nO + 1, sizeof(Item)); g_items[1] = (Item*)calloc(nP + 1, sizeof(Item)); g_items[2] = (Item*)calloc(nL + nC + 1, sizeof(Item));
-  g_capSnap = (nO + nP + nL + nC) * kMaxSlots + 16; g_snap = (Snap*)calloc(g_capSnap, sizeof(Snap));
-  r.rt.R = R; r.rt.lock = rw + 0x918; r.rt.w = w; r.rt.h = h;
+  g_items[3] = (Item*)calloc(nV + 1, sizeof(Item)); g_items[4] = (Item*)calloc(nTr + nRd + nPd + nCe + 1, sizeof(Item)); g_items[5] = (Item*)calloc(nM + 1, sizeof(Item));
+  // slots per holder at most: object, shape, camera, model 2; track 3; lot 16; road 8; pond 10 (nodes 4); body 6
+  g_capSnap = 2 * (nO + nP + nC + nV + nCe) + 3 * nTr + 16 * nL + 8 * nRd + 10 * nPd + 6 * nM + 16; g_snap = (Snap*)calloc(g_capSnap, sizeof(Snap));
+  r.rt.R = R; r.rt.lock = rw + 0x918; r.rt.w = w; r.rt.h = h; r.rt.W = RD(rw + 0x960);
   r.rt.tmp = (DWORD*)malloc((size_t)w * h * 4); r.rt.tabCopy = (DWORD*)malloc((size_t)w * h * 4);
   DWORD ib = RD(R + 0x18), ie = RD(R + 0x1C);
   r.rt.idxN = ib && ie > ib ? (int)((ie - ib) / 4) : 0;
   r.rt.idxCopy = r.rt.idxN ? (DWORD*)malloc((size_t)r.rt.idxN * 4) : NULL;
-  if (!g_items[0] || !g_items[1] || !g_items[2] || !g_snap || !r.rt.tmp || !r.rt.tabCopy || (r.rt.idxN && !r.rt.idxCopy)) { Log("RESULT REFUSED out-of-memory"); return -1; }
+  r.rt.nCnt = oneWay ? (dx ? (abs(dx) / 32) * h : 0) + (dz ? (abs(dz) / 32) * w : 0) : 0;
+  r.rt.cnt = r.rt.nCnt ? (WORD*)malloc((size_t)r.rt.nCnt * 2) : NULL;
+  if (!g_items[0] || !g_items[1] || !g_items[2] || !g_items[3] || !g_items[4] || !g_items[5] || !g_snap || !r.rt.tmp || !r.rt.tabCopy || (r.rt.idxN && !r.rt.idxCopy) || (r.rt.nCnt && !r.rt.cnt)) { Log("RESULT REFUSED out-of-memory"); return -1; }
   r.n[PS_O] = EnumObjects(svc, bit, g_items[0], nO, &nonRoot); r.items[PS_O] = g_items[0];
   r.n[PS_P] = EnumShapes(realm, g_items[1], nP); r.items[PS_P] = g_items[1];
   int l = EnumLots(wm, kLotVt, g_items[2], nL, &other), c = EnumCams(cs, kCamVt, g_items[2] + nL, nC);
   r.n[PS_L] = l + c; r.items[PS_L] = g_items[2];
-  if (r.n[PS_O] != nO || r.n[PS_P] != nP || l != nL || c != nC) { Log("RESULT REFUSED list-changed objects %d/%d shapes %d/%d lots %d/%d camera %d/%d", r.n[PS_O], nO, r.n[PS_P], nP, l, nL, c, nC); return -1; }
+  r.n[PS_V] = EnumModels(som, g_items[3], nV, &attached); r.items[PS_V] = g_items[3];
+  int tr = EnumTracks(lm, g_items[4], nTr), rds = EnumRoads(rn, g_items[4] + nTr, nRd), pd = EnumPonds(wm, g_items[4] + nTr + nRd, nPd);
+  int ce = nCe ? EnumCells(cellOwner, g_items[4] + nTr + nRd + nPd, nCe) : 0;
+  r.n[PS_T] = tr + rds + pd + (ce > 0 ? ce : 0); r.items[PS_T] = g_items[4];
+  r.n[PS_M] = EnumBodies(lm, g_items[5], nM, &otherBodies); r.items[PS_M] = g_items[5];
+  if (ce != nCe) { Log("RESULT REFUSED list-changed terrain cells %d/%d (R-7)", ce, nCe); return -1; }
+  if (r.n[PS_O] != nO || r.n[PS_P] != nP || l != nL || c != nC || r.n[PS_V] != nV || tr != nTr || rds != nRd || pd != nPd || r.n[PS_M] != nM) {
+    Log("RESULT REFUSED list-changed objects %d/%d shapes %d/%d lots %d/%d camera %d/%d models %d/%d tracks %d/%d roads %d/%d ponds %d/%d bodies %d/%d", r.n[PS_O], nO, r.n[PS_P], nP, l, nL, c, nC,
+        r.n[PS_V], nV, tr, nTr, rds, nRd, pd, nPd, r.n[PS_M], nM); return -1; }
+  // R-7: every listed cell gets its side-table entry (source = its x / z now) before anything is written
+  if (nCe) {
+    int added = 0;
+    for (int i = 0; i < r.n[PS_T]; i++) if (r.items[PS_T][i].holder == H_CELL) { DWORD cp = r.items[PS_T][i].p; if (!R7Add(cp, (int)RD(cp + 4), (int)RD(cp + 8))) { g_r7Refused++; Log("RESULT REFUSED r7-table-full: %ld entries, cell %d of %d; nothing written", g_r7N, added, nCe); return -1; } added++; }
+    Log("lists R-7: terrain cells %d (owner 0x%08lX), side table %ld entries", nCe, cellOwner, g_r7N);
+  }
   memcpy(r.rt.tabCopy, (const void*)(DWORD_PTR)RD(R + 8), (size_t)w * h * 4);
   if (r.rt.idxN) memcpy(r.rt.idxCopy, (const void*)(DWORD_PTR)ib, (size_t)r.rt.idxN * 4);
-  SnapTake(r.items[PS_O], r.n[PS_O], -1); SnapTake(r.items[PS_P], r.n[PS_P], -1);
-  if (SnapTake(r.items[PS_L], r.n[PS_L], -1) < 0) { Log("RESULT REFUSED snapshot-full"); return -1; }
+  int full = 0;
+  static const int kSnapOrder[6] = { PS_O, PS_P, PS_V, PS_T, PS_M, PS_L };
+  for (int i = 0; i < 6; i++) full |= SnapTake(r.items[kSnapOrder[i]], r.n[kSnapOrder[i]], -1) < 0;
+  if (full) { Log("RESULT REFUSED snapshot-full (%d slots)", g_capSnap); return -1; }
+  int ponds = 0, bridges = 0;
+  for (int i = 0; i < r.n[PS_T]; i++) { ponds += r.items[PS_T][i].holder == H_POND; bridges += r.items[PS_T][i].holder == H_BRIDGE; }
+  Log("lists P2: scene models %d roots (%d attached left to EA's writer), rail track points %d, road elements %d (bridges %d), ponds %d (with lookup nodes %d), locomotion bodies %d (other kinds %d)",
+      r.n[PS_V], attached, tr, rds - bridges, bridges, ponds, pd - ponds, r.n[PS_M], otherBodies);
   LONG drops0 = (LONG)RD(tree + 0x14);
   float root = RF(tree + 0xC);
   Log("lists: objects %d roots (%d children left), shapes %d, lots %d (%d other nodes), camera slots %d, chunks %d x %d, colour index %d, slots %d, %.2f ms",
@@ -1024,12 +1818,41 @@ static int Session(int dx, int dz) {
   }
   Log("precheck: exact %d, inexact %d, caught on the way back %d, outside the window %d, physics root %g m, outside the root after the step %d",
       pr.exact, pr.inexact, pr.caught, pr.outside, root, rootOut);
+  if (oneWay) {
+    int stickers = 0; for (int i = 0; i < r.n[PS_T]; i++) stickers += r.items[PS_T][i].holder == H_ROAD && r.items[PS_T][i].a == 2;
+    char list[1536]; int un = Unmapped(otherBodies, ponds, stickers, list, sizeof list);
+    Log("precheck slide: dropped column items %d, unmapped holders %d%s%s", pr.dropped, un, un ? ": " : "", list);
+    if (pr.dropped) {
+      const Item* d = pr.firstDrop;
+      Log("RESULT REFUSED dropped-column-occupied: %d items, first %s id 0x%016I64X; nothing written", pr.dropped, kHolder[d->holder], d->id);
+      return -9;
+    }
+    // R-6: a graph changed since the last slide was rebuilt by EA (the stash refers to records that are gone); while
+    // WM+0x46 is set EA rebuilds the whole graph at the next save (0xC6BCCC -> 0xC6BE53), so a slide now would be undone
+    Fp fp = FpOf(R, w * h);
+    if (g_fpSet && !FpSame(fp, g_fp)) {
+      g_r6Seen++; g_fpSet = 0;
+      Log("R-6: routing graph rebuilt since the last slide (table 0x%08lX -> 0x%08lX, records 0x%08lX -> 0x%08lX, hash %08lX -> %08lX)", g_fp.tab, fp.tab, g_fp.area, fp.area, g_fp.hash, fp.hash);
+      SeamFreeAll("stale after an EA rebuild (R-6)");
+    }
+    if (*(volatile BYTE*)(DWORD_PTR)(wm + 0x46)) { Log("RESULT REFUSED routing-rebuild-pending: WM+0x46 is set (EA rebuilds the whole routing graph at the next save, R-6); nothing written"); return -12; }
+    SeamScan(R, w, h, &r.seamBad0, &r.seamAlias);
+    int gs = 0, gb = 0;
+    if (r.G) { ShoreWalk(r.G, 0, w, h, dx / 32, dz / 32, &gs, NULL); BlockedRekey(r.G, 0, (int)RD(r.G + 4), (int)RD(r.G + 8), dx / 4, dz / 4, &gb, NULL); }
+    Log("precheck slide P3: seam bounds scan bad %d, aliasing %d; seam stash %d; G keys %s, in the dropped column: shoreline %d, blocked %d", r.seamBad0, r.seamAlias, g_nSeam, r.G ? "on" : "off", gs, gb);
+    if (gs || gb) { Log("RESULT REFUSED grid-keys-in-dropped-column: shoreline %d, blocked %d (EA's erase not called); nothing written", gs, gb); return -13; }
+    if (un) { Log("RESULT REFUSED one-way-unmapped: %d holders would stay in the old frame; nothing written", un); return -10; }
+    if (oneWay == 2) { Log("RESULT CHECKED slide step (%d, %d): the precheck passes; nothing written (dry run)", dx, dz); return -11; }
+  }
   if (pr.inexact || pr.caught || rootOut) {
     if (pr.first) Log("RESULT REFUSED binade: first %s id 0x%016I64X field +0x%X value %.9g (inexact %d, caught %d, root %d); nothing written",
                       kHolder[pr.first->holder], pr.first->id, pr.firstOff, pr.firstV, pr.inexact, pr.caught, rootOut);
     else Log("RESULT REFUSED physics-root: %d shapes would leave [0, %g]; nothing written", rootOut, root);
     return -5;
   }
+  // T5 byte compare of a round trip: R's record area and the G maps hash the same after it
+  DWORD hR0 = 0, hG0 = 0; int g0s = 0, g0b = 0;
+  if (!oneWay && r.nDirs == 2) { hR0 = AreaHash(R); if (r.G) hG0 = GridHash(r.G, &g0s, &g0b); }
   // slices
   InterlockedExchange(&g_job, 0); g_lastFrame = -1; g_sameFrame = 0; g_sliceWorst = 0; g_sliceWorstPass = -1;
   r.camSkip = 0;
@@ -1037,23 +1860,40 @@ static int Session(int dx, int dz) {
   if (d == 1) { Log("RESULT REFUSED main-not-running: frame %ld frozen for %d ms before the first slice; nothing written", Frame(), g_fallbackMs); return -6; }
   // verify; the camera (main-thread state) was compared inside the L slice (AfterL)
   bool ran = r.done && !r.fault && !r.abortWhy && d == 0;
-  int slots = 0, mis = ran ? Verify((1 << H_OBJ) | (1 << H_SHAPE) | (1 << H_LOT) | 0x100, &slots) : 0;
+  const int kAllButCam = ((1 << H_N) - 1) & ~(1 << H_CAM);
+  int slots = 0, mis = ran ? Verify(kAllButCam | 0x100, &slots) : 0;
   mis += r.camMis; slots += r.camSlots;
+  if (ran && !oneWay && r.nDirs == 2) {
+    int g1s = 0, g1b = 0; DWORD hR1 = AreaHash(R), hG1 = r.G ? GridHash(r.G, &g1s, &g1b) : 0;
+    Log("bytes: routing records %08lX -> %08lX, G %s %08lX -> %08lX (shoreline %d -> %d, blocked %d -> %d): %s", hR0, hR1, r.G ? "keys" : "off", hG0, hG1, g0s, g1s, g0b, g1b,
+        hR0 == hR1 && hG0 == hG1 ? "equal" : "DIFFER");
+    if (hR0 != hR1 || hG0 != hG1) mis++;
+  }
   LONG drops = (LONG)RD(tree + 0x14);
   if (drops != drops0) Log("ERROR physics tree drop count %ld -> %ld: %ld shapes left the tree", drops0, drops, drops - drops0);
   Log("gate out: %.2f ms, frames %ld, slices %d (main %d, sim %d, reposts %d), worst slice %.2f ms (pass %s), finish on sim %d", g_now() - t0, Frame() - f0, r.slices,
       r.slicesMain, r.simSlices, r.reposts, g_sliceWorst, g_sliceWorstPass >= 0 ? kPass[g_sliceWorstPass].tag : "-", r.simSlices > 0);
   if (g_mis > 20) Log("MISMATCH and %d more", g_mis - 20);
   Log("verify: slots %d, mismatches %d, physics drops %ld", slots, mis, drops - drops0);
-  const char* mode = r.nDirs == 2 ? "roundtrip" : "identity";
-  if (ran && !mis && drops == drops0 && !r.workerWoke) { Log("RESULT PASS %s step (%d, %d) slots %d", mode, dx, dz, slots); return 1; }
+  if (g_fcReset) Log("FindClosest: %ld marks, %ld cached search areas marked stale (FindClosestReset=1)", g_fcCalls, g_fcBlocks);
+  Log("G-519: %ld closed-list rebuilds with footprint-hash clears, %ld skipped (W 0x%08X)", g_redoCalls, g_redoSkips, r.rt.W);
+  const char* mode = oneWay ? "slide" : r.nDirs == 2 ? "roundtrip" : "identity";
+  if (oneWay) Log("slide: routing chunks cleared %d (entered column empty, colours flooded), camera velocities zeroed %d", r.cleared, r.velZeroed);
+  if (ran && !mis && drops == drops0 && !r.workerWoke) {
+    if (oneWay) {
+      SeamCommit(); g_shift[0] += dx; g_shift[1] += dz; g_epoch++; g_fp = FpOf(R, w * h); g_fpSet = 1;
+      Log("window: shift (%d, %d), epoch %ld, seam stash %d records (taken %ld, restored %ld, dropped %ld)", g_shift[0], g_shift[1], g_epoch, g_nSeam, g_seamTaken, g_seamRestored, g_seamDropped);
+    }
+    Log("RESULT PASS %s step (%d, %d) slots %d", mode, dx, dz, slots); return 1;
+  }
   // FAIL: every snapshot value back, as one more slice under the same rules
   const char* fwhy = r.fault ? "fault" : r.abortWhy ? r.abortWhy : d == 2 ? "ceiling" : r.workerWoke ? "route-worker-woke" : "mismatch";
   Log("rollback: %s at dir %d pass %s cursor %d", fwhy, r.dir, PassTag(), r.cursor);
   int mis0 = g_mis; r.rollingBack = 1;
   int rd = Drive();
   bool rbOk = rd == 0 && r.rbOk && !r.rbFault;
-  int rs = 0, left = rbOk ? Verify((1 << H_OBJ) | (1 << H_SHAPE) | (1 << H_LOT) | 0x100, &rs) : -1;
+  for (int i = 0; i < g_nSnap; i++) g_snap[i].want = g_snap[i].old;   // after a rollback every slot is its gate value
+  int rs = 0, left = rbOk ? Verify(kAllButCam | 0x100, &rs) : -1;
   if (g_mis - mis0 > 20) Log("MISMATCH and %d more", g_mis - mis0 - 20);
   Log("rollback %s: slots %d, mismatches after %d", rbOk ? "done" : rd == 2 ? "stopped at the ceiling" : r.rbFault ? "faulted" : "incomplete (lock)", rs, left);
   if (!rbOk || left) SetDamaged("rollback did not restore every value");
@@ -1064,11 +1904,11 @@ static int Session(int dx, int dz) {
   return 0;
 }
 
-static int RunImpl(int dx, int dz) {
+static int RunImpl(int dx, int dz, int oneWay) {
   if (!g_enabled || !g_shapeOk) { Log("RESULT REFUSED off"); return -1; }
   if (g_damaged) { Log("RESULT REFUSED damaged (an earlier fault or a failed rollback)"); return -1; }
   const char* why;
-  if (!CheckStep(dx, dz, &why)) { Log("RESULT REFUSED %s (dx %d dz %d)", why, dx, dz); return -1; }
+  if (!CheckStep(dx, dz, &why, oneWay)) { Log("RESULT REFUSED %s (dx %d dz %d)", why, dx, dz); return -1; }
   if (GetCurrentThreadId() != RD(kSimIdP)) { Log("RESULT REFUSED not-sim-thread"); return -1; }
   if (InterlockedExchange(&g_busy, 1)) { Log("RESULT REFUSED busy"); return -1; }
   int code; const char* w = Workers(&code);
@@ -1079,13 +1919,14 @@ static int RunImpl(int dx, int dz) {
   int r = -99;
   __try {
     T1(aPauseSet, kClock, 8);
-    __try { r = Session(dx, dz); }
+    __try { r = Session(dx, dz, oneWay); }
     __except (Fault("gate", GetExceptionInformation())) { r = -99; Log("RESULT FAIL fault in the gate (damaged; do not save)"); }
   } __finally {  // any exception type: unpause, free, not busy
     T1(aPauseClear, kClock, 8);
     FreeRun();
     InterlockedExchange(&g_busy, 0);
   }
+  if (g_r7On) R7Counters("run end");
   return r;
 }
 
@@ -1105,11 +1946,13 @@ static void SelfCheckDrive(const Item* objItems, int nObj, const Win& w) {
   if (!g_ev) g_ev = CreateEventW(NULL, FALSE, FALSE, NULL);
   g_fakeMainEv = CreateEventW(NULL, FALSE, FALSE, NULL); g_fakeMainQuit = 0;
   HANDLE t = CreateThread(NULL, 0, FakeMain, NULL, 0, NULL);
-  for (int k = 0; k < 2; k++) {
-    // k 0: the main thread runs jobs but the frame never moves (give-backs); k 1: it runs nothing before the first write
+  for (int k = 0; k < 3; k++) {
+    // k 0: the main thread runs jobs but the frame never moves (give-backs); k 1: it runs nothing before the first write;
+    // k 2: no main thread, a write already done and pass V next: the fallback must not run V on the sim thread
     ResetRun(); RunState& r = g_r;
     r.nDirs = 2; r.win[0] = w; r.d[0][0] = 32; r.win[1] = Moved(w, 32, 0); r.d[1][0] = -32;
     r.items[PS_O] = (Item*)objItems; r.n[PS_O] = nObj;
+    if (k == 2) { r.items[PS_V] = (Item*)objItems; r.n[PS_V] = 1; r.step = PS_V; r.wrote = 1; }
     SnapTake(objItems, nObj, -1);
     InterlockedExchange(&g_job, 0); g_lastFrame = -1; g_sameFrame = 0; g_fakeRuns = 0; g_fakeMainOn = k == 0;
     double t0 = QpcNow(); int d = Drive(); double ms = QpcNow() - t0;
@@ -1117,6 +1960,9 @@ static void SelfCheckDrive(const Item* objItems, int nObj, const Win& w) {
       int vs = 0;
       Chk(d == 0 && r.done && r.simSlices > 0 && r.slicesMain >= 1 && g_fakeRuns > 1 && ms < 5000, "driver: frozen frame with give-backs falls back to the sim thread and ends");
       Chk(Verify(1 << H_OBJ, &vs) == 0 && vs > 0, "driver: round trip exact after the fallback");
+    } else if (k == 2) {
+      Chk(d == 0 && r.abortWhy && !strcmp(r.abortWhy, "main-only-pass-on-sim") && r.simSlices == 0 && r.st[0][PS_V].slices == 0,
+          "driver: the sim-thread fallback stops before V (main-thread writers) and asks for a rollback");
     } else {
       Chk(d == 1 && !r.wrote && r.slices == 0 && g_job == 3, "driver: no main thread before the first write refuses, nothing written");
     }
@@ -1138,8 +1984,25 @@ static void Str(const void* ms, char* out, size_t cap) {  // EA MonoString {vtab
 static int __cdecl IcVersion() { return g_enabled && g_shapeOk ? RB_VERSION : 0; }
 static void __cdecl IcLog(const void* line) { char s[512]; Str(line, s, sizeof s); Log("%s", s); }
 static int __cdecl IcDrain(int op) { int r = -99; __try { r = DrainImpl(op); } __except (OurFault(GetExceptionInformation()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) { r = -99; } return r; }
-static int __cdecl IcRun(int dx, int dz) { return RunImpl(dx, dz); }
+static int __cdecl IcRun(int dx, int dz) { return RunImpl(dx, dz, 0); }
+// check 1: dry run (lists and precheck, nothing written), -11 when the slide would run
+static int __cdecl IcSlide(int dx, int dz, int check) { return RunImpl(dx, dz, check ? 2 : 1); }
+// the window box in metres (0 x0, 1 x1, 2 z0, 3 z1) for the script half's household and paging checks; 0 with no world
+static float __cdecl IcWindow(int i) {
+  DWORD wm = RD(kWorldMgrPP), rw = RD(kRoutingWorldPP);
+  if (i == 4 || i == 5) return (float)g_shift[i - 4];   // P3: the window shift (metres), 6 the epoch, 7 the seam stash
+  if (i == 6) return (float)g_epoch;
+  if (i == 7) return (float)g_nSeam;
+  if (!wm || !rw || i < 0 || i > 3) return 0.0f;
+  int w = (int)RD(rw + 0x54), h = (int)RD(rw + 0x58);
+  float ox = RF(wm + 0xB4), oz = RF(wm + 0xB8);
+  float v[4] = { ox, ox + 32.0f * w, oz, oz + 32.0f * h };
+  return v[i];
+}
 static int __cdecl IcDamaged() { return (int)g_damaged; }
+// window in the sidecar (P3): after an EA save (result 0) and after a world load; key = the game guid, 16 hex digits
+static int __cdecl IcWindowSave(const void* key) { char k[32]; Str(key, k, sizeof k); int r = 9; __try { r = WindowSaveImpl(k); } __except (OurFault(GetExceptionInformation()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) { r = -99; } return r; }
+static int __cdecl IcWindowCheck(const void* key) { char k[32]; Str(key, k, sizeof k); int r = 9; __try { r = WindowCheckImpl(k); } __except (OurFault(GetExceptionInformation()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) { r = -99; } return r; }
 
 // camera: read again right before L of direction 0, compared right after L of the last direction, both in one slice
 static void AfterL() { int s = 0; g_r.camMis = Verify(1 << H_CAM, &s); g_r.camSlots = s; }
@@ -1158,6 +2021,10 @@ static DWORD WINAPI Boot(LPVOID) {
   g_sliceMs = (int)GetPrivateProfileIntW(L"Rebase", L"SliceMs", 8, ini);
   g_fallbackMs = (int)GetPrivateProfileIntW(L"Rebase", L"FallbackMs", 200, ini);
   g_verbose = (int)GetPrivateProfileIntW(L"Rebase", L"Verbose", 0, ini);
+  g_fcReset = (int)GetPrivateProfileIntW(L"Rebase", L"FindClosestReset", 0, ini) == 1;
+  g_inferred = (int)GetPrivateProfileIntW(L"Rebase", L"InferredSlots", 0, ini) == 1;
+  g_gridKeys = (int)GetPrivateProfileIntW(L"Rebase", L"GridKeys", 0, ini) == 1;
+  g_cellKeys = (int)GetPrivateProfileIntW(L"Rebase", L"CellKeys", 0, ini) == 1;
   if (g_sliceMs < 0) g_sliceMs = 0; if (g_sliceMs > 50) g_sliceMs = 50;
   if (g_fallbackMs < 50) g_fallbackMs = 50;
   if (en != 1) { Log("off (Enable=%d)", en); return 0; }
@@ -1172,14 +2039,30 @@ static DWORD WINAPI Boot(LPVOID) {
   QueryPerformanceFrequency(&g_qpf);
   g_beforeL = BeforeL; g_afterL = AfterL;
   g_now = QpcNow; g_reinsert = EaReinsert; g_lotMoved = EaLotMoved; g_lockEnter = EaLockEnter; g_lockLeave = EaLockLeave;
+  g_modelWrite = EaModelWrite; g_elemFix = EaElemFix; g_flood = EaFlood; g_closedInit = EaClosedInit; g_fpClear = EaFpClear;
   g_rcVt[0] = aAddRef; g_rcVt[1] = aRelease; g_rcVt[2] = (DWORD)(DWORD_PTR)RcDtor; g_rcVt[3] = aQuery; g_rcVt[4] = (DWORD)(DWORD_PTR)RcRun;
   g_rc.vt = g_rcVt; g_rc.ref = 1;                // our own reference: EA's Release never reaches 0
   g_ev = CreateEventW(NULL, FALSE, FALSE, NULL);
   g_shapeOk = 1;
+  {
+    int gOk = 0;
+    for (int i = 0; i < (int)(sizeof kShapeGrid / sizeof kShapeGrid[0]); i++) gOk += Readable(kShapeGrid[i].a, kShapeGrid[i].n) && !memcmp((const void*)(DWORD_PTR)kShapeGrid[i].a, kShapeGrid[i].b, kShapeGrid[i].n);
+    g_gridShape = gOk == (int)(sizeof kShapeGrid / sizeof kShapeGrid[0]);
+    BYTE* stub = NULL; int lh = Readable(aLoadWorld, 8) ? EntryHook(aLoadWorld, kLoadEntry, 6, OnLoadWorld, &stub) : 0;
+    g_loadHookOn = lh == 1;
+    int r7 = 0;
+    for (int i = 0; i < kR7N; i++) r7 += Readable(kR7[i].a, kR7[i].n) && !memcmp((const void*)(DWORD_PTR)kR7[i].a, kR7[i].b, kR7[i].n);
+    Log("P3: load hook 0xC6CF80 %s; G map sites %d/%d (GridKeys=%d%s); R-7 key sites %d/%d match (CellKeys=%d); InferredSlots=%d",
+        lh == 1 ? "on" : lh == 0 ? "SKIP shape" : "SKIP memory", gOk, (int)(sizeof kShapeGrid / sizeof kShapeGrid[0]), g_gridKeys,
+        g_gridKeys && !g_gridShape ? ", off: shape" : "", r7, kR7N, g_cellKeys, g_inferred);
+    R7Install();
+  }
   static const AtlasIcall kIcs[] = {
     { "Atlas.RebaseNative::Version", (const void*)IcVersion }, { "Atlas.RebaseNative::Log", (const void*)IcLog },
     { "Atlas.RebaseNative::Drain", (const void*)IcDrain }, { "Atlas.RebaseNative::Run", (const void*)IcRun },
-    { "Atlas.RebaseNative::Damaged", (const void*)IcDamaged } };
+    { "Atlas.RebaseNative::Damaged", (const void*)IcDamaged }, { "Atlas.RebaseNative::Slide", (const void*)IcSlide },
+    { "Atlas.RebaseNative::Window", (const void*)IcWindow }, { "Atlas.RebaseNative::WindowSave", (const void*)IcWindowSave },
+    { "Atlas.RebaseNative::WindowCheck", (const void*)IcWindowCheck } };
   const int nIc = (int)(sizeof kIcs / sizeof kIcs[0]);
   if (!AtlasIcallsAdd(kIcGroupRebase, "rebase", kIcs, nIc)) { Log("SKIP internal calls not registered"); return 0; }
   g_enabled = 1;

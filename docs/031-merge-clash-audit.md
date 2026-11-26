@@ -56,7 +56,7 @@ freeze and OOP none (only the internal-call registrar `0xE82550` call and the im
 | rebase | `0x4E17B0` lock leave (8) | shape | ts3native `[RouteGate]` | detour | `RouteGate Enabled=1` | **mismatch -> SKIP** |
 | rebase | `0x4E17B0` | shape | `[RouteAsync] RefcountGuard` | call-site retarget elsewhere, calls only | `RefcountGuard=1` | none (call) |
 | rebase | `0x6819B0` LooseQuadTree_Reinsert (9) | shape | ts3native `[RouteGate] Sites=1` (count-only stub) | detour | `RouteGate Sites=1` | **mismatch -> SKIP** |
-| rebase | `0x939104` id hash 0x409 buckets (14) | shape | Apex ObjectLookupIndex / ObjectIdMap at `0x939100` | entry jmp | Apex default on | **mismatch -> SKIP on every Apex run** [inferred: byte `0x939104` inside the entry jmp] |
+| rebase | `0x939104` id hash 0x409 buckets (14) | shape | Apex ObjectLookupIndex / ObjectIdMap at `0x939100` | entry jmp | Apex default on | **mismatch -> SKIP on every Apex run** [inferred: byte `0x939104` inside the entry jmp]; fixed on main: the check is at `0x93910C` now (§11 C1) |
 | rebase | `0x939104` | shape | ts3native `[IdCache]` (8-byte prologue `0x939100`), `[Verify]` idLookup | detour | `IdCache Enabled=0`, `Verify=0` | none today |
 | rebase | `0x7D98C0` RemoteCall_Dispatch (6) | shape | ts3native `[LotStream] SyncWait`, `[Verify]` remoteSync | detour | `LotStream Enabled=0`, `Verify=0` | none today |
 | rebase | `0x836200` routing world global (6) | shape | ts3native `[RouteSnap] Mode=1` T4 body replacement | patch | `RouteSnap Mode=0` | none today |
@@ -330,7 +330,7 @@ commit: `region-files` (4f30773) 0.3.1, `caw-roads-b7` (92213f7) 0.3.2, `rings-f
 
 | # | State on main | How |
 |---|---|---|
-| C1 | partly | rebase-p1 accepts an `E9` entry jump into ts3native with the bytes after it unchanged (self-check cases); a jump into another module (Apex at `0x939100`) still SKIPs [verified, `rebase.cpp` `SiteOk`] |
+| C1 | fixed | rebase-p1 accepts an `E9` entry jump into ts3native with the bytes after it unchanged (self-check cases). The id-hash check moved from `0x939104` to `0x93910C` (`57 BF 09 04 00 00 F7 F7`, past the first three instructions that end at `0x939108`), so Apex's ObjectLookupIndex entry jmp at `0x939100` no longer meets any checked byte: Apex's entry chain writes 5 bytes (`kJmpLen = 5`, prologue copy at most 8, `framework/entry_chain.cpp`) [verified, Apex source and `rebase.cpp` `kShape`]. A jump into another module at a checked entry (none today) still SKIPs |
 | C2 | fixed | frozen-sim registers `SaveBracket` order 20; one `FreezeSwap.cs` (frozen-sim's, with the 4 header lines), one `SaveBracket.cs` |
 | C3 | fixed | `Imposter` op 3 calls `AtlasPagedLot(lotId, lot, 0)` before it returns; the lot-gone and foreign-lot exits do the same for op 3 |
 | C4 | open | waits for oop-plugin |
@@ -613,3 +613,116 @@ loader A 20/20, born 22/22, reader 13/13, rings 41/41, rebase 195/195, W8192 212
 atlas-oop-install, caw-run, caw-setup, caw-b7. Staged: s3 `game-copy/atlas-main9/` (`atlas.asi` `3d6545bf...`,
 `atlas-oop.dll` `db70f9aa...` = atlas-main8) and `game-copy/mod-sets/atlas-main9/` (`atlas.package` `a067380d...` =
 atlas-main8).
+
+### 16.2 Startup race: boots wait for registration complete (still 0.3.13)
+
+**Problem (static review, not seen in a log yet).** A script boot asked `AtlasNative.Has(group)` once and took "no flag"
+as off for the session, but the flag can still be on its way: atlas.asi registers each group on its own boot thread
+once the script domain exists, P1 runs its self-check first, and with `[PagedLots] Oop=1` the held boots (freeze,
+place, rebase, rings, seed) start only at the registry's release at world load start. `Freeze.Boot` and
+`OwnReader.Install` gave up after world-load-started; `SeedSims.On` latched `sState = -1` before it asked; the
+placement group is set after the freeze flag on the same thread, so `Park.Boot` could see freeze without place; and the
+one probe of `Registered` latched every group off if it came before the log group's thread. With Oop=1 the reader also
+asked at world-load-started before `Oop.Report(true)` had installed loader A, so `OwnReader(5)` was still 0.
+
+**Fix.** Native (`atlas.cpp`, `atlas_icall.h`): every thread that can register internal calls starts through
+`AtlasIcBoot` (DllMain's log boot, the P1 and OOP starters, every `AtlasStartBoot`), which counts it before it starts
+and uncounts it when it returns. `Registered(0)` answers the Ready bits: bit 0 = no counted boot runs (log, p1, born,
+reader, oop are final), bit 1 = bit 0 and the registry released every held install or stood down (all groups final).
+Line `atlas:icalls ready <bits>: groups 0x....` each time the count drops to 0. `Registered` is registered under eight
+names (`Registered`, `Registered1`..`Registered7`), so the script half can probe again (one name per try, one try a
+second) when it asked before atlas.asi registered: a missing internal call may be tried only once per method (§12).
+
+Script (`AtlasNative.cs`, new `ReadyCore.cs`): `AtlasNative.Decided(who, group, retry)` is true once the group's flag is
+set or the bit it needs is set (held groups need bit 1); otherwise the boot returns, the waiter is logged
+(`atlas:ready <who> waiting for group g (native ready b, probe p)`) and `retry` runs later: at startup-app and
+world-load-started (`AtlasNative.Pump`), and in the world on a task (`ReadyTask`, every 10 ticks) until no boot waits.
+In the world a group still undecided 120 s after world load finished times out (`atlas:ready <who> TIMEOUT ...: off
+this session`); there is no timeout in the menus. Each waiter ends with `atlas:ready <who> group g decided after n s at
+<where>: registered | off (<why>)`. Boots behind it: `Freeze.Boot` (freeze and place), `OwnReader.Install`,
+`PollTask.Start` (p1 and born), `RingsTask.Start`, `RebaseTask.Start`, `SeedSims.On` (latches only after it is
+decided), `Oop.Report`. `OwnReader.Install("world-load-started")` now runs after `Oop.Report(true)`. Late boots stay
+safe: `FreezeSwap.Patch` refuses an already compiled method. `AtlasNative.Groups()` adds `ready` and `waiting`.
+
+Checks: `rundll32 atlas.asi,AtlasSelfCheckReady` 12/12 (bit table, three counted threads: not ready while they run,
+bit 0 once they returned); `node tools/selftest/ready/run.ts` 62/62 (group to bit, held table, probe pacing and cap,
+timeout only in a world, TickCount wrap). All other self-checks as §16.1, PASS. Start line unchanged (0.3.13): queues
+tell this build by sha256. Staged: s3 `game-copy/atlas-main10/` (`atlas.asi` `f7bc229d...`, `atlas-oop.dll`
+`db70f9aa...` = atlas-main8) and `game-copy/mod-sets/atlas-main10/` (`atlas.package` `64629489...`). Not proven in the
+game: an Oop=1 job should show `atlas:ready freeze waiting` at tuning time and `decided ... registered` at world load.
+
+### 16.3 Terrain tile, paint and height pagers on main (0.3.14)
+
+Merged `feature/terrain-tile-pager-1126` (e23bae3, docs/044 TP-1..TP-6, TP-5 heights with the `HeightShapeGuard` EA
+fix; region store protocol 4, plugin version 3) on 02a535f as 0af2099, no conflicts (the branch was already on 953ffc8
+and called itself 0.3.14). No internal-call group: the pagers install through the patch registry, so with `Oop=1` they
+run at the release, which the Ready bit 1 now reports. Start line `atlas 0.3.14 p1=2 loadA=4 w8192=1 rings=2 fz=3
+rebase=2 oop=3 seed=1 born=2 tiles=1 paint=1 heights=1`.
+
+Self-checks of the merged build: everything of §16.2 PASS (rundll32 P1 30, physics 14, loader A 20, born 22, reader 13,
+rings 41, rebase 195, W8192 212, ready 12; readable 9; freeze 444, park 64, savebracket 18, seedsims 53333, ready 62;
+stream reader 76, ctor census 11; world and CAW tools), plus `atlas-oop.dll` built (x64, `/W4 /WX`), store unit 99/99,
+`test-tiles` 24/24, `test-paint` 24/24, `test-heights` 96/96, terrainopt oracle 108/108 bit-identical, paint oracle
+800/800, heights oracle 1000/1000 (EA bytes in Unicorn on the game copy). Not run: the Apex-host round trip (`run.ps1`
+needs an Apex PR #158 checkout; none on this machine). Staged: s3 `game-copy/atlas-main11/` (`atlas.asi` `225ae6f1...`,
+`atlas-oop.dll` `d33367ec...`, protocol 4) and `game-copy/mod-sets/atlas-main11/` (`atlas.package` `64629489...` =
+atlas-main10). s3 queue `atlas-tile-pager-1126` (branch `feature/atlas-tile-pager-queue-1126` 7c617b6d5) repinned to
+it: pins of asi, mod set and plugin, logRequire `atlas:icalls ready 3`, and repro `atlas-tp-strip-8192` waits for `log`,
+`oop` and ready >= 1 at the menu and for ready 3 and waiting 0 after the world load. Dry-run 7/7.
+
+### 16.4 Rebase P2, P3, R-7, FindClosest reset and the G-519 fix on main (0.3.15)
+
+Merged `feature/rebase-r7-1126` (b3f498e, contains P3 2051e8e; docs/022 §8.8.11-§8.8.13) as bfdb738. Text conflict in
+`PLAN.md` only (the branch's next-task items renumbered 4g-4i after main's 4f). SaveBracket: the handler "rebase" (window
+sidecar after the save, Post only) is accepted at order 30. Final orders, now also in the SaveBracket.cs comment: gates
+park 5, rings 10, rebase 20, oop 30, born 35; handlers loader A 10, park 15, freeze 20, rebase 30, born 35, seed 40. The
+§16.2 `Decided` wait in `RebaseTask.Start` survived the merge unchanged.
+
+Then merged `feature/lr-fc-invalidate-1127` (cddec77, 40e5bd1) as 05a0e61. `rebase.cpp` conflicted with R-7, so cddec77
+was ported by hand onto the R-7 file: `FcInvalidate` / `FcAfterMove` on W = [routing world + 0x960] (W getter 0x829C00),
+switch `[Rebase] FindClosestReset=0`, result line. `tools/seam-band.ts` (ring rule, self-check 13) and docs/046 §4.6 came
+in clean; `docs/index.md` and `atlas.ini` conflicts kept both sides (`FindClosestReset` stays in `[Rebase]`, before
+`[Terrain]`). docs/046 §4.7 (the G-519 source) is on `research/long-route-planner-1126` and is not merged here.
+
+**G-519 fixed in the same merge (docs/030 row added).** The rebase Rt pass rotated R's chunk table without redoing what W
+derives from it. Now, after every move of R's table (pass Rt, also when the seam scan refuses, and the rollback's copy),
+inside the routing lock world+0x918 with the sim thread parked at the rebase gate, `RouteRedo` runs:
+1. EA's closed-list init `0x6735C0` (H-1): `add ecx, 4; jmp 0x673500`, `ret 8`, called as EA's W init does at 0x6540E9
+   (ecx = W+0x18; R = [W+0x10], G = [W+0x14]) [verified, capstone on Steam 1.67];
+2. the W+0xC0 footprint hash emptied as EA's W reset 0x657EA0 does it: swap with the empty bucket array 0x114C900 (count
+   1, size 0, load 1.0 from 0x107A538, growth 2.0 from 0xF98A58, next resize 0), then the old nodes freed by 0x657650
+   (thiscall, buckets, count; ret 8) and the old bucket array by 0x4E3F70 when count > 1 [verified].
+Nothing is done (logged, counted) when [W+0x10] is not this R. No switch: without it a one-way slide or LR-3 leaves stale
+per-index tables. 15 new shape sites (91 sites plus the chunk constant: 92 checks), `RB_VERSION` 6, Atlas 0.3.15. Result
+line `G-519: n closed-list rebuilds with footprint-hash clears, m skipped`. Left: in-game proof on a one-way slide (T-L2 /
+T-L3).
+
+Self-checks of 05a0e61: rundll32 P1 30, physics 14, loader A 20, born 22, reader 13, rings 41, **rebase 360** (R-7 branch 349; new:
+FindClosest marks and open-list cap, redo once per move, other R refused, lock refused, W+0xC0
+swap values), W8192 212, ready 12; readable 9; freeze 444, park 64, savebracket 18, seedsims 53333, ready 62, rebasewalk
+27; stream reader 76, ctor census 11; world and CAW tools OK; seam-band 13; atlas-oop.dll, store unit 99/99, tiles 24,
+paint 24, heights 96, terrainopt oracle 108/108, paint oracle 800/800, heights oracle 1000/1000. Native `/W4 /WX` clean.
+Staged: s3 `game-copy/atlas-main12/` (`atlas.asi` `72344842...`, `atlas-oop.dll` `d33367ec...` = atlas-main11, no
+atlas-oop change) and `game-copy/mod-sets/atlas-main12/` (`atlas.package` `6c8dff14...`). s3 queues repinned to it, each
+with start line 0.3.15 rebase=6, `version 6, shape 92/92`, `atlas:icalls ready 3`, the G-519 Rt line on round-trip jobs,
+`G-519: SKIP` forbidden, and the repro Groups waits extended to ready 3 and waiting 0: `atlas-rebase-p3-1126` (branch
+`feature/atlas-rebase-p3-1126` 17d727629, dry run 4/4) and `atlas-rebase-r7-1126` (branch `feature/atlas-rebase-r7-1126`
+c2f2f678b, dry run 2/2).
+
+### 16.5 CAW 8192 m creator path tools (still 0.3.15)
+
+Merged `feature/caw-region-path-1126` (31ed9ec, docs/047 CW-1, CW-2, CW-6) as 357acb9: the B7 `UndoLimit` switch (off;
+the CAW patch DLL calls itself `0.3.0-caw-b7`) with the 4096 m undo memory jobs, `tools/caw/region-chain.ts`,
+`world-regions.ts` creator rules and the creator guide. It touches neither `native/atlas` nor `mods/atlas`, so no Atlas
+version change (no 0.3.16). Text conflicts only, both sides kept: `PLAN.md` (hand-merged: the CW item after main's
+items, plus one line for this merge window), docs/030 (G-510..G-518 beside G-493..G-506 and G-519; no number clash),
+`docs/index.md` (the 047 line).
+
+Self-checks of 357acb9: every check of §16.4 PASS with the same counts; region-chain OK; world-stitch split, repair and
+check OK; caw-run, caw-setup, caw-b7 OK; the caw-b7 DLL builds clean. Staged s3 `game-copy/atlas-main13/` (`atlas.asi`
+`1a849c26...`: same Atlas source as atlas-main12, only the build time differs; `atlas-oop.dll` `d33367ec...`) and
+`game-copy/mod-sets/atlas-main13/` (`atlas.package` `6c8dff14...` = atlas-main12). No s3 queue needs a repin for it: the
+P3 and R-7 queues stay on atlas-main12, the tile-pager queue on atlas-main11.
+
+Not merged in this window: `feature/far-desc-store-1126` and `feature/far-desc-host-1127` (still being built),
+`research/long-route-planner-1126` (docs/046 §4.7, the G-519 source).
