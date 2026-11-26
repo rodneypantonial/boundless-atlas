@@ -259,8 +259,8 @@ merge that first. Dry-run passed on a throwaway merge of the two branches. The m
 | 7 | Second reader's resource not identified (§3.2) | none for the patch; needed to say which data uses it | static, with gap 4 | with gap 4 |
 | 8 | EA 1.69 | module stands down | signature scan per site before an EA build | not planned |
 | 9 | One module carries both lanes | none: built from commit `6d7e0c8` (paged-lot probe) plus this lane, both self-checks pass in the one binary (p1 29 of 29, w8192 163 of 163); staged apart from the P1 pin, in `game-copy/atlas-w8192/` | re-pin when either lane changes the source | 5 min |
-| 10 | EA's version 11 paint header is not decoded (the name list differs from version 12) | `--grow-paint` and `--strip` refuse an EA world as template; the Sunset Valley thin worlds keep their null cell entries | decode the version 11 header in `parseWtxt`, or find the cell block from the end of the resource | 30-45 min |
-| 11 | The stitcher's `mergeBlend` still refuses a joined map above 65,536 tiles | four 4096 m quarters cannot be joined to one 8192 m paint map yet | lift the limit (the writer below it already picks version 4) and add a joined version-4 case to its self-check | 15 min |
+| 10 | ~~EA's version 11 paint header is not decoded~~ **Decoded (2026-11-26): version 11 is version 12 without the name list between the layers and the cell count; `parseWtxt` reads both [verified: Sunset Valley, 64 cells, parses to the last byte; `--grow-paint` and `--thin --uniform-grid` build from it, `check` rules OK]** | none | none | done |
+| 11 | ~~`mergeBlend` refuses a joined map above 65,536 tiles~~ **Lifted (2026-11-26): `writeBlend` picks version 4 above that size; self-check joins four 2064 m maps (66,564 tiles) and reads the version-4 map back** | none | none | done |
 | 12 | The strip world's version-4 map needs `PaintIndex=1` | a game without the switch refuses the map at the header check [verified 010]; what the world then looks like is docs/010 I-010-4 | none; the job sets the switch | - |
 
 docs/008 items with no build: B4 (road list counts: world file check, built in the stitcher, docs/018), B5 (ini
@@ -303,7 +303,7 @@ Tools only, **no game run and no CAW run**. Sources: `tools/world-stitch.ts` (pa
 | Switches | `world-empty.ts build` | `--grow-paint` = the two rows above; `--strip` = `--thin --uniform-grid --grow-paint` plus the strip rules. Without either switch the output is unchanged |
 | Rules | `world-empty.ts check --strip` | a waypoint and a lot above chunk 16,383, none in chunk 65,535, complete cell records, paint map at the world size with the right version and a tile in every quarter |
 
-Limits: version 12 paint headers only (gap 10); the stitcher's join limit is unchanged (gap 11).
+Limits: paint headers of version 11 and 12 (gaps 10, 11 closed 2026-11-26); version 3 / version 12 output is unchanged (same sha256 as before for `AtlasCawFlat_4096.world`, `--thin --uniform-grid`).
 
 ### 9.2 Self-checks
 

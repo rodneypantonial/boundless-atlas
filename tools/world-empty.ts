@@ -29,7 +29,7 @@
 //   0x3D8632D0 / 0x05DA8AF6 are re-written at the world size, template tiles in the origin corner, the new cells' layer
 //   painted on every other tile as CAW does. Above 65,536 tiles (4096 m) that is paint format version 4 (docs/026 §3.1),
 //   which the game reads only with atlas.asi [World8192] PaintIndex=1; up to 65,536 tiles it stays EA's version 3.
-//   Needs a version 12 paint header (a CAW-made template); EA's version 11 header is not decoded.
+//   Reads paint headers of version 11 (EA worlds) and 12 (CAW worlds).
 // --strip: the routing test world of docs/010 J3 = --thin --uniform-grid --grow-paint, checked with the strip rules: a lot
 //   and waypoints above chunk 16,383 (the 14-bit portal reference, atlas.asi [World8192] Routing=1), none in chunk 65,535.
 //   The template must already have a lot past z = 2048 m, so a 4096 m CAW world grown to 8192 m.

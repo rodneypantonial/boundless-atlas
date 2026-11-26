@@ -378,7 +378,7 @@ export const moveTile = (idx: number, T: number, c: number, r: number) => (Math.
 export function mergeBlend(maps: BlendMap[], layerMaps: number[][], quads: number[][], records: number): BlendMap {
   const S = maps[0].w, T = S / 16;
   if (maps.some(m => m.w !== S || m.h !== S) || S % 16) throw new Error('blend maps differ in size or are not a multiple of 16 m');
-  if (4 * T * T > 65536) throw new Error(`joined paint map has ${4 * T * T} tiles; the index holds 65,536 (4096 m)`);
+  // above 65,536 tiles (4096 m joined) writeBlend picks version 4 (docs/026 §3.1)
   if (records > 256) throw new Error(`${records} paint layers; the layer number is one byte`);
   const layers = Array.from({ length: records }, () => new Map<number, Tile>());
   maps.forEach((m, i) => m.layers.forEach((layer, l) => { for (const [idx, t] of layer) layers[layerMaps[i][l]].set(moveTile(idx, T, quads[i][0], quads[i][1]), t); }));
@@ -392,7 +392,7 @@ export function mergeBlend(maps: BlendMap[], layerMaps: number[][], quads: numbe
 //   block that is not decoded (it holds layer numbers again, so it blocks a joined header).
 //   cellsAt = offset of the cell count; the records are the last block.
 export type Wtxt = { version: number; w: number; h: number; maxHeight: number; layers: { key: string; name: string }[]; names: string[]; cells: { x: number; z: number; ids: number[]; extra: number }[]; cellsAt: number };
-const VERSIONS = [12];
+const VERSIONS = [11, 12]; // 11 = EA worlds, 12 = CAW worlds; 11 has no name list between the layers and the cells [verified: Sunset Valley parses to the last byte]
 export function parseWtxt(b: Buffer): Wtxt {
   const r = new Rd(b);
   const version = r.u32();
@@ -400,7 +400,7 @@ export function parseWtxt(b: Buffer): Wtxt {
   const w = r.u32(), h = r.u32(), one = r.u32(), maxHeight = r.u32(), n = r.u32();
   if (one !== 1 || n > 256) throw new Error(`paint header: field ${one}, ${n} layers`);
   const layers = Array.from({ length: n }, () => ({ key: `${hex(r.u32())}:${hex(r.u32())}:${hex(r.u64(), 16)}`, name: r.str() }));
-  const n2 = r.u32(); if (n2 > 256) throw new Error(`paint header: ${n2} names`);
+  const n2 = version === 11 ? 0 : r.u32(); if (n2 > 256) throw new Error(`paint header: ${n2} names`);
   const names = Array.from({ length: n2 }, () => (r.u32(), r.str()));
   const cellsAt = r.o, nc = r.u32(); if (nc > 65536) throw new Error(`paint header: ${nc} cells`);
   const cells = Array.from({ length: nc }, () => {
@@ -730,7 +730,12 @@ function selfCheck() {
   assert.deepEqual(parseBlend(writeBlend(joined, T_BLEND), T_BLEND), joined);
   const badFlag = Buffer.from(bb); badFlag[28 + 9 + 2] = 2; assert.throws(() => parseBlend(badFlag, T_BLEND), /flag 2/);
   assert.throws(() => parseBlend(bb.subarray(0, bb.length - 8), T_BLEND), RangeError);
-  assert.throws(() => mergeBlend([0, 1, 2, 3].map(() => ({ w: 2064, h: 2064, layers: [] })), [[], [], [], []], QUADS, 1), /65,536/);
+  // gap 11: a joined map above 65,536 tiles is written as version 4 and reads back
+  const wide65 = mergeBlend([0, 1, 2, 3].map(() => ({ w: 2064, h: 2064, layers: [new Map<number, Tile>([[129 * 129 - 1, 255]])] })), [[0], [0], [0], [0]], QUADS, 1);
+  const wide65B = writeBlend(wide65, T_BLEND);
+  assert.equal(wide65B.readUInt32LE(0), 0xa5ff0400); assert.equal(wide65.layers[0].size, 4); assert.ok([...wide65.layers[0].keys()].some(i => i > 65535));
+  assert.deepEqual(parseBlend(wide65B, T_BLEND), wide65);
+  assert.throws(() => mergeBlend([bm], [[0, 1]], QUADS, 257), /257 paint layers/);
   const maskFix = writeBlend({ w: 256, h: 256, layers: [new Map<number, Tile>([[0, 128]])] }, T_MASK);
   assert.equal(maskFix.length, 40); assert.equal(parseBlend(maskFix, T_MASK).layers[0].get(0), 128);
   // paint format version 4 (docs/026 §3.1): the same vectors as the self-check of native/atlas/world8192.cpp
@@ -764,10 +769,10 @@ function selfCheck() {
   assert.throws(() => mergeLayers([0, 1, 2, 3].map(w => Array.from({ length: 65 }, (_, i) => `${w}-${i}`))), /limit is 256/);
 
   // paint header
-  const wtxt = (keys: [number, bigint][], extra = false) => {
+  const wtxt = (keys: [number, bigint][], extra = false, v = 12) => {
     const cell = Buffer.concat([u32b(0, 0, 256, 256), f32b(128, 128), u32b(1), Buffer.from([0]), u32b(extra ? 1 : 0), Buffer.alloc(extra ? 5 : 0)]);
-    return Buffer.concat([u32b(12), u16b(0), u32b(256, 256, 1, 300, keys.length), ...keys.map(([g, i]) => Buffer.concat([u32b(0x00b2d882, g), u64b(i), strb('t' + i)])),
-      u32b(keys.length), ...keys.map((_, i) => Buffer.concat([u32b(0), strb('Layer' + i)])), u32b(1), u32b(cell.length), cell]);
+    return Buffer.concat([u32b(v), u16b(0), u32b(256, 256, 1, 300, keys.length), ...keys.map(([g, i]) => Buffer.concat([u32b(0x00b2d882, g), u64b(i), strb('t' + i)])),
+      ...(v === 11 ? [] : [u32b(keys.length), ...keys.map((_, i) => Buffer.concat([u32b(0), strb('Layer' + i)]))]), u32b(1), u32b(cell.length), cell]);
   };
   const wt = parseWtxt(wtxt([[0, 5n], [8, 6n]], true));
   assert.deepEqual([wt.w, wt.maxHeight, wt.layers[1].key, wt.layers[1].name, wt.names[1]], [256, 300, '0x00B2D882:0x00000008:0x0000000000000006', 't6', 'Layer1']);
@@ -779,6 +784,12 @@ function selfCheck() {
   assert.equal(gw.data.readFloatLE(gw.data.length - 17), 640); assert.equal(gw.data.length, wtxt([[0, 5n], [8, 6n]], true).length + 8 * 37);
   assert.ok(checkWtxt(Buffer.concat([u32b(12), u16b(0), u32b(512, 512), wtxt([[0, 5n]]).subarray(14)])).some(l => /1 cell records, want 4/.test(l)), 'size fields alone leave null cells');
   assert.equal(growWtxt(gw.data, 768).added, 0); assert.throws(() => growWtxt(gw.data, 512), /cannot grow/);
+  // version 11 (EA worlds, gap 10): no name list between the layers and the cells
+  const w11 = wtxt([[0, 5n], [8, 6n]], true, 11), p11 = parseWtxt(w11), g11 = growWtxt(w11, 768);
+  assert.deepEqual([p11.version, p11.layers.length, p11.names.length, p11.cells], [11, 2, 0, wt.cells]);
+  assert.deepEqual(checkWtxt(g11.data), []); assert.equal(g11.added, 8); assert.equal(g11.data.readUInt32LE(0), 11);
+  assert.deepEqual(parseWtxt(g11.data).cells[8], { x: 512, z: 512, ids: [0], extra: 0 });
+  assert.throws(() => parseWtxt(wtxt([[0, 5n]], false, 13)), /version is not 11 or 12/);
 
   // roads: write, read back, join with new ids, the 16-bit limits
   const rtype = (name: string) => Buffer.concat([strb(name), ...Array.from({ length: 7 }, () => Buffer.concat([Buffer.alloc(40, 1), strb('a.dds'), strb('')]))]);
