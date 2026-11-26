@@ -200,6 +200,10 @@ Two routes, not exclusive:
 
 ## 7. Open
 
+Round 2 (docs/005, 2026-11-26) answered items 1-5 and corrected item 2: the layer saver's entry is `0x1006D310` and
+its error message comes from a failed file swap, not from a failed object write. The writer named in item 3 is
+`0x101F10E0`; `0x101FA0F0` is the loader. Items 6-9 are still open.
+
 1. Below terrain data init: heightmap allocation `0x10069BC0` and the per-256 m cell / geometry build at 4097
    samples (init itself is read, §2.1).
 2. Layer save refusal SandrineD saw. The layer saver (function at `0x1006D540`) copies the layer's object records
@@ -232,5 +236,5 @@ Two routes, not exclusive:
 | I-002-2 | Replacing the PNG between the dialog check and OK creates a world of any size | V-002-2 (file reopened by the native loader) | inferred; one CAW run confirms |
 | V-002-10 | Terrain data init `0x101FE600` has no size cap: heightmap (w + 1) x (h + 1), blend map ceil(w / 16) x ceil(h / 16) tiles (`0x101F3130`) | Ghidra decompile | verified |
 | V-002-11 | The blend-map reader `0x101F3190` takes a two-byte tile index and checks it against the tile count | Ghidra decompile | verified |
-| I-002-3 | A 4096 m world can be created by CAW once the list is lifted | V-002-3, V-002-10; allocation and cell build below not read | inferred |
-| I-002-4 | CAW's 0x3D8632D0 writer uses the game's u16 tile index | same reader shape as the game loader | inferred |
+| I-002-3 | A 4096 m world can be created by CAW once the list is lifted | V-002-3, V-002-10; docs/005 V-005-1..3, V-005-5 | verified (static, create and save paths; one run still to do) |
+| I-002-4 | CAW's 0x3D8632D0 writer uses the game's u16 tile index | docs/005 V-005-5 (writer `0x101F10E0` -> `0x101F0DE0`) | verified |
