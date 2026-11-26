@@ -506,6 +506,11 @@ Order: S1 now (no game, no dependency), RG-F's static half beside it. RG-1 and R
 9. D2 lots at save time: saved as parked lots with their park stamp, or written back as pages (docs/007 P4 with
    s3 docs/350 §9.4, where `FlushAtSave=0` is reserved for this).
 10. Whether lot vtable `+0x24` can be sliced inside one lot; today the hitch unit is the lot (§T.2).
+11. Population of regions that are not instantiated: s3 docs/361 (2026-11-26) designs it as seed-only Sims. A far
+    region's residents are `G(region seed, lot, sim time)` with no record in the `.sims3`, the sidecar or memory;
+    a household becomes a normal EA household once anything outside the generator touches it. It covers point 3
+    for generated Sims and docs/012 open 2, costs nothing in budget B (§H), and is free to freeze (§4.3). Open
+    there: Rodney's answer on a no-mod load showing far towns without residents, and static check S1.
 
 ## 9. Claims
 
