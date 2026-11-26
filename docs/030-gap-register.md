@@ -550,6 +550,15 @@ Severity: **GAME** = blocks a game run, **SHIP** = blocks a ship, **NICE** = nic
 | G-444 | 039 §2.3 | largest-free-block loss per world switch over many legs (one round trip measured: 0 MB) | regions | NICE | T6: s3 `travel-3x-session`, five legs | 1 job |
 | G-445 | 039 §3.2, I-039-3 | native limit on world entries per save; away-to-away travel leg (region A to B, neither home); Traveler's handling of it not read | regions | SHIP | read Traveler's departure flow (cite only); T7 trip to three installed worlds + reload | 30 min static + 1-2 jobs |
 | G-446 | 039 §3.2 item 3 | compat with NRaas Traveler when both replace the departure flow | regions, compat | SHIP | stand-down rule per s3 compat track | design 30 min |
+| G-510 | 047 §1.2, I-047-1 | terrain undo memory at 4096 m never measured (two full heightmap copies per stroke, limit 10 = up to 671 MB on top of 1.45-1.49 GB) | CAW, regions | SHIP | CW-1 memory job: 20 strokes at limits 10 and 3 | 1-2 CAW jobs |
+| G-511 | 047 §2, §5 CW-1 | B7 switch `UndoLimit` (clamp at `0x10995460` by world size) and harness `undoLimit` key not built | CAW, W8192 | SHIP | build in `native/caw-b7` + runner key | 30-60 min |
+| G-512 | 047 §1.2 | paint undo stack size per stroke unread ("TerrainBlendMap/UndoData" tags, `WorldTerrainWrap_UndoLayerPaint 0x10997D40`) | CAW | NICE | static read of the paint undo element | 30 min |
+| G-513 | 047 §1.4 | CAW twins of game portal readers `0x655514`, `0x65C47C`, `0x65C786`, `0x65CA9B`, `0x63DC60` not located (scan needs `+0x4C` within 24 bytes) | CAW, W8192 | NICE | wider pattern scan of `Sims3Common.dll` | 30 min |
+| G-514 | 047 §3.2, I-047-3 | CAW keeps and draws a distant-terrain stand-in placed by its object creator with geometry outside the square; physics root 4096 at 2048 m may drop its shape | CAW, regions | SHIP | CW-2 CAW job: place one baked stand-in, save, reopen, screenshot | 1 CAW job |
+| G-515 | 047 §3.1, §5 CW-2 | harness `region-open` and post-save chain (stand-in layer in/out, repair, routing, pack, restamp, neighbour rebake) not built | CAW, regions | SHIP | build + 3-4 CAW jobs | 3-5 h |
+| G-516 | 047 §3.3, §5 CW-3 | 4096 m seam window `window cut` / `window merge` not built; chunk and tile key re-map at a 1024 m offset inferred | CAW, regions | SHIP | build in `world-regions.ts` with self-checks + 2 CAW jobs | 3-5 h |
+| G-517 | 047 §3.5, I-047-4 | block routing: whether waypoint links between adjacent chunks are stored in 0x05CD4BB3 (then the region join must add them across seams) or found at load | W8192, regions | GAME | static read of the graph link storage, then join + game job with a Sim crossing a seam | 1-2 h static + 2-4 h build + 2-3 game jobs |
+| G-518 | 047 §4 H-6, §5 CW-6 | `check` has no block-mode rule for at most 256 distinct paint keys across a set, nor a seam-crossing lot check from the lot table | regions | SHIP | add rules + self-check cases | 30-60 min |
 
 ## 5. docs/022 kill criteria status (§10)
 
