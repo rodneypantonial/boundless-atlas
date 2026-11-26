@@ -1,0 +1,16 @@
+{
+  "id": "undo-memory-4096-stock",
+  "note": "docs/047 CW-1, arm A (stock limit): a flat 4096 m world, the terrain undo limit set to 10 as player CAW does, then 20 sculpt-stroke backups (each copies the 4097 x 4097 heightmap twice, 33.6 MB per copy). Expected [inferred, docs/047 §1.2]: deltaMB about 671 (10 strokes kept x 2 copies), limitNative 10. Compare with undo-memory-4096-cap3 (same steps, B7 UndoLimit=3: about 201 MB). Needs a quiet machine (no TS3W), about 10 min.",
+  "readyTimeoutS": 300,
+  "timeoutMin": 45,
+  "heightmaps": [{ "file": "flat-4096.png", "size": 4096 }],
+  "runs": [
+    { "steps": [
+      { "op": "new", "image": "${out}/flat-4096.png", "heightScale": 100, "timeoutS": 1800 },
+      { "op": "info", "expect": { "sizeX": 4096, "sizeZ": 4096 } },
+      { "op": "undo", "undoLimit": 10, "strokes": 20, "timeoutS": 600, "expect": { "limitNative": 10, "samples": "4097x4097" } },
+      { "op": "close" }
+    ] }
+  ],
+  "expect": { "maxPeakVirtMB": 3800 }
+}
