@@ -24,7 +24,7 @@ import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, r
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { lotPoints, parseBlend, parseLayerObjects, parseLot, parseRoads, parseWtxt, unpackSims3Pack, writeBlend, writeRoads as wsWriteRoads, type BlendMap, type Lot, type Roads, type Tile } from './world-stitch.ts';
+import { lotPoints, parseBlend, parseLayerHeader, parseLayerObjects, parseLot, parseRoads, parseWtxt, unpackSims3Pack, writeBlend, writeRoads as wsWriteRoads, type BlendMap, type Lot, type Roads, type Tile } from './world-stitch.ts';
 
 const S3M = resolve(process.env.S3M_ROOT ?? join(import.meta.dirname, '..', '..', 'sims-3-modernization'));
 const load = (f: string) => import(pathToFileURL(join(S3M, 'tools', f)).href);
@@ -49,6 +49,14 @@ export const NAMES = {
   nhdRe: /^(.+)_0x[0-9a-f]{8}\.nhd$/i,              // <world>_0x<8 hex>.nhd in a .sims3 folder (docs/027 rule 1)
   busyRe: /^(TS3W|TS3|CAW|AtlasCawHost)\.exe$/i,    // the game, CAW and our CAW host: no writes while one runs
   tmp: (f: string, stage: string) => join(stage, `${basename(f)}.${process.pid}.tmp`),
+  // CAW region path (docs/047 §3.2, tools/caw/region-chain.ts): neighbours' far stand-ins sit in their own CAW layer
+  standinLayer: 'AtlasStandIns',
+  standinObjRe: /^AtlasStandIn:/,                   // instance name of a placed stand-in object
+  standinsDir: (setDir: string) => join(setDir, 'standins'),
+  standinName: (set: string, x: number, z: number, rev: number) => `${set}-r${pad2(x)}_${pad2(z)}-rev${rev}`, // one bake per region rev
+  standinNameRe: /^(.+)-r(\d{2,})_(\d{2,})-rev(\d+)$/,
+  sessionDir: (setDir: string, x: number, z: number) => join(setDir, 'caw', `r${pad2(x)}_${pad2(z)}`), // CAW opens and saves the region here
+  backupDir: (setDir: string) => join(setDir, 'backup'),
 };
 // docs/027 rules 9 and 10, docs/022 §3.2 paint limits; the self-checks lower some to run on small synthetic worlds.
 export const RULES = { mainM: 2048, maxEntries: 200000, maxBytes: 4 * 1024 ** 3, maxLayers: 256, maxTiles: 65536 };
@@ -189,6 +197,35 @@ export const readManifest = (file: string): Manifest => {
   if (m.formatVersion !== FORMAT_VERSION || !Array.isArray(m.regions) || !m.regions.some(isMainAt)) throw new Error(`${file}: not a format ${FORMAT_VERSION} Atlas manifest with a main region`);
   return m;
 };
+
+// Traces of the CAW stand-in layer in a world (layer named NAMES.standinLayer, objects named AtlasStandIn:...): a region file
+// must carry none (docs/047 §3.2: the layer is a view, removed before packing). Text per trace; empty = clean.
+export function standinTraces(w: World): string[] {
+  const out: string[] = [];
+  for (const r of w.res) {
+    if (r.type === T_LAYERHDR) { try { const h = parseLayerHeader(w.body(r)); if (h.name === NAMES.standinLayer) out.push(`layer "${h.name}" (${h.lots.length} lots)`); } catch { /* not ours to judge here */ } }
+    else if (r.type === T_LAYEROBJ) { try { const n = parseLayerObjects(w.body(r)).filter(o => NAMES.standinObjRe.test(o.name)).length; if (n) out.push(`${n} stand-in object(s) in layer ${hex(r.instance)}`); } catch { /* idem */ } }
+  }
+  return out;
+}
+
+// tools/caw/region-chain.ts (docs/047 CW-2): 'edited' = the creator saved a new version of the region (rev + 1, routing stale;
+// hashes stay old so check logs drift until repair restamps); 'routed' = the region's CAW routing job is in: restamp with routing
+// built, refused when the seam rows moved (a routing save must not change heights).
+export function restampRegion(manifestFile: string, x: number, z: number, how: 'edited' | 'routed', gameWorlds?: string): RegionEntry {
+  const m = readManifest(manifestFile), i = m.regions.findIndex(e => e.x === x && e.z === z);
+  if (i < 0) throw new Error(`no region ${x},${z} in ${manifestFile}`);
+  const e = m.regions[i];
+  if (how === 'edited') m.regions[i] = { ...e, rev: e.rev + 1, routing: 'stale' };
+  else {
+    const f = findWorld(manifestFile, e.file, gameWorlds).path, s = stampRegion(f, readRegion(readFileSync(f)), x, z, { rev: e.rev, routing: 'built' });
+    const moved = SIDES.filter(k => s.edges[k].h !== e.edges[k].h);
+    if (moved.length) throw new Error(`${e.file}: seam rows ${moved.join(', ')} changed since the manifest stamp: run repair before marking routing built`);
+    m.regions[i] = s; m.ids = setIds(m.regions);
+  }
+  writeManifest(manifestFile, m);
+  return m.regions[i];
+}
 
 // ---- docs/027 §2 rules a set must pass (failed rules as text; empty = pass). split and repair refuse, check refuses the set.
 export function pathRules(manifestFile: string, set: string): string[] {
@@ -568,7 +605,7 @@ const f32b = (...v: number[]) => { const b = Buffer.alloc(v.length * 4); v.forEa
 const u64b = (v: bigint) => { const b = Buffer.alloc(8); b.writeBigUInt64LE(v); return b; };
 const strb = (s: string) => Buffer.concat([u32b(s.length), Buffer.from(s, 'utf16le')]);
 type SynthLot = { name: string; x: number; z: number; sx: number; sz: number; id: bigint };
-type SynthOpts = { size: number; h?: (x: number, z: number) => number; lots?: SynthLot[]; roads?: Roads; keys?: bigint[]; objects?: bigint[]; origin?: [number, number] };
+type SynthOpts = { size: number; h?: (x: number, z: number) => number; lots?: SynthLot[]; roads?: Roads; keys?: bigint[]; objects?: bigint[]; origin?: [number, number]; layerName?: string; objectName?: string };
 const SCALE = 1 / 64; // 1/64 m per sample: exact in f32
 export function synthWorld(o: SynthOpts): Buffer {
   const S = o.size, n = S + 1, res: any[] = [], r = (type: number, data: Buffer, instance = 1n, group = 0) => res.push({ type, group, instance, data });
@@ -588,8 +625,8 @@ export function synthWorld(o: SynthOpts): Buffer {
   for (let z = 0; z < S; z += 256) for (let x = 0; x < S; x += 256) { const lo = ((z << 16) | x) >>> 0; r(T.cellA, Buffer.concat([Buffer.alloc(20), u32b(lo)]), BigInt(lo), 1); r(T.cellB, Buffer.alloc(4), (1n << 48n) | BigInt(lo), 1); }
   const lots = o.lots ?? [];
   for (const l of lots) { r(T_LOT, Buffer.concat([Buffer.alloc(26), strb(l.name), strb(''), strb(''), f32b(l.x, 10, l.z, 0), u32b(l.sx, l.sz)]), l.id); r(0x0563919e, Buffer.from('lotpart'), l.id); }
-  const L = 0x77n; r(T_LAYERHDR, Buffer.concat([Buffer.from([4, 0]), strb('Lay'), u32b(lots.length), ...lots.map(l => Buffer.concat([u64b(l.id), u32b(1)]))]), L);
-  r(T_LAYEROBJ, Buffer.concat([u32b((o.objects ?? [900n]).length), ...(o.objects ?? [900n]).map(i => Buffer.concat([u64b(i), strb('obj')]))]), L);
+  const L = 0x77n; r(T_LAYERHDR, Buffer.concat([Buffer.from([4, 0]), strb(o.layerName ?? 'Lay'), u32b(lots.length), ...lots.map(l => Buffer.concat([u64b(l.id), u32b(1)]))]), L);
+  r(T_LAYEROBJ, Buffer.concat([u32b((o.objects ?? [900n]).length), ...(o.objects ?? [900n]).map(i => Buffer.concat([u64b(i), strb(o.objectName ?? 'obj')]))]), L);
   r(T_OBJDATA, Buffer.from('objdata'), L); r(0x0498da7e, Buffer.from('world-level'), 1n, 1);
   return dbpf.writePackage(res);
 }
@@ -679,7 +716,7 @@ export function selfCheckSplit() {
   } finally { rmSync(tmp, { recursive: true, force: true }); Object.assign(RULES, { mainM: 2048, maxEntries: 200000, maxBytes: 4 * 1024 ** 3, maxLayers: 256, maxTiles: 65536 }); TEST.processes = undefined; }
   console.log('split self-check OK');
 }
-function freshSet(tmp: string, h: (x: number, z: number) => number = () => 10, extra: Partial<SynthOpts> = {}) {
+export function freshSet(tmp: string, h: (x: number, z: number) => number = () => 10, extra: Partial<SynthOpts> = {}) {
   const src = join(tmp, 'block.world'), root = join(tmp, 'root' + Math.random().toString(36).slice(2, 7));
   writeFileSync(src, synthWorld({ size: 512, h, roads: seamRoad(512, 100), lots: [{ name: 'Near', x: 300, z: 300, sx: 20, sz: 20, id: 0x500n }], ...extra }));
   split(src, 'Syn', root, { grid: 256 }); const dir = NAMES.setDir(root, 'Syn'); mkdirSync(NAMES.savesDir(root), { recursive: true });
