@@ -466,6 +466,8 @@ static const char* const kUnmapped[] = {
   "FrameDatabase queued frames (positions of streamed models)",
   "unparented effects and Swarm particles",
   "scene maps SceneObjectLocationMap, regional fog map, lot scene node map",
+  "window restore at load (R-1: the shift is saved beside the save and checked; a load of a shifted save is marked damaged, the compose at 0xC6CF80 only resets)",
+  "water grid payload trees and the G maps with GridKeys=0 (shorelineMap / blockedNodeMap keys move only with [Rebase] GridKeys=1)",
   // P3: R-3 (seam compaction and the bounds scan) and R-6 (WM+0x46 pending refused live, a rebuilt graph drops the
   // stash) are mapped in rebase-p3.inl; Edit Town is refused by the script half
 };

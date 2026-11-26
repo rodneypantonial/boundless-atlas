@@ -1371,6 +1371,43 @@ paths; queued frames; effects; scene maps) is never empty in P2, and the script 
 hold positions in the window. The dry run (`Slide(dx, dz, 1)`) logs the full list without writing. Round trips run every
 built pass and stay exact.
 
+#### 8.8.12 P3 build notes (branch `feature/rebase-p3-1126`, 2026-11-26)
+
+Built (native/atlas/rebase-p3.inl, `RB_VERSION 4`; script half `rebase-4`, mods/atlas/src/RebaseWalk.cs), all behind
+`[Rebase] Enable=0`; new switch `GridKeys=0`. Offline self-checks: native 307 checks, rebasewalk 21, savebracket 17.
+Byte windows read with capstone on the Steam 1.67 copy (no Ghidra).
+
+| Item | Holder | Where | Method | Tag |
+|---|---|---|---|---|
+| R-3 | cross-seam references in kept records | R record: +0 n, +1 flags (0x40 = edge bytes), +5 u16 ref[n] (bits 0-9 wp, 10-12 dx+3, 13-15 dz+3), then u8 edge[n] | before Rt rotates, every kept record within 3 chunks of the dropped column drops its references into it, compacted in place (offset kept, slack zeroed), original bytes stashed; restored when every target decodes live again; rollback writes them back | verified layout (s3 docs/99 §1.2); bounds rule verified (flood `0x66CE10`, A* `0x67659B`) |
+| R-3 | bounds scan | every reference decoded as the flood and A* do (c + dz * w + dx, no bounds or count check) | more bad references after the slide than before = `seam-refs-unsafe`, no flood, rollback | verified decode |
+| R-6 | EA's whole-world rebuild | WM+0x46 set `0xC645F6`, cleared `0xC6C072`, tested at the head of `0xC6BCC0` (early out `0xC6BCCC`, rebuild `0xC6BE53` -> `0x8349C0`) | one-way refused while set (`routing-rebuild-pending`, -12); a graph whose table, record area or table hash changed since the last slide counts as rebuilt and the stash is dropped (counted) | verified sites; the rebuild trigger set inferred (all setters not listed) |
+| R-1 / T1 | window coordinates in the save | sidecar `<key>.rebase.jsonl` in the Atlas folder (`{"atlasRebase":1,"key","shift":[x,z],"epoch","stash","r6"}`) | SaveBracket handler `rebase` order 30 writes after a successful save; WindowCheck after load marks the session damaged when the save holds a shift (restore not built); entry hook at `0xC6CF80` (`sub esp,0x510`, 6 bytes moved; [LoadProf] retargets the call sites `0xAABE33` / `0xC6D9E8`, so both compose) resets the window state each load | hook site verified; nothing shifted on write or load |
+| §7.4 | G integer-keyed maps | G = routing world + 0x8C; shorelineMap EASTL rbtree anchor G+0x30, key +0x10 = chunk << 16 \| wp (find `0x66F8D0`); blockedNodeMap buckets G+0x360, count +0x364, node key +0 / next +8, key mod count (find `0xD38B00`); cell z * W + x (`0x66FC44`) | `GridKeys=1`: shoreline keys by whole chunks, blocked nodes to their new bucket, in Rt under the routing lock; round trip compares a hash; a one-way slide with an entry in the dropped column refused (-13) | verified layouts; payload trees unmapped |
+| R-7 | terrain cell keys | `0xC8035E` / `0xC83D70` build key (z << 16) + x from cell +4 / +8 | chosen: S on the cell x / z plus I-patches at the two key builds that read the source key from a per-slot side table; not built, sites only shape-checked and logged | verified sites; approach inferred |
+| Rd | script-held positions | heap walk from every live GameObject and the statics of the script assemblies: reference fields, array and collection elements, delegate targets, boxed values, structs in place | classification table shift / leave / refuse; seeds `CarNpcManager.mTargetMatrix` shift (V-038-5), `InteractionInstance.mSavedTargetPosition` shift, `Lot.mWorldToLotTransform` refuse (refetch not built); dictionary keys refuse | walk verified offline only; game census pending (s3 queue) |
+| T5 | byte compare | R record area and G maps hashed before and after every round trip | a difference is a mismatch (`bytes:` line) | built |
+| T3 | household watch | `rebase hhwatch n dx dz` | per tick: household Sims and household-held positions (walk depth 3) in the dropped column; counts only | built |
+
+Claims:
+
+- V-022-62 `0xC6CF80` (WorldManager_LoadWorld) starts `81 EC 10 05 00 00 53 55` (sub esp,0x510; push ebx; push ebp),
+  thiscall, ret 8; its callers are `0xAABE33` and `0xC6D9E8`, so an entry jmp and [LoadProf]'s call-site retarget compose.
+- V-022-63 WM+0x46 is set by `0xC645F0` (`mov [ecx+0x46], al`), cleared at `0xC6C072` and tested at `0xC6BCCC` before the
+  whole-world routing rebuild.
+- V-022-64 shorelineMap and blockedNodeMap keep integer keys derived from chunk / cell indices (layout in the table).
+- I-022-42 R-7: an I-patch at the two key builds with a per-slot side table keeps terrain resource keys valid after S on
+  the cell x / z. Not built; terrain tables stay in `kUnmapped`.
+- I-022-43 statics of types with a type initializer can hold positions; the walk never reads them (it would run the
+  initializer), so they count as unread and refuse a one-way slide until each is classified by name.
+
+Still unmapped (`kUnmapped`, one-way slides refused live): terrain tables (R-7 I-patches not built); routing world-lot
+tree, footprint polygons, portals, finished paths, lot planner matrices; FrameDatabase queued frames; unparented effects
+and Swarm particles; scene maps; window restore at load (R-1 restore half); water grid payload trees and the G maps with
+`GridKeys=0`. The script half also refuses on unclassified or refuse keys, unread statics and a truncated walk; the game
+census (`rebase walk dx dz`) has not run yet. Next: s3 queue `atlas-rebase-p3-1126` (heap-walk dry run, T6 slide /
+save / reload, T5 east-then-west compare, T3 clean ticks).
+
 ## 9. Phases and effort
 
 Wall-clock for Claude with agents. CAW jobs run with no game; game jobs on Apex + bridge. No 4096 m game loads
