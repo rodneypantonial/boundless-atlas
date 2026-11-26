@@ -499,3 +499,30 @@ Atlas job polls its feature's flag before its first `reflect_call` that reaches 
 
 **Version clash.** `feature/born-paged-1126` also calls itself 0.3.10. Main took 0.3.10 for this fix, so the born-paged
 merge renumbers to 0.3.11 (its start line, queue version regexes and regex cases with it).
+
+## 13. Born paged on main (2026-11-26, 0.3.11)
+
+Merged `feature/born-paged-1126` (22326b2, docs/036) with `git merge --no-ff` on `d0be788` as c70cceb. Rodney's rule:
+relax for all saves (any save may hold skipped far lots as empty lots, contents in Atlas page files; household, active
+and near lots are never skipped, unknown scope counts as household; no Atlas data in `.sims3`). Start line
+`atlas 0.3.11 p1=2 loadA=4 w8192=1 rings=2 fz=1 rebase=2 oop=1 seed=1 born=2` (the branch called itself 0.3.10, §12).
+
+Text conflicts: `atlas.cpp` (the `g_verBorn` extern; version line bumped to 0.3.11), `pagedlots.cpp` (Boot: main's
+`AtlasIcallsAdd` against the branch's direct `mono_add_internal_call` loop), `PLAN.md`, `docs/index.md` (unions).
+
+Merge fixes:
+- **Group 8 `born`.** The 10 `Atlas.Native::Born*` calls are their own group (`kIcGroupBorn`, `AtlasNative.kBorn`),
+  registered through `AtlasIcallsAdd` right after the P1 group, with `Probe=1` whatever `BornPaged` says (`born mark`
+  writes the skip list from an off run; `BornCount` is -1 while off). P1 keeps its 24 calls and its `probe on` line.
+  Log line `atlas:icalls born: 10 registered ...`. `AtlasNative.Groups()` answers `born`.
+- **`Born.cs` asks `Has(kBorn)`** before every native call: `Count()`, `WorldQuit` (called from `PagedLots.WorldQuit`
+  without a P1 check) and the `born` command (`p1: RESULT REFUSED born: <why>`).
+- SaveBracket orders on main: gates 10 rings, 20 rebase, 30 oop, 35 born; handlers 10 loader A, 20 freeze, 35 born,
+  40 seed. Frozen park (not merged yet) takes gate 5 and handler 15. Save-guard source 6 `born-partial` (`kSources` 7).
+
+Self-checks of the merged build: P1 30/30, physics 14/14, loader A 20/20, born 22/22, rings 41/41, rebase 195/195,
+W8192 212/212 (rundll32 on the merged `atlas.asi`); script build PASS; freeze 440/440, savebracket 17/17, seedsims
+53333/53333; world-empty, world-pack, world-stitch, lot-census, atlas-oop-install, caw-run, caw-setup, caw-b7. Not rerun:
+store unit and round trip (`atlas-oop` and `oop.cpp` unchanged; they need an Apex PR #158 checkout). No game run. Staged:
+s3 `game-copy/atlas-main6/` (`atlas.asi` sha256 `65cea354...`, `atlas-oop.dll` `db70f9aa...` = atlas-main5) and
+`game-copy/mod-sets/atlas-main6/` (`atlas.package` `19490a39...`); s3 queue `atlas-born-paged-1126` repinned to it.
