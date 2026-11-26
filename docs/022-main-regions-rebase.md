@@ -1319,6 +1319,341 @@ assumed while building it:
   refuses (`main-not-running`). Unproven: a long main-thread frame that is not waiting on the sim thread would race a
   sim-side slice. The 30 s ceiling and the rollback bound the damage.
 
+#### 8.8.11 P2 build notes (branch `feature/rebase-p2-1126`, 2026-11-26)
+
+Built: passes V, T and M natively, Rd in the script half (lag shim), the camera velocities, the one-way command
+`rebase slide dx dz` with its column load, page-in and household refusal (native/atlas/rebase.cpp `RB_VERSION 3`,
+mods/atlas/src/Rebase.cs build tag `rebase-3`). Offline self-check 278 checks. Static reads (capstone on the Steam 1.67
+copy, three RE passes), per holder:
+
+| Pass | Holder | Where | Method | Tag |
+|---|---|---|---|---|
+| V | root scene models | SOM `[0x11D1CF8]` (getter `0x6FDE10`), 0x409 buckets at SOM+4 (corrects s3 docs/48 §2.2: +0), node at model+8, id +0x10, root when `[model+0x100]` = 0 | EA's writer (vtable +0x20 = `0x6F51C0`, compare then `0x6FCF50`; thiscall, aligned matrix, ret 4) with a copy of +0x80..+0xBF, translation +0xB0 / +0xB8; target from the gate value | verified |
+| V | attached models | parent list +0x194 (`0x6FC9E0`) | EA's writer redoes them | verified |
+| T | rail track table | hash at `[0x11D9140]`+0: buckets +4, count +8, node key +0 (track number, not a position), vector +4 / +8, next +0x14; 32-byte records, point +0x00 / +0x08, x copy +0x0C | S | verified; writer `0x841410` (RailPath.ini reload) rewrites it unshifted, not run inside the gate |
+| T | road splines | RN = `[WM+0x5C]` lists +0x30 +0x40 +0x54 +0x64; points +0x30..+0x64 (lane 0 x, lane 1 z) | S, then vtable +0x44 `0xB76020` (thiscall, ret) | verified |
+| T | intersections, stickers | lists +0x78 +0x88 +0x9C +0xAC, +0xD0 +0xE0; +0x30 (stickers also +0x40) | S, then +0x44 `0xB71860` | verified (sticker +0x40 inferred) |
+| T | bridges | lists +0xF0 +0x100 | +0x44 `0xB767C0` from the bridge object; once more after O on the way back | verified |
+| T | road partitions, road meshes | RN+0x50 / +0x74 / +0x98 / +0xBC (key from the box cell, `0xB80600`), terrain road records RN+0x1C | dirty bytes +0xC (lazy rebuild `0xB85078`) | verified |
+| T | ponds | WM+0x100 list; seed +0x230, lookup rect +0x524..+0x530, int rect +0x21C..+0x228; lookup nodes G+0x5C (0x28 bytes, rect +0..+0xC) | S | verified; node rects inferred; lookup +0x8C..+0x9C / +0xB8 and the terrain registration unmapped |
+| M | rail bodies | agents of `[0x11D9140]`+0x40 (circular, link +0x40, live `[agent+0x10]`), body `[agent+0x30]`, vtable `0x1027690`; target +0x100 (x, y, z, x copy) | S (recomputed each tick from the table; shifted so the next heading is not a 32 m jump) | verified |
+| M | stairs motion rows | vtable `0x1027390` (0x160 body); +0xD0 and +0xF0 positions, +0xE0 / +0x100 rotations, +0x110 animation keys | S on +0xD0 / +0xF0 lanes 0, 2, 3 | verified |
+| M | paddle boat, simple body | write +0xD0..+0xF4 (`0x855942`, `0x8566D8`) | counted, unmapped | - |
+| Rd | script-held Vector3 fields | every live GameObject, class chain | lag shim: moved after the native passes in the same task; typed list empty, so every field in the window is unclassified | design inferred |
+| L | camera velocities | controller +0x7E0 / +0x7F0 | zeroed on a one-way slide; the bounds box +0x840 / +0x850 stays | verified slots |
+| Rt | entered column | R+8 offsets into R+0xC, no empty sentinel; a chunk with 0 waypoints is a u16 count 0 (`0x8107E0`); no per-chunk builder exists (whole world `0x8349C0`, `0x810720` reallocates R) | after the rotation the wrapped chunks get count 0, then EA's flood `0x66CE10` (this R+0x14, ret 4) | verified; safety inferred (below) |
+
+Claims:
+
+- V-022-58 the model writer reached through vtable +0x20 stores the four rows as given and recomputes the sphere,
+  scene tree hang, dirty bit, children and part spheres from them; `0x6F51C0` skips a matrix equal to +0x80 when
+  +0x1F8 / +0x1FC is non-empty, so the pass passes a modified copy, never an in-place edit.
+- V-022-59 EA's interpolation (`0x957D80`, call at `0x958417`) rewrites a streamed model from the two queued
+  FrameDatabase frames each frame, so a shifted model can be written back between slices. The pass computes every
+  target from the gate value; the rollback rewrites models through the writer.
+- V-022-60 road partitions key elements by their box cell from the window origin and rebuild only when their dirty
+  byte is set; no lock (sim stopped in the gate).
+- V-022-61 the A* neighbour decode `0x67659B` reads chunk c + dz * w + dx with no bounds check and no count check.
+- I-022-39 a count-0 wrapped chunk is safe: content at the window edge has no neighbour across it, so after the
+  rotation no live chunk refers into the wrapped column, and a position lookup in it finds no waypoint.
+  **Refuted** (docs/038 §7.2, V-038-13): links reach up to 3 chunks, and an R built over more than one region (CAW
+  multi-region worlds, EA's runtime rebuild `0x8349C0`) holds 100-200 references across each seam into what becomes the
+  dropped column. It held only at the window edge. P2 lists R-3 and R-6 in `kUnmapped`, so every one-way slide stays
+  refused; the seam compaction is P3.
+- I-022-40 the queued FrameDatabase frames carry pre-slide positions for at most two frames after a one-way slide,
+  under the black layer; the next published frames carry the moved transforms (pass O). Unmapped: a one-way slide is
+  refused while it is.
+- I-022-41 the Rd lag shim needs no boundary translation: the script half runs right after the native gate in the same
+  cooperative task.
+
+One-way slides stay refused: the static list `kUnmapped` (terrain tables; routing world-lot tree, polygons, portals,
+paths; queued frames; effects; scene maps) is never empty in P2, and the script half refuses while unclassified fields
+hold positions in the window. The dry run (`Slide(dx, dz, 1)`) logs the full list without writing. Round trips run every
+built pass and stay exact.
+
+#### 8.8.12 P3 build notes (branch `feature/rebase-p3-1126`, 2026-11-26)
+
+Built (native/atlas/rebase-p3.inl, `RB_VERSION 4`; script half `rebase-4`, mods/atlas/src/RebaseWalk.cs), all behind
+`[Rebase] Enable=0`; new switch `GridKeys=0`. Offline self-checks: native 307 checks, rebasewalk 21, savebracket 17.
+Byte windows read with capstone on the Steam 1.67 copy (no Ghidra).
+
+| Item | Holder | Where | Method | Tag |
+|---|---|---|---|---|
+| R-3 | cross-seam references in kept records | R record: +0 n, +1 flags (0x40 = edge bytes), +5 u16 ref[n] (bits 0-9 wp, 10-12 dx+3, 13-15 dz+3), then u8 edge[n] | before Rt rotates, every kept record within 3 chunks of the dropped column drops its references into it, compacted in place (offset kept, slack zeroed), original bytes stashed; restored when every target decodes live again; rollback writes them back | verified layout (s3 docs/99 §1.2); bounds rule verified (flood `0x66CE10`, A* `0x67659B`) |
+| R-3 | bounds scan | every reference decoded as the flood and A* do (c + dz * w + dx, no bounds or count check) | more bad references after the slide than before = `seam-refs-unsafe`, no flood, rollback | verified decode |
+| R-6 | EA's whole-world rebuild | WM+0x46 set `0xC645F6`, cleared `0xC6C072`, tested at the head of `0xC6BCC0` (early out `0xC6BCCC`, rebuild `0xC6BE53` -> `0x8349C0`) | one-way refused while set (`routing-rebuild-pending`, -12); a graph whose table, record area or table hash changed since the last slide counts as rebuilt and the stash is dropped (counted) | verified sites; the rebuild trigger set inferred (all setters not listed) |
+| R-1 / T1 | window coordinates in the save | sidecar `<key>.rebase.jsonl` in the Atlas folder (`{"atlasRebase":1,"key","shift":[x,z],"epoch","stash","r6"}`) | SaveBracket handler `rebase` order 30 writes after a successful save; WindowCheck after load marks the session damaged when the save holds a shift (restore not built); entry hook at `0xC6CF80` (`sub esp,0x510`, 6 bytes moved; [LoadProf] retargets the call sites `0xAABE33` / `0xC6D9E8`, so both compose) resets the window state each load | hook site verified; nothing shifted on write or load |
+| §7.4 | G integer-keyed maps | G = routing world + 0x8C; shorelineMap EASTL rbtree anchor G+0x30, key +0x10 = chunk << 16 \| wp (find `0x66F8D0`); blockedNodeMap buckets G+0x360, count +0x364, node key +0 / next +8, key mod count (find `0xD38B00`); cell z * W + x (`0x66FC44`) | `GridKeys=1`: shoreline keys by whole chunks, blocked nodes to their new bucket, in Rt under the routing lock; round trip compares a hash; a one-way slide with an entry in the dropped column refused (-13) | verified layouts; payload trees unmapped |
+| R-7 | terrain cell keys | `0xC8035E` / `0xC83D70` build key (z << 16) + x from cell +4 / +8 | chosen: S on the cell x / z plus I-patches at the two key builds that read the source key from a per-slot side table; not built, sites only shape-checked and logged | verified sites; approach inferred |
+| Rd | script-held positions | heap walk from every live GameObject and the statics of the script assemblies: reference fields, array and collection elements, delegate targets, boxed values, structs in place | classification table shift / leave / refuse; seeds `CarNpcManager.mTargetMatrix` shift (V-038-5), `InteractionInstance.mSavedTargetPosition` shift, `Lot.mWorldToLotTransform` refuse (refetch not built); dictionary keys refuse | walk verified offline only; game census pending (s3 queue) |
+| T5 | byte compare | R record area and G maps hashed before and after every round trip | a difference is a mismatch (`bytes:` line) | built |
+| T3 | household watch | `rebase hhwatch n dx dz` | per tick: household Sims and household-held positions (walk depth 3) in the dropped column; counts only | built |
+
+Claims:
+
+- V-022-62 `0xC6CF80` (WorldManager_LoadWorld) starts `81 EC 10 05 00 00 53 55` (sub esp,0x510; push ebx; push ebp),
+  thiscall, ret 8; its callers are `0xAABE33` and `0xC6D9E8`, so an entry jmp and [LoadProf]'s call-site retarget compose.
+- V-022-63 WM+0x46 is set by `0xC645F0` (`mov [ecx+0x46], al`), cleared at `0xC6C072` and tested at `0xC6BCCC` before the
+  whole-world routing rebuild.
+- V-022-64 shorelineMap and blockedNodeMap keep integer keys derived from chunk / cell indices (layout in the table).
+- I-022-42 R-7: an I-patch at the two key builds with a per-slot side table keeps terrain resource keys valid after S on
+  the cell x / z. Not built; terrain tables stay in `kUnmapped`.
+- I-022-43 statics of types with a type initializer can hold positions; the walk never reads them (it would run the
+  initializer), so they count as unread and refuse a one-way slide until each is classified by name.
+
+Still unmapped (`kUnmapped`, one-way slides refused live): terrain tables (R-7 built in §8.8.13 for the cell x / z and their keys; heights, paint, type map and grids not); routing world-lot
+tree, footprint polygons, portals, finished paths, lot planner matrices; FrameDatabase queued frames; unparented effects
+and Swarm particles; scene maps; window restore at load (R-1 restore half); water grid payload trees and the G maps with
+`GridKeys=0`. The script half also refuses on unclassified or refuse keys, unread statics and a truncated walk; the game
+census (`rebase walk dx dz`) has not run yet. Next: s3 queue `atlas-rebase-p3-1126` (heap-walk dry run, T6 slide /
+save / reload, T5 east-then-west compare, T3 clean ticks).
+
+#### 8.8.13 R-7 build notes (branch `feature/rebase-r7-1126`, 2026-11-26)
+
+Built (native/atlas/rebase-r7.inl, `RB_VERSION 5`), behind `[Rebase] Enable=0` and the new switch `CellKeys=0`, through
+the install gate (rebase's boot thread, `AtlasPatchRegister("rebase")`). Branch base: P3 `db91505` plus main 0.3.10
+(the shared internal-call wait and `AtlasNative.Groups`; without it no rebase internal call registers); since
+2026-11-27 P3 `2051e8e` (main 0.3.11 `88a440c` merged) and the safe-point install (§8.8.13.1). Offline self-check 349
+of 349 (P3's 307 plus 42 R-7 checks). Static work with capstone on the Steam 1.67 copy, no Ghidra.
+
+**The two-site design was incomplete.** The cell's +4 / +8 also feed five play-time builds of a second resource type,
+`0xB2D882`, through the key builders `0xC321B0` / `0xC32110` (both `(z << 16) + x` from their arguments). Patching only
+`0xC8035E` / `0xC83D70` would have broken those keys while a cell is shifted. R-7 patches all seven:
+
+| Site | Function | Reads | Output (as EA's code) | Resume | Tag |
+|---|---|---|---|---|---|
+| A `0xC8035E` | `0xC80300` (caller `0xB893FB`), walks owner +0xB0 | esi = cell | eax = z, esi = x | `0xC80364` | verified |
+| B `0xC83D70` | `0xC83D00` (3 calls + 14 table refs; caller `0xC84AF2` walks owner +0xB0) | esi = cell | eax:edx += (u32)(z << 16) with carry, ebx = 0, ecx = x | `0xC83D7F` | verified |
+| C `0xC7ED34` | `0xC7ECE0` (vtable slot, walks owner +0xB0, writes the cell's `0xB2D882` resource to a package) | esi = cell | edx = z, eax = x | `0xC7ED3A` | verified; "save path" inferred |
+| D `0xC7F8CA` | `0xC7F750` (cell = first argument; caller `0xC8289A` passes the cell) | edi = cell | ecx = z, edx = x | `0xC7F8D0` | verified |
+| E `0xC7F997` | `0xC7F750` | edi = cell | eax = z, ecx = x | `0xC7F99D` | verified |
+| F `0xC8489D` | `0xC845C0`, walks owner +0xB0 | esi = cell | eax = z, ecx = x | `0xC848A3` | verified |
+| G `0xC82762` | `0xC825F0` (esi = cell) | stack copies of +8 / +4 taken at `0xC82634` / `0xC82631` | edx = z, eax = x | `0xC8276A` | verified (copies not written again before the site, no branch back) |
+
+Owner: vtable `0x107A664`, constructor `0xC82330` (cell vector +0xB0 / +0xB4 / +0xB8) from world init `0xC622D0`
+[verified]. Not R-7 [verified]: `0xC2EDF2` (world-init loop over owner +0xAC, x at +0, once per load), `0xC274A0` and the
+`0xC24100..0xC29AE0` callers of the key builders (x / z of other structures at +8 / +0xC), `0xC302D0..0xC317E0`,
+`0xC60240`, `0x67DCC0..0x67EE90` (type plumbing), `0xC64ED0` (lists every `0xAE39399F` key at save). Whole-exe scan for
+`(z << 16) + x` from one base finds only A and B with the cell layout; every call of the four `(x, z)` key builders was read.
+
+Per site: start and resume on instruction boundaries, no branch into the patched bytes (linear sweep of the function and
+a raw rel8 / rel32 scan of `.text`), the 8-byte write inside one cache line [all verified]. Method: one locked 8-byte
+write per site (E9 rel32, NOPs to the site end, the original bytes after); B's bytes `0xC83D78..0xC83D7E` stay, dead
+behind the jmp. All sites or none: every site's bytes are compared first; a write that loses a race rolls back the ones
+before it. Stub: pushfd, pushad, call `R7Site` (edits the saved registers), popad, popfd, jmp resume. B's flags are dead
+at its resume (`0xC83D7F` add writes every arithmetic flag) [verified].
+
+S: holder "terrain cell" in pass T, slots +4 / +8 as integers (window test on the integer metres); its side-table entry
+(source x / z, the x / z last written) is added on the sim thread before the first write, then kept in step by Apply
+and the rollback. A key build uses the source only while the cell still holds what we wrote (else EA's own: counted
+stale). The owner comes from sites A / B (ebx / edi = this) and is checked by vtable at the gate; no owner yet = cells
+not shifted this run (`r7-no-owner`). Cleared at world load (P3 load hook) and world quit.
+
+Log: `R-7 site 0x... on (...)` per site, `R-7 on: 7/7 key sites`, refusals `R-7 REFUSED r7-bytes-differ | r7-unreadable
+| r7-write-race | r7-protect | r7-memory` (nothing left written), run lines `R-7: terrain cells not shifted this run
+(r7-no-owner | r7-owner-shape | r7-cell-unreadable)`, `RESULT REFUSED r7-table-full`, `lists R-7: terrain cells n`,
+and `R-7 counters at run end | world quit: key builds A..G, source keys used, stale, owners seen, cells shifted, side
+table, refused`.
+
+Self-check: the seven sites' real bytes run on a fake cell (EA's code is the reference), then patched: registers and
+flags equal with no entry and with a shifted cell; side table, cell list, vtable refusal, Apply and back, a differing
+byte refuses with nothing written, the rollback restores the bytes.
+
+Claims:
+
+- V-022-65 Play-time keys from terrain cell +4 / +8 are built at seven sites: A `0xC8035E`, B `0xC83D70` (`0xAE39399F`)
+  and C `0xC7ED34`, D `0xC7F8CA`, E `0xC7F997`, F `0xC8489D`, G `0xC82762` (`0xB2D882` through `0xC321B0` / `0xC32110`).
+  Supersedes the two-site list of V-038-15 / I-022-42.
+- V-022-66 The cell owner has vtable `0x107A664` (constructor `0xC82330`, called from world init `0xC622D0`); its cell
+  vector is +0xB0 / +0xB4.
+- I-022-44 Pass T and every R-7 key build run on the main thread, so a key build never sees a half-written cell. T never
+  runs in the sim-thread fallback [verified, rebase.cpp]; the key builds' thread was not traced.
+- I-022-45 Cells are not destroyed or rebuilt during play (the side table is keyed by cell pointer; a reused pointer
+  would fail the "holds what we wrote" test and keep EA's key). No writer of cell +4 / +8 after creation was found; the
+  cell constructor was not located.
+- I-022-46 No key build of the old world runs at the `WorldManager_LoadWorld` entry, where the side table is cleared.
+
+The open points of this build (cell +0xC / +0x10, other readers, the cell constructor, other mods at the sites) are
+answered in §8.8.13.1. Terrain stays in `kUnmapped`, so one-way slides stay refused; with `CellKeys=1` a one-way
+precheck counts the cells in the dropped column (`dropped-column-occupied`, -9) before the unmapped refusal (-10).
+
+#### 8.8.13.1 R-7 follow-ups (2026-11-27): install safe point, cell layout, readers, other mods
+
+**Install safe point.** With `[PagedLots] Oop=1` the registry is released on the sim thread at world load start and the
+rebase boot thread is waited for only 10 s (atlas.cpp `AtlasStartBoot`), so R-7's writes could land while the world
+loads; a thread whose EIP lies inside a site past its first byte would resume in the middle of our jmp or skip an EA
+instruction behind the NOPs. `R7InstallAt` now writes only at a held safe point: a Toolhelp snapshot, every other
+thread of the process suspended, `GetThreadContext` for each; if any EIP lies in `(site, site + 8)` all are resumed and
+it retries (2 ms apart, at most 500 tries), else the seven writes run while the threads are held and they are resumed.
+Only syscalls run while threads are held (a held thread may own the heap or the CRT lock); the lines are logged after
+the resume: `R-7 safe point: N other threads held, none inside a site, after T tries (H with a thread inside, last EIP
+...)`, or `R-7 REFUSED r7-thread-inside | r7-hold: ...; nothing written`. Chosen over "install at startup whatever
+Oop says" because it keeps the Oop=1 rule (nothing patched before the region store gate passes) and needs no claim
+about which threads can reach the sites. Not held: a thread created after the snapshot (it starts in ntdll, far from
+the terrain code) [inferred]. Self-check (3 new): a never-started thread parked with its EIP inside fake site A blocks
+the hold and the install with the bytes untouched; on the site's first byte or at byte 8 it is held and resumed.
+
+**Cell layout and constructor** [verified, capstone]. Cells are 0x140-byte slots of one 16-aligned block (owner
++0xCC, `0x4E6A20`), each constructed by `0xC86170` and filled in the loop of `0xC815E0` from the chunk descriptor
+`0xC29EB0(i)` = {x, z, w, h}: +4 x, +8 z, +0x14 w, +0x18 h, **+0xC = x + w / 2, +0x10 = z + h / 2 (the cell centre)**,
++0x40 / +0x44 / +0x48 / +0x4C = x, z, x + w, z + h (rect), bytes +0x50..+0x57, +0x5C = 0. The cell pointer goes to
+owner +0xB0 at index (z / [owner+0xC8]) * [owner+0xC0] + x / [owner+0xC8] ([owner+0xC8] = 0x100, so the vector is
+position-indexed). Call chain: `0xC815E0` <- `0xC85360` (only caller) <- `0xC622D0` (only caller), which
+`WorldManager_LoadWorld` `0xC6CF80` passes as a callback at `0xC6D16E`. Neither `0xC815E0` nor `0xC85360` has a
+pointer in the image. So cells are built only in world load; no other writer of cell +4 / +8 was found (§8.8.13).
+
+**+0xC / +0x10: the centre, a key input and a position, not shifted.** `0xC825F0` copies them to the stack at
+`0xC82637` / `0xC8263E` and builds a `0xB2D882` key from them at `0xC82E6B` (`0xC32110`, instance (cz << 16) + cx,
+flag 1); `0xC24800` and `0xC254E0` (called at `0xC82DC9`, `0xC82CFF`, `0xC82F0C`) and `0xC2C080` (from `0xC7EC38`)
+take them as a position and look up the chunk descriptor through `0xC2A470` (index (z >> 8) * [+0xCC] + (x >> 8) into
+[+0xBC], bounds-checked, 0 outside). Both uses want the source value while the descriptor grid stays unshifted, so R-7
+leaves +0xC / +0x10 alone and needs no I-patch at `0xC82E6B`. They move with the terrain tables (P of the cell table,
+§8.8.3 group L), and then `0xC82E6B` needs its own I-patch.
+
+**Other readers of the cell position** [verified sites; effect inferred]:
+
+| Reader | Reads | Use | With R-7 shifted cells |
+|---|---|---|---|
+| `0xC80150`, `0xC801B0`, `0xC7EC50` (callers `0xB87F70`, `0x6B9E40`, `0xB88B80`) | owner +0xB0 at the index of a query (x, z) | position -> cell lookup (bounds- and null-checked) | finds the cell by its source index: the vector is not permuted (P not built) |
+| `0xC801B0` after the lookup | +4 / +8, +0x14 / +0x18 | (z, x, 1 / h, 1 / w) for cell-local coordinates | uses the shifted origin of the source cell: offset by the step, visual only [inferred] |
+| `0xC83D00` (site B's function) | +4 / +8 | road network queries | shifted, as the roads (§8.8.13) |
+| `0xC7EBD0` | rect +0x40..+0x4C, centre | rect overlap test, marks +0x53, `0xC2C080` | rect not shifted (source) |
+
+None of them builds a resource key from +4 / +8, so the seven-site set stays complete (V-022-65) and nothing was added
+to R-7. They are terrain-table readers: they become consistent only with P (the cell vector permuted by the step) plus
+the rect and centre moved with the descriptor grid, which belongs to the terrain tables still in `kUnmapped`.
+
+**Other mods at the seven sites.** S3SS (local source copy `a4e505f`, 2026-11-20): its 51 byte patterns all resolve
+in the Steam 1.67 `.text` and none lies within 64 bytes of a site; none of its 580 fixed addresses is within 0x200
+[verified]. S3PP 2.1: its nine features are Mono, stage profiler, isinst, string cache, STBL, arena, package warm-up,
+thread stacks and wait spin (sims-3-modernization docs/69 §1); none touches terrain code [verified, source 1.1 + 2.1
+class list]. Apex (sims-3-modernization `docs/data/apex-hooks.csv`, 387 rows): nearest are Night Lights `LotPassSite`
+`0xC7F87D` (call/bytes on a 6-byte `mov`, 0x4D bytes before site D), `LotPassNullBind` `0xC7F8B7` (read/call, before
+D), `ChunkRenderFn` `0xC7E7A0` and `ChunkRenderCall` `0xC8504C` (bytes, outside every site), and the developer frame
+profiler at `0xC845C0` (the entry of site F's function, off by default). No row lies on a site [verified]; that
+Apex's write at `0xC7F87D` ends before `0xC7F8CA` is [inferred] (no Apex source here). A differing byte still refuses
+all seven sites.
+
+**Can terrain leave the unmapped list? No.** R-7 keeps the cell keys exact, but a one-way slide stays refused by:
+the cell vector is position-indexed and not permuted (lookups above); cell centre and rect are not moved; heights,
+paint, type map, footprint and water grids and the descriptor grid `[+0xBC]` are not shifted or re-keyed; the key at
+`0xC82E6B` has no I-patch for the day the centre moves. Round trips stay as built (restored in the same run).
+
+Claims:
+
+- V-022-67 Cells are 0x140-byte slots built in `0xC815E0` (ctor `0xC86170`) from `0xC29EB0(i)`; +0xC / +0x10 are the
+  centre, +0x40..+0x4C the rect; the only call chain is `0xC815E0` <- `0xC85360` <- `0xC622D0` <- callback from
+  `0xC6CF80`. Upgrades I-022-45 for the constructor half.
+- V-022-68 The centre feeds the `0xB2D882` key at `0xC82E6B` and chunk-descriptor lookups through `0xC2A470`.
+- V-022-69 `0xC80150`, `0xC801B0`, `0xC7EC50` find a cell by position through the owner vector index; `0xC7EBD0` tests
+  the cell rect.
+- V-022-70 No S3SS pattern or address and no Apex hook row lies on an R-7 site; S3PP has no terrain feature.
+- I-022-47 Apex's `LotPassSite` write at `0xC7F87D` ends before site D.
+- I-022-48 With the safe point, a thread created after the snapshot cannot reach a site before the writes end.
+
+### 8.9 Routing tiles beyond the live window (design, Rodney 2026-11-26; not built)
+
+Framing: the 16-bit routing chunk id (shorelineMap key `chunk << 16 | wp`, §8.8.12; the lot portal's 14 stored bits,
+docs/026) limits only the **live window**: at most 65,536 chunks of 32 m, an 8192 m square. Routing outside the window
+lives in the out-of-process region store (docs/025, Apex's 64-bit restart host) as tiles with tile-local ids. A tile that
+enters the window is re-keyed into the live id space and stitched at its seams; a tile that leaves is compacted out and
+stashed. The seam half of both is the P3 R-3 code (compaction, stash, restore, bounds scan; §8.8.12).
+
+#### 8.9.1 Tile format in the store
+
+One tile = one 512 m region square (`[Rings] SquareM`), 16 x 16 chunks. Stored per tile:
+
+| Part | Content | Size (inferred, to measure) |
+|---|---|---|
+| header | tile id (world x, z in squares), format version, R layout hash (shape check of the build that cut it), epoch, chunk count 256 | 32 B |
+| chunk table | per local chunk (cx, cz in 0..15): offset into the tile's record area, u16 count; count 0 = EA's empty chunk | 256 x 6 B |
+| record area | EA's records byte for byte (+0 n, +1 flags, +2 surface, +3 bx, +4 bz, +5 u16 ref[n], u8 edge[n]); references are relative (wp, dx + 3, dz + 3), so a reference that stays inside the tile needs no change when the tile moves | k waypoints x (7 + 3n) B |
+| seam link table | every reference that leaves the tile: local chunk, local wp, slot in the record, target tile (dx, dz in -1..1), target local chunk, target wp, the original u16 and edge byte | 12 B per link |
+| connectivity | tile-local component id per waypoint (EA's colour flood is world-wide; the store keeps its own per tile for the planner) | 1-2 B per waypoint |
+| entrances | for §8.9.2: border waypoints grouped into entrances per side, with their component | ~32 per tile x 8 B |
+| distance table | for §8.9.2: shortest local cost between every pair of entrances of one component | 32 x 32 x 4 B = 4 KB |
+
+Memory per tile [inferred, waypoint counts not yet measured]: with 25 waypoints per chunk and 6 references each, about
+256 x (6 + 25 x 25) = 160 KB, plus seam links (3-chunk band, about 20% of waypoints with a link) about 20 KB, plus 4 KB
+planner data: **~185 KB per tile**, range ~60-300 KB for 10-40 waypoints per chunk. A 64 x 64 square world (32 km) is
+4,096 tiles, ~0.75 GB in the 64-bit host and nothing in TS3W.exe. Measure first: a census pass over R on Sunset Valley
+and an Atlas test world (waypoints per chunk, references per waypoint, links per seam) before the format is frozen.
+
+**Compact on leave** (tile in the dropped column of a slide): cut the tile's chunks out of R before Rt rotates: copy the
+records to the tile, write every reference that leaves the tile into the seam link table; then the P3 compaction drops
+the kept side's references into it (stash) and the column gets count 0. Sent to the host with the tile's epoch; the
+host answers with a hash before the slot counts as free (docs/025 verify-before-drop rule).
+
+**Re-key on enter** (tile in the entered column): live chunk = window slot origin + (cx, cz); the record bytes are
+copied into R's record area and the offset table entries for the slot are written; references inside the tile are
+already right (relative). Stitch: for every seam link whose target tile is live the reference is restored (the
+original u16 is valid again because both tiles keep their relative placement); a link to a tile not live stays out and
+goes to the stash, exactly as P3 restores and stashes. Then the bounds scan, then one colour flood.
+
+Open (static checks before any build): R's record area is one block sized by R+0x10, and entering tiles need room:
+(a) reserve slack once at window build through EA's reallocating rebuild `0x810720`, or (b) our own area with R+0xC /
+R+0x10 swapped under the routing lock (every reader of R+0xC checked for cached pointers). Waypoint world positions are
+derived from chunk and bx / bz [inferred]. The lot portal references (14 bits, [World8192] Routing) and the world-lot
+tree must be re-keyed with the tile (both in `kUnmapped` today).
+
+#### 8.9.2 Planner for routes longer than the live window
+
+Two levels (hierarchical A*, the HPA* pattern):
+
+- **Tile graph** (in the host: outside TS3W.exe's address space, off the sim thread): nodes = entrances (§8.9.1),
+  edges = the per-tile distance tables plus the seam links between neighbouring tiles' entrances. A query from
+  (tile, point) to (tile, point) returns a sequence of entrances. Built when a tile is stored; it changes only when a
+  tile's routing changes (no build happens on a far lot).
+- **Legs inside the window**: EA's own A* (`0x67659B` family) on live R, from the Sim to the next entrance at least
+  3 chunks inside the window edge (outside the seam band); the next leg after the window has slid. EA's code computes
+  every metre a Sim actually walks or drives.
+
+Who uses it:
+
+- **Household, selected and unknown-scope Sims**: a destination inside the window takes EA's path untouched; the
+  planner is not asked, so the result equals vanilla exactly (vanilla has no world larger than the window, so every
+  vanilla-reachable route is of this kind). A destination outside the window: leg by leg as above; the window follows
+  the selected Sim (a slide never drops a household Sim: the P2 refusal), so each leg is a vanilla A* call on the live
+  graph. Cars: the leg is EA's car route on the road network inside the window, to the road entrance nearest the next
+  tile entrance (road splines and intersections are store data of the same tile, re-keyed with it; §8.8.11 pass T).
+  Travel (taxi, carpool, bike) uses the same legs. EA's route fail at a leg end shows as EA shows it, never faked. The
+  total route can differ from one global A* (hierarchical paths are near-optimal, not optimal); this is allowed only
+  because no vanilla result exists for that case. `[Experimental] HouseholdToo` changes nothing here.
+- **Far Sims** (outside the window): no planner. They are the far-sim state machines (deterministic, arrival times
+  computed from the tile graph distance), instantiated only when they enter the window.
+- **Non-household Sims inside the window**: EA routing unchanged, plus the existing relaxed-routing rules of
+  sims3-modernization for unseen ones.
+
+#### 8.9.3 Effort and tests
+
+Effort (Claude with agents, wall clock; game runs listed separately):
+
+| Piece | Hours |
+|---|---|
+| census of R (waypoints, references, seam links per tile), frozen tile format | 2-3 |
+| static checks: record area growth (a) vs (b), waypoint position derivation, portal and world-lot tree keys | 3-5 |
+| compact-on-leave into a tile, store protocol messages, verify-before-drop | 4-6 |
+| re-key-on-enter with record area room, stitch through the P3 stash | 4-6 |
+| tile graph and distance tables in the host | 4-6 |
+| leg driver for household and selected Sims (walk), window follow | 6-10 |
+| car and travel legs on the road network | 6-10 |
+| far-Sim arrival times from the tile graph (into the far-sim state machine) | 3-5 |
+| **total** | **32-51 h** |
+
+Tests:
+
+- Offline (self-checks on fake memory): tile cut and re-insert byte-equal; leave, then enter in another slot gives the
+  same records and restored seam references; 100 random enter / leave cycles keep the bounds scan clean and the stash
+  empty once all tiles are live; planner on synthetic grids against a full A* (a path is found whenever one exists, cost
+  within the measured bound).
+- Host: store round trip of every tile of a test world, hash compare; a host restart mid-session refuses enter
+  (docs/025 §6.2).
+- Game, one job at a time on Atlas generated test worlds (no realistic big-world judgments yet): T-R1 in-window
+  household routes switch on vs off, same waypoints and times (vanilla equality); T-R2 a walk across 3 tiles with the
+  window following; T-R3 a car trip across 3 tiles; T-R4 east-then-west 10 slides, R and G hashes equal (T5); T-R5
+  household watch clean ticks during all of them (T3); host memory per tile measured against §8.9.1.
+- Game runs: 5 jobs of ~10-15 min each; no clean night needed.
+
 ## 9. Phases and effort
 
 Wall-clock for Claude with agents. CAW jobs run with no game; game jobs on Apex + bridge. No 4096 m game loads

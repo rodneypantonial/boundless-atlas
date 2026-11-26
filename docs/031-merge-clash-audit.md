@@ -56,7 +56,7 @@ freeze and OOP none (only the internal-call registrar `0xE82550` call and the im
 | rebase | `0x4E17B0` lock leave (8) | shape | ts3native `[RouteGate]` | detour | `RouteGate Enabled=1` | **mismatch -> SKIP** |
 | rebase | `0x4E17B0` | shape | `[RouteAsync] RefcountGuard` | call-site retarget elsewhere, calls only | `RefcountGuard=1` | none (call) |
 | rebase | `0x6819B0` LooseQuadTree_Reinsert (9) | shape | ts3native `[RouteGate] Sites=1` (count-only stub) | detour | `RouteGate Sites=1` | **mismatch -> SKIP** |
-| rebase | `0x939104` id hash 0x409 buckets (14) | shape | Apex ObjectLookupIndex / ObjectIdMap at `0x939100` | entry jmp | Apex default on | **mismatch -> SKIP on every Apex run** [inferred: byte `0x939104` inside the entry jmp] |
+| rebase | `0x939104` id hash 0x409 buckets (14) | shape | Apex ObjectLookupIndex / ObjectIdMap at `0x939100` | entry jmp | Apex default on | **mismatch -> SKIP on every Apex run** [inferred: byte `0x939104` inside the entry jmp]; fixed on main: the check is at `0x93910C` now (§11 C1) |
 | rebase | `0x939104` | shape | ts3native `[IdCache]` (8-byte prologue `0x939100`), `[Verify]` idLookup | detour | `IdCache Enabled=0`, `Verify=0` | none today |
 | rebase | `0x7D98C0` RemoteCall_Dispatch (6) | shape | ts3native `[LotStream] SyncWait`, `[Verify]` remoteSync | detour | `LotStream Enabled=0`, `Verify=0` | none today |
 | rebase | `0x836200` routing world global (6) | shape | ts3native `[RouteSnap] Mode=1` T4 body replacement | patch | `RouteSnap Mode=0` | none today |
@@ -330,7 +330,7 @@ commit: `region-files` (4f30773) 0.3.1, `caw-roads-b7` (92213f7) 0.3.2, `rings-f
 
 | # | State on main | How |
 |---|---|---|
-| C1 | partly | rebase-p1 accepts an `E9` entry jump into ts3native with the bytes after it unchanged (self-check cases); a jump into another module (Apex at `0x939100`) still SKIPs [verified, `rebase.cpp` `SiteOk`] |
+| C1 | fixed | rebase-p1 accepts an `E9` entry jump into ts3native with the bytes after it unchanged (self-check cases). The id-hash check moved from `0x939104` to `0x93910C` (`57 BF 09 04 00 00 F7 F7`, past the first three instructions that end at `0x939108`), so Apex's ObjectLookupIndex entry jmp at `0x939100` no longer meets any checked byte: Apex's entry chain writes 5 bytes (`kJmpLen = 5`, prologue copy at most 8, `framework/entry_chain.cpp`) [verified, Apex source and `rebase.cpp` `kShape`]. A jump into another module at a checked entry (none today) still SKIPs |
 | C2 | fixed | frozen-sim registers `SaveBracket` order 20; one `FreezeSwap.cs` (frozen-sim's, with the 4 header lines), one `SaveBracket.cs` |
 | C3 | fixed | `Imposter` op 3 calls `AtlasPagedLot(lotId, lot, 0)` before it returns; the lot-gone and foreign-lot exits do the same for op 3 |
 | C4 | open | waits for oop-plugin |

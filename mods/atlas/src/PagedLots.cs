@@ -608,6 +608,10 @@ namespace Atlas
             return null;
         }
 
+        // live rebase P2 (Rebase.cs): the lot whose page is out and dropped, else 0; its Lot object stays in the world
+        public static ulong DroppedLot() { return sStage == kDropped ? sLot : 0; }
+        public static Lot FindLot(ulong id) { return Find(id); }
+
         internal static Lot Find(ulong id)
         {
             foreach (Lot l in LotManager.AllLots) if (l.LotId == id) return l;
