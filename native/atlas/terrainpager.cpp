@@ -86,7 +86,7 @@ static O10Fn g_van10;
 static EaFreeFn g_eaFree = (EaFreeFn)0x4E3F70;
 
 // ---- state ----
-static int g_on, g_verbose;
+static int g_on, g_verbose, g_watch;  // g_watch: [Terrain] TilePager=2, only O9 hooked, EA's result hashed (exactness arm)
 static uint32_t g_budgetMb = 16;
 static uint32_t* g_sentTable;  // [0] = the no-access page
 static BYTE* g_noAccess;
@@ -121,11 +121,17 @@ static uint32_t Pct(double p) {
   for (int i = 0; i < 24; i++) { at += c_hist[i]; if (at >= tot * p) return 2u << i; }
   return 1u << 24;
 }
+// FNV-1a over every threshold search: arguments and every field EA's 0xC88B30 leaves, in call order. Equal hashes on
+// the pager and watch arms = the same thresholds (docs/044 TP-4).
+static CRITICAL_SECTION g_hashCs;
+static volatile LONG g_hashN;
+static uint32_t g_hash = 2166136261u;
 static void Summary(const char* why) {
   Log("summary (%s): hits %ld misses %ld tiles %ld (prefetched %ld) calls %ld evicted %ld, fetch p50 <%u us p99 <%u us worst %ld us; builds %ld "
       "(upload %ld ms, host build %ld ms, total %ld ms), thresholds %ld (%ld ms); rollbacks %ld, vanilla copies %ld, sentinel faults %ld",
       why, c_hits, c_misses, c_tiles, c_prefetched, c_calls, c_evicted, Pct(0.5), Pct(0.99), c_worstUs, c_builds, c_uploadMs, c_hostMs, c_buildMs, c_thr,
       c_thrMs, c_rollbacks, c_vanilla, c_sentinel);
+  Log("thresholds (%s): %ld calls, hash 0x%08lX", why, g_hashN, (unsigned long)g_hash);
 }
 static double Us() { LARGE_INTEGER q, f; QueryPerformanceCounter(&q); QueryPerformanceFrequency(&f); return q.QuadPart * 1e6 / f.QuadPart; }
 static void Max(volatile LONG* v, LONG x) { for (LONG o = *v; o < x && InterlockedCompareExchange(v, x, o) != o; o = *v) {} }
@@ -327,7 +333,25 @@ static void __fastcall O1(Opt* o, void*, const uint16_t* src, uint32_t stride, u
   g_van1(o, NULL, src, stride, arg3, scale);
 }
 
+static void Fold(const Opt* o, uint32_t budget, uint32_t cs, uint32_t cap) {
+  const uint32_t v[11] = {budget, cs, cap, o->thr, o->levels, o->tris, o->splits, o->cs, o->chunk, o->x0, o->z0};
+  EnterCriticalSection(&g_hashCs);
+  for (uint32_t w : v)
+    for (int b = 0; b < 4; b++) g_hash = (g_hash ^ ((w >> (8 * b)) & 0xFF)) * 16777619u;
+  const LONG n = ++g_hashN;
+  const uint32_t h = g_hash;
+  LeaveCriticalSection(&g_hashCs);
+  if (g_verbose || n <= 5)
+    Log("threshold #%ld: budget %u cs %u cap %u -> %u levels %u tris %u splits %u chunk %u x0 %u z0 %u, hash 0x%08X", n, budget, cs, cap, o->thr,
+        o->levels, o->tris, o->splits, o->chunk, o->x0, o->z0, h);
+}
+static float __fastcall O9Pager(Opt* o, uint32_t budget, uint32_t cs, uint32_t cap);
 static float __fastcall O9(Opt* o, void*, uint32_t budget, uint32_t cs, uint32_t cap) {
+  const float r = g_watch ? g_van9(o, NULL, budget, cs, cap) : O9Pager(o, budget, cs, cap);
+  Fold(o, budget, cs, cap);
+  return r;
+}
+static float __fastcall O9Pager(Opt* o, uint32_t budget, uint32_t cs, uint32_t cap) {
   EnterCriticalSection(&g_cs);
   if (o->rows != g_sentTable) { LeaveCriticalSection(&g_cs); return g_van9(o, NULL, budget, cs, cap); }
   static uint32_t seq;
@@ -349,8 +373,7 @@ static float __fastcall O9(Opt* o, void*, uint32_t budget, uint32_t cs, uint32_t
   o->chunk = s.thr.chunk, o->x0 = s.thr.x0, o->z0 = s.thr.z0;
   const LONG ms = (LONG)((Us() - t0) / 1000);
   InterlockedIncrement(&c_thr), InterlockedExchangeAdd(&c_thrMs, ms);
-  if (g_verbose) Log("threshold gen %u: budget %u cs %u cap %u -> %u (splits %u) in %ld ms", g_gen, budget, cs, cap, s.thr.thr, s.thr.splits, ms);
-  else LogKey(kKeyThr, "threshold gen %u: budget %u cs %u cap %u -> %u (splits %u) in %ld ms", g_gen, budget, cs, cap, s.thr.thr, s.thr.splits, ms);
+  if (g_verbose) Log("threshold gen %u in the host: %ld ms", g_gen, ms);
   LeaveCriticalSection(&g_cs);
   return (float)(int)s.thr.thr;  // EA returns it through fild
 }
@@ -562,10 +585,22 @@ static bool Setup() {
 
 #ifndef TP_TEST
 bool AtlasTilePagerInstall(const char* ini) {
-  g_on = (int)GetPrivateProfileIntA("Terrain", "TilePager", 0, ini) == 1;
+  const int mode = (int)GetPrivateProfileIntA("Terrain", "TilePager", 0, ini);
+  g_on = mode == 1, g_watch = mode == 2;
+  InitializeCriticalSection(&g_hashCs);
   g_verbose = (int)GetPrivateProfileIntA("Terrain", "Verbose", 0, ini);
   int mb = (int)GetPrivateProfileIntA("Terrain", "TileBudgetMb", 16, ini);
   g_budgetMb = (uint32_t)(mb < 4 ? 4 : mb > 64 ? 64 : mb);
+  if (g_watch) {  // exactness arm: EA's copy in process, only 0xC88B30 detoured to hash EA's own result
+    BYTE* tr = (BYTE*)VirtualAlloc(NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    BYTE p[10];
+    if (!tr || memcmp((void*)(DWORD_PTR)kO9.at, kO9.expect, kO9.n)) { Log("SKIP: watch: bytes at 0x%08X differ: nothing patched", kO9.at); g_watch = 0; return false; }
+    g_van9 = (O9Fn)Tramp(tr, kO9);
+    Rel(p, 0xE9, kO9.at, (void*)O9, kO9.n);
+    if (!Write(kO9.at, p, kO9.n)) { Log("SKIP: watch: write failed"); g_watch = 0; return false; }
+    Log("watch: O9 0xC88B30 hashed, EA's copy in process (TilePager=2, exactness arm)");
+    return true;
+  }
   if (!g_on) { Log("off ([Terrain] TilePager=0)"); return false; }
   // With Oop=1 the registry is released only by the store's arming (oop.cpp, just before its state turns armed); with
   // Oop=0 it is released in DllMain, and the pager must not go in. Each build checks AtlasOopArmed() again.
@@ -601,6 +636,7 @@ bool AtlasTilePagerInstall(const char* ini) {
 // World quit: no copy survives a world (the plugin also frees on Forget-all). The object itself is EA's; it is freed
 // through O10 by EA's unload, so only our side goes here.
 void AtlasTilePagerWorldQuit() {
+  if (g_watch) { Summary("world quit"); return; }
   if (!g_on) return;
   EnterCriticalSection(&g_cs);
   Opt* o = g_obj;
@@ -608,6 +644,7 @@ void AtlasTilePagerWorldQuit() {
     DropOurs("world quit");
     o->rows = NULL, o->vec = NULL, o->levels = 0, o->b34 = 0, o->n = 0;  // as EA's free: a later read is EA's null read, not ours
   }
+  else Summary("world quit");
   LeaveCriticalSection(&g_cs);
   for (int i = 0; i < 8; i++) g_recent[i] = 0;
 }

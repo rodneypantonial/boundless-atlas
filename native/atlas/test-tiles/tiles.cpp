@@ -193,6 +193,7 @@ int main() {
   g_on = 1, g_budgetMb = 1;  // 64 slots against 289 tiles: eviction runs
   g_van1 = V1, g_van9 = V9, g_van10 = V10, g_eaFree = FakeFree;
   CHECK(Setup());
+  InitializeCriticalSection(&g_hashCs);
   t_count = 1025;
   topt::size_for(t_count - 1, t_k, t_n);
   g_hm.resize((size_t)t_count * t_count);
@@ -227,7 +228,9 @@ int main() {
   topt::Fields f{};
   f.chunk = f.x0 = f.z0 = 0xFFFFFFFFu;
   topt::threshold(g_ref.data(), t_n, 3000, 256, 15000, f);
+  g_hash = 2166136261u;
   const float thr = O9(o, NULL, 3000, 256, 15000);
+  const uint32_t hashOurs = g_hash;
   CHECK(thr == (float)(int)f.thr && o->thr == f.thr && o->levels == f.levels && o->tris == f.tris && o->splits == f.splits && o->cs == 256 &&
         o->chunk == f.chunk && o->x0 == f.x0 && o->z0 == f.z0);
 
@@ -239,7 +242,10 @@ int main() {
   // 5. a failed fetch rolls back to EA's in-process copy; values stay exact, no half state
   g_failTiles = 1;
   const int ends0 = g_ends;
-  uint32_t idx0 = 0;  // a tile that was evicted: index 0 (chunk 0, swept first)
+  uint32_t idx0 = 0;  // tile 0, made non-resident here (the prefetch thread cannot bring it back: fetches fail now)
+  AcquireSRWLockExclusive(&g_lk);
+  g_tbl[0] = 0;
+  ReleaseSRWLockExclusive(&g_lk);
   o->cs = 256, o->x0 = 0, o->z0 = 0;
   Regs r;
   CallE(o, idx0, &r);
@@ -249,7 +255,9 @@ int main() {
   g_quiet = 1;
   CHECK(SweepChunks(o, &regBad2) == 0 && regBad2 == 0);  // the vanilla object through the stubs
   g_quiet = 0;
+  g_hash = 2166136261u;
   CHECK(O9(o, NULL, 3000, 256, 15000) == thr);  // vanilla threshold (EA's path)
+  CHECK(g_hash == hashOurs);  // the exactness hash of TP-4: host and EA's path fold the same words
   g_failTiles = 0;
 
   // 6. a rebuild goes ours again (EA's block freed), then O10 frees ours with EA's field writes
