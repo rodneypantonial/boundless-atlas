@@ -267,6 +267,7 @@ static void __cdecl OnLoadWorld() {
     Log("load: WorldManager_LoadWorld entry: window reset from shift (%d, %d), epoch %ld, seam stash %d", g_shift[0], g_shift[1], g_epoch, g_nSeam);
   SeamFreeAll("world load");
   g_shift[0] = g_shift[1] = 0; g_epoch = 0; g_fpSet = 0;
+  if (g_r7On) R7Reset("world load");   // the cells of the last world are gone [inferred: no key build of them runs at the load entry]
 }
 // Entry hook: 8 bytes at `at` (8-aligned) replaced in one locked write by E9 rel32 + NOPs up to `move` + the rest. Stub:
 // pushad, pushfd, call pre, popfd, popad, the `move` original bytes (no relative operand), jmp at + move.

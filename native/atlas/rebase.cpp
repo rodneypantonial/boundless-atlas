@@ -72,6 +72,8 @@
 // P3 (rebase-p3.inl): seam-link compaction and the bounds scan in Rt of a one-way slide (R-3), EA's whole-world rebuild
 // detected and WM+0x46 refused (R-6), the window shift in the sidecar and the load hook at 0xC6CF80 (R-1, T1), the G map
 // re-keys ([Rebase] GridKeys), a T5 hash compare after every round trip; switches GridKeys and InferredSlots, default 0.
+// R-7 (rebase-r7.inl, [Rebase] CellKeys, default 0): terrain cells (holder in pass T) move their integer x / z, and seven
+// I-patches at the play-time key builds keep each cell's resource keys at its source x / z (side table).
 // Not built: steering notice, scene sweep, terrain tables, routing portals / world-lot tree / polygons / finished
 // paths / lot planner matrices, camera copies and speed ring, effects, audio duck (the kUnmapped list).
 //
@@ -90,7 +92,7 @@
 #include "atlas_icall.h"
 #include <malloc.h>
 
-#define RB_VERSION 4
+#define RB_VERSION 5
 extern const int g_verRb = RB_VERSION;  // atlas.cpp start line
 typedef unsigned __int64 u64;
 typedef void* P;
@@ -130,9 +132,9 @@ static bool Exact(float v, float d) {
 
 // ---- holders, items, slots ----
 
-enum { H_OBJ, H_SHAPE, H_LOT, H_CAM, H_MODEL, H_TRACK, H_ROAD, H_BRIDGE, H_POND, H_PNODE, H_BODY, H_N };
+enum { H_OBJ, H_SHAPE, H_LOT, H_CAM, H_MODEL, H_TRACK, H_ROAD, H_BRIDGE, H_POND, H_PNODE, H_BODY, H_CELL, H_N };
 static const char* const kHolder[H_N] = { "object", "physics shape", "lot", "camera", "scene model", "rail track point",
-  "road element", "road bridge", "pond", "pond lookup node", "locomotion body" };
+  "road element", "road bridge", "pond", "pond lookup node", "locomotion body", "terrain cell" };
 // p = holder block; a = realm (shape), slot offset (camera) or kind (road: 0 spline, 1 intersection, 2 sticker; body:
 // 0 rail, 1 stairs); ox / oz = a scene model's translation x, z read at the gate (its writer target, see Apply)
 struct Item { DWORD p, a; u64 id; BYTE holder; DWORD ox, oz; };
@@ -169,11 +171,16 @@ static int Slots(const Item& it, SlotRef* s) {
       if (it.a == 0) { S(0x100, 0, 0); S(0x108, 1, 0); S(0x10C, 0, 0); }                 // rail: point (x, y, z, x copy)
       else { S(0xD0, 0, 0); S(0xD8, 1, 0); S(0xDC, 0, 0); S(0xF0, 0, 0); S(0xF8, 1, 0); S(0xFC, 0, 0); } // stairs A, B
       break;
+    case H_CELL: S(0x04, 0, 1); S(0x08, 1, 1); break;               // R-7: x, z in whole metres (also the resource key)
   }
 #undef S
   return n;
 }
 static const int kMaxSlots = 16;
+// a key point coordinate: float, or whole metres (terrain cell)
+static float KeyF(const SlotRef& s) { return s.isInt ? (float)(int)RD(s.addr) : RF(s.addr); }
+static volatile LONG g_r7Shifted;
+static void R7Moved(DWORD cell);
 
 // EA calls behind pointers so the self-check runs them on fakes
 static void (*g_reinsert)(DWORD realm, DWORD shape);
@@ -208,7 +215,7 @@ static int Apply(const Item& it, const Win& w, float dx, float dz) {
     return 1;
   }
   SlotRef s[kMaxSlots]; int n = Slots(it, s);
-  if (!In(w, RF(s[0].addr), RF(s[1].addr))) return 0;
+  if (!In(w, KeyF(s[0]), KeyF(s[1]))) return 0;
   for (int i = 0; i < n; i++) {
     float d = s[i].axis ? dz : dx;
     if (s[i].isInt) *(volatile int*)(DWORD_PTR)s[i].addr += (int)d;
@@ -216,6 +223,7 @@ static int Apply(const Item& it, const Win& w, float dx, float dz) {
   }
   if (it.holder == H_SHAPE && g_reinsert && RD(it.p + 0x48)) g_reinsert(it.a, it.p);  // only shapes that are in the tree
   if (it.holder == H_ROAD && g_elemFix) g_elemFix(it.p);   // box, curve terms, samples or corners again from the points
+  if (it.holder == H_CELL) { R7Moved(it.p); g_r7Shifted++; }   // the key sites keep the source key (R-7)
   if (it.holder == H_LOT && g_lotMoved) {
     __declspec(align(16)) float m[16];
     memcpy(m, (const void*)(DWORD_PTR)(it.p + 0x1B0), 64);
@@ -462,7 +470,7 @@ static const struct { const char* tag; const char* name; int built, atomic; } kP
 // Holders a one-way slide would leave in the old frame (not mapped yet). A round trip is exact without them (each
 // returns to where it was); a one-way slide is refused while any is present (§8.8.10 P2 notes). Live ones are counted.
 static const char* const kUnmapped[] = {
-  "terrain tables (heights, footprint and water grids, type map, cell and paint tables; cell x / z +4 / +8 are also resource keys: I-patches at 0xC8035E / 0xC83D70 not built, R-7)",
+  "terrain tables (heights, footprint and water grids, type map, paint tables; the cell x / z +4 / +8 and their resource keys move only with [Rebase] CellKeys=1, R-7)",
   "routing world-lot tree, footprint polygons, portals, finished paths, lot planner matrices",
   "FrameDatabase queued frames (positions of streamed models)",
   "unparented effects and Swarm particles",
@@ -501,6 +509,7 @@ static bool CamFixed(int holder, DWORD off) { return g_r.oneWay && holder == H_C
 
 static int PassAt(int dir, int step) { return dir == 0 ? step : PS_N - 1 - step; }
 
+#include "rebase-r7.inl"
 #include "rebase-p3.inl"
 
 // 0 = the routing lock world+0x918 was not taken by its deadline: nothing rotated; 2 = one-way: the seam scan found
@@ -634,7 +643,7 @@ static int SnapTake(const Item* it, int n, int only) {
       Snap& x = g_snap[g_nSnap++];
       x.addr = s[j].addr; x.old = RD(s[j].addr); x.id = it[i].id; x.holder = it[i].holder; x.isInt = s[j].isInt; x.off = s[j].off;
       x.want = x.old;
-      if (g_r.oneWay && !CamFixed(it[i].holder, it[i].a) && In(g_r.win[0], RF(s[0].addr), RF(s[1].addr))) x.want = WantOf(x.old, s[j].axis, s[j].isInt);
+      if (g_r.oneWay && !CamFixed(it[i].holder, it[i].a) && In(g_r.win[0], KeyF(s[0]), KeyF(s[1]))) x.want = WantOf(x.old, s[j].axis, s[j].isInt);
     }
   }
   return 0;
@@ -658,7 +667,7 @@ static void Precheck(const Item* it, int n, const Win& w, float dx, float dz, in
     if (only >= 0 && it[i].holder != only) continue;
     SlotRef s[kMaxSlots]; int k = Slots(it[i], s);
     if (!k) continue;
-    float kx = RF(s[0].addr), kz = RF(s[1].addr);
+    float kx = KeyF(s[0]), kz = KeyF(s[1]);
     // one-way: an item the slide would push out of the window sits in the dropped column (it must be paged out first);
     // camera slots are not content (the bounds box +0x840 starts at the window corner)
     if (g_r.oneWay && it[i].holder != H_CAM && In(w, kx, kz) && !In(w, Sh(kx, dx), Sh(kz, dz))) { pr->dropped++; if (!pr->firstDrop) pr->firstDrop = &it[i]; }
@@ -724,6 +733,7 @@ static int RollbackBody() {
   RunState& r = g_r; int wrote = 0;
   // scene models go back through EA's writer below (it skips a matrix equal to the one stored)
   for (int i = 0; i < g_nSnap; i++) if (g_snap[i].holder != H_MODEL && RD(g_snap[i].addr) != g_snap[i].old) { RD(g_snap[i].addr) = g_snap[i].old; wrote++; }
+  for (int i = 0; i < r.n[PS_T]; i++) if (r.items[PS_T][i].holder == H_CELL) R7Moved(r.items[PS_T][i].p);   // R-7: the side table follows
   int ok = 1;
   if (r.rt.R && r.rt.tabCopy && RD(r.rt.R + 8)) {
     if (g_lockEnter && g_lockEnter(r.rt.lock) <= 0) ok = 0;
@@ -1019,6 +1029,7 @@ static bool SelfCheck() {
   SelfCheckP2(objItems, nObj, shItems, nSh, lItems, nLot, nCam, A(R), tab, idx, A(wm), w, ctl);
   { LONG c0 = g_seamTaken, c1 = g_seamRestored, c2 = g_seamDropped, c3 = g_seamUndone;
     SelfCheckP3();
+    SelfCheckR7();
     g_seamTaken = c0; g_seamRestored = c1; g_seamDropped = c2; g_seamUndone = c3; }
 
   free(objItems); free(shItems); free(lItems); free(g_snap); g_snap = NULL; g_capSnap = 0;
@@ -1310,11 +1321,6 @@ static const struct { DWORD a; BYTE n; BYTE b[14]; const char* what; } kShapeGri
   { 0x00D38B1F, 13, { 0x74, 0x0B, 0x3B, 0x30, 0x74, 0x2E, 0x8B, 0x40, 0x08, 0x85, 0xC0, 0x75, 0xF5 }, "blocked find: key +0, next +8" },
   { 0x0066FC44, 13, { 0x8B, 0x49, 0x04, 0x8B, 0x7E, 0x08, 0x0F, 0xAF, 0xC8, 0x03, 0x4C, 0x24, 0x0C }, "G cell index z * width (+4) + x" },
 };
-// R-7 key builds (logged only; the I-patches are not built): x, z from cell +4 / +8
-static const struct { DWORD a; BYTE n; BYTE b[14]; const char* what; } kShapeR7[] = {
-  { 0x00C8035E, 14, { 0x8B, 0x46, 0x08, 0x8B, 0x76, 0x04, 0x33, 0xDB, 0xC1, 0xE0, 0x10, 0x33, 0xD2, 0x03 }, "terrain cell key 0xC8035E" },
-  { 0x00C83D70, 14, { 0x8B, 0x4E, 0x08, 0xC1, 0xE1, 0x10, 0x33, 0xDB, 0x03, 0xC1, 0x8B, 0x4E, 0x04, 0x13 }, "terrain cell key 0xC83D70" },
-};
 static int g_gridShape;
 static const int kShapeN = (int)(sizeof kShape / sizeof kShape[0]);
 
@@ -1546,6 +1552,7 @@ static int DrainImpl(int op) {
     Log("world quit P3: seam stash %d records (taken %ld, restored %ld, dropped %ld, undone %ld), shift (%d, %d), epoch %ld, R-6 rebuilds seen %ld, load resets %ld",
         g_nSeam, g_seamTaken, g_seamRestored, g_seamDropped, g_seamUndone, g_shift[0], g_shift[1], g_epoch, g_r6Seen, g_loadResets);
     SeamFreeAll("world quit"); g_shift[0] = g_shift[1] = 0; g_epoch = 0; g_fpSet = 0;
+    if (g_r7On) { R7Counters("world quit"); R7Reset("world quit"); }
     return live;
   }
   if (!op) {
@@ -1608,12 +1615,19 @@ static int Session(int dx, int dz, int oneWay) {
   r.rn = rn;
   int nO = EnumObjects(svc, bit, NULL, 0, &nonRoot), nP = EnumShapes(realm, NULL, 0), nL = EnumLots(wm, kLotVt, NULL, 0, &other), nC = EnumCams(cs, kCamVt, NULL, 0);
   int nV = EnumModels(som, NULL, 0, &attached), nTr = EnumTracks(lm, NULL, 0), nRd = EnumRoads(rn, NULL, 0), nPd = EnumPonds(wm, NULL, 0), nM = EnumBodies(lm, NULL, 0, &otherBodies);
+  // R-7: terrain cells join T only with every key site on; the owner comes from the key builds (0 = none seen yet)
+  DWORD cellOwner = g_r7On ? g_r7Owner : 0;
+  int nCe = 0;
+  if (g_r7On) {
+    nCe = EnumCells(cellOwner, NULL, 0);
+    if (nCe < 0 || !cellOwner) { g_r7Refused++; Log("R-7: terrain cells not shifted this run (%s, owner 0x%08lX)", cellOwner ? R7CellWhy(nCe) : "r7-no-owner", cellOwner); nCe = 0; cellOwner = 0; }
+  }
   if (nO < 0 || nP < 0 || nL < 0 || nC < 0 || nV < 0 || nTr < 0 || nRd < 0 || nPd < 0 || nM < 0) {
     Log("RESULT REFUSED list-shape objects %d shapes %d lots %d camera %d models %d tracks %d roads %d ponds %d bodies %d", nO, nP, nL, nC, nV, nTr, nRd, nPd, nM); return -1; }
   g_items[0] = (Item*)calloc(nO + 1, sizeof(Item)); g_items[1] = (Item*)calloc(nP + 1, sizeof(Item)); g_items[2] = (Item*)calloc(nL + nC + 1, sizeof(Item));
-  g_items[3] = (Item*)calloc(nV + 1, sizeof(Item)); g_items[4] = (Item*)calloc(nTr + nRd + nPd + 1, sizeof(Item)); g_items[5] = (Item*)calloc(nM + 1, sizeof(Item));
+  g_items[3] = (Item*)calloc(nV + 1, sizeof(Item)); g_items[4] = (Item*)calloc(nTr + nRd + nPd + nCe + 1, sizeof(Item)); g_items[5] = (Item*)calloc(nM + 1, sizeof(Item));
   // slots per holder at most: object, shape, camera, model 2; track 3; lot 16; road 8; pond 10 (nodes 4); body 6
-  g_capSnap = 2 * (nO + nP + nC + nV) + 3 * nTr + 16 * nL + 8 * nRd + 10 * nPd + 6 * nM + 16; g_snap = (Snap*)calloc(g_capSnap, sizeof(Snap));
+  g_capSnap = 2 * (nO + nP + nC + nV + nCe) + 3 * nTr + 16 * nL + 8 * nRd + 10 * nPd + 6 * nM + 16; g_snap = (Snap*)calloc(g_capSnap, sizeof(Snap));
   r.rt.R = R; r.rt.lock = rw + 0x918; r.rt.w = w; r.rt.h = h;
   r.rt.tmp = (DWORD*)malloc((size_t)w * h * 4); r.rt.tabCopy = (DWORD*)malloc((size_t)w * h * 4);
   DWORD ib = RD(R + 0x18), ie = RD(R + 0x1C);
@@ -1628,11 +1642,19 @@ static int Session(int dx, int dz, int oneWay) {
   r.n[PS_L] = l + c; r.items[PS_L] = g_items[2];
   r.n[PS_V] = EnumModels(som, g_items[3], nV, &attached); r.items[PS_V] = g_items[3];
   int tr = EnumTracks(lm, g_items[4], nTr), rds = EnumRoads(rn, g_items[4] + nTr, nRd), pd = EnumPonds(wm, g_items[4] + nTr + nRd, nPd);
-  r.n[PS_T] = tr + rds + pd; r.items[PS_T] = g_items[4];
+  int ce = nCe ? EnumCells(cellOwner, g_items[4] + nTr + nRd + nPd, nCe) : 0;
+  r.n[PS_T] = tr + rds + pd + (ce > 0 ? ce : 0); r.items[PS_T] = g_items[4];
   r.n[PS_M] = EnumBodies(lm, g_items[5], nM, &otherBodies); r.items[PS_M] = g_items[5];
+  if (ce != nCe) { Log("RESULT REFUSED list-changed terrain cells %d/%d (R-7)", ce, nCe); return -1; }
   if (r.n[PS_O] != nO || r.n[PS_P] != nP || l != nL || c != nC || r.n[PS_V] != nV || tr != nTr || rds != nRd || pd != nPd || r.n[PS_M] != nM) {
     Log("RESULT REFUSED list-changed objects %d/%d shapes %d/%d lots %d/%d camera %d/%d models %d/%d tracks %d/%d roads %d/%d ponds %d/%d bodies %d/%d", r.n[PS_O], nO, r.n[PS_P], nP, l, nL, c, nC,
         r.n[PS_V], nV, tr, nTr, rds, nRd, pd, nPd, r.n[PS_M], nM); return -1; }
+  // R-7: every listed cell gets its side-table entry (source = its x / z now) before anything is written
+  if (nCe) {
+    int added = 0;
+    for (int i = 0; i < r.n[PS_T]; i++) if (r.items[PS_T][i].holder == H_CELL) { DWORD cp = r.items[PS_T][i].p; if (!R7Add(cp, (int)RD(cp + 4), (int)RD(cp + 8))) { g_r7Refused++; Log("RESULT REFUSED r7-table-full: %ld entries, cell %d of %d; nothing written", g_r7N, added, nCe); return -1; } added++; }
+    Log("lists R-7: terrain cells %d (owner 0x%08lX), side table %ld entries", nCe, cellOwner, g_r7N);
+  }
   memcpy(r.rt.tabCopy, (const void*)(DWORD_PTR)RD(R + 8), (size_t)w * h * 4);
   if (r.rt.idxN) memcpy(r.rt.idxCopy, (const void*)(DWORD_PTR)ib, (size_t)r.rt.idxN * 4);
   int full = 0;
@@ -1860,6 +1882,7 @@ static DWORD WINAPI Boot(LPVOID) {
   g_verbose = (int)GetPrivateProfileIntW(L"Rebase", L"Verbose", 0, ini);
   g_inferred = (int)GetPrivateProfileIntW(L"Rebase", L"InferredSlots", 0, ini) == 1;
   g_gridKeys = (int)GetPrivateProfileIntW(L"Rebase", L"GridKeys", 0, ini) == 1;
+  g_cellKeys = (int)GetPrivateProfileIntW(L"Rebase", L"CellKeys", 0, ini) == 1;
   if (g_sliceMs < 0) g_sliceMs = 0; if (g_sliceMs > 50) g_sliceMs = 50;
   if (g_fallbackMs < 50) g_fallbackMs = 50;
   if (en != 1) { Log("off (Enable=%d)", en); return 0; }
@@ -1880,15 +1903,17 @@ static DWORD WINAPI Boot(LPVOID) {
   g_ev = CreateEventW(NULL, FALSE, FALSE, NULL);
   g_shapeOk = 1;
   {
-    int gOk = 0, r7 = 0;
+    int gOk = 0;
     for (int i = 0; i < (int)(sizeof kShapeGrid / sizeof kShapeGrid[0]); i++) gOk += Readable(kShapeGrid[i].a, kShapeGrid[i].n) && !memcmp((const void*)(DWORD_PTR)kShapeGrid[i].a, kShapeGrid[i].b, kShapeGrid[i].n);
-    for (int i = 0; i < (int)(sizeof kShapeR7 / sizeof kShapeR7[0]); i++) r7 += Readable(kShapeR7[i].a, kShapeR7[i].n) && !memcmp((const void*)(DWORD_PTR)kShapeR7[i].a, kShapeR7[i].b, kShapeR7[i].n);
     g_gridShape = gOk == (int)(sizeof kShapeGrid / sizeof kShapeGrid[0]);
     BYTE* stub = NULL; int lh = Readable(aLoadWorld, 8) ? EntryHook(aLoadWorld, kLoadEntry, 6, OnLoadWorld, &stub) : 0;
     g_loadHookOn = lh == 1;
-    Log("P3: load hook 0xC6CF80 %s; G map sites %d/%d (GridKeys=%d%s); R-7 key sites %d/2 (I-patches not built); InferredSlots=%d",
+    int r7 = 0;
+    for (int i = 0; i < kR7N; i++) r7 += Readable(kR7[i].a, kR7[i].n) && !memcmp((const void*)(DWORD_PTR)kR7[i].a, kR7[i].b, kR7[i].n);
+    Log("P3: load hook 0xC6CF80 %s; G map sites %d/%d (GridKeys=%d%s); R-7 key sites %d/%d match (CellKeys=%d); InferredSlots=%d",
         lh == 1 ? "on" : lh == 0 ? "SKIP shape" : "SKIP memory", gOk, (int)(sizeof kShapeGrid / sizeof kShapeGrid[0]), g_gridKeys,
-        g_gridKeys && !g_gridShape ? ", off: shape" : "", r7, g_inferred);
+        g_gridKeys && !g_gridShape ? ", off: shape" : "", r7, kR7N, g_cellKeys, g_inferred);
+    R7Install();
   }
   static const AtlasIcall kIcs[] = {
     { "Atlas.RebaseNative::Version", (const void*)IcVersion }, { "Atlas.RebaseNative::Log", (const void*)IcLog },
