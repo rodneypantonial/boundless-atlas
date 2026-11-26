@@ -70,6 +70,9 @@ static bool Readable(DWORD addr, SIZE_T n) {
 
 static DWORD PhysicsWorld() { return Readable(kPhysicsWorld, 4) ? *(const volatile DWORD*)(DWORD_PTR)kPhysicsWorld : 0xFFFFFFFF; }
 
+static volatile LONG g_regOnSim;          // 1: released by the region store on the sim thread (not in DllMain)
+bool AtlasPhysicsRebuild(float root, float from);  // physrebuild.cpp (docs/039 §8.5)
+
 // True: the root size was written.
 static bool PhysicsRoot(const char* ini) {
   int want = (int)GetPrivateProfileIntA("WorldSize", "PhysicsRootM", 0, ini);
@@ -81,7 +84,16 @@ static bool PhysicsRoot(const char* ini) {
   if (ref != kRootAddr || have != 4096.0f) { Log("physics root: SKIP not the expected game image (reader 0x%08X, value %g, PhysicsRootM=%d)", ref, have, want); return false; }
   if (want == 0) { Log("physics root: off (PhysicsRootM=0), 0x%08X holds %g", kRootAddr, have); return false; }
   if (want < 4096 || want > 65536 || (want & (want - 1))) { Log("physics root: SKIP PhysicsRootM=%d is not a power of two from 4096 to 65536", want); return false; }
-  if (const DWORD pw = PhysicsWorld()) { Log("physics root: SKIP tree already built (physics world 0x%08lX); PhysicsRootM=%d not written", pw, want); return false; }
+  if (const DWORD pw = PhysicsWorld()) {
+    // [WorldSize] PhysicsRebuild=1 (docs/039 §8.5): at the region store gate (registry released on the sim thread) the
+    // built tree is rebuilt with the new root by EA's reset and insert; refused = the tree stays as it is (SKIP below)
+    const int rebuild = (int)GetPrivateProfileIntA("WorldSize", "PhysicsRebuild", 0, ini);
+    if (!rebuild || !g_regOnSim || !AtlasPhysicsRebuild((float)want, have)) {
+      Log("physics root: SKIP tree already built (physics world 0x%08lX); PhysicsRootM=%d not written%s", pw, want,
+          !rebuild ? " (PhysicsRebuild=0)" : !g_regOnSim ? " (not at the region store gate)" : " (rebuild refused)");
+      return false;
+    }
+  }
   float v = (float)want; DWORD old = 0, bits = 0;
   if (!VirtualProtect((void*)(DWORD_PTR)kRootAddr, 4, PAGE_READWRITE, &old)) { Log("physics root: SKIP VirtualProtect failed (%lu)", GetLastError()); return false; }
   memcpy((void*)(DWORD_PTR)kRootAddr, &v, 4);
@@ -167,7 +179,6 @@ static struct { const char* name; AtlasInstallFn fn; } g_installs[16];
 static int g_nInstalls;
 static SRWLOCK g_regLock = SRWLOCK_INIT;  // static zero init: usable from any static initializer or thread
 static int g_regState;                    // 0 held, 1 released, 2 refused
-static volatile LONG g_regOnSim;          // 1: released by the region store on the sim thread (not in DllMain)
 
 static void RunInstall(const char* name, AtlasInstallFn fn, const char* when) {
   const bool did = fn();
