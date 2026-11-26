@@ -63,6 +63,21 @@ namespace Atlas
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int Mem(string tag);
         // performance counter in microseconds (the game's class library has no Stopwatch)
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern ulong Micros();
+        // loader A (native/atlas/loadera.inl, Atlas docs/023 §9): Begin returns 1 when our path is in flight (then
+        // Step once per tick until it returns something else), else the final code of EA's path or a refusal
+        // maxPerTick: cap on the release batch (0 = none; the harness sets 1 to hold a page-in open for its save test)
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int LoadABegin(ulong gameGuid, string world, int tickBaseUs, int maxPerTick);
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int LoadAStep();
+        // releases every parked proxy and resets; returns the state it was in
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int LoadAAbort();
+        // path of the last loadA: 0 none, 1 EA's, 2 loader A
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int LoadAPath();
+        // logs the "loadA status" line, returns the state (0 idle)
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int LoadAStatus();
+        // releases every parked proxy now (a household, selected or unknown Sim near or referring to the lot); 1 = done
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int LoadAHurry(string why);
+        // the save bracket handler (SaveBracket, order 10): -1 is loader A on (0) / off (-1); 1 latch + release all, 2 count, 3 block the save (timeout), 0 unlatch + unblock
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int LoadASaveDrain(int phase);
     }
 
     public class Instantiator
@@ -89,7 +104,8 @@ namespace Atlas
             try { if (Native.Version() <= 0) return; } catch (Exception) { return; }
             sInstance = new PollTask();
             Simulator.AddObject(sInstance);
-            PagedLots.Say("p1: script half ready, native probe version " + Native.Version());
+            PagedLots.HookSave();
+            PagedLots.Say("p1: script half ready (" + PagedLots.kScriptBuild + "), native probe version " + Native.Version());
         }
 
         public static void Halt()
@@ -188,8 +204,9 @@ namespace Atlas
 
     public static class PagedLots
     {
-        public const int kCmdInspect = 1, kCmdOut = 2, kCmdDrop = 3, kCmdIn = 4, kCmdVerify = 5, kCmdRun = 6, kCmdStatus = 7, kCmdClean = 8;
-        static readonly string[] kWords = { "", "inspect", "out", "drop", "in", "verify", "run", "status", "clean" };
+        public const string kScriptBuild = "loadA-4"; // read back by the harness (atlas.log "script half ready")
+        public const int kCmdInspect = 1, kCmdOut = 2, kCmdDrop = 3, kCmdIn = 4, kCmdVerify = 5, kCmdRun = 6, kCmdStatus = 7, kCmdClean = 8, kCmdLoadA = 9;
+        static readonly string[] kWords = { "", "inspect", "out", "drop", "in", "verify", "run", "status", "clean", "loadA" };
         static readonly string[] kPicks = { "same", "small", "median", "dense" };
         static readonly string[] kGameplay = { "Sims3GameplaySystems", "Sims3GameplayObjects", "Sims3StoreObjects" };
         // stages: 0 none, 1 page written, 2 lot dropped, 3 paged in, 4 paged in and the world was left since
@@ -215,6 +232,7 @@ namespace Atlas
         // against the page header after a reload (stage 4); a page that was out when the world closed is abandoned.
         public static void WorldQuit()
         {
+            try { if (Native.LoadAAbort() != 0) Say("atlas:loadA world-quit lot=0x" + sLot.ToString("X16") + " loader A was in flight; parked proxies released"); } catch (Exception) { }
             if (sStage == kWritten || sStage == kDropped) { Say("p1: world quit with a page out (stage " + sStage + "); the page is abandoned"); sStage = kNone; sLot = 0; }
             else if (sStage == kIn) sStage = kInReloaded;
             sBefore = null; sQueued = null; sBusy = false;
@@ -223,7 +241,7 @@ namespace Atlas
         // ---- entry points ----
 
         // For people: runs now, returns the result line, throws when the result is not PASS.
-        // "inspect", "out <lot|auto>", "drop", "in", "verify", "run <lot|auto>", "status", "clean"; lot id decimal, 0x hex, or "same" (the last paged lot).
+        // "inspect", "out <lot|auto>", "drop", "in", "verify", "run <lot|auto>", "status", "clean", "loadA [same|<lot>]"; lot id decimal, 0x hex, or "same" (the last paged lot).
         public static string Command(string text)
         {
             string r = Parse(text);
@@ -294,7 +312,8 @@ namespace Atlas
                     case kCmdIn: r = In(); break;
                     case kCmdVerify: r = Verify(); break;
                     case kCmdClean: r = Clean(); break;
-                    case kCmdStatus: r = (sDamaged ? "FAIL" : "PASS") + " status stage " + sStage + " lot 0x" + sLot.ToString("X16") + (sDamaged ? " damaged" : ""); break;
+                    case kCmdStatus: r = (sDamaged ? "FAIL" : "PASS") + " status stage " + sStage + " lot 0x" + sLot.ToString("X16") + (sDamaged ? " damaged" : "") + " loadA state " + Native.LoadAStatus() + " path " + Native.LoadAPath(); break;
+                    case kCmdLoadA: r = LoadA(arg); break;
                     case kCmdRun:
                         r = Out(arg);
                         if (r.StartsWith("PASS")) r = Drop();
@@ -833,6 +852,169 @@ namespace Atlas
             Native.Mem("after in");
             if (PageMarshaler.sUnresolved != 0) { Damage("unresolved tokens: paged-in objects hold null where they held an object"); return "FAIL in unresolved tokens " + PageMarshaler.sUnresolved; }
             return "PASS in";
+        }
+
+        // ---- loader A (Atlas docs/023 §9, build A) ----
+
+        // Household rule of loader A: the probe never pages a household lot, so one never gets here; checked again,
+        // and an unknown active household refuses.
+        static string HouseholdRefusal(Lot lot)
+        {
+            if (lot == null) return "lot not found";
+            Sim active = Sim.ActiveActor; Household hh = Household.ActiveHousehold;
+            if (active == null || hh == null) return "active household unknown";
+            if (lot == LotManager.ActiveLot || lot == LotManager.ActiveLotPending) return "active lot";
+            if (lot.Household != null || hh.LotHome == lot) return "a household lives here";
+            foreach (Sims3.UI.IPropertyData p in hh.RealEstateManager.AllProperties) if (p.LotId == lot.LotId) return "household property";
+            return null;
+        }
+
+        static int sPace;
+        static bool sSaveHook;
+
+        // Pre-save gate. EA's Gameflow.DisableSave cannot be used: it keys on a running interaction of a Sim. Two nets
+        // instead, both releasing every parked proxy (state 4 -> EA's own 0) before the save can meet one:
+        // 1. every loader A tick: OptionsModel.SaveGameInProgress (menu, autosave, NRaas Saver, the harness). EA's save
+        //    task sets it and then yields one tick (Simulator.Sleep(0)) before it checks and writes, so in the usual
+        //    order the release and the inits run before the write;
+        // 2. inside the save, synchronously: LoadSaveManager.ObjectGroupSaving, the first script object group the save
+        //    writes (covers saves outside OptionsModel). Whether EA walks the pending list before that is not read.
+        // loadA also refuses to start while a save is in progress.
+        public static void HookSave()
+        {
+            if (sSaveHook) return;
+            try { LoadSaveManager.ObjectGroupSaving += OnGroupSaving; sSaveHook = true; }
+            catch (Exception e) { Say("atlas:loadA save-hook-failed lot=0x0000000000000000 LoadSaveManager.ObjectGroupSaving not hooked: " + e.GetType().Name); }
+            int on;
+            try { on = Native.LoadASaveDrain(-1); } catch (Exception) { on = -1; }
+            if (on != 0) return; // LoaderA=0 or shape check failed: no save bracket handler for loader A
+            string why = SaveBracket.Register("loadA", 10, delegate(string kind, bool travelling) { SaveDrain(kind); return null; },
+                delegate(object token, string kind, uint result) { SaveDrainEnd(); });
+            if (why != null) Say("atlas:loadA save-hook-failed lot=0x0000000000000000 save bracket: " + why);
+            else Say("atlas:loadA save-hook lot=0x0000000000000000 drain registered in SaveBracket (order 10) on LoadSaveManager.SaveGame and SaveTravel");
+        }
+
+        // Inside the save prefix, in the save task (docs/023 §9.10.1): no new park or call (latched), every parked node
+        // released, then one yield per pass until EA's own pass has initialised every released node (none left at state
+        // 0 or 1), at most 10 passes. The save goes on either way; ObjectGroupSaving stays as the last net.
+        internal static void SaveDrain(string what)
+        {
+            int left;
+            try { left = Native.LoadASaveDrain(1); } catch (Exception) { return; }
+            if (left == -2) return; // loader A not in flight
+            int passes = 0;
+            try
+            {
+                while (left > 0 && passes < 10) { Simulator.Sleep(0); passes++; left = Native.LoadASaveDrain(2); }
+            }
+            catch (Exception e) { Say("atlas:loadA save-drain-failed lot=0x" + sLot.ToString("X16") + " yield threw " + e.GetType().Name + " (" + what + ")"); }
+            Say("atlas:loadA save-drain lot=0x" + sLot.ToString("X16") + " passes=" + passes + " left=" + left + " (" + what + ")");
+            if (left != 0)
+            {
+                Say("atlas:loadA save-drain-timeout lot=0x" + sLot.ToString("X16") + " " + left + " released nodes not initialised after " + passes + " passes; " + (what == "save" ? "the save guard refuses a normal save" : "a travel save cannot be refused, it goes on"));
+                try { Native.LoadASaveDrain(3); } catch (Exception) { } // AtlasSaveBlock: the save guard refuses a normal save at 0x742A50
+            }
+        }
+
+        internal static void SaveDrainEnd()
+        {
+            try { Native.LoadASaveDrain(0); } catch (Exception) { }
+        }
+
+        static void OnGroupSaving(IScriptObjectGroup group)
+        {
+            try { Native.LoadAHurry("a save is writing"); } catch (Exception) { }
+        }
+
+        // For the harness: caps loader A's release batch for the next loadA and releases only every everyTicks ticks
+        // (1, 10 hold a dense lot open for many seconds: the window of the save-while-in-flight step); 0, 0 = no cap.
+        public static string Pace(int maxPerTick, int everyTicks)
+        {
+            if (maxPerTick < 0 || maxPerTick > 255) maxPerTick = 0;
+            if (everyTicks < 0 || everyTicks > 255) everyTicks = 0;
+            sPace = maxPerTick | everyTicks << 8;
+            return "pace " + maxPerTick + " every " + everyTicks;
+        }
+
+        // Checked before every loader A step: a reason to release every parked proxy now, or null. Household,
+        // selected and unknown-scope Sims (no description or no household) within FarM of the lot or referring to it,
+        // and the lot becoming the active or pending active lot.
+        static string HurryReason(Lot lot, float far)
+        {
+            if (lot == null) return "lot not found";
+            if (lot == LotManager.ActiveLot || lot == LotManager.ActiveLotPending) return "active or pending active lot";
+            Household hh = Household.ActiveHousehold;
+            Sim selected = Sim.ActiveActor;
+            if (hh == null || selected == null) return "active household unknown";
+            foreach (Sim sim in Sims3.Gameplay.Queries.GetObjects<Sim>())
+            {
+                if (sim == null || sim.HasBeenDestroyed) continue;
+                bool watched = sim == selected || sim.SimDescription == null || sim.Household == null || sim.Household == hh;
+                if (!watched) continue;
+                if (Dist(sim.Position, lot) < far) return "household or unknown Sim 0x" + sim.ObjectId.Value.ToString("X16") + " within " + far + " m";
+                string why = SimRefers(sim, lot);
+                if (why != null) return "household or unknown Sim 0x" + sim.ObjectId.Value.ToString("X16") + ": " + why;
+            }
+            return null;
+        }
+
+        // Page-in of the dropped lot through the dispatch: loader A when atlas.ini has LoaderA=1, else EA's path (the
+        // same as "in"). Only the paged lot is accepted; a main-world lot keeps EA's load and has no page to load.
+        static string LoadA(ulong lotId)
+        {
+            if (sStage != kDropped) return "REFUSED nothing dropped (stage " + sStage + ")";
+            if (lotId != 0 && lotId != sLot) return "REFUSED lot 0x" + lotId.ToString("X16") + " is not a paged lot (EA's load path owns it)";
+            string why;
+            try { why = HouseholdRefusal(Find(sLot)); } catch (Exception e) { why = "check threw " + e.GetType().Name + " (unknown scope)"; }
+            if (why != null) return "REFUSED household rule: " + why + " (the lot stays dropped)";
+            if (Sims3.Gameplay.UI.Responder.Instance.OptionsModel.SaveGameInProgress) return "REFUSED a save is in progress (the lot stays dropped)";
+            double tickBase = 0;
+            for (int i = 0; i < 20; i++) tickBase += Tick();
+            tickBase /= 20;
+            if (sStage != kDropped) return "REFUSED the world changed while the base ticks were timed (stage " + sStage + ")";
+            int clash = 0;
+            foreach (string line in sBefore)
+                if (Simulator.GetProxy(new ObjectGuid(ulong.Parse(line.Substring(0, 16), System.Globalization.NumberStyles.HexNumber))) != null) clash++;
+            if (clash != 0) return "REFUSED " + clash + " page ids are live (left by drop or reissued); the lot stays dropped";
+            PageMarshaler.sRead = PageMarshaler.sUnresolved = 0; PageMarshaler.sFirstUnresolved = null;
+            int gc0 = GC.CollectionCount(0), steps = 0;
+            ulong t0 = Native.Micros();
+            sCritical = true;
+            int rc = Native.LoadABegin(LoadSaveManager.GetCurrentGameGuid(), GameUtils.GetCurrentWorld().ToString(), (int)(tickBase * 1000), sPace);
+            int saveTries = 0, hurried = 0;
+            string firstHurry = null;
+            bool saving = false;
+            Lot lot = Find(sLot);
+            float far = Native.FarM();
+            try
+            {
+                while (rc == 1)
+                {
+                    Simulator.Sleep(0);
+                    bool now = false;
+                    try { now = Sims3.Gameplay.UI.Responder.Instance.OptionsModel.SaveGameInProgress; } catch (Exception) { now = true; }
+                    if (now && !saving) saveTries++;
+                    saving = now;
+                    string hurry;
+                    if (now) hurry = "a save is starting";
+                    else try { hurry = HurryReason(lot, far); } catch (Exception e) { hurry = "check threw " + e.GetType().Name + " (unknown scope)"; }
+                    if (hurry != null && Native.LoadAHurry(hurry) == 1) { hurried++; if (firstHurry == null) firstHurry = hurry; }
+                    rc = Native.LoadAStep(); steps++;
+                }
+            }
+            finally { if (rc == 1) Native.LoadAAbort(); } // a script exception out of a step: release what is parked
+            Say("atlas:loadA script-summary lot=0x" + sLot.ToString("X16") + " " + saveTries + " saves started during the page-in, hurry " + hurried + (firstHurry != null ? " (first: " + firstHurry + ")" : ""));
+            sCritical = false;
+            int path = Native.LoadAPath();
+            Say("atlas:loadA script-result lot=0x" + sLot.ToString("X16") + " native " + rc + ", path " + (path == 2 ? "A" : path == 1 ? "EA" : "none") + ", " + steps + " ticks, " + ((Native.Micros() - t0) / 1000.0).ToString("F2") + " ms wall, base tick " + tickBase.ToString("F2")
+                + " ms, gc " + gc0 + " / " + GC.CollectionCount(0) + ", tokens read " + PageMarshaler.sRead + ", unresolved " + PageMarshaler.sUnresolved + (PageMarshaler.sFirstUnresolved == null ? "" : " first " + PageMarshaler.sFirstUnresolved));
+            if (rc == -20 || rc == -21 || rc == -31 || rc == -99) { Damage("loadA " + rc + ": the lot may be partly created or not initialised"); return "FAIL loadA " + rc; }
+            if (rc != 0) return "REFUSED loadA " + rc + " (nothing loaded, the lot stays dropped; 'loadA' can be retried)";
+            sStage = kIn;
+            Native.Imposter(sLot, path == 2 ? 3 : 2); // loader A published EA's value of the byte itself
+            Native.Mem("after in");
+            if (PageMarshaler.sUnresolved != 0) { Damage("unresolved tokens: paged-in objects hold null where they held an object"); return "FAIL loadA unresolved tokens " + PageMarshaler.sUnresolved; }
+            return "PASS loadA path " + (path == 2 ? "A" : "EA");
         }
 
         // ---- verify ----

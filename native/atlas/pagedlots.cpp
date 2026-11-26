@@ -29,7 +29,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define P1_VERSION 1
+#define P1_VERSION 2 // 2: loader A commands (loadera.inl)
 extern const int g_verP1 = P1_VERSION;  // atlas.cpp start line
 typedef unsigned __int64 u64;
 typedef void* P;
@@ -129,12 +129,12 @@ static void Key(const char* saveId, const char* world, char* out, size_t cap) {
 
 // command line of the file-drop channel: "<word> [auto|<decimal>|0x<hex>]" -> code (0 = not a command)
 static int ParseCmd(const char* line, u64* arg) {
-  static const char* const kWords[] = { "", "inspect", "out", "drop", "in", "verify", "run", "status", "clean" };
+  static const char* const kWords[] = { "", "inspect", "out", "drop", "in", "verify", "run", "status", "clean", "loadA" };
   char w[16] = "", a[40] = "";
   *arg = 0;
   if (sscanf(line, "%15s %39s", w, a) < 1) return 0;
   int code = 0;
-  for (int i = 1; i < 9; i++) if (!strcmp(w, kWords[i])) code = i;
+  for (int i = 1; i < 10; i++) if (!strcmp(w, kWords[i])) code = i;
   if (!code || !*a || !strcmp(a, "auto")) return code;
   // picks made by the script half: the lot of the last page, or a pageable lot by object count
   static const char* const kPick[] = { "same", "small", "median", "dense" };
@@ -197,6 +197,7 @@ static bool SelfCheck() {
   Chk(ParseCmd("clean", &a) == 8, "command: clean");
   Chk(ParseCmd("out same", &a) == 2 && a == ~0ull, "command: out same");
   Chk(ParseCmd("out dense", &a) == 2 && a == ~3ull, "command: out dense");
+  Chk(ParseCmd("loadA same", &a) == 9 && a == ~0ull, "command: loadA same");
   Chk(ParseCmd("format c:", &a) == 0 && ParseCmd("out 12x", &a) == 0 && ParseCmd("", &a) == 0, "command: junk refused");
   Log("p1 self-check: %s (%d checks, %d failed), page format version 1, header %d bytes", g_fails ? "FAIL" : "PASS", g_checks, g_fails, (int)sizeof(PageHeader));
   return !g_fails;
@@ -555,15 +556,22 @@ static int PageOk(u64 lotId) {
   return 0;
 }
 
+// loader A (loadera.inl): the page W1 checked on the worker, and the park around the lot load
+static bool LoaderAPage(PageHeader* h, wchar_t* page, double* ms);
+static void LoaderABefore();
+static void LoaderAAfter(DWORD lot);
+
 // Return codes: -1..-6 and -10..-12 = refused, nothing loaded; -20 / -21 = the load ran and did not give the page's
-// objects (the lot may be partly created).
-static int In(u64 guid, const char* world) {
+// objects (the lot may be partly created). mode 0: the probe's page-in. mode 1: loader A's call (docs/023 §9): the
+// page was read and checked by W1 on a worker, the bound proxies are parked after the load, and the scene add is
+// left to loader A for when the last init has run.
+static int In(u64 guid, const char* world, int mode) {
   if (g.stage) return -1;
   const char* busy = Busy(); if (busy) { Log("p1 in: REFUSED %s", busy); return -2; }
   PageHeader h; wchar_t page[MAX_PATH];
   double tFile = Now(), tOpen = 0, tTable = 0, tLoad = 0, tNames = 0, tScene = 0, tEa = -1;
-  const char* why = LastPage(&h, page);
-  tFile = Now() - tFile;
+  const char* why = mode ? (LoaderAPage(&h, page, &tFile) ? NULL : "loader A has no checked page") : LastPage(&h, page);
+  if (!mode) tFile = Now() - tFile;
   if (why) { Log("p1 in: REFUSED page: %s", why); return -3; }
   char wk[128]; Key(world, "world", wk, sizeof wk);
   if (h.gameGuid != guid || h.worldHash != Fnv(wk)) { Log("p1 in: REFUSED the page was written by another game or world (guid %s, world %s)", h.gameGuid == guid ? "same" : "differs", h.worldHash == Fnv(wk) ? "same" : "differs"); return -6; }
@@ -606,9 +614,11 @@ static int In(u64 guid, const char* world) {
       g_step = "lot object load (vtable +0x24)";
       DWORD slot = VT(lot, 0x24);
       if (slot != aLotLoad) Log("p1 in: lot vtable +0x24 is 0x%08X, not 0x%08X (another module's hook; called as it is)", slot, aLotLoad);
+      if (mode) LoaderABefore();
       tLoad = Now();
       r = T4(slot, lot, g.ctx, g.table, g.set, &flag);
       tLoad = Now() - tLoad;
+      if (mode) LoaderAAfter(lot);
       ctxOk = g.ctx[0x14];
       if (Readable(script, 0x5C)) { eaRaw = *(const unsigned __int64*)(DWORD_PTR)(script + 0x50); eaMode = RD(script + 0x58); } // EA's own stopwatch, before the set goes
       // the scene part of Lot_LoadObjectLayer 0xACE0D0; 0xAB5130 runs only when the flag stays set (old record versions)
@@ -616,7 +626,7 @@ static int In(u64 guid, const char* world) {
       tNames = Now();
       g_step = "object names (0xC71740)"; if (ctxOk) T3(aLotNames, lot, g.ctx, (DWORD)h.lotId, (DWORD)(h.lotId >> 32));
       tNames = Now() - tNames; tScene = Now();
-      g_step = "scene add (0xAC1130)"; T2(aLotToScene, lot, 1, RB(lot + 0xC1) == 0);
+      g_step = "scene add (0xAC1130)"; if (!mode) T2(aLotToScene, lot, 1, RB(lot + 0xC1) == 0);
       tScene = Now() - tScene;
     }
   } __finally { // also when a fault or a script exception unwinds through here
@@ -723,16 +733,23 @@ static int Inspect() {
 // docs/021 §3: EA rebuilds a lot's imposter at save only when lot+0xBA (dirty) is set (gate 0xAD9730); a rebuild
 // while the lot is paged out would bake an empty lot. The probe notes the byte before page-out and puts it back
 // after the drop and after page-in, so its own destroys and creates leave the gate as it was [inferred that this is
-// enough; World.RegenImposter from script is not blocked here]. op 0 = note, 1 = after drop, 2 = after page-in.
+// enough; World.RegenImposter from script is not blocked here]. op 0 = note, 1 = after drop, 2 = after page-in, 3 = after
+// a loader A page-in: log and end the paged state in rings (loader A held the byte while the lot was half done and
+// published EA's value with it).
 static BYTE g_dirtyWas;
 static DWORD g_dirtyLot;
 static int g_inCount;
 static int Imposter(u64 lotId, int op) {
   DWORD lot = FindLot(lotId);
-  if (!lot) { if (op == 2) AtlasPagedLot(lotId, 0, 0); return -1; }  // the page-in is over either way: no longer paged
+  if (!lot) { if (op >= 2) AtlasPagedLot(lotId, 0, 0); return -1; }  // the page-in is over either way: no longer paged
   BYTE now = RB(lot + 0xBA);
   if (op == 0) { if (lot != g_dirtyLot) g_inCount = 0; /* memory reuse is compared per lot */ g_dirtyWas = now; g_dirtyLot = lot; Log("p1 imposter: lot+0xBA (imposter dirty) is %d before page-out", now); return now; }
-  if (lot != g_dirtyLot) { if (op == 2) AtlasPagedLot(lotId, lot, 0); return -1; }
+  if (lot != g_dirtyLot) { if (op >= 2) AtlasPagedLot(lotId, lot, 0); return -1; }
+  if (op == 3) {
+    AtlasPagedLot(lotId, lot, 0);  // docs/031 C3: the page-in is over, the lot is no longer paged for rings
+    Log("p1 imposter: lot+0xBA %d after page-in, kept as loader A published it (%d before page-out)", now, g_dirtyWas);
+    return now;
+  }
   if (now != g_dirtyWas) RB(lot + 0xBA) = g_dirtyWas;
   AtlasPagedLot(lotId, lot, op == 1);  // [PagedLots] SaveGuard holds the imposter rebuild while the lot is empty
   Log("p1 imposter: lot+0xBA %d %s, %s %d", now, op == 1 ? "after drop" : "after page-in", now != g_dirtyWas ? "put back to" : "unchanged from", g_dirtyWas);
@@ -782,6 +799,8 @@ static int Fault(const char* what, const EXCEPTION_POINTERS* x) {
   __try { r = (expr); } __except (Fault(name, GetExceptionInformation())) { r = -99; } \
   return r;
 
+#include "loadera.inl" // loader A, build A of docs/023 §9: compiled here so it shares this file's helpers
+
 static int __cdecl IcVersion() { return P1_VERSION; }
 static int __cdecl IcFarM() { return g_farM; }
 static void __cdecl IcLog(const void* line) { char s[1024]; Str(line, s, sizeof s); Log("%s", s); }
@@ -820,7 +839,7 @@ static int __cdecl IcOutBegin(DWORD lo, DWORD hi, const void* saveId, const void
 }
 static int __cdecl IcOutWrite(int count, DWORD census) { GUARDED("OutWrite", OutWrite((DWORD)count, census)) }
 static int __cdecl IcPageOk(DWORD lo, DWORD hi) { return PageOk(lo | (u64)hi << 32); }
-static int InImpl(u64 guid, const void* world) { char w[128]; Str(world, w, sizeof w); return In(guid, w); }
+static int InImpl(u64 guid, const void* world) { char w[128]; Str(world, w, sizeof w); return In(guid, w, 0); }
 static int __cdecl IcIn(DWORD gLo, DWORD gHi, const void* world) { GUARDED("In", InImpl(gLo | (u64)gHi << 32, world)) }
 static int __cdecl IcClean() { return Clean(); }
 static int __cdecl IcImposter(DWORD lo, DWORD hi, int op) { int r = -1; __try { r = Imposter(lo | (u64)hi << 32, op); } __except (OurFault(GetExceptionInformation()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) { r = -1; } return r; }
@@ -858,9 +877,14 @@ static DWORD WINAPI Boot(LPVOID) {
     { "Atlas.Native::PageOk", (const void*)IcPageOk }, { "Atlas.Native::In", (const void*)IcIn }, { "Atlas.Native::Last", (const void*)IcLast },
     { "Atlas.Native::FarM", (const void*)IcFarM }, { "Atlas.Native::Clean", (const void*)IcClean },
     { "Atlas.Native::Imposter", (const void*)IcImposter }, { "Atlas.Native::Mem", (const void*)IcMem },
-    { "Atlas.Native::Micros", (const void*)IcMicros } };
+    { "Atlas.Native::Micros", (const void*)IcMicros },
+    { "Atlas.Native::LoadABegin", (const void*)IcLoadABegin }, { "Atlas.Native::LoadAStep", (const void*)IcLoadAStep },
+    { "Atlas.Native::LoadAAbort", (const void*)IcLoadAAbort }, { "Atlas.Native::LoadAPath", (const void*)IcLoadAPath },
+    { "Atlas.Native::LoadAStatus", (const void*)IcLoadAStatus }, { "Atlas.Native::LoadAHurry", (const void*)IcLoadAHurry },
+    { "Atlas.Native::LoadASaveDrain", (const void*)IcLoadASaveDrain } };
   for (int i = 0; i < (int)(sizeof kIcs / sizeof kIcs[0]); i++) ((void(__cdecl*)(const char*, const void*))(DWORD_PTR)aAddIcall)(kIcs[i].name, kIcs[i].fn);
   Log("paged lots: probe on (Probe=1, FarM=%d), %d internal calls registered, command file atlas-cmd.txt next to the asi", g_farM, (int)(sizeof kIcs / sizeof kIcs[0]));
+  LoaderAInit(ini);
   return 0;
 }
 
