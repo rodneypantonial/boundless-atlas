@@ -11,7 +11,7 @@ Resume point after a context reset. Standards: sims3-modernization (see AGENTS.m
 
 - WS-0a design sheet drafted (docs/003, handoff docs/handoffs/ws-0a-1126.md): 2048 m world `AtlasPG`, 152 lots, populations P1 / P2, scenario sheets S-1..S-12, CAW checklist. **Accepted by Rodney 2026-11-26** (docs/003 §7 closed): cut build first (~5.1 h, 130 lots), population by script from ~70 households, base game plus 8 allowed packs (IP, WA, AMB, GEN, SEA, UNI, LN, PETS; EA laptop pack list to be checked); docs/003 §8: the 4096 m world is built on the stitched base of docs/004, `AtlasPG` stays the 2048 m hand-built flat option.
 
-- Stitched-world route drafted (docs/004, handoff docs/handoffs/stitched-world-1126.md): four 2048 m Mod The Sims worlds -> 4096 m, five archives downloaded to the ignored game-copy/worlds/ of sims3-modernization. **Waits for Rodney: unpack Setra, choose the worlds or a cheaper variant (docs/004 §5).**
+- Stitched-world route (docs/004, handoff docs/handoffs/stitched-world-1126.md): Rodney chose four 2048 m Mod The Sims worlds -> 4096 m. `tools/world-stitch.ts` step 1 built and run: `stitched-4096.png` and `lots.csv` in the ignored game-copy/worlds/stitched/ of sims3-modernization. **Waits for Rodney: one CAW run with the 4096 PNG (handoff, Open 1-2).**
 
 ## Next tasks
 

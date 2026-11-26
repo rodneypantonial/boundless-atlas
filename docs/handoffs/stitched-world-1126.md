@@ -1,25 +1,29 @@
 # Handoff: stitched-world route (2026-11-26)
 
 Package: second route to the WS-0 large test world (Rodney's decision of 2026-11-26: join four Mod The Sims worlds).
-Result doc: `docs/004-stitched-world-route.md`. **Draft: waits for Rodney's choice between the recommended four and
-the cheaper variants of doc §5.** The hand-build route of `docs/003` is unchanged.
+Result doc: `docs/004-stitched-world-route.md`. Rodney chose the recommended four (2026-11-26). Step 1 of the
+stitcher is built and run; **next is Rodney's CAW run (below).** The hand-build route of `docs/003` is unchanged.
 
 ## Done
 
 - Candidate list of 8 MTS worlds with URL, size, packs and terms; 4 recommended plus 1 spare (doc §1).
 - Sizes and edge heights read from the downloaded files; two page sizes were wrong (doc §0, V-004-1).
 - Stitching design in two steps, tool commands, seam rule, what CAW regenerates (doc §3).
-- Open questions Q1-Q9 with where each can be answered (doc §6).
+- Open questions Q1-Q9 with where each can be answered (doc §6); Q3 and Q7 answered from the files.
+- `tools/world-stitch.ts` (`info`, `layout`, `stitch`, `--self-check`), run on the four: 4096 x 4096 PNG, lot table
+  (461 of 463 kept) and report in `game-copy/worlds/stitched/`; best placement and seam numbers in doc §3.6.
+- 7-Zip installed with winget; Setra unpacked and measured (2048 m).
 
 ## Open, in order
 
-1. Rodney: unpack the nine Setra RAR parts into `game-copy/worlds/setra/extracted/` (needs 7-Zip or WinRAR), or
-   install 7-Zip so an agent can.
-2. Rodney: choose the four worlds, or one of the cheaper variants (doc §5), and 4096 m or 2048 m.
-3. Agent: `tools/world-stitch.ts` step 1 (`unpack`, `layout`, `stitch`, `lots`, `check`) with a self-check on
-   synthetic data (~60-90 min). The scratch script used for this doc was throwaway and is not in the repo.
-4. One CAW run for Q8 (4096 PNG through the file swap) before any 4096 m stitch is tried.
-5. Ghidra / file decodes Q2-Q7 and Q9, only for step 2.
+1. Rodney, in CAW (answers Q8): File > New World, Browse to any valid 2048 PNG, and before pressing OK replace that
+   file with a copy of `stitched-4096.png` (same name); max height 300; then save, close, reopen. If the dialog
+   refuses or CAW crashes, note where: the fallback is the size-list patch (docs/002 §5.3).
+2. Rodney, if it opens: set the sea level to 29 with the sea level tool, look at the four quadrants (flooded or dry
+   areas mean a wrong sea estimate; tell the agent which quadrant and roughly by how much) and at the two hill seams.
+3. Agent: rerun `stitch` with corrected `--sea` and a wider `--seam` where needed (under a minute per run).
+4. Then lots from `lots.csv` (by hand, or the CAW harness), roads, paint, routing rebuild, export.
+5. CAW round 2 (other agent): Q1, Q2, Q4, Q5, Q6, Q9.
 
 ## Local state (ignored, not in git)
 
@@ -41,13 +45,17 @@ In the sims3-modernization checkout, `game-copy/worlds/<name>/` with the archive
 | `setra` | `SetrabyPyronium3.part08.rar` | `687de8ebf730f0bce9d8bac7b47e89bc309096d906e19b8d8add3ce3fdf0236a` |
 | `setra` | `SetrabyPyronium3.part09.rar` | `b38c6592a0bc84362985cce5df403a46d361c381ccbab51d8bedd61c534f604f` |
 
-Each unpacked Sims3Pack has its world package written next to it as `<name>.world` (by the scratch script).
+Each unpacked Sims3Pack has its world package written next to it as `<name>.world` (by a scratch script; the tool
+reads the Sims3Pack directly). Stitch output: `game-copy/worlds/stitched/` (`stitched-4096.png`, `lots.csv`,
+`report.txt`); rerun command in doc §3.6.
 
 ## Not checked
 
-- Setra: size, terrain and edges (not unpacked). Finnington: not downloaded, size is the page's "medium".
-- No CAW or game run; no stitched file was made. Sea level, metres per sample, coordinate orientation and every
-  step-2 layout are open (doc §6).
+- Finnington: not downloaded, size is the page's "medium".
+- No CAW or game run: whether CAW accepts the 4096 PNG is unproven. The four sea levels are estimates from lot
+  heights. Whether a lot position is a corner or the centre, the rotation sense and which way x and z point on the
+  map are not known. The PNG was not opened in an image viewer; its header, size and pixel round trip are covered by
+  the self-check only.
 - Creator policy pages behind the "View Policy" links were not opened; the terms column quotes the download pages.
 
 ## Rules that applied
