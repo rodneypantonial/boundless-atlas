@@ -15,8 +15,9 @@
 //
 // Order: Pre handlers run by ascending order before EA's body, Post handlers by descending order after it (also when
 // EA's body throws). A Pre that throws is logged and its Post is skipped; the save goes on. A gate that throws is
-// logged and counts as allow. Orders in use: gates 10 rings save guard; handlers 10 loader A (drain parked proxies,
-// docs/023 §9.10.1), 20 freeze (release holds before, re-hold after).
+// logged and counts as allow. Orders in use: gates 10 rings save guard, 20 rebase, 30 oop; handlers 10 loader A (drain parked proxies,
+// docs/023 §9.10.1), 20 freeze (release holds before, re-hold after), 40 seed (Post only: seed sidecar after a
+// kNoError save, docs/361 §6.6; its Post runs first, right after EA's body).
 // Offline self-check: node tools/selftest/savebracket/run.ts.
 using System;
 using System.Collections.Generic;
