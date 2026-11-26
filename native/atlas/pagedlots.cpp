@@ -749,6 +749,7 @@ static int Fault(const char* what, const EXCEPTION_POINTERS* x) {
   return r;
 
 #include "loadera.inl" // loader A, build A of docs/023 §9: compiled here so it shares this file's helpers
+#include "streamreader.inl" // our own script stream reader, native half (docs/033)
 
 static int __cdecl IcVersion() { return P1_VERSION; }
 static int __cdecl IcFarM() { return g_farM; }
@@ -804,7 +805,7 @@ typedef bool (*AtlasInstallFn)();
 void AtlasPatchRegister(const char* name, AtlasInstallFn fn);  // atlas.cpp
 // Loader A through the patch registry: until it is released g_loaderA stays 0 and "loadA" takes EA's path.
 static wchar_t g_laIni[MAX_PATH];
-static bool LoaderAInstall() { LoaderAInit(g_laIni); return g_loaderA && g_laShape; }
+static bool LoaderAInstall() { LoaderAInit(g_laIni); StreamReaderInit(g_laIni); return g_loaderA && g_laShape; } // the reader needs loader A (docs/033)
 
 static DWORD WINAPI Boot(LPVOID) {
   wchar_t ini[MAX_PATH]; _snwprintf(ini, MAX_PATH, L"%satlas.ini", g_dir); ini[MAX_PATH - 1] = 0;
@@ -836,7 +837,9 @@ static DWORD WINAPI Boot(LPVOID) {
     { "Atlas.Native::LoadABegin", (const void*)IcLoadABegin }, { "Atlas.Native::LoadAStep", (const void*)IcLoadAStep },
     { "Atlas.Native::LoadAAbort", (const void*)IcLoadAAbort }, { "Atlas.Native::LoadAPath", (const void*)IcLoadAPath },
     { "Atlas.Native::LoadAStatus", (const void*)IcLoadAStatus }, { "Atlas.Native::LoadAHurry", (const void*)IcLoadAHurry },
-    { "Atlas.Native::LoadASaveDrain", (const void*)IcLoadASaveDrain } };
+    { "Atlas.Native::LoadASaveDrain", (const void*)IcLoadASaveDrain },
+    { "Atlas.Native::OwnReader", (const void*)IcOwnReader }, { "Atlas.Native::LoadAState", (const void*)IcLoadAState },
+    { "Atlas.Native::ScriptStream", (const void*)IcScriptStream } };
   for (int i = 0; i < (int)(sizeof kIcs / sizeof kIcs[0]); i++) ((void(__cdecl*)(const char*, const void*))(DWORD_PTR)aAddIcall)(kIcs[i].name, kIcs[i].fn);
   Log("paged lots: probe on (Probe=1, FarM=%d), %d internal calls registered, command file atlas-cmd.txt next to the asi", g_farM, (int)(sizeof kIcs / sizeof kIcs[0]));
   wcscpy(g_laIni, ini);

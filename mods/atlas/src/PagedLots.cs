@@ -78,6 +78,10 @@ namespace Atlas
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int LoadAHurry(string why);
         // the save bracket handler (SaveBracket, order 10): -1 is loader A on (0) / off (-1); 1 latch + release all, 2 count, 3 block the save (timeout), 0 unlatch + unblock
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int LoadASaveDrain(int phase);
+        // our own script stream reader (native/atlas/streamreader.inl, docs/033): switch values; loader A's stage; the page's script stream
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int OwnReader(int what);
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int LoadAState();
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int ScriptStream(byte[] dst, int cap);
     }
 
     public class Instantiator
@@ -86,6 +90,9 @@ namespace Atlas
 
         static Instantiator()
         {
+            try { OwnReader.Install("instantiator"); } catch (Exception) { } // before the first world load compiles BeginLoadObjects
+            World.OnStartupAppEventHandler += delegate { try { OwnReader.Install("startup-app"); } catch (Exception) { } };
+            World.OnWorldLoadStartedEventHandler += delegate { try { OwnReader.Install("world-load-started"); } catch (Exception) { } };
             Freeze.Boot();  // [Regions] FreezeLeftBehind (Freeze.cs): swaps go in here, before the game compiles the methods
             try { Oop.Report(false); } catch (Exception) { } // docs/025 D6 (Oop.cs): idle unless [PagedLots] Oop=1; script load reports a pass only
             SeedSims.Boot();  // [Regions] SeedSims (SeedSims.cs): event handlers only; the switch is read at world load
@@ -239,6 +246,7 @@ namespace Atlas
         // against the page header after a reload (stage 4); a page that was out when the world closed is abandoned.
         public static void WorldQuit()
         {
+            try { OwnReader.End(sLot, -2); } catch (Exception) { }
             try { if (Native.LoadAAbort() != 0) Say("atlas:loadA world-quit lot=0x" + sLot.ToString("X16") + " loader A was in flight; parked proxies released"); } catch (Exception) { }
             if (sStage == kWritten || sStage == kDropped) { Say("p1: world quit with a page out (stage " + sStage + "); the page is abandoned"); sStage = kNone; sLot = 0; }
             else if (sStage == kIn) sStage = kInReloaded;
@@ -1017,10 +1025,11 @@ namespace Atlas
                     if (now) hurry = "a save is starting";
                     else try { hurry = HurryReason(lot, far); } catch (Exception e) { hurry = "check threw " + e.GetType().Name + " (unknown scope)"; }
                     if (hurry != null && Native.LoadAHurry(hurry) == 1) { hurried++; if (firstHurry == null) firstHurry = hurry; }
+                    if (OwnReader.Tick(sLot, hurry != null)) { steps++; continue; } // our reader's slice this tick (OwnReader=0: never)
                     rc = Native.LoadAStep(); steps++;
                 }
             }
-            finally { if (rc == 1) Native.LoadAAbort(); } // a script exception out of a step: release what is parked
+            finally { if (rc == 1) Native.LoadAAbort(); try { OwnReader.End(sLot, rc); } catch (Exception) { } } // a script exception out of a step: release what is parked
             Say("atlas:loadA script-summary lot=0x" + sLot.ToString("X16") + " " + saveTries + " saves started during the page-in, hurry " + hurried + (firstHurry != null ? " (first: " + firstHurry + ")" : ""));
             sCritical = false;
             int path = Native.LoadAPath();
