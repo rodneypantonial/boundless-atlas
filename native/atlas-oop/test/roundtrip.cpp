@@ -7,7 +7,9 @@
 //   noapex D1, noplugin D3 (a listed plugin that is not there), badhash D4, nots3native D5, noscript D6
 //   late         the world load waits for a verdict that does not come (no script report): forced stand-down at D6,
 //                the worker's own later verdict is dropped, no patches
-//   worldup      the gate passes but a world is already in memory at world load start: stand-down at D8, no patches
+//   worldup      the gate passes but the script half reported a world quit first (not the first world): stand-down at
+//                D8, no patches. Every mode runs with both D8 record globals non-zero, as the routing world is in the
+//                game from app init (docs/039 §1.2): they must not decide D8
 // Patches (atlas.cpp's AtlasPatchesApply) must run exactly once in full, only from the world-load call, never in any
 // other mode; every stand-down refuses them (AtlasPatchesRefuse).
 // Usage: roundtrip.exe <mode> <oop_host.exe> <work dir>
@@ -31,6 +33,8 @@ void AtlasOopVerifySubmit(u64 lot, DWORD gen, const wchar_t* page, const PageHea
 int AtlasOopPageGate(u64 lot, DWORD gen);
 bool AtlasOopPagingStopped(bool out);
 void AtlasOopWorldQuit();
+void AtlasOopLotDropped(u64 lot);
+void AtlasOopLotLive(u64 lot);
 void AtlasOopTestGuards(const volatile DWORD* routingWorld, const volatile DWORD* worldManager);
 int AtlasOopSaveOk(int needsPageCopies);
 int AtlasOopStatus();
@@ -96,7 +100,7 @@ int wmain(int argc, wchar_t** argv) {
   CreateDirectoryW(dir.c_str(), nullptr), CreateDirectoryW((dir += L"lw\\").c_str(), nullptr);
   g_root = dir;
   CreateDirectoryW((dir += L"key\\").c_str(), nullptr);
-  if (mode == L"worldup") g_worldManager = 0x12345678;
+  g_routingWorld = 0x0BADF00D, g_worldManager = 0x12345678;  // fake memory: set before any world, as in the game
   AtlasOopTestGuards(&g_routingWorld, &g_worldManager);
 
   if (mode != L"nots3native") CHECK(LoadLibraryW((std::wstring(exeDir) + L"ts3native.asi").c_str()) != nullptr);
@@ -120,11 +124,12 @@ int wmain(int argc, wchar_t** argv) {
     CHECK(Has(log, "[Atlas] stood down: D6: the dependency gate did not decide before the first world load (at D6"));
     CHECK(log.find("stood down") == log.rfind("stood down") && g_patches == 0 && g_refused == 1 && AtlasOopState() == (3 | 6 << 8));
   } else if (mode == L"worldup") {
+    AtlasOopWorldQuit();
     const int st = AtlasOopWaitVerdict(30000);
     CHECK((st & 0xFF) == 3 && st >> 8 == 8 && g_patches == 0 && g_refused == 1);
     Sleep(200);
     const std::string log = ReadLog(logPath);
-    CHECK(Has(log, "verdict: D1-D7 pass, service 16") && Has(log, "[Atlas] stood down: D8: a world is already in memory before the patches (routing world 0x00000000, world manager 0x12345678)"));
+    CHECK(Has(log, "verdict: D1-D7 pass, service 16") && Has(log, "[Atlas] stood down: D8: a world was loaded before this one (world load start 1, world quits 1; routing world 0x0BADF00D, world manager 0x12345678)"));
     CHECK(AtlasOopPageGate(1, 1) == 5 && AtlasOopPagingStopped(true) && AtlasOopPagingStopped(false));
   } else
 
@@ -205,6 +210,25 @@ int wmain(int argc, wchar_t** argv) {
              (t1.QuadPart - t0.QuadPart) * 1e6 / fq.QuadPart);
       CHECK(call(svc, kAoRelease, 0, &k, sizeof k, nullptr, 0, &got, 500) == kOopOk);
     }
+    // per-lot cache work: drop = Release (bytes go, verify answer stays), live again = Forget (entry gone); a page that
+    // verified bad was forgotten by the worker already
+    if (svc) {
+      auto stOf = [&](u64 lot) { AoKey k{lot, 1, 0}; AoStatus s{}; uint32_t got = 0; call(svc, kAoStatus, 0, &k, sizeof k, &s, sizeof s, &got, 500); return s; };
+      TestPage drop = MakeTestPage(0xB0004, 1, kStamp, 64 << 10, 20000);
+      const std::wstring pDrop = WriteTestPage(dir, drop);
+      AtlasOopVerifySubmit(drop.h.lotId, 1, pDrop.c_str(), &drop.h);
+      CHECK(WaitGate(drop.h.lotId, 1) == 0);
+      AoStatus s = stOf(drop.h.lotId);
+      CHECK(s.state == kAoReady && s.size[0] == drop.objects.size() && s.verify == kAoVerifyGood);
+      AtlasOopLotDropped(drop.h.lotId);
+      Sleep(300);
+      s = stOf(drop.h.lotId);
+      CHECK(s.state == kAoUnknown && s.size[0] == 0 && s.verify == kAoVerifyGood);
+      AtlasOopLotLive(drop.h.lotId);
+      Sleep(300);
+      CHECK(stOf(drop.h.lotId).verify == kAoVerifyNone);
+      CHECK(stOf(bad.h.lotId).verify == kAoVerifyNone);
+    }
     AtlasOopWorldQuit();
     Sleep(1200);  // the worker sends the Forget, then one drain: the plugin's key lines and counters reach atlas.log
     AtlasOopStatus();
@@ -221,8 +245,9 @@ int wmain(int argc, wchar_t** argv) {
     Sleep(200);  // the host-loss lines follow the state change
     const std::string log = ReadLog(logPath);
     CHECK(Has(log, "atlas:oop start: client 1, Oop=1 OopVerbose=1") && Has(log, "D1 pass") && Has(log, "D2 pass") && Has(log, "D3 pass: plugin ATLS service 16"));
-    CHECK(Has(log, "verdict: D1-D7 pass, service 16") && Has(log, "armed: service 16, D1-D8 pass on the sim thread (routing world 0, world manager 0); patches now"));
-    CHECK(Has(log, "world quit: 2 verify slots reset") && Has(log, "world quit: the store's cache was cleared") && Has(log, "page-out refused: gate"));
+    CHECK(Has(log, "verdict: D1-D7 pass, service 16") && Has(log, "armed: service 16, D1-D8 pass on the sim thread (world load start 1, world quits 0; routing world 0x0BADF00D, world manager 0x12345678); patches now"));
+    CHECK(Has(log, "world quit: 3 verify slots reset") && Has(log, "world quit: the store's cache was cleared") && Has(log, "page-out refused: gate"));
+    CHECK(Has(log, "(lot releases 1 forgets 2 queue full 0)"));
     CHECK(Has(log, "D1 pass") && Has(log, "D7 pass") && Has(log, "D4 pass: Hello match") && Has(log, "D5 pass") && Has(log, "D6 pass") && Has(log, "atlas:oop armed"));
     CHECK(Has(log, "atlas:oop-host atlas-oop plugin 1 loaded") && Has(log, "atlas:oop-host hello: ") && Has(log, ": match, link stamp 0x52DEC247, verbose 1"));
     CHECK(Has(log, "atlas:oop verify bad: lot 0x00000000000B0002 gen 1: length or crc") && Has(log, "atlas:oop-host verify bad: lot 0x00000000000B0002"));

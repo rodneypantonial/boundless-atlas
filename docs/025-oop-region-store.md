@@ -201,15 +201,19 @@ channel's 2 s default), and no game thread may sit in that wait.
 
 ### 4.3 Protocol (Atlas service, tag `ATLS`)
 
+Ops 0-8 as built (`native/atlas/atlas_oop.h`, protocol 2); ops 7 and 8 came with the build (§9.2).
+
 | Op | In | Out | Notes |
 |---|---|---|---|
 | 0 `Hello` | versions, page-core hash, page folder path, played key | the host's versions | first call; a mismatch ends in a stand-down (§6.1) |
 | 1 `Prepare` | up to N lot ids with generation, in time-to-view order; live id snapshot (chunked) | accepted count | one-way in effect; the host reads, checks, decodes and keeps each lot ready. Cache cap 256 MB, least recently used first (64-bit memory; the file cache holds the rest) |
 | 2 `Status` | lot id | not ready / ready with the sizes of the three buffers, resource key count, id hits / bad page with a reason | the scheduler polls from the worker |
 | 3 `Fetch` | lot id, buffer number, offset | up to 256 KB | the answer is copied straight into the loader's memory buffer for that lot (W1's output); no staging copy |
-| 4 `Release` | lot id | - | after attach (A5) or on cancel |
+| 4 `Release` | lot id, generation | - | drops the decoded bytes; a verify answer and the page's ids stay. Sent after attach (A5) or on cancel, and by the client after the drop of a verified lot (0.3.9) |
 | 5 `Verify` | lot id, generation, path of the new page files | good with CRC and counts / bad with a reason | the host opens the files read-only with full sharing (read, write, delete), reads, closes, runs the page-core checks and compares object count and ids with the list the game sends |
-| 6 `Forget` | lot id, generation | - | drops cached copies of an old generation |
+| 6 `Forget` | lot id, generation | - | drops every entry of the lot (generation 0) or of one generation; lot id 0 = every entry and the plugin's line rate limit (world quit). Sent by the client when a lot is live again (page-in over) and for a page that verified bad (0.3.9) |
+| 7 `LiveIds` | arg 0 replace / 1 append; live object ids (chunked) | snapshot size | the id snapshot `Status` counts id hits against |
+| 8 `Drain` | - | the plugin's counters (`AoDrain`: calls, errors, jobs, bad, verified, cache MB and pages, erased, suppressed lines) and its key log lines | once a second from the worker; also the liveness ping that latches host loss |
 
 **In (page-in):** scheduler sends `Prepare` for the lots it will raise; when `Status` says ready, the worker
 `Fetch`es the object list, script stream and resource table into the lot's buffers (0.1-1 MB, freed at A5); stages
@@ -608,6 +612,31 @@ handlers, each call in its own try), `docs/index.md`.
   savebracket 17/17, freeze 440/440; store unit 67, round trip 9 modes; install self-check; world-pack, world-empty,
   world-stitch, world-regions, lot-census self-checks exit 0. Not run: the CAW dll checks (caw-b7, caw-run, caw-setup;
   no file of theirs changed). No game run.
+
+### 9.6 Status 2026-11-26: Atlas main 0.3.9 (per-lot cache, rate limit, D8)
+
+- **D8 replaced** (Atlas docs/039 §1.2 on `research/hard-stops-oop-1126` [verified]: the routing world `[0x011D9128]` is
+  set by the routing service's Start in app init and stays set until exit, so the old D8 stood down on every `Oop=1`
+  run). D8 now passes when this world load start is the first of the process: the script half (loaded before the main
+  menu by its tuning) reports every world load start (`OopGate(code, 1)`) and every world quit (`OopWorldQuit`);
+  start 1 with no quit = no world was in memory. The routing world and world manager are read and logged on the gate
+  line only: `armed: service n, D1-D8 pass on the sim thread (world load start 1, world quits 0; routing world 0x...,
+  world manager 0x...); patches now` or `stood down: D8: a world was loaded before this one (world load start n, world
+  quits m; ...)`. Round trip: every mode runs with both record globals non-zero (fake memory as in the game), `full`
+  arms, `worldup` reports a quit before the world load and stands down at D8. That the Instantiator runs before the
+  first world load is [inferred] (tuning load at start); the first `Oop=1` job's start lines show it (docs/039 T1).
+- **Per-lot cache (ops 4, 6):** after the drop of a lot whose page verified good (pagedlots.cpp `Imposter` op 1, both
+  the P1 probe and loader A pass it) the worker sends `Release(lot, gen)`: the decoded bytes go, the verify answer
+  and ids stay for the page-in. When the lot is live again (`Imposter` op 2 / 3, also on its lot-gone exits) and when
+  a page verified bad it sends `Forget(lot, 0)`. Queue of 64 per worker pass, overflow counted (`queue full`, the
+  entry then waits for world quit). Freeze holds no store pages: nothing to send there. Counters `lot releases`,
+  `forgets`, `queue full` in the summary; world quit line: `world quit: the store's cache was cleared: P pages M MB
+  before, P' after, erased E this world (lot releases R forgets F queue full Q)`.
+- **Rate limits:** the plugin's `g_seen` keys are a closed set (hello, root, init, path, verbose, bad<reason>,
+  fault<op>); `Forget` of every entry (world quit) clears it, and a 64-key cap counts any new key as suppressed. The
+  client's 32 slots are cleared at world quit too.
+- **Results:** store unit 70, round trip 9 modes (full 48 checks), savebracket 17, seedsims 53333, freeze 440,
+  `rundll32` P1 30, W8192 212, loader A 20, rings 41, rebase 195. No game run.
 
 ## 10. Claims
 

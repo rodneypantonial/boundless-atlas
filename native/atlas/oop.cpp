@@ -13,7 +13,9 @@
 //   D2 restart host ready within 10 s                                 D6 script half: Atlas save bracket live (both swaps)
 //   D3 plugin 'ATLS' loaded (else its state: missing, wrong ABI ...)  D7 echo of 256 KB through the channel, compared
 //   D4 Hello: protocol, page format and page-core hash equal; the page root is sent for the plugin's path check
-//   D8 at world load start: routing world [0x011D9128] and world manager [0x011ECBC4] still empty (no world in memory)
+//   D8 at world load start: it is the first world load of this process (the script half, loaded before the main menu,
+//      reports every world load start and quit); the routing world and world manager are logged, not tested
+//      (Atlas docs/039 §1.2: the routing world is set in app init and stays set, so it cannot tell a world apart)
 // Any failure: Atlas stands down (no fallback, Rodney 2026-11-26): one line "[Atlas] stood down: Dn: ..." and the
 // notice for the main menu; the probe then may not drop or page in anything (PageGate, PagingStopped).
 // Host loss (a call timed out or the host ended, latched by Apex for the session): paging stops both ways, pending
@@ -51,6 +53,7 @@ static CRITICAL_SECTION g_decide;    // the one gate verdict: armed (patches in)
 static volatile LONG g_at;           // the gate check in progress (1-7), for a verdict forced by the world load
 static volatile LONG g_passed;       // the worker passed D1-D7; the sim thread arms at world load start
 static volatile LONG g_forgetAll;    // world quit: the worker tells the plugin to drop every cache entry
+static volatile LONG g_worldStarts, g_worldQuits;  // reported by the script half: OopGate with wait, OopWorldQuit
 extern const int g_verOop = 1;  // feature integer on atlas.cpp's start line (docs/031 §5.2)
 static volatile LONG g_scriptGate = -1;  // D6: -1 no report yet, 0 ok, else the script half's reason code
 static DWORD g_scriptWaitMs = 600000;
@@ -78,7 +81,7 @@ static void LogV(const char* fmt, va_list a) {
   Append("atlas:oop ", s);
 }
 static void Log(const char* fmt, ...) { va_list a; va_start(a, fmt); LogV(fmt, a); va_end(a); }
-static struct { DWORD key; int n; } g_seen[32];
+static struct { DWORD key; int n; } g_seen[32];  // reset at world quit: each world gets its first lines
 static int g_suppressed;
 static void LogKey(const char* key, const char* fmt, ...) {
   DWORD h = Fnv(key); bool show = true;
@@ -103,7 +106,7 @@ static uint32_t g_svc;
 static const uint32_t kCallMs = 500;  // below the channel's 2 s; a timeout loses the host for every Apex service
 
 // counters of our calls: written by the worker and by game threads, so every update is interlocked
-static struct { volatile LONG calls, errors, busy, verifies, good, bad, refusedDrops, refusedIns, refusedOuts, refusedSaves, worstUs; volatile LONGLONG bytesIn, bytesOut; } c;
+static struct { volatile LONG calls, errors, busy, verifies, good, bad, refusedDrops, refusedIns, refusedOuts, refusedSaves, worstUs, lotReleases, lotForgets, lotQueueFull; volatile LONGLONG bytesIn, bytesOut; } c;
 static void Inc(volatile LONG* v) { InterlockedIncrement(v); }
 static void Add64(volatile LONGLONG* v, LONGLONG d) { InterlockedExchangeAdd64(v, d); }
 static void Max(volatile LONG* v, LONG x) { for (LONG o = *v; o < x && InterlockedCompareExchange(v, x, o) != o; o = *v) {} }
@@ -114,10 +117,10 @@ static double Us() { LARGE_INTEGER q, f; QueryPerformanceCounter(&q); QueryPerfo
 
 static void Summary(const char* why) {
   Log("summary (%s): state %s, calls %ld, errors %ld, busy %ld, bytes out %lld in %lld, worst call %ld us; verifies %ld good %ld bad %ld; "
-      "refused drops %ld, page-outs %ld, page-ins %ld, saves %ld; host: calls %u errors %u jobs %u bad %u verified %u, read %llu bytes, worst call %u us job %u us, "
+      "refused drops %ld, page-outs %ld, page-ins %ld, saves %ld; lot releases %ld forgets %ld queue full %ld; host: calls %u errors %u jobs %u bad %u verified %u, read %llu bytes, worst call %u us job %u us, "
       "cache %u MB %u pages, erased %u, lines suppressed %u dropped %u; ours suppressed %d",
       why, kStateText[g_state], c.calls, c.errors, c.busy, c.bytesOut, c.bytesIn, c.worstUs, c.verifies, c.good, c.bad,
-      c.refusedDrops, c.refusedOuts, c.refusedIns, c.refusedSaves, g_host.calls, g_host.errors, g_host.jobs, g_host.bad, g_host.verified, g_host.bytesRead,
+      c.refusedDrops, c.refusedOuts, c.refusedIns, c.refusedSaves, c.lotReleases, c.lotForgets, c.lotQueueFull, g_host.calls, g_host.errors, g_host.jobs, g_host.bad, g_host.verified, g_host.bytesRead,
       g_host.worstCallUs, g_host.worstJobUs, g_host.cacheMb, g_host.cachePages, g_host.erased, g_host.suppressed, g_host.dropped, g_suppressed);
 }
 
@@ -250,6 +253,35 @@ struct Vj { u64 lot; DWORD gen; AoVerifyIn in; int state; double sent; };  // st
 static Vj g_vj[16];
 static int g_nvj;
 
+// ---- per-lot cache work (docs/025 §4.3 ops 4 and 6), sent by the worker: a dropped lot's page keeps only its verify
+// answer and ids in the plugin (Release: the decoded bytes go); a lot that is live again (page-in done) or whose page
+// verified bad loses every entry of the lot (Forget, gen 0). Without these the entries stayed until world quit.
+struct Lq { u64 lot; DWORD gen; uint32_t op; };
+static Lq g_lq[64];
+static int g_nlq;
+static void LotQueue(u64 lot, DWORD gen, uint32_t op) {
+  if (!g_on || g_state != kOopArmed) return;
+  EnterCriticalSection(&g_cs);
+  const bool ok = g_nlq < 64;
+  if (ok) g_lq[g_nlq++] = { lot, gen, op };
+  LeaveCriticalSection(&g_cs);
+  if (!ok) { Inc(&c.lotQueueFull); LogKey("lot queue full", "lot cache queue full: lot 0x%016I64X keeps its store entry until world quit", lot); }
+}
+static void LotStep() {
+  Lq q[64];
+  EnterCriticalSection(&g_cs);
+  const int n = g_nlq;
+  memcpy(q, g_lq, n * sizeof(Lq));
+  g_nlq = 0;
+  LeaveCriticalSection(&g_cs);
+  for (int i = 0; i < n && g_state == kOopArmed; i++) {
+    AoKey k = { q[i].lot, q[i].gen, 0 };
+    if (!Call(g_svc, q[i].op, 0, &k, sizeof k, NULL, 0, NULL, q[i].op == kAoRelease ? "release" : "forget")) continue;
+    Inc(q[i].op == kAoRelease ? &c.lotReleases : &c.lotForgets);
+    if (g_verbose) Log("%s: lot 0x%016I64X gen %lu", q[i].op == kAoRelease ? "release" : "forget", q[i].lot, q[i].gen);
+  }
+}
+
 static void Drain() {
   static BYTE buf[256 << 10];
   uint32_t n = 0;
@@ -284,7 +316,7 @@ static void VerifyStep() {
     if (g_vj[i].lot == j.lot && g_vj[i].gen == j.gen) g_vj[i].state = st, g_vj[i].sent = j.sent;
     LeaveCriticalSection(&g_cs);
     if (st == 2) { Inc(&c.good); if (g_verbose) Log("verify good: lot 0x%016I64X gen %lu", j.lot, j.gen); }
-    if (st == 3) { Inc(&c.bad); LogKey("verify bad", "verify bad: lot 0x%016I64X gen %lu: %s; the lot stays live (pageVerifyBad)", j.lot, j.gen, AoReasonText(reason)); }
+    if (st == 3) { LotQueue(j.lot, j.gen, kAoForget); Inc(&c.bad); LogKey("verify bad", "verify bad: lot 0x%016I64X gen %lu: %s; the lot stays live (pageVerifyBad)", j.lot, j.gen, AoReasonText(reason)); }
   }
 }
 
@@ -304,9 +336,16 @@ static DWORD WINAPI Worker(LPVOID) {
   }
   while (g_state == kOopArmed) {
     VerifyStep();
+    LotStep();
     if (InterlockedExchange(&g_forgetAll, 0)) {
       AoKey all = {};
-      if (Call(g_svc, kAoForget, 0, &all, sizeof all, NULL, 0, NULL, "forget")) Log("world quit: the store's cache was cleared");
+      Drain();  // the counters before the clear
+      const uint32_t pages = g_host.cachePages, mb = g_host.cacheMb, erased = g_host.erased;
+      if (Call(g_svc, kAoForget, 0, &all, sizeof all, NULL, 0, NULL, "forget")) {
+        Drain();
+        Log("world quit: the store's cache was cleared: %u pages %u MB before, %u after, erased %u this world (lot releases %ld forgets %ld queue full %ld)",
+            pages, mb, g_host.cachePages, g_host.erased - erased, c.lotReleases, c.lotForgets, c.lotQueueFull);
+      }
     }
     const double now = Us();
     if (now - lastDrain > 1e6) { Drain(); lastDrain = now; }  // also the liveness ping: a dead host is seen within a second
@@ -358,13 +397,30 @@ bool AtlasOopPagingStopped(bool out) {
   return true;
 }
 
+// After the drop of a lot whose page the host verified (pagedlots.cpp Imposter op 1): the store drops the page's
+// decoded bytes and keeps its verify answer and ids for the page-in (Release).
+void AtlasOopLotDropped(u64 lot) {
+  if (!g_on || g_state != kOopArmed) return;
+  DWORD gen = 0; bool found = false;
+  EnterCriticalSection(&g_cs);
+  for (int i = 0; i < 16; i++) if (g_vj[i].lot == lot && g_vj[i].state == 2) gen = g_vj[i].gen, found = true;
+  LeaveCriticalSection(&g_cs);
+  if (found) LotQueue(lot, gen, kAoRelease);
+}
+
+// The lot is live again (page-in over, pagedlots.cpp Imposter op 2 / 3): every store entry of the lot goes (Forget).
+void AtlasOopLotLive(u64 lot) { LotQueue(lot, 0, kAoForget); }
+
 // World quit (script half): the verify slots belong to the old world; the plugin's cache entries go too.
 void AtlasOopWorldQuit() {
   if (!g_on) return;
+  InterlockedIncrement(&g_worldQuits);  // D8
   int n = 0;
   EnterCriticalSection(&g_cs);
   for (int i = 0; i < 16; i++) n += g_vj[i].lot != 0;
   memset(g_vj, 0, sizeof g_vj);
+  g_nlq = 0;                       // the Forget of every entry below covers them
+  memset(g_seen, 0, sizeof g_seen);
   LeaveCriticalSection(&g_cs);
   InterlockedExchange(&g_forgetAll, 1);
   Log("world quit: %d verify slots reset, store cache clear queued (state %s)", n, kStateText[g_state]);
@@ -383,8 +439,10 @@ int AtlasOopSaveOk(int needsPageCopies) {
 void AtlasOopScriptGate(int code) { InterlockedExchange(&g_scriptGate, code); }
 
 int AtlasOopState();
-// D8 guards (verified 2026-11-26, capstone on Steam 1.67): routing world, set at 0x836222 and cleared at 0x836268, read by
-// the getter 0x836200; world manager, set at 0xC67883 / 0xC6D0CC, cleared at 0xC6B507 / 0xC7E281. Tests point them elsewhere.
+// D8 record (logged on the gate line, not tested): routing world, set at 0x836222 in the routing service's Start during app
+// init and cleared at 0x836268 at exit (docs/039 §1.2 [verified]: non-zero from app init on, never per world); world
+// manager, set at 0xC67883 / 0xC6D0CC, cleared at 0xC6B507 / 0xC7E281 (set time [open], docs/039 T2). Tests point them
+// elsewhere. The D8 test is the world-load count below.
 static const volatile DWORD* g_routingWorld = (const volatile DWORD*)(DWORD_PTR)0x011D9128;
 static const volatile DWORD* g_worldManager = (const volatile DWORD*)(DWORD_PTR)0x011ECBC4;
 
@@ -393,17 +451,18 @@ static const volatile DWORD* g_worldManager = (const volatile DWORD*)(DWORD_PTR)
 // memory: stand down; patching a world in load is never done.
 int AtlasOopWaitVerdict(DWORD ms) {
   if (!g_on) return 0;
+  const LONG nth = InterlockedIncrement(&g_worldStarts);
   for (DWORD w = 0; g_state == kOopGate && !g_passed && w < ms; w += 20) Sleep(20);
   EnterCriticalSection(&g_decide);
   if (g_state == kOopGate && !g_passed)
     StandDown(g_at ? g_at : 1, "the dependency gate did not decide before the first world load (at D%ld after %lu s)", g_at, ms / 1000);
   else if (g_state == kOopGate) {
-    const bool readable = !IsBadReadPtr((const void*)g_routingWorld, 4) && !IsBadReadPtr((const void*)g_worldManager, 4);
-    const DWORD rw = readable ? *g_routingWorld : 0, wm = readable ? *g_worldManager : 0;
-    if (!readable) StandDown(8, "the world guards are not readable (routing world 0x%08lX, world manager 0x%08lX)", (DWORD)(DWORD_PTR)g_routingWorld, (DWORD)(DWORD_PTR)g_worldManager);
-    else if (rw || wm) StandDown(8, "a world is already in memory before the patches (routing world 0x%08lX, world manager 0x%08lX)", rw, wm);
+    const DWORD rw = IsBadReadPtr((const void*)g_routingWorld, 4) ? 0xFFFFFFFF : *g_routingWorld;  // record only
+    const DWORD wm = IsBadReadPtr((const void*)g_worldManager, 4) ? 0xFFFFFFFF : *g_worldManager;
+    const LONG quits = g_worldQuits;
+    if (nth != 1 || quits) StandDown(8, "a world was loaded before this one (world load start %ld, world quits %ld; routing world 0x%08lX, world manager 0x%08lX)", nth, quits, rw, wm);
     else {
-      Log("armed: service %lu, D1-D8 pass on the sim thread (routing world 0, world manager 0); patches now", g_svc);
+      Log("armed: service %lu, D1-D8 pass on the sim thread (world load start 1, world quits 0; routing world 0x%08lX, world manager 0x%08lX); patches now", g_svc, rw, wm);
       AtlasPatchesApply();
       InterlockedExchange(&g_state, kOopArmed);
     }

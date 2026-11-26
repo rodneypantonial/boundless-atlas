@@ -221,6 +221,13 @@ int wmain(int argc, wchar_t** argv) {
   CHECK(Op(kAoForget, 0, &k, sizeof k));
   Drain(&d);
   CHECK(d.cachePages == 0 && d.erased >= erasedBefore + 3);
+  // ... and resets the rate limit: the next world logs its first bad page again
+  CHECK(Prepare(Page(L2, 1, path2)));
+  Status(L2, 1, true);
+  lines = Drain(&d);
+  CHECK(lines.find("length or crc") != std::string::npos && d.suppressed == 5);
+  k = {0, 0, 0};
+  CHECK(Op(kAoForget, 0, &k, sizeof k));
   printf("plugin counters: calls %u, errors %u, jobs %u, bad %u, verified %u, read %llu bytes, worst call %u us, worst job %u us, suppressed %u, erased %u\n",
          d.calls, d.errors, d.jobs, d.bad, d.verified, (unsigned long long)d.bytesRead, d.worstCallUs, d.worstJobUs, d.suppressed, d.erased);
   printf(g_fail ? "atlas-oop unit: FAIL (%d of %d checks)\n" : "atlas-oop unit: PASS (%d checks)\n", g_fail ? g_fail : g_checks, g_checks);

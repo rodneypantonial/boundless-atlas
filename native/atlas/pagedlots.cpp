@@ -53,6 +53,8 @@ static void Log(const char* fmt, ...) {
 void AtlasOopVerifySubmit(u64 lot, DWORD gen, const wchar_t* page, const PageHeader* h);
 int AtlasOopPageGate(u64 lot, DWORD gen);
 bool AtlasOopPagingStopped(bool out);
+void AtlasOopLotDropped(u64 lot);  // oop.cpp: per-lot store cache (Release after drop, Forget after page-in)
+void AtlasOopLotLive(u64 lot);
 
 // Sidecar key (sims3-modernization SaveCleanupCore.PlayedKey / PlKeyOk): file name only, [A-Za-z0-9._-], 1-100 chars,
 // no leading dot; empty save id -> unsaved_<world>.
@@ -689,6 +691,7 @@ static BYTE g_dirtyWas;
 static DWORD g_dirtyLot;
 static int g_inCount;
 static int Imposter(u64 lotId, int op) {
+  if (op == 1) AtlasOopLotDropped(lotId); else if (op >= 2) AtlasOopLotLive(lotId);  // before any exit: the store's entries of the lot
   DWORD lot = FindLot(lotId);
   if (!lot) { if (op >= 2) AtlasPagedLot(lotId, 0, 0); return -1; }  // the page-in is over either way: no longer paged
   BYTE now = RB(lot + 0xBA);

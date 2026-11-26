@@ -3,8 +3,9 @@
 //
 //   D6 report   at script load only a pass (static constructor of Instantiator; may come before the native side
 //               registered its calls, then it is dropped), and the real code at world load start with wait = 1: the
-//               native side then holds the sim thread up to 10 s for its verdict and, on a pass with no world in
-//               memory yet (D8), puts every held atlas.asi patch in on this thread before the world loads; else Atlas
+//               native side then holds the sim thread up to 10 s for its verdict and, on a pass at the first world
+//               load of the process (D8: no world start or quit seen before), puts every held atlas.asi patch in on this
+//               thread before the world loads; else Atlas
 //               is off for the session.
 //   Big world   stood down and the loaded world is larger than 4096 m (an Atlas-made world): a notice that it cannot run
 //               without Atlas, and every save is refused (never "plays as without Atlas").

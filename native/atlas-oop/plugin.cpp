@@ -39,7 +39,7 @@
 namespace {
 
 const size_t kCacheCap = 256u << 20;
-const uint32_t kMaxLines = 64, kRepeat = 5;
+const uint32_t kMaxLines = 64, kRepeat = 5, kMaxKeys = 64;
 
 struct Entry {
   uint32_t state = kAoUnknown, reason = kAoOk, resources = 0, pkgCrc = 0;
@@ -63,12 +63,13 @@ AoHelloIn g_cfg;
 std::wstring g_root, g_rootFinal;  // the page root from Hello, and its final path (empty: not resolved, every page refused)
 AoDrain g_ctr;
 std::deque<std::string> g_lines;
-std::map<std::string, uint32_t> g_seen;  // rate limit: count per line key
+std::map<std::string, uint32_t> g_seen;  // rate limit: count per line key; cleared by Forget all (world quit), capped at kMaxKeys
 const ApexOopHostApi* g_api;
 
 // Queues a key line for the game's log (call with g_mu held). key groups identical lines for the rate limit.
 void Line(const char* key, const char* fmt, ...) {
-  if (++g_seen[key] > kRepeat) { g_ctr.suppressed++; return; }
+  // the keys are a closed set (hello, root, init, path, verbose, bad<reason>, fault<op>); the cap only guards a new one
+  if ((g_seen.size() >= kMaxKeys && !g_seen.count(key)) || ++g_seen[key] > kRepeat) { g_ctr.suppressed++; return; }
   char s[512];
   va_list a; va_start(a, fmt); _vsnprintf_s(s, sizeof s, _TRUNCATE, fmt, a); va_end(a);
   if (g_api && g_api->log) { wchar_t w[540]; swprintf_s(w, L"[atlas:oop-host] %S\n", s); g_api->log(w); }
@@ -370,6 +371,7 @@ bool Handle(uint32_t op, uint32_t arg, uint8_t* io, uint32_t inLen, uint32_t* ou
         ++it;
       } else it = g_cache.erase(it), g_ctr.erased++;
     }
+    if (op == kAoForget && !k.lotId) g_seen.clear();  // world quit: the next world gets its first lines again
     g_ctr.cacheMb = (uint32_t)(g_cacheBytes >> 20), g_ctr.cachePages = (uint32_t)g_cache.size();
     return true;
   }

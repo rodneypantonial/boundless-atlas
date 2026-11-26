@@ -416,3 +416,13 @@ Self-checks of the merged build (after each merge): P1 30/30, W8192 212/212, loa
 caw-b7. No game run. Staged: s3 `game-copy/atlas-main2/` (`atlas.asi` sha256 `b96ef1a4...`, `atlas-oop.dll`
 `488a3333...`) and `game-copy/mod-sets/atlas-main2/` (`atlas.package` `5780848d...`, `set.json`). `game-copy/atlas-main`
 (0.3.6) is unchanged; s3 queues still pin it or the branch builds (re-pin open).
+
+### 11.2 0.3.9 on main (2026-11-26)
+
+Leak follow-up of §11.1 and the D8 bug of docs/039 §1.2: the store client sends `Release` after the drop of a verified
+lot and `Forget` when it is live again or its page verified bad (counters and a world-quit size line); the plugin's
+rate-limit map is cleared at world quit and capped at 64 keys; D8 tests "first world load of the process" instead of
+the routing world pointer, which is set from app init on (docs/025 §9.6). Leak table: OOP plugin `g_cache` complies
+(per-lot Release / Forget, quit reset, `cachePages`), `g_seen` complies (closed key set, quit reset, cap). Start line
+`atlas 0.3.9 p1=2 loadA=4 w8192=1 rings=2 fz=1 rebase=2 oop=1 seed=1`. Staged: s3 `game-copy/atlas-main3/` and
+`game-copy/mod-sets/atlas-main3/`.
