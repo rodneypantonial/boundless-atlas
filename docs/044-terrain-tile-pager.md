@@ -378,3 +378,87 @@ Effort for TP-3: 1.5-2 h build plus the self-check; the TP-4 queue 30-45 min aft
 - G-487: value of the flag byte `[0x118454C]` in the game (the error pass's second phase); TP-1 covers both values.
 - G-488: closed by TP-1: chunk size 256 vertices (32 chunks per side at 8192 m; a chunk box spans 5 x 5 tiles of 64).
 - G-481 (docs/043): residency of the per-cell terrain resources.
+
+## 8. TP-6 paint pager: phase 0 census (2026-11-26)
+
+Static, Steam 1.67 game copy (Capstone over the nine class functions of docs/015 §1.2 and their callers). Verdict:
+**exact-redirectable, go for the build**, with one condition (8.4, the allocator).
+
+### 8.1 Data and every access [verified unless marked]
+
+- A tile is 16 x 16 m. A layer is `{block table, count}`; entry `<= 0xFF` = uniform weight, else a pointer to a
+  256-byte block (one byte per metre, row-major within the tile). Index `(z >> 4) * [obj+0x10] + (x >> 4)`
+  (`0xC21AFE..0xC21B0E`). Paint vector `obj+0x1C`, world-builder (mask) `obj+0x2C`, brush `obj+0x3C`.
+- Block entries are dereferenced in exactly these places, all inside the class (xrefs over the whole `.text`):
+
+| # | Entry (outside callers) | Core | Footprint, as the code computes it | Layers |
+|---|---|---|---|---|
+| P1 | `0xC22360` (6 calls: `0xC247D4`, `0xC2497F`, `0xC24A1F`, `0xC266CD`, `0xC26712`, `0xC2867A`), `ret 0x14` | `0xC220B0` (only from P1 and P6 `0xC22390`) | rect `a2 = {x0, z0, x1, z1}` metres: tiles `x0>>4 .. (x1-1)>>4`, `z0>>4 .. (z1-1)>>4` (`0xC22104..0xC22119`) | one, byte `a1` |
+| P2 | `0xC23800` (6 calls: `0xC27A4D`, `0xC2969C`, `0xC2B27E`, `0xC2D1B2`, `0xC81915`, `0xC85DEC`; one data ref `0x11617F3`), `ret 8` | `0xC23580` (only from P2 and P6 `0xC23820`) | rect `a1`, same tile range (`0xC235B2..0xC235D5`), clipped per tile | **all** paint layers |
+| P3 | `0xC22EF0` (4 calls: `0xC2D3CD`, `0xC2D3EF`, `0xC2F2C7`, `0xC2F2E8`) | `0xC223E0` (only from `0xC23152`, `0xC231C4`, `0xC2321E`, inside P3) | triangle of 3 vec4 at `[ebp+0xC]`, x and z times 65536 (`[0xFA9B9C]` = 65536.0) to 16.16 fixed; scanlines `(v - 0x8000) >> 16` / `+0xFFFF >> 16`, so every metre read lies within the triangle's bounding box widened by 1 m; clipped by a rect argument | one (byte at `[esp+0x40]` of the core) |
+| P4 | `0xC21FF0` (`0xC2B6B6`, `0xC2C20C`), `ret 0x10` | `0xC21AE0` (only from P4 and P5 `0xC22050`) | one point `(a1, a2)`: tile `(a2>>4, a1>>4)` | one, byte `a3` |
+| load | tile reader `0xC21C70` (only from loaders `0xC23C05` in `0xC238E0` paint, `0xC23F77` in `0xC23CB0` mask) | block alloc `0xC21BC0` (only `0xC21FC0`), entry set `0xC21C20` (only `0xC21FA4`) | writes one tile | the layer being loaded |
+| free | `0xC21B60` (9 calls, class teardown and reload) | EA delete `0x4E5920` per block, `0x4E3F70` for the table | whole layer | one |
+
+- No other function in the image calls the cores, and nothing outside the class takes a block pointer from a
+  table [verified for direct calls; a hand-written walk of `obj+0x1C` elsewhere stays inferred I-015-1, the
+  sentinel (8.3) turns it into a logged fault].
+- Save path footprints: `0xC2D1B2` (in `0xC2CE90`) and `0xC2B27E` (in `0xC2AEF0`) build the rect from a
+  `{x, z, w, h}` struct (`0xC2D170..0xC2D1AA`), a lot or cell box, not the whole map [inferred from the code
+  shape; kill criterion 2.4 of docs/015 stays a measurement].
+
+### 8.2 Why it is exact by construction
+
+Every play reader names its footprint in its arguments before it touches a table, and the footprint is a rect or
+a triangle in metres. The pager fills every non-uniform tile of the footprint (P2: of every paint layer; P3: the
+bounding box widened by 1 m, a superset) with the exact 256 bytes EA loaded, then calls EA's own reader. The
+reader runs unchanged on the same bytes, so its result is EA's; uniform tiles are never touched. Blocks are
+immutable after load (docs/015 §1.2: the only writers are the load functions).
+
+### 8.3 Design (TP-6 build)
+
+- **Load:** hook `0xC21BC0` (block alloc) so blocks come from our own staging pieces (VirtualAlloc, 1 MB), tagged
+  paint or mask by a thread-local set at the entries of the loaders `0xC238E0` / `0xC23CB0`. When the paint
+  loader returns: upload every paint block to the host (new ops `kAoPaintPut`, keyed by object generation,
+  layer, tile; bytes as loaded), set the entry to the sentinel `S` (a pointer into a 64 KB `PAGE_NOACCESS` range,
+  `> 0xFF`), release the staging pieces. Mask and brush blocks stay in their pieces (about 11 MB at 8192 m).
+  This keeps the 140 MB of blocks out of EA's general heap (8.4).
+- **Free:** hook `0xC21B60` and `0xC21C20`: an entry that is `S` or points into our pieces is not passed to EA's
+  delete; our cached slot is dropped; the host forgets that layer.
+- **Readers:** detours at P1, P2, P3, P4 under one recursive critical section (main thread and the sim thread's
+  save / lot change): compute the footprint as in 8.1, fill missing tiles from the cache or a sync fetch (one
+  host call per footprint, tiles batched), write the slot pointer into the entry, call the original, return.
+  Eviction (clock) only runs at the next fill, so a reader never sees a slot freed under it. A footprint larger
+  than the budget gets overflow pieces released after the call (counted).
+- **Prefetch** worker: footprints of the chunks around the rings' viewer points, as TP-3.
+- **Rollback:** a lost host also loses its copy, so the commit step also writes the blocks once to a local
+  sidecar file (temp folder, deleted on world quit). Any host failure: every paged entry is refilled from that
+  file into our pieces (the vanilla resident state, outside EA's heap), the pager stays off for the session.
+- Switch `[Terrain] PaintPager=0`, `PaintBudgetMb=8`; light-key log `atlas:paint`; counters as TP-3.
+- **Household rule:** paint is terrain texture weight only; no Sim reads it (surface type uses the type map,
+  docs/015 §1.3). Results are EA's by construction.
+
+### 8.4 Condition and kill criteria
+
+- EA's blocks come from the general heap `[0x11CB864]` (`0x4E69D0` / `0x4E5920`, the same heap as
+  `operator delete 0x4E3F70`); freeing them after load would only return heap space, not address space. Hence the
+  staging hook at the allocator (8.3), verified as the only allocator of blocks (`0xC21BC0` has one caller).
+- Kill: a sentinel fault in play (a reader outside the nine); a chunk build waiting more than 2 ms on fetches
+  (p99 of the fill time); the save's P2 / P3 pass touching most tiles each save; the paint loader not returning
+  before the first reader (then the staging pieces are live during play).
+
+### 8.5 Address-space math (8192 m)
+
+Blocks about 140 MB (docs/015 §4) leave; the cache is 8 MB; tables stay (48 MB at 46 layers, the layer count
+rule of docs/015 is the answer there). Net about 130 MB in plain play, every session, not only in edit modes.
+
+### 8.6 TP-6 build handoff
+
+Sites to check bytes at: `0xC22360`, `0xC23800`, `0xC22EF0`, `0xC21FF0` (entries, `jmp` to a C detour with
+the same `__thiscall` contract and `ret` count: 0x14, 8, see P3's frame, 0x10), `0xC21BC0` (`ret 8`),
+`0xC21C20` (`ret 8`), `0xC21B60` (`ret`), `0xC238E0` / `0xC23CB0` (wrap for the load tag and the commit).
+Protocol: three ops in protocol 4 (`PaintPut`, `PaintGet` batched, `PaintForget`). Self-check: synthetic class
+object with three layers in the fake host; EA's P1 / P2 / P4 bytes run in the TP-1 Unicorn oracle against the
+paged and the resident object, byte-equal outputs; P3 through the footprint function against a brute-force
+model of the scanline code over random triangles. Effort: about 3-4 h build plus 1 h self-check; one queue job
+pair on the strip world (TP-4 shape) with `PaintPager` on vs off and a chunk-texture hash.
