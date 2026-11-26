@@ -76,6 +76,9 @@ static bool SdRoot() {
   return true;
 }
 
+// the sidecar folder for other Atlas features (rebase window, docs/022 §8.8.12); false = no folder
+bool AtlasSidecarDir(wchar_t* out) { if (!SdRoot()) return false; wcscpy(out, g_sdRoot); return true; }
+
 // key = 16 lower-case hex digits (the game guid); anything else is refused, so no path can be built from script text
 static bool SdPath(const void* keyStr, wchar_t* path) {
   char k[32];

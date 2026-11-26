@@ -1,4 +1,4 @@
-// Live rebase, packages P1 and P2 (docs/022 §8, multi-frame form §8.8): the framework and the passes for the mapped
+// Live rebase, packages P1, P2 and P3 (docs/022 §8, multi-frame form §8.8): the framework and the passes for the mapped
 // holders. Compiled into atlas.asi beside atlas.cpp. Test use only: the commands are the dev checks `rebase dx dz` and
 // `rebase slide dx dz`.
 //
@@ -69,6 +69,9 @@
 //   M   locomotion bodies of the agent list [0x11D9140]+0x40: rail target +0x100 / +0x108 / +0x10C, stairs motion
 //       rows +0xD0 and +0xF0 (x, z and the x copy in lane 3). Other body kinds are counted (unmapped).
 //   Rd  nothing native: the script half shifts script-held positions after the gate (lag shim, Rebase.cs).
+// P3 (rebase-p3.inl): seam-link compaction and the bounds scan in Rt of a one-way slide (R-3), EA's whole-world rebuild
+// detected and WM+0x46 refused (R-6), the window shift in the sidecar and the load hook at 0xC6CF80 (R-1, T1), the G map
+// re-keys ([Rebase] GridKeys), a T5 hash compare after every round trip; switches GridKeys and InferredSlots, default 0.
 // Not built: steering notice, scene sweep, terrain tables, routing portals / world-lot tree / polygons / finished
 // paths / lot planner matrices, camera copies and speed ring, effects, audio duck (the kUnmapped list).
 //
@@ -86,7 +89,7 @@
 #include <string.h>
 #include <malloc.h>
 
-#define RB_VERSION 3
+#define RB_VERSION 4
 extern const int g_verRb = RB_VERSION;  // atlas.cpp start line
 typedef unsigned __int64 u64;
 typedef void* P;
@@ -463,8 +466,9 @@ static const char* const kUnmapped[] = {
   "FrameDatabase queued frames (positions of streamed models)",
   "unparented effects and Swarm particles",
   "scene maps SceneObjectLocationMap, regional fog map, lot scene node map",
-  "routing references into the dropped column (R-3, docs/038 §7.2: links reach 3 chunks across the seam)",
-  "EA whole-world routing rebuild (WM+0x46, 0xC6BE75) or Edit Town BuildRoutingData replaces the rebased graph (R-6)" };
+  // P3: R-3 (seam compaction and the bounds scan) and R-6 (WM+0x46 pending refused live, a rebuilt graph drops the
+  // stash) are mapped in rebase-p3.inl; Edit Town is refused by the script half
+};
 static int g_stubsMapped;   // self-check only: the static list counts as mapped
 
 struct RunState {
@@ -485,28 +489,44 @@ struct RunState {
   int slices, slicesMain, reposts; double worstMs; int worstPass;
   int stubLogged[PS_N];
   int camSkip, camMis, camSlots, workerWoke;
-  int wrote, simSlices, rollingBack, rbMainWait; const char* abortWhy; volatile LONG rbDone, rbOk, rbFault;
+  int wrote, simSlices, rollingBack, rbMainWait; const char* abortWhy;
+  // P3: seam compaction (one-way), bounds scan before / after, records restored; G re-key per direction; T5 hashes
+  int seamRecs, seamRefs, seamBad0, seamBad, seamAlias, seamBack; DWORD G; int gridDone[2], gridShore, gridBlocked; volatile LONG rbDone, rbOk, rbFault;
 };
 static RunState g_r;
 static bool CamFixed(int holder, DWORD off) { return g_r.oneWay && holder == H_CAM && (off == 0x840 || off == 0x850); }
 
 static int PassAt(int dir, int step) { return dir == 0 ? step : PS_N - 1 - step; }
 
-// 0 = the routing lock world+0x918 was not taken by its deadline: nothing rotated
+#include "rebase-p3.inl"
+
+// 0 = the routing lock world+0x918 was not taken by its deadline: nothing rotated; 2 = one-way: the seam scan found
+// references the flood or A* would decode into an empty chunk (nothing flooded, the rollback restores); 3 = out of memory
 static int RouteApply(RunState& r, float dx, float dz) {
   if (!r.rt.R || !RD(r.rt.R + 8)) return 1;
-  int dcx = (int)(dx / 32.0f), dcz = (int)(dz / 32.0f);
+  int dcx = (int)(dx / 32.0f), dcz = (int)(dz / 32.0f), rc = 1;
   if (g_lockEnter && g_lockEnter(r.rt.lock) <= 0) return 0;
   __try {
-    Rotate((DWORD*)(DWORD_PTR)RD(r.rt.R + 8), r.rt.tmp, r.rt.w, r.rt.h, dcx, dcz);
-    if (r.oneWay) {
+    // R-3: kept records next to the dropped column lose their references into it (stashed), before the rotation
+    if (r.oneWay && SeamCompact(r.rt.R, r.rt.w, r.rt.h, dcx, dcz, &r.seamRecs, &r.seamRefs) < 0) rc = 3;
+    if (rc == 1) Rotate((DWORD*)(DWORD_PTR)RD(r.rt.R + 8), r.rt.tmp, r.rt.w, r.rt.h, dcx, dcz);
+    if (rc == 1 && r.oneWay) {
       // the column load (no wraparound): the entered column is EA's empty chunk; then EA's flood rebuilds the
       // per-chunk prefix +0x18 and the colours from the counts (0x66CE10, unconditional [verified])
       r.cleared = ColumnClear(r.rt, dcx, dcz);
-      if (g_flood) g_flood(r.rt.R);
-    } else if (r.rt.idxN == r.rt.w * r.rt.h) Rotate((DWORD*)(DWORD_PTR)RD(r.rt.R + 0x18), r.rt.tmp, r.rt.w, r.rt.h, dcx, dcz);
+      int now[2] = { g_shift[0] + (int)dx, g_shift[1] + (int)dz };
+      r.seamBack = SeamRestore(r.rt.R, r.rt.w, r.rt.h, now);
+      SeamScan(r.rt.R, r.rt.w, r.rt.h, &r.seamBad, &r.seamAlias);
+      if (r.seamBad > r.seamBad0) rc = 2;
+      else if (g_flood) g_flood(r.rt.R);
+      // G keys of the kept column move with it (no entry sits in the dropped column: refused at the precheck)
+      if (rc == 1 && r.G) { if (GridApply(r.G, r.rt.w, r.rt.h, dx, dz, &r.gridShore, &r.gridBlocked)) r.gridDone[0] = 1; else rc = 3; }
+    } else if (rc == 1 && r.G && !r.oneWay) {
+      if (GridApply(r.G, r.rt.w, r.rt.h, dx, dz, &r.gridShore, &r.gridBlocked)) r.gridDone[r.dir] = 1; else rc = 3;
+      if (r.rt.idxN == r.rt.w * r.rt.h) Rotate((DWORD*)(DWORD_PTR)RD(r.rt.R + 0x18), r.rt.tmp, r.rt.w, r.rt.h, dcx, dcz);
+    } else if (rc == 1 && r.rt.idxN == r.rt.w * r.rt.h) Rotate((DWORD*)(DWORD_PTR)RD(r.rt.R + 0x18), r.rt.tmp, r.rt.w, r.rt.h, dcx, dcz);
   } __finally { if (g_lockLeave) g_lockLeave(r.rt.lock); }
-  return 1;
+  return rc;
 }
 // one-way only, inside L: camera velocities +0x7E0 / +0x7F0 (§8.7.8 item 6) zeroed so the controller does not carry
 // the old frame's motion into the new one; the old bytes are kept for the rollback
@@ -552,7 +572,12 @@ static int Slice(double budgetMs) {
       if (r.cursor == 0) Log("pass %s start dir %d step (%g, %g): %d items", kPass[p].tag, r.dir, dx, dz, p == PS_RT ? 1 : r.n[p]);
       st.slices++;
       if (p == PS_RT) {
-        if (!RouteApply(r, dx, dz)) { r.abortWhy = "routing-lock-timeout"; Log("ERROR routing lock world+0x918 not taken in 2 s: pass Rt dir %d not run", r.dir); return 0; }
+        int ra = RouteApply(r, dx, dz);
+        if (!ra) { r.abortWhy = "routing-lock-timeout"; Log("ERROR routing lock world+0x918 not taken in 2 s: pass Rt dir %d not run", r.dir); return 0; }
+        if (ra == 2) { r.abortWhy = "seam-refs-unsafe"; Log("ERROR seam scan: %d bad references after the clear (%d before the slide), %d aliasing; not flooded", r.seamBad, r.seamBad0, r.seamAlias); return 0; }
+        if (ra == 3) { r.abortWhy = "rt-p3-memory-or-shape"; Log("ERROR pass Rt: seam stash out of memory or a G map of unexpected shape (dir %d)", r.dir); return 0; }
+        if (r.oneWay) Log("seam: %d records compacted (%d references into the dropped column stashed), %d restored, bounds scan bad %d (before %d), aliasing %d", r.seamRecs, r.seamRefs, r.seamBack, r.seamBad, r.seamBad0, r.seamAlias);
+        else if (r.G) Log("grid keys dir %d: shoreline keys %d, blocked nodes %d re-keyed", r.dir, r.gridShore, r.gridBlocked);
         st.items = 1; st.shifted = r.rt.R ? 1 : 0; r.cursor = 1;
       }
       else {
@@ -702,6 +727,8 @@ static int RollbackBody() {
     else __try {
       if (r.oneWay && r.cleared) ColumnRestore(r.rt, (int)(r.d[0][0] / 32.0f), (int)(r.d[0][1] / 32.0f));  // through the rotated table
       memcpy((void*)(DWORD_PTR)RD(r.rt.R + 8), r.rt.tabCopy, (size_t)r.rt.w * r.rt.h * 4);
+      if (r.oneWay) { int u = SeamUndoRun(r.rt.R); if (u) Log("rollback: seam records written back %d", u); }
+      for (int d = 1; d >= 0; d--) if (r.gridDone[d] && r.G) { int a, b; if (GridApply(r.G, r.rt.w, r.rt.h, -r.d[d][0], -r.d[d][1], &a, &b)) r.gridDone[d] = 0; else ok = 0; }
       if (r.oneWay && r.cleared) { if (g_flood) g_flood(r.rt.R); r.cleared = 0; }
       else if (r.rt.idxCopy && (int)((RD(r.rt.R + 0x1C) - RD(r.rt.R + 0x18)) / 4) == r.rt.idxN) memcpy((void*)(DWORD_PTR)RD(r.rt.R + 0x18), r.rt.idxCopy, (size_t)r.rt.idxN * 4);
     } __finally { if (g_lockLeave) g_lockLeave(r.rt.lock); }
@@ -987,6 +1014,9 @@ static bool SelfCheck() {
     int vs = 0; Chk(Verify(1 << H_OBJ, &vs) == 1 && vs == 6, "verify: one mismatch of six slots");
     RF(objItems[2].p + 0x28) = keep; }
   SelfCheckP2(objItems, nObj, shItems, nSh, lItems, nLot, nCam, A(R), tab, idx, A(wm), w, ctl);
+  { LONG c0 = g_seamTaken, c1 = g_seamRestored, c2 = g_seamDropped, c3 = g_seamUndone;
+    SelfCheckP3();
+    g_seamTaken = c0; g_seamRestored = c1; g_seamDropped = c2; g_seamUndone = c3; }
 
   free(objItems); free(shItems); free(lItems); free(g_snap); g_snap = NULL; g_capSnap = 0;
   _aligned_free(svc); _aligned_free(objs); _aligned_free(comps); _aligned_free(realm); _aligned_free(shapes); _aligned_free(vec);
@@ -1084,9 +1114,13 @@ static void SelfCheckP2(Item* objItems, int nObj, Item* shItems, int nSh, Item* 
   for (int i = 0; i < nRd; i++) FakeElemFix(tItems[nTr + i].p);   // derived boxes as EA would have them
   float bridgeBox0 = RF(A(els + 3 * 0x1C0 + 0x10));
 
-  // a record area for the routing graph: u16 waypoint count at each chunk's offset
-  BYTE* rec = Z(64 * 64 * 7 + 16); *(DWORD*)(R + 0xC) = A(rec);
-  for (int c = 0; c < 64 * 64; c++) *(WORD*)(rec + tab[c]) = (WORD)(1 + c % 9);
+  // a record area for the routing graph in s3 docs/99 §1.2 form (P3 walks it): per chunk a u16 waypoint count and
+  // count record offsets, all to one record with no reference at +20
+  BYTE* rec = Z(64 * 64 * 32 + 16); *(DWORD*)(R + 0xC) = A(rec); *(DWORD*)(R + 0x10) = 64 * 64 * 32;
+  for (int c = 0; c < 64 * 64; c++) {
+    tab[c] = (DWORD)c * 32; BYTE* ch = rec + tab[c]; WORD k = (WORD)(1 + c % 9);
+    *(WORD*)ch = k; for (int i = 0; i < k; i++) ((WORD*)(ch + 2))[i] = 20;
+  }
 
   Item* it[PS_N] = { objItems, shItems, vItems, tItems, NULL, mItems, NULL, lItems };
   int n[PS_N] = { nObj, nSh, nV, nT, 0, nM, 0, nLot + nCam };
@@ -1258,7 +1292,27 @@ static const struct { DWORD a; BYTE n; BYTE b[14]; const char* what; } kShape[] 
   { 0x00B85078, 4, { 0x80, 0x7E, 0x0C, 0x00 }, "road partition dirty byte +0xC" },
   { 0x00C6AFE6, 6, { 0x8B, 0x86, 0x04, 0x01, 0x00, 0x00 }, "pond list WM+0x100" },
   { 0x0066CE10, 8, { 0x83, 0xEC, 0x38, 0x53, 0x55, 0x56, 0x57, 0x8B }, "routing colour flood 0x66CE10 (ret 4)" },
+  // P3, R-6: the world dirty byte WM+0x46 (set 0xC645F6, cleared 0xC6C072, tested at the head of 0xC6BCC0)
+  { 0x00C645F0, 9, { 0x8A, 0x44, 0x24, 0x04, 0x84, 0xC0, 0x88, 0x41, 0x46 }, "WM+0x46 set (0xC645F0)" },
+  { 0x00C6C06F, 7, { 0x8D, 0x7B, 0x48, 0xC6, 0x43, 0x46, 0x00 }, "WM+0x46 clear (0xC6C072)" },
+  { 0x00C6BCCA, 8, { 0x8B, 0xD9, 0x80, 0x7B, 0x46, 0x00, 0x56, 0x57 }, "WM+0x46 test before the rebuild (0xC6BCCC)" },
 };
+// P3 sites checked on their own: a mismatch turns that piece off, not the rebase
+static const BYTE kLoadEntry[8] = { 0x81, 0xEC, 0x10, 0x05, 0x00, 0x00, 0x53, 0x55 };   // WorldManager_LoadWorld 0xC6CF80: sub esp,0x510; push ebx; push ebp (thiscall, ret 8)
+static const DWORD aLoadWorld = 0x00C6CF80;
+static const struct { DWORD a; BYTE n; BYTE b[14]; const char* what; } kShapeGrid[] = {
+  { 0x0066F8E4, 9, { 0x89, 0x54, 0x24, 0x10, 0x8D, 0x6A, 0x30, 0x74, 0x17 }, "shoreline find: anchor G+0x30" },
+  { 0x0066F8F0, 13, { 0x8D, 0x49, 0x00, 0x39, 0x48, 0x10, 0x72, 0x07, 0x8B, 0xE8, 0x8B, 0x40, 0x04 }, "shoreline find: key +0x10, left +4" },
+  { 0x00D38B08, 14, { 0x8B, 0x30, 0x33, 0xD2, 0x57, 0x8B, 0x79, 0x08, 0x8B, 0xC6, 0xF7, 0xF7, 0x8B, 0x49 }, "blocked find: key mod count +0x364, buckets +0x360" },
+  { 0x00D38B1F, 13, { 0x74, 0x0B, 0x3B, 0x30, 0x74, 0x2E, 0x8B, 0x40, 0x08, 0x85, 0xC0, 0x75, 0xF5 }, "blocked find: key +0, next +8" },
+  { 0x0066FC44, 13, { 0x8B, 0x49, 0x04, 0x8B, 0x7E, 0x08, 0x0F, 0xAF, 0xC8, 0x03, 0x4C, 0x24, 0x0C }, "G cell index z * width (+4) + x" },
+};
+// R-7 key builds (logged only; the I-patches are not built): x, z from cell +4 / +8
+static const struct { DWORD a; BYTE n; BYTE b[14]; const char* what; } kShapeR7[] = {
+  { 0x00C8035E, 14, { 0x8B, 0x46, 0x08, 0x8B, 0x76, 0x04, 0x33, 0xDB, 0xC1, 0xE0, 0x10, 0x33, 0xD2, 0x03 }, "terrain cell key 0xC8035E" },
+  { 0x00C83D70, 14, { 0x8B, 0x4E, 0x08, 0xC1, 0xE1, 0x10, 0x33, 0xDB, 0x03, 0xC1, 0x8B, 0x4E, 0x04, 0x13 }, "terrain cell key 0xC83D70" },
+};
+static int g_gridShape;
 static const int kShapeN = (int)(sizeof kShape / sizeof kShape[0]);
 
 static bool Readable(DWORD addr, SIZE_T n) {
@@ -1486,6 +1540,9 @@ static int DrainImpl(int op) {
     int live = (g_snap != NULL) + (g_r.rt.tmp != NULL) + (g_r.rt.tabCopy != NULL) + (g_r.rt.idxCopy != NULL) + (g_r.rt.cnt != NULL);
     for (int i = 0; i < 6; i++) live += g_items[i] != NULL;
     Log("world quit: runs %ld, live lists %d, snapshot slots %d, park mapping %s, busy %ld", g_runs, live, g_nSnap, g_park ? "held" : "released", g_busy);
+    Log("world quit P3: seam stash %d records (taken %ld, restored %ld, dropped %ld, undone %ld), shift (%d, %d), epoch %ld, R-6 rebuilds seen %ld, load resets %ld",
+        g_nSeam, g_seamTaken, g_seamRestored, g_seamDropped, g_seamUndone, g_shift[0], g_shift[1], g_epoch, g_r6Seen, g_loadResets);
+    SeamFreeAll("world quit"); g_shift[0] = g_shift[1] = 0; g_epoch = 0; g_fpSet = 0;
     return live;
   }
   if (!op) {
@@ -1539,6 +1596,7 @@ static int Session(int dx, int dz, int oneWay) {
   r.win[0] = win; r.d[0][0] = (float)dx; r.d[0][1] = (float)dz;
   r.win[1] = Moved(win, (float)dx, (float)dz); r.d[1][0] = (float)-dx; r.d[1][1] = (float)-dz;
   r.wm = wm;
+  r.G = g_gridKeys && g_gridShape ? rw + 0x8C : 0;   // water and footprint grid G (s3 docs/100 §2)
   Log("gate in: mode %s step (%d, %d) window x [%g, %g) z [%g, %g), frame %ld, SliceMs %d", oneWay == 2 ? "slide-check" : oneWay ? "slide" : r.nDirs == 2 ? "roundtrip" : "identity", dx, dz,
       win.x0, win.x1, win.z0, win.z1, f0, g_sliceMs);
   // lists
@@ -1606,6 +1664,20 @@ static int Session(int dx, int dz, int oneWay) {
       Log("RESULT REFUSED dropped-column-occupied: %d items, first %s id 0x%016I64X; nothing written", pr.dropped, kHolder[d->holder], d->id);
       return -9;
     }
+    // R-6: a graph changed since the last slide was rebuilt by EA (the stash refers to records that are gone); while
+    // WM+0x46 is set EA rebuilds the whole graph at the next save (0xC6BCCC -> 0xC6BE53), so a slide now would be undone
+    Fp fp = FpOf(R, w * h);
+    if (g_fpSet && !FpSame(fp, g_fp)) {
+      g_r6Seen++; g_fpSet = 0;
+      Log("R-6: routing graph rebuilt since the last slide (table 0x%08lX -> 0x%08lX, records 0x%08lX -> 0x%08lX, hash %08lX -> %08lX)", g_fp.tab, fp.tab, g_fp.area, fp.area, g_fp.hash, fp.hash);
+      SeamFreeAll("stale after an EA rebuild (R-6)");
+    }
+    if (*(volatile BYTE*)(DWORD_PTR)(wm + 0x46)) { Log("RESULT REFUSED routing-rebuild-pending: WM+0x46 is set (EA rebuilds the whole routing graph at the next save, R-6); nothing written"); return -12; }
+    SeamScan(R, w, h, &r.seamBad0, &r.seamAlias);
+    int gs = 0, gb = 0;
+    if (r.G) { ShoreWalk(r.G, 0, w, h, dx / 32, dz / 32, &gs, NULL); BlockedRekey(r.G, 0, (int)RD(r.G + 4), (int)RD(r.G + 8), dx / 4, dz / 4, &gb, NULL); }
+    Log("precheck slide P3: seam bounds scan bad %d, aliasing %d; seam stash %d; G keys %s, in the dropped column: shoreline %d, blocked %d", r.seamBad0, r.seamAlias, g_nSeam, r.G ? "on" : "off", gs, gb);
+    if (gs || gb) { Log("RESULT REFUSED grid-keys-in-dropped-column: shoreline %d, blocked %d (EA's erase not called); nothing written", gs, gb); return -13; }
     if (un) { Log("RESULT REFUSED one-way-unmapped: %d holders would stay in the old frame; nothing written", un); return -10; }
     if (oneWay == 2) { Log("RESULT CHECKED slide step (%d, %d): the precheck passes; nothing written (dry run)", dx, dz); return -11; }
   }
@@ -1615,6 +1687,9 @@ static int Session(int dx, int dz, int oneWay) {
     else Log("RESULT REFUSED physics-root: %d shapes would leave [0, %g]; nothing written", rootOut, root);
     return -5;
   }
+  // T5 byte compare of a round trip: R's record area and the G maps hash the same after it
+  DWORD hR0 = 0, hG0 = 0; int g0s = 0, g0b = 0;
+  if (!oneWay && r.nDirs == 2) { hR0 = AreaHash(R); if (r.G) hG0 = GridHash(r.G, &g0s, &g0b); }
   // slices
   InterlockedExchange(&g_job, 0); g_lastFrame = -1; g_sameFrame = 0; g_sliceWorst = 0; g_sliceWorstPass = -1;
   r.camSkip = 0;
@@ -1625,6 +1700,12 @@ static int Session(int dx, int dz, int oneWay) {
   const int kAllButCam = ((1 << H_N) - 1) & ~(1 << H_CAM);
   int slots = 0, mis = ran ? Verify(kAllButCam | 0x100, &slots) : 0;
   mis += r.camMis; slots += r.camSlots;
+  if (ran && !oneWay && r.nDirs == 2) {
+    int g1s = 0, g1b = 0; DWORD hR1 = AreaHash(R), hG1 = r.G ? GridHash(r.G, &g1s, &g1b) : 0;
+    Log("bytes: routing records %08lX -> %08lX, G %s %08lX -> %08lX (shoreline %d -> %d, blocked %d -> %d): %s", hR0, hR1, r.G ? "keys" : "off", hG0, hG1, g0s, g1s, g0b, g1b,
+        hR0 == hR1 && hG0 == hG1 ? "equal" : "DIFFER");
+    if (hR0 != hR1 || hG0 != hG1) mis++;
+  }
   LONG drops = (LONG)RD(tree + 0x14);
   if (drops != drops0) Log("ERROR physics tree drop count %ld -> %ld: %ld shapes left the tree", drops0, drops, drops - drops0);
   Log("gate out: %.2f ms, frames %ld, slices %d (main %d, sim %d, reposts %d), worst slice %.2f ms (pass %s), finish on sim %d", g_now() - t0, Frame() - f0, r.slices,
@@ -1633,7 +1714,13 @@ static int Session(int dx, int dz, int oneWay) {
   Log("verify: slots %d, mismatches %d, physics drops %ld", slots, mis, drops - drops0);
   const char* mode = oneWay ? "slide" : r.nDirs == 2 ? "roundtrip" : "identity";
   if (oneWay) Log("slide: routing chunks cleared %d (entered column empty, colours flooded), camera velocities zeroed %d", r.cleared, r.velZeroed);
-  if (ran && !mis && drops == drops0 && !r.workerWoke) { Log("RESULT PASS %s step (%d, %d) slots %d", mode, dx, dz, slots); return 1; }
+  if (ran && !mis && drops == drops0 && !r.workerWoke) {
+    if (oneWay) {
+      SeamCommit(); g_shift[0] += dx; g_shift[1] += dz; g_epoch++; g_fp = FpOf(R, w * h); g_fpSet = 1;
+      Log("window: shift (%d, %d), epoch %ld, seam stash %d records (taken %ld, restored %ld, dropped %ld)", g_shift[0], g_shift[1], g_epoch, g_nSeam, g_seamTaken, g_seamRestored, g_seamDropped);
+    }
+    Log("RESULT PASS %s step (%d, %d) slots %d", mode, dx, dz, slots); return 1;
+  }
   // FAIL: every snapshot value back, as one more slice under the same rules
   const char* fwhy = r.fault ? "fault" : r.abortWhy ? r.abortWhy : d == 2 ? "ceiling" : r.workerWoke ? "route-worker-woke" : "mismatch";
   Log("rollback: %s at dir %d pass %s cursor %d", fwhy, r.dir, PassTag(), r.cursor);
@@ -1737,6 +1824,9 @@ static int __cdecl IcSlide(int dx, int dz, int check) { return RunImpl(dx, dz, c
 // the window box in metres (0 x0, 1 x1, 2 z0, 3 z1) for the script half's household and paging checks; 0 with no world
 static float __cdecl IcWindow(int i) {
   DWORD wm = RD(kWorldMgrPP), rw = RD(kRoutingWorldPP);
+  if (i == 4 || i == 5) return (float)g_shift[i - 4];   // P3: the window shift (metres), 6 the epoch, 7 the seam stash
+  if (i == 6) return (float)g_epoch;
+  if (i == 7) return (float)g_nSeam;
   if (!wm || !rw || i < 0 || i > 3) return 0.0f;
   int w = (int)RD(rw + 0x54), h = (int)RD(rw + 0x58);
   float ox = RF(wm + 0xB4), oz = RF(wm + 0xB8);
@@ -1744,6 +1834,9 @@ static float __cdecl IcWindow(int i) {
   return v[i];
 }
 static int __cdecl IcDamaged() { return (int)g_damaged; }
+// window in the sidecar (P3): after an EA save (result 0) and after a world load; key = the game guid, 16 hex digits
+static int __cdecl IcWindowSave(const void* key) { char k[32]; Str(key, k, sizeof k); int r = 9; __try { r = WindowSaveImpl(k); } __except (OurFault(GetExceptionInformation()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) { r = -99; } return r; }
+static int __cdecl IcWindowCheck(const void* key) { char k[32]; Str(key, k, sizeof k); int r = 9; __try { r = WindowCheckImpl(k); } __except (OurFault(GetExceptionInformation()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) { r = -99; } return r; }
 
 // camera: read again right before L of direction 0, compared right after L of the last direction, both in one slice
 static void AfterL() { int s = 0; g_r.camMis = Verify(1 << H_CAM, &s); g_r.camSlots = s; }
@@ -1763,6 +1856,7 @@ static DWORD WINAPI Boot(LPVOID) {
   g_fallbackMs = (int)GetPrivateProfileIntW(L"Rebase", L"FallbackMs", 200, ini);
   g_verbose = (int)GetPrivateProfileIntW(L"Rebase", L"Verbose", 0, ini);
   g_inferred = (int)GetPrivateProfileIntW(L"Rebase", L"InferredSlots", 0, ini) == 1;
+  g_gridKeys = (int)GetPrivateProfileIntW(L"Rebase", L"GridKeys", 0, ini) == 1;
   if (g_sliceMs < 0) g_sliceMs = 0; if (g_sliceMs > 50) g_sliceMs = 50;
   if (g_fallbackMs < 50) g_fallbackMs = 50;
   if (en != 1) { Log("off (Enable=%d)", en); return 0; }
@@ -1782,6 +1876,17 @@ static DWORD WINAPI Boot(LPVOID) {
   g_rc.vt = g_rcVt; g_rc.ref = 1;                // our own reference: EA's Release never reaches 0
   g_ev = CreateEventW(NULL, FALSE, FALSE, NULL);
   g_shapeOk = 1;
+  {
+    int gOk = 0, r7 = 0;
+    for (int i = 0; i < (int)(sizeof kShapeGrid / sizeof kShapeGrid[0]); i++) gOk += Readable(kShapeGrid[i].a, kShapeGrid[i].n) && !memcmp((const void*)(DWORD_PTR)kShapeGrid[i].a, kShapeGrid[i].b, kShapeGrid[i].n);
+    for (int i = 0; i < (int)(sizeof kShapeR7 / sizeof kShapeR7[0]); i++) r7 += Readable(kShapeR7[i].a, kShapeR7[i].n) && !memcmp((const void*)(DWORD_PTR)kShapeR7[i].a, kShapeR7[i].b, kShapeR7[i].n);
+    g_gridShape = gOk == (int)(sizeof kShapeGrid / sizeof kShapeGrid[0]);
+    BYTE* stub = NULL; int lh = Readable(aLoadWorld, 8) ? EntryHook(aLoadWorld, kLoadEntry, 6, OnLoadWorld, &stub) : 0;
+    g_loadHookOn = lh == 1;
+    Log("P3: load hook 0xC6CF80 %s; G map sites %d/%d (GridKeys=%d%s); R-7 key sites %d/2 (I-patches not built); InferredSlots=%d",
+        lh == 1 ? "on" : lh == 0 ? "SKIP shape" : "SKIP memory", gOk, (int)(sizeof kShapeGrid / sizeof kShapeGrid[0]), g_gridKeys,
+        g_gridKeys && !g_gridShape ? ", off: shape" : "", r7, g_inferred);
+  }
   for (int i = 0; i < 1200; i++, Sleep(500)) {
     DWORD host = RD(kHostPP);
     if (host && Readable(host + 0xAC4, 4) && RD(host + 0xAC4)) break;
@@ -1791,7 +1896,8 @@ static DWORD WINAPI Boot(LPVOID) {
     { "Atlas.RebaseNative::Version", (const void*)IcVersion }, { "Atlas.RebaseNative::Log", (const void*)IcLog },
     { "Atlas.RebaseNative::Drain", (const void*)IcDrain }, { "Atlas.RebaseNative::Run", (const void*)IcRun },
     { "Atlas.RebaseNative::Damaged", (const void*)IcDamaged }, { "Atlas.RebaseNative::Slide", (const void*)IcSlide },
-    { "Atlas.RebaseNative::Window", (const void*)IcWindow } };
+    { "Atlas.RebaseNative::Window", (const void*)IcWindow }, { "Atlas.RebaseNative::WindowSave", (const void*)IcWindowSave },
+    { "Atlas.RebaseNative::WindowCheck", (const void*)IcWindowCheck } };
   const int nIc = (int)(sizeof kIcs / sizeof kIcs[0]);
   for (int i = 0; i < nIc; i++) ((void(__cdecl*)(const char*, const void*))(DWORD_PTR)aAddIcall)(kIcs[i].name, kIcs[i].fn);
   g_enabled = 1;
