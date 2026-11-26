@@ -65,7 +65,7 @@ namespace Atlas
 
     public static class Freeze
     {
-        public const string kVersion = "0.1.1-fz1";
+        public const string kVersion = "0.2.1-fz2";
         const BindingFlags kInst = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
         const BindingFlags kStat = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
 
@@ -81,7 +81,7 @@ namespace Atlas
 
         // counters (Status, and the release line's guard hits)
         internal static int cPump, cActors, cDesc, cListener, cDecay, cHolds, cReleases, cRefused, cErrors, cSaveRelease,
-            cSaveRehold, cAgingReadd, cLoadRehold, cAlarmDropped, cOneShotR2, cChecksPass, cChecksFail, cUnhideSkip, cHookErrors,
+            cSaveRehold, cAgingReadd, cAgingDue, cLoadRehold, cAlarmDropped, cOneShotR2, cChecksPass, cChecksFail, cUnhideSkip, cHookErrors,
             cReleaseFail, cSelectedRelease, cLoadCleared, cGoneDropped, cDiedReleased;
         static string sBracket = "not registered";
 
@@ -124,6 +124,7 @@ namespace Atlas
             Say("atlas:freeze on " + kVersion + " (FreezeLeftBehind=1, Verbose=" + verbose + "), hooks " + sHooksOk + "/" + sHooksAll + ", save bracket " + sBracket
                 + ", self-check " + (checks > 0 ? "PASS (" + checks + " checks)" : "FAIL") + ", fields " + Rows().Count + ", pair fields " + FreezeCore.kPairFields.Length
                 + ", hour-of-day callbacks " + FreezeCore.kHourOfDayCallbacks.Length + ", nraas storyprogression " + (nraas ? "loaded (stand down, no swaps)" : "absent"));
+            if (sOn) Park.Boot(verbose);  // [Regions] FrozenPark (Park.cs): its swaps go in here too, still at tuning time
         }
 
         // late registration of the native calls: the tuning loader may run before atlas.asi registered them
@@ -398,6 +399,7 @@ namespace Atlas
                 {
                     sHeld.Remove(h.Id); sHeldCount = sHeld.Count; sLinkCache.Clear(); sRelPending.Remove(h.Id); cGoneDropped++;
                     Say("atlas:freeze gone-dropped sim " + h.Id + ": description disposed while held, hold dropped (no release)");
+                    Park.Drop(h.Id, "description disposed while held");
                 }
                 else if (h.Desc.IsDead) { cDiedReleased++; Say(FinalRelease(h.Id, "died")); }
             }
@@ -668,6 +670,7 @@ namespace Atlas
             }
             if (d.Occupation != null) { Val(s, "job", d.Occupation.Guid + " level " + d.Occupation.Level); Prims(s, "job/", d.Occupation); }
             foreach (KeyValuePair<string, Item> kv in Stamps(h)) s[kv.Key] = kv.Value;
+            Park.SnapInto(s, sim);  // FrozenPark=1: position, lot, hidden flags, footprint, pie menu, autonomy counter, queue, decay flags
             // alarms, the aging state's included (they come back by rule R like the rest): by callback name and rank of deadline
             List<HeldTimer> ts = new List<HeldTimer>();
             foreach (object t in timers) ts.Add(Describe(t));
@@ -823,6 +826,7 @@ namespace Atlas
 
         static string ReleaseCore(Held h, string why)
         {
+            Park.BeforeRelease(h.Id, why);  // a parked Sim is unparked before any hold step goes back
             sHeld.Remove(h.Id); sHeldCount = sHeld.Count; sLinkCache.Clear();
             h.RelNow = SimClock.CurrentTicks; h.RelH = h.Start > 0 ? h.RelNow - h.Start : 0; h.Why = why;
             h.AgingDone = false; h.FieldsDone = false;
@@ -846,7 +850,10 @@ namespace Atlas
                         if (!StillRegistered(t.T)) { dropped++; cAlarmDropped++; Verbose("alarm-drop", "sim " + h.Id + " " + t.Name + " cancelled while held"); }
                         else
                         {
-                            long nd = FreezeCore.NewDeadline(t.Rule, t.Deadline, t.Period, now, H);
+                            // docs/042 §5.1 decision: an aging-state alarm that fell due inside the held window is not shifted, EA's
+                            // callback fires at the release (as on a vanilla trip, where the away Sim's birthday comes at the return)
+                            long nd = FreezeCore.ReleaseDeadline(t.Rule, t.Deadline, t.Period, now, H, t.Name != null && t.Name.StartsWith("AgingState."));
+                            if (nd == now && t.Deadline != now && t.Name != null && t.Name.StartsWith("AgingState.")) { cAgingDue++; Say("atlas:freeze aging-due sim " + h.Id + ": " + t.Name + " fell due while held, fires at the release"); }
                             SetDeadline(t.T, nd);
                             mQueueAdd.Invoke(q, new object[] { nd, t.T });
                             back++;
@@ -946,7 +953,7 @@ namespace Atlas
             foreach (Held h in l)
             {
                 string r = Hold(h.Desc, false, h.Pre, h.Segs);
-                if (r.StartsWith("atlas:freeze RESULT PASS")) { ok++; cSaveRehold++; sHeld[h.Desc.SimDescriptionId].AutoReleaseAt = h.AutoReleaseAt; }
+                if (r.StartsWith("atlas:freeze RESULT PASS")) { ok++; cSaveRehold++; sHeld[h.Desc.SimDescriptionId].AutoReleaseAt = h.AutoReleaseAt; Park.AfterRehold(h.Id, false); }
             }
             Say("atlas:freeze " + kind + " held again " + ok + "/" + l.Count + " after the native save (result " + result + ")");
         }
@@ -964,8 +971,12 @@ namespace Atlas
                 cLoadCleared++;
                 Say("atlas:freeze load-rehold cleared " + sReholdAfterLoad.Count + ": another save or world loaded");
                 sReholdAfterLoad.Clear();
+                Park.ForgetWishes();
             }
             sReholdKey = key;
+            // RG-3 placement file (Park.cs, [Regions] Placement=1): a cold load names the Sims held at the save
+            try { foreach (ulong id in Placement.OnLoad()) if (!sReholdAfterLoad.Contains(id)) sReholdAfterLoad.Add(id); }
+            catch (Exception e) { Error("place-load", 0, e); }
             if (sReholdAfterLoad.Count == 0) return;
             // after EA's and NRaas Overwatch's load-up (both put the Sim back on the aging list), 1 sim-minute later
             AlarmManager.Global.AddAlarm(1f, TimeUnit.Minutes, ReholdAfterLoad, "Atlas freeze re-hold after load", AlarmType.NeverPersisted, null);
@@ -978,8 +989,8 @@ namespace Atlas
             foreach (ulong id in ids)
             {
                 SimDescription d = FindDesc(id);
-                string r = Hold(d, false);
-                if (r.StartsWith("atlas:freeze RESULT PASS")) cLoadRehold++;
+                string r = Hold(d, true);  // the check is armed at the re-hold too: the release compares with the state at the load
+                if (r.StartsWith("atlas:freeze RESULT PASS")) { cLoadRehold++; Park.AfterRehold(id, true); }
                 Say("atlas:freeze load-rehold sim " + id + ": " + (r.StartsWith("atlas:freeze RESULT PASS") ? "held" : r));
             }
         }
@@ -1054,18 +1065,33 @@ namespace Atlas
                 float hours = 0;
                 if (w.Length > 2 && !float.TryParse(w[2], out hours)) return "atlas:freeze RESULT FAIL bad hours " + w[2];
                 if (w[0] == "watch") return Watch(d, hours);
-                string r = Hold(d, true);
-                if (hours > 0 && r.StartsWith("atlas:freeze RESULT PASS"))
-                {
-                    Held h = sHeld[d.SimDescriptionId];
-                    h.AutoReleaseAt = h.Start + SimClock.ConvertToTicks(hours, TimeUnit.Hours);
-                    ulong id = d.SimDescriptionId;  // the closure keeps the id only, so the hold's own scan never links this alarm to the Sim
-                    AlarmManager.Global.AddAlarm(hours, TimeUnit.Hours, delegate { AutoRelease(id); }, "Atlas freeze auto release", AlarmType.NeverPersisted, null);
-                }
-                return r;
+                return HoldTimed(d, hours, true);
             }
             return "atlas:freeze RESULT FAIL unknown command " + w[0] + " (hold, watch, release, status)";
         }
+
+        // hold (check armed when check), auto release after hours > 0; also the park's hold (Park.TryPark)
+        internal static string HoldTimed(SimDescription d, float hours, bool check)
+        {
+            string r = Hold(d, check);
+            if (hours > 0 && r.StartsWith("atlas:freeze RESULT PASS"))
+            {
+                Held h = sHeld[d.SimDescriptionId];
+                h.AutoReleaseAt = h.Start + SimClock.ConvertToTicks(hours, TimeUnit.Hours);
+                ulong id = d.SimDescriptionId;  // the closure keeps the id only, so the hold's own scan never links this alarm to the Sim
+                AlarmManager.Global.AddAlarm(hours, TimeUnit.Hours, delegate { AutoRelease(id); }, "Atlas freeze auto release", AlarmType.NeverPersisted, null);
+            }
+            return r;
+        }
+
+        // for Park.cs: final release with the check, the description by id, the held ids, the aging list
+        internal static string ReleaseFor(ulong id, string why) { string r = FinalRelease(id, why); sResult = r; sCommand = "release"; return r; }
+        internal static SimDescription FindDescPub(ulong id) { return FindDesc(id); }
+        internal static SimDescription PickPub(string who) { return Pick(who, false); }
+        internal static List<ulong> HeldIds() { return new List<ulong>(sHeld.Keys); }
+        internal static long HeldSince(ulong id) { Held h; return sHeld.TryGetValue(id, out h) ? h.Start : 0; }
+        internal static IList AgingListPub() { return AgingList(); }
+        internal static void ValPub(Dictionary<string, Item> s, string k, string v) { Val(s, k, v); }
 
         static void AutoRelease(ulong id)
         {
@@ -1163,7 +1189,7 @@ namespace Atlas
             string s = "atlas:freeze status: on " + sOn + ", hooks " + sHooksOk + "/" + sHooksAll + ", save bracket " + sBracket + ", held " + sHeldCount + ", release pending " + sRelPending.Count
                 + ", holds " + cHolds + ", releases " + cReleases + " (failed " + cReleaseFail + ", selected " + cSelectedRelease + ")"
                 + ", refused " + cRefused + ", errors " + cErrors + ", guard hits pump " + cPump + " actors " + cActors + " descriptions " + cDesc + " listeners " + cListener + " decay " + cDecay
-                + ", save release " + cSaveRelease + " re-hold " + cSaveRehold + ", load re-hold " + cLoadRehold + ", aging re-added " + cAgingReadd + ", alarms dropped " + cAlarmDropped + ", one-shot R2 " + cOneShotR2
+                + ", save release " + cSaveRelease + " re-hold " + cSaveRehold + ", load re-hold " + cLoadRehold + ", aging re-added " + cAgingReadd + ", aging due at release " + cAgingDue + ", alarms dropped " + cAlarmDropped + ", one-shot R2 " + cOneShotR2
                 + ", checks pass " + cChecksPass + " fail " + cChecksFail + ", unhide skipped " + cUnhideSkip + ", hook errors " + cHookErrors
                 + ", load re-hold cleared " + cLoadCleared + ", load re-hold list " + sReholdAfterLoad.Count + ", gone dropped " + cGoneDropped + ", died released " + cDiedReleased + ", link cache " + sLinkCache.Count + "/" + kLinkCacheMax + ", suppressed lines: " + sLines.Summary();
             Say(s);

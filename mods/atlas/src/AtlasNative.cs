@@ -10,7 +10,7 @@ namespace Atlas
     public static class AtlasNative
     {
         // group numbers, as atlas_icall.h
-        public const int kLog = 1, kP1 = 2, kOop = 3, kFreeze = 4, kRebase = 5, kRings = 6, kSeed = 7;
+        public const int kLog = 1, kP1 = 2, kOop = 3, kFreeze = 4, kRebase = 5, kRings = 6, kSeed = 7, kPlace = 8;
 
         // Registered by atlas.asi (mono_add_internal_call) as soon as the script domain exists, whatever the switches say.
         // Always-on script code (SaveBracket) logs through this; PagedLots.Native.Log stays for Probe=1 code.

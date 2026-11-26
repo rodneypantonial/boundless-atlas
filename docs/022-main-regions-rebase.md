@@ -1782,6 +1782,11 @@ shows any that matter). Struct records inside dictionaries are not written back 
 unnamed player-action description sites. Load re-apply covers an in-session reload of the same save only (the placement
 file that names the held Sims after a cold load is RG-3's). EA 1.69 not checked.
 
+**Update 2026-11-26 (docs/042, built, not run):** the frozen park closes the first gap (hidden by `HiddenFlags.Model`,
+queue inserts refused, EA's low-LOD skip of the update body, autonomy counter, decay off, pie menu off; `[Regions]
+FrozenPark`), and the placement file with its cold-load re-apply closes the reload gap (`[Regions] Placement`). The
+rest of RG-3 (parking household in R, fetch branch) waits for the region switch (docs/039 §3).
+
 ## 12. Open
 
 | # | Question | Who |

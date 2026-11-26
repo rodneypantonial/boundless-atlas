@@ -36,6 +36,9 @@ namespace Atlas
                 delegate(object tok, string k, uint r) { calls.Add("post20:" + tok + ":" + r); }) == null, "register: swaps in");
             Chk(SaveBracket.Register("loadA", 10, delegate(string k, bool t) { calls.Add("pre10"); return null; },
                 delegate(object tok, string k, uint r) { calls.Add("post10"); }) == null, "register second handler");
+            // the frozen park (docs/042): order 15 = unpark before freeze releases, park again after freeze held again
+            Chk(SaveBracket.Register("park", 15, delegate(string k, bool t) { calls.Add("pre15"); return "tok15"; },
+                delegate(object tok, string k, uint r) { calls.Add("post15:" + tok); }) == null, "register park handler");
             Chk(SaveBracket.RegisterGate("b", 20, delegate(string k, Sims3.SimIFace.LoadSaveFileInfo i, bool t) { calls.Add("gateB:" + k); return gateB; }) == null, "register gate b");
             Chk(SaveBracket.RegisterGate("a", 10, delegate(string k, Sims3.SimIFace.LoadSaveFileInfo i, bool t) { calls.Add("gateA:" + k + ":" + (i != null)); if (throwA) throw new InvalidOperationException(); return gateA; }) == null, "register gate a");
             Chk(SaveBracket.RegisterGate("a", 5, null) == null, "same gate name twice: kept once");
@@ -44,7 +47,7 @@ namespace Atlas
             Sims3.SimIFace.LoadSaveFileInfo info = new Sims3.SimIFace.LoadSaveFileInfo();
             calls.Clear();
             Chk(SaveBracket.SaveHook(info, false) == 14, "all gates 0: EA's body runs");
-            Chk(string.Join(",", calls.ToArray()) == "gateA:save:True,gateB:save,pre10,pre20,post20:tok20:14,post10", "order: gates by order, then Pre up, Post down: " + string.Join(",", calls.ToArray()));
+            Chk(string.Join(",", calls.ToArray()) == "gateA:save:True,gateB:save,pre10,pre15,pre20,post20:tok20:14,post15:tok15,post10", "order: gates by order, then Pre up, Post down: " + string.Join(",", calls.ToArray()));
 
             calls.Clear(); gateA = SaveBracket.kRefuseCode; gateB = 7;
             Chk(SaveBracket.SaveHook(info, false) == SaveBracket.kRefuseCode, "first nonzero gate code is EA's result");
@@ -56,14 +59,14 @@ namespace Atlas
 
             calls.Clear(); gateA = SaveBracket.kRefuseCode; gateB = 0;
             Chk(SaveBracket.TravelHook() == 14, "travel save: cannot be refused, EA's body runs");
-            Chk(string.Join(",", calls.ToArray()) == "gateA:travel-save:False,gateB:travel-save,pre10,pre20,post20:tok20:14,post10", "travel save: gates asked, handlers run: " + string.Join(",", calls.ToArray()));
+            Chk(string.Join(",", calls.ToArray()) == "gateA:travel-save:False,gateB:travel-save,pre10,pre15,pre20,post20:tok20:14,post15:tok15,post10", "travel save: gates asked, handlers run: " + string.Join(",", calls.ToArray()));
             Chk(Logged("travel-unrefusable gate=a code=4281420"), "travel-unrefusable logged");
 
             calls.Clear(); throwA = true; gateA = 0;
             Chk(SaveBracket.SaveHook(info, false) == 14 && Logged("bracket-error gate a save: InvalidOperationException (allowed)"), "a throwing gate is logged and allows");
 
             string st = SaveBracket.Status();
-            Chk(st.StartsWith("SaveGame ok, SaveTravel ok; gates a(10) b(20); handlers loadA(10) freeze(20); refused 2, travel-unrefusable 1, gate errors 1"), "status: " + st);
+            Chk(st.StartsWith("SaveGame ok, SaveTravel ok; gates a(10) b(20); handlers loadA(10) park(15) freeze(20); refused 2, travel-unrefusable 1, gate errors 1"), "status: " + st);
 
             Console.WriteLine("savebracket selftest: " + (sFails == 0 ? "PASS" : "FAIL") + " (" + sChecks + " checks, " + sFails + " failed)");
             return sFails == 0 ? 0 : 1;

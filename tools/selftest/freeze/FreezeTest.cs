@@ -33,6 +33,11 @@ static class FreezeTest
         Check(FreezeCore.Classify(true, 3 * Hr, false) == FreezeCore.kR2, "3-hourly repeating is R2");
         Check(FreezeCore.Classify(false, 0, false) == FreezeCore.kR2, "one-shot off the list is R2");
         Check(FreezeCore.Classify(false, 0, true) == FreezeCore.kR3, "one-shot on the hour list is R3");
+        // docs/042 §5.1: an aging alarm due inside the held window fires at the release, one still ahead shifts by H
+        Check(FreezeCore.ReleaseDeadline(FreezeCore.kR2, 10 * D + 3 * Hr, 0, 12 * D, 2 * D, true) == 12 * D, "aging alarm due while held: at the release");
+        Check(FreezeCore.ReleaseDeadline(FreezeCore.kR2, 13 * D, 0, 12 * D, 2 * D, true) == 15 * D, "aging alarm still ahead: + H");
+        Check(FreezeCore.ReleaseDeadline(FreezeCore.kR2, 10 * D + 3 * Hr, 0, 12 * D, 2 * D, false) == 12 * D + 3 * Hr, "other alarm due while held: + H as before");
+        Check(FreezeCore.ReleaseDeadline(FreezeCore.kR2, 10 * D, 0, 12 * D, 0, true) == 10 * D, "no hold time: unchanged");
         Check(FreezeCore.Classify(true, 0, false) == FreezeCore.kR2, "repeating with zero period is R2");
         // R2 keeps the remaining time exactly, for any H; two segments equal one of their sum
         long now0 = 100 * D + 5 * Hr, dl = now0 + 3 * Hr;
