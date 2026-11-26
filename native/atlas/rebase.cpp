@@ -3,10 +3,14 @@
 // `rebase slide dx dz`.
 //
 // Switch: [Rebase] Enable=0 in atlas.ini (default off). Off: one log line, nothing registered. On, and only on TS3W.exe
-// Steam 1.67 (link stamp, image size, 73 code and vtable sites and the 32 m chunk constant: 74 checks; an entry ts3native detours
+// Steam 1.67 (link stamp, image size, 91 code, vtable and data sites and the 32 m chunk constant: 92 checks; an entry ts3native detours
 // with its own 5-byte jmp passes when the bytes after the jmp still match): runs the offline self-check,
 // waits for the script host and registers the internal calls of Atlas.RebaseNative (mods/atlas/src/Rebase.cs).
-// Other switches: SliceMs (8; 0 = the whole run in one main-thread job), FallbackMs (200), Verbose (0).
+// Other switches: SliceMs (8; 0 = the whole run in one main-thread job), FallbackMs (200), Verbose (0),
+// FindClosestReset (0; 1 = after every move of R's chunk table, under the routing lock, mark W+0xE0's cached
+// closest-waypoint search areas stale: Atlas docs/046 §4.7, G-506; the hook point LR-3's tile enter and a one-way slide reuse).
+// Always after a move of R's chunk table (G-519, docs/046 §4.7.3): EA's closed-list init 0x6735C0 runs again and W+0xC0
+// is emptied, under the routing lock with the sim thread parked (RouteRedo).
 //
 // What `rebase dx dz` does (the script half calls in from its own task on the sim thread, under EA's black layer):
 //   dx = dz = 0  identity: every pass runs with a step of 0 (bits written back as read), then every holder is compared
@@ -94,7 +98,7 @@
 #include "atlas_icall.h"
 #include <malloc.h>
 
-#define RB_VERSION 5
+#define RB_VERSION 6
 extern const int g_verRb = RB_VERSION;  // atlas.cpp start line
 typedef unsigned __int64 u64;
 typedef void* P;
@@ -195,6 +199,8 @@ static void (*g_afterL)();    // main thread, right after L of the last directio
 static void (*g_modelWrite)(DWORD model, const float* m16);  // scene model writer, vtable +0x20 (0x6F51C0 -> 0x6FCF50)
 static void (*g_elemFix)(DWORD elem);                        // road element recompute, vtable +0x44 (0xB76020, 0xB71860, 0xB767C0)
 static void (*g_flood)(DWORD R);                             // routing colour flood 0x66CE10 (this = R + 0x14, R)
+static void (*g_closedInit)(DWORD W);                        // G-519 H-1: closed-list init 0x6735C0 (ecx = W+0x18; R = [W+0x10], G = [W+0x14]; ret 8)
+static void (*g_fpClear)(DWORD W);                           // G-519: W+0xC0 footprint hash emptied as EA's W reset 0x657EA0 does
 
 struct Stats { int items, shifted; double ms; int slices; };
 static Win g_modelWin;   // window of the first direction: a model's key is its gate value (ox, oz)
@@ -243,7 +249,66 @@ static void Rotate(DWORD* t, DWORD* tmp, int w, int h, int dcx, int dcz) {
   for (int z = 0; z < h; z++)
     for (int x = 0; x < w; x++) t[((z + sz) % h) * w + (x + sx) % w] = tmp[z * w + x];
 }
-struct Route { DWORD R, lock; int w, h; DWORD* tabCopy; DWORD* idxCopy; DWORD* tmp; int idxN; WORD* cnt; int nCnt; };
+struct Route { DWORD R, lock; int w, h; DWORD* tabCopy; DWORD* idxCopy; DWORD* tmp; int idxN; WORD* cnt; int nCnt; DWORD W; };
+
+// ---- FindClosest search-area cache (Atlas docs/046 §4.7, G-506) ----
+// W = [routing world +0x960]; W+0xE0 is an EASTL list {next, prev} of nodes {next, prev, block} (reset 0x654110, init
+// 0x652C50 appends 10 blocks). 0x652D80 reuses a block when mode, chunk key +0x28 (absolute chunk index of the query
+// point), sub-chunk bands +0x14 / +0x1C, radii +0x18 / +0x20 and arg +0x24 match; only a miss sets flag 0x400 in +0x2C,
+// which makes 0x6595B0 run the gather 0x654790 again. The kept candidates (32 bytes in +0x30 / +0x34) hold the absolute
+// chunk (+0x16), the waypoint (+0x14), the world x, z (+0x0C / +0x10) and a raw pointer into R's record area (+0x18)
+// [verified]. After R's chunk table moves, a hit would hand back another place's waypoints, so every block gets a key
+// no query computes (+0x28 = 0x7FFFFFFF: misses, the LRU block is re-keyed and gathered fresh) and an empty candidate
+// vector. Blocks and their buffers stay (no free, no EA call). Caller holds the routing lock world+0x918.
+// Returns the blocks marked; -1 = the list did not close within 64 nodes (nothing past that point was touched).
+static int g_fcReset;              // [Rebase] FindClosestReset, default 0
+static long g_fcCalls, g_fcBlocks; // light key counters for the result line
+static int FcInvalidate(DWORD W) {
+  if (!W) return 0;
+  const DWORD F = W + 0xE0; DWORD n = RD(F); int k = 0, seen = 0;
+  for (; n && n != F && seen < 64; n = RD(n), seen++) {
+    DWORD b = RD(n + 8); if (!b) continue;
+    RD(b + 0x28) = 0x7FFFFFFF; RD(b + 0x34) = RD(b + 0x30); k++;
+  }
+  return n == F ? k : -1;
+}
+static void FcAfterMove(DWORD W, const char* where) {
+  if (!g_fcReset) return;
+  int k = FcInvalidate(W); g_fcCalls++; if (k > 0) g_fcBlocks += k;
+  if (k < 0) Log("FindClosest: cache list of W 0x%08X did not close (%s); blocks marked up to the cap", W, where);
+  else if (g_fcCalls <= 4) Log("FindClosest: %d cached search areas marked stale (%s)", k, where);
+}
+
+// ---- G-519: what the world planner derives from R's chunk table (docs/046 §4.6 items 1-2, §4.7.3) ----
+// W keeps two per-index structures built from R: the closed-list container W+0x18 (offset table of per-chunk prefix
+// sums of R's u16 waypoint counts plus a bitset, 0x673500 via 0x6735C0 [verified]) and the footprint hash W+0xC0 (filled
+// per chunk from R's outline rings, refilled lazily on the next closest-waypoint test). A rotation, a one-way column
+// clear and the rollback's copy change the counts per index, so both are redone after every move: H-1 again, and W+0xC0
+// swapped with EA's empty bucket array as EA's own W reset does (0x657F87..0x657FDB: buckets 0x114C900, count 1, size 0,
+// load 1.0 from 0x107A538, growth 2.0 from 0xF98A58, next resize 0), then the old nodes freed by 0x657650 (thiscall,
+// buckets, count; ret 8) and the old bucket array by 0x4E3F70 when count > 1 (0x65809A). The caller holds the routing
+// lock world+0x918; the sim thread is parked at the rebase gate and the s3 route worker drained, so no search holds the
+// container's old buffers. W must hold this R at +0x10 (0x654060 stores it there), else nothing is done.
+static long g_redoCalls, g_redoSkips;
+static int RouteRedo(DWORD W, DWORD R, const char* where) {
+  if (!W || RD(W + 0x10) != R) {
+    g_redoSkips++;
+    if (g_redoSkips <= 4) Log("G-519: SKIP %s: W 0x%08X holds R 0x%08X, not 0x%08X: closed list and footprint hash left", where, W, W ? RD(W + 0x10) : 0, R);
+    return 0;
+  }
+  if (g_closedInit) g_closedInit(W);
+  if (g_fpClear) g_fpClear(W);
+  g_redoCalls++;
+  if (g_redoCalls <= 4) Log("G-519: closed list rebuilt from R and footprint hash emptied (%s)", where);
+  return 1;
+}
+// W+0xC0 swap with empty; returns the old buckets and count for the caller's frees (split out for the self-check)
+static void FpSwap(DWORD W, DWORD empty, DWORD loadBits, DWORD growBits, DWORD* oldB, DWORD* oldN) {
+  *oldB = RD(W + 0xC4); *oldN = RD(W + 0xC8);
+  RD(W + 0xC4) = empty; RD(W + 0xC8) = 1; RD(W + 0xCC) = 0;
+  RD(W + 0xD0) = loadBits; RD(W + 0xD4) = growBits; RD(W + 0xD8) = 0;
+}
+static void RouteAfterMove(const Route& rt, const char* where) { FcAfterMove(rt.W, where); RouteRedo(rt.W, rt.R, where); }
 
 // One-way slide only: the columns (and rows) that wrapped around in Rotate hold the dropped content; their chunks get a
 // waypoint count of 0 (u16 at the chunk start, 0x8107E0 [verified]), which is EA's own form of an empty chunk. Safe
@@ -518,12 +583,12 @@ static int PassAt(int dir, int step) { return dir == 0 ? step : PS_N - 1 - step;
 // references the flood or A* would decode into an empty chunk (nothing flooded, the rollback restores); 3 = out of memory
 static int RouteApply(RunState& r, float dx, float dz) {
   if (!r.rt.R || !RD(r.rt.R + 8)) return 1;
-  int dcx = (int)(dx / 32.0f), dcz = (int)(dz / 32.0f), rc = 1;
+  int dcx = (int)(dx / 32.0f), dcz = (int)(dz / 32.0f), rc = 1; bool moved = false;
   if (g_lockEnter && g_lockEnter(r.rt.lock) <= 0) return 0;
   __try {
     // R-3: kept records next to the dropped column lose their references into it (stashed), before the rotation
     if (r.oneWay && SeamCompact(r.rt.R, r.rt.w, r.rt.h, dcx, dcz, &r.seamRecs, &r.seamRefs) < 0) rc = 3;
-    if (rc == 1) Rotate((DWORD*)(DWORD_PTR)RD(r.rt.R + 8), r.rt.tmp, r.rt.w, r.rt.h, dcx, dcz);
+    if (rc == 1) { Rotate((DWORD*)(DWORD_PTR)RD(r.rt.R + 8), r.rt.tmp, r.rt.w, r.rt.h, dcx, dcz); moved = true; }
     if (rc == 1 && r.oneWay) {
       // the column load (no wraparound): the entered column is EA's empty chunk; then EA's flood rebuilds the
       // per-chunk prefix +0x18 and the colours from the counts (0x66CE10, unconditional [verified])
@@ -539,6 +604,7 @@ static int RouteApply(RunState& r, float dx, float dz) {
       if (GridApply(r.G, r.rt.w, r.rt.h, dx, dz, &r.gridShore, &r.gridBlocked)) r.gridDone[r.dir] = 1; else rc = 3;
       if (r.rt.idxN == r.rt.w * r.rt.h) Rotate((DWORD*)(DWORD_PTR)RD(r.rt.R + 0x18), r.rt.tmp, r.rt.w, r.rt.h, dcx, dcz);
     } else if (rc == 1 && r.rt.idxN == r.rt.w * r.rt.h) Rotate((DWORD*)(DWORD_PTR)RD(r.rt.R + 0x18), r.rt.tmp, r.rt.w, r.rt.h, dcx, dcz);
+    if (moved) RouteAfterMove(r.rt, "Rt");  // G-506, G-519: the table moved (also when the seam scan refuses: the rollback redoes it)
   } __finally { if (g_lockLeave) g_lockLeave(r.rt.lock); }
   return rc;
 }
@@ -746,6 +812,7 @@ static int RollbackBody() {
       for (int d = 1; d >= 0; d--) if (r.gridDone[d] && r.G) { int a, b; if (GridApply(r.G, r.rt.w, r.rt.h, -r.d[d][0], -r.d[d][1], &a, &b)) r.gridDone[d] = 0; else ok = 0; }
       if (r.oneWay && r.cleared) { if (g_flood) g_flood(r.rt.R); r.cleared = 0; }
       else if (r.rt.idxCopy && (int)((RD(r.rt.R + 0x1C) - RD(r.rt.R + 0x18)) / 4) == r.rt.idxN) memcpy((void*)(DWORD_PTR)RD(r.rt.R + 0x18), r.rt.idxCopy, (size_t)r.rt.idxN * 4);
+      RouteAfterMove(r.rt, "rollback");
     } __finally { if (g_lockLeave) g_lockLeave(r.rt.lock); }
   }
   int models = 0, roads = 0;
@@ -836,6 +903,10 @@ static int SiteOk(const BYTE* live, DWORD liveAddr, const BYTE* want, int n, boo
 }
 static void SelfCheckDrive(const Item* objItems, int nObj, const Win& w);
 static void SelfCheckP2(Item* objItems, int nObj, Item* shItems, int nSh, Item* lItems, int nLot, int nCam, DWORD R, DWORD* tab, DWORD* idx, DWORD wm, const Win& w, BYTE* ctl);
+static long g_fakeInits, g_fakeClears; static DWORD g_fakeW;
+static void FakeClosedInit(DWORD W) { g_fakeInits++; g_fakeW = W; }
+static void FakeFpClear(DWORD W) { g_fakeClears++; g_fakeW = W; }
+static int FakeLockFail(DWORD) { return -2; }
 static void ResetRun() { memset(&g_r, 0, sizeof g_r); g_r.lastAtomic = -1; g_nSnap = 0; g_mis = 0; }
 
 static bool SelfCheck() {
@@ -1022,6 +1093,52 @@ static bool SelfCheck() {
     Chk(SiteOk(live, 0x6819B0, want, 9, FakeIsTs3n) == 0, "site: detour into another module refused");
     *(LONG*)(live + 1) = (LONG)(0x10001000 - (0x6819B0 + 5)); live[7] = 0x90;
     Chk(SiteOk(live, 0x6819B0, want, 9, FakeIsTs3n) == 0, "site: detour with a changed tail refused"); }
+  // FindClosest cache: 10 blocks as 0x652C50 leaves them plus a node without a block; every block re-keyed and emptied
+  { BYTE* W = Z(0x198); BYTE* nodes = Z(11 * 12); BYTE* blk = Z(10 * 0x48); BYTE* cand = Z(10 * 64);
+    DWORD F = A(W) + 0xE0, prev = F;
+    for (int i = 0; i < 11; i++) {
+      BYTE* n = nodes + i * 12; RD(prev) = A(n); RD(A(n) + 4) = prev; prev = A(n);
+      if (i == 4) continue;                                    // node without a block: skipped
+      int j = i < 4 ? i : i - 1; BYTE* b = blk + j * 0x48;
+      RD(A(n) + 8) = A(b); RD(A(b) + 0x28) = 100 + j; RD(A(b) + 0x30) = A(cand + j * 64); RD(A(b) + 0x34) = A(cand + j * 64) + 64;
+    }
+    RD(prev) = F; RD(F + 4) = prev;
+    Chk(FcInvalidate(A(W)) == 10, "FindClosest: ten blocks marked");
+    bool all = true;
+    for (int j = 0; j < 10; j++) { BYTE* b = blk + j * 0x48; all = all && RD(A(b) + 0x28) == 0x7FFFFFFF && RD(A(b) + 0x34) == RD(A(b) + 0x30) && RD(A(b) + 0x30) == A(cand + j * 64); }
+    Chk(all, "FindClosest: keys out of reach, candidates empty, buffers kept");
+    Chk(FcInvalidate(0) == 0, "FindClosest: no W, nothing done");
+    RD(A(nodes) + 10 * 12) = A(nodes);                        // last node loops back to the first: never closes
+    Chk(FcInvalidate(A(W)) == -1, "FindClosest: open list refused at the cap");
+    RD(A(nodes) + 10 * 12) = F;
+    // G-519 fakes: count the closed-list init and the footprint clear, remember the W they got
+    void (*ci)(DWORD) = g_closedInit; void (*fc)(DWORD) = g_fpClear;
+    g_closedInit = FakeClosedInit; g_fpClear = FakeFpClear; g_fakeInits = g_fakeClears = 0; g_fakeW = 0;
+    long rc0 = g_redoCalls, rs0 = g_redoSkips;
+    Chk(RouteRedo(0, A(R), "test") == 0 && g_fakeInits == 0 && g_redoSkips == rs0 + 1, "G-519: no W, nothing redone");
+    RD(A(W) + 0x10) = A(R) + 4;
+    Chk(RouteRedo(A(W), A(R), "test") == 0 && g_fakeInits == 0 && g_fakeClears == 0, "G-519: W holding another R is left alone");
+    RD(A(W) + 0x10) = A(R);
+    Chk(RouteRedo(A(W), A(R), "test") == 1 && g_fakeInits == 1 && g_fakeClears == 1 && g_fakeW == A(W), "G-519: closed list and footprint hash redone once");
+    // through the Rt pass: one round trip on the fake graph redoes twice (forward, back), FindClosest marks only with its switch
+    ResetRun(); RunState& r = g_r;
+    r.nDirs = 2; r.win[0] = w; r.d[0][0] = 32; r.win[1] = Moved(w, 32, 0); r.d[1][0] = -32;
+    r.rt.R = A(R); r.rt.w = r.rt.h = 64; r.rt.idxN = 64 * 64; r.rt.tmp = (DWORD*)malloc(64 * 64 * 4); r.rt.W = A(W);
+    long c0 = g_fcCalls; int sw = g_fcReset; g_fakeInits = g_fakeClears = 0;
+    g_fcReset = 0; Chk(RouteApply(r, 32, 0) == 1 && g_fcCalls == c0 && g_fakeInits == 1 && g_fakeClears == 1, "Rt pass: switch off leaves the cache, G-519 redo runs");
+    RD(A(blk) + 0x28) = 7; g_fcReset = 1;
+    Chk(RouteApply(r, -32, 0) == 1 && g_fcCalls == c0 + 1 && RD(A(blk) + 0x28) == 0x7FFFFFFF && g_fakeInits == 2, "Rt pass: switch on marks under the lock, G-519 redo again");
+    bool lockOk = true; { int (*lk)(DWORD) = g_lockEnter; g_lockEnter = FakeLockFail; lockOk = RouteApply(r, 32, 0) == 0 && g_fakeInits == 2; g_lockEnter = lk; }
+    Chk(lockOk, "Rt pass: lock not taken, nothing rotated, nothing redone");
+    g_fcReset = sw; g_fcCalls = c0; g_fcBlocks = 0; g_redoCalls = rc0; g_redoSkips = rs0;
+    g_closedInit = ci; g_fpClear = fc;
+    free(r.rt.tmp); ResetRun();
+    // the swap with empty as EA's W reset writes it; the frees get the old buckets and count
+    RD(A(W) + 0xC4) = 0x1234; RD(A(W) + 0xC8) = 37; RD(A(W) + 0xCC) = 12; RD(A(W) + 0xD0) = 5; RD(A(W) + 0xD4) = 6; RD(A(W) + 0xD8) = 77;
+    DWORD ob = 0, on = 0; FpSwap(A(W), 0x114C900, 0x3F800000, 0x40000000, &ob, &on);
+    Chk(ob == 0x1234 && on == 37 && RD(A(W) + 0xC4) == 0x114C900 && RD(A(W) + 0xC8) == 1 && RD(A(W) + 0xCC) == 0
+        && RD(A(W) + 0xD0) == 0x3F800000 && RD(A(W) + 0xD4) == 0x40000000 && RD(A(W) + 0xD8) == 0, "G-519: W+0xC0 swapped with EA's empty, policy as EA's reset");
+    _aligned_free(W); _aligned_free(nodes); _aligned_free(blk); _aligned_free(cand); }
   SelfCheckDrive(objItems, nObj, w);
   // mismatch report: one changed slot is found and named
   { ResetRun(); SnapTake(objItems, 3, H_OBJ);
@@ -1228,6 +1345,7 @@ static const DWORD kLotVt = 0x01065268, kCamVt = 0x01045CF8, kChunkM = 0x01020C7
 static const DWORD aDispatch = 0x007D98C0, aAddRef = 0x005044C0, aRelease = 0x00692720, aQuery = 0x007D9810;
 static const DWORD aPauseSet = 0x00594300, aPauseClear = 0x00594330, aReinsert = 0x00681E40, aLotMoved = 0x00AB8CF0;
 static const DWORD aLockEnter = 0x004E16F0, aLockLeave = 0x004E17B0;
+static const DWORD aClosedInit = 0x006735C0, aFpFreeNodes = 0x00657650, aEaFree = 0x004E3F70, aFpEmpty = 0x0114C900, aFpLoad = 0x0107A538, aFpGrow = 0x00F98A58;
 static const DWORD kSomPP = 0x011D1CF8, kLocoPP = 0x011D9140, aFlood = 0x0066CE10;
 
 // every code byte below was read with capstone on the Steam 1.67 copy (2026-11-26); a differing byte = SKIP
@@ -1266,6 +1384,21 @@ static const struct { DWORD a; BYTE n; BYTE b[14]; const char* what; } kShape[] 
   { 0x0082F9A1, 3, { 0x8D, 0x4E, 0x54 }, "graph at routing world +0x54" },
   { 0x00829374, 11, { 0x8D, 0xBE, 0x18, 0x09, 0x00, 0x00, 0x68, 0xF0, 0x1C, 0x02, 0x01 }, "routing lock +0x918, counter 0x1021CF0" },
   { 0x0066CE40, 6, { 0x8B, 0x4E, 0x04, 0x89, 0x2C, 0x81 }, "colour index, u32 per chunk" },
+  { 0x00829C0E, 6, { 0x8D, 0x81, 0x60, 0x09, 0x00, 0x00 }, "world planner W at routing world +0x960" },
+  { 0x006540FB, 6, { 0x8D, 0x8E, 0xE0, 0x00, 0x00, 0x00 }, "FindClosest object W+0xE0 (init call 0x654101)" },
+  { 0x00652EB7, 3, { 0x39, 0x48, 0x28 }, "FindClosest block chunk key +0x28" },
+  { 0x0065479F, 6, { 0x8B, 0x45, 0x30, 0x89, 0x45, 0x34 }, "FindClosest gather empties candidates +0x30 / +0x34" },
+  { 0x00654A57, 7, { 0x81, 0x65, 0x2C, 0xFF, 0xFB, 0xFF, 0xFF }, "FindClosest gather clears flag 0x400" },
+  { 0x006735C0, 8, { 0x83, 0xC1, 0x04, 0xE9, 0x38, 0xFF, 0xFF, 0xFF }, "G-519 closed-list init 0x6735C0: add ecx, 4; jmp 0x673500" },
+  { 0x006735BB, 3, { 0xC2, 0x08, 0x00 }, "G-519 closed-list init body ret 8" },
+  { 0x006540E9, 10, { 0x55, 0x57, 0x8D, 0x4E, 0x18, 0xE8, 0xCD, 0xF4, 0x01, 0x00 }, "G-519 W init calls 0x6735C0(W+0x18; R, G)" },
+  { 0x00657F8D, 10, { 0xC7, 0x86, 0xC4, 0x00, 0x00, 0x00, 0x00, 0xC9, 0x14, 0x01 }, "G-519 W reset: W+0xC4 = empty buckets 0x114C900" },
+  { 0x00658091, 9, { 0x8D, 0x4C, 0x24, 0x18, 0xE8, 0xB6, 0xF5, 0xFF, 0xFF }, "G-519 W reset frees the old footprint nodes via 0x657650" },
+  { 0x00657650, 10, { 0x51, 0x33, 0xC0, 0x39, 0x44, 0x24, 0x0C, 0x89, 0x04, 0x24 }, "G-519 footprint node free 0x657650 (buckets, count)" },
+  { 0x006576D4, 3, { 0xC2, 0x08, 0x00 }, "G-519 footprint node free ret 8" },
+  { 0x004E3F70, 8, { 0x8B, 0x44, 0x24, 0x04, 0x85, 0xC0, 0x74, 0x0C }, "G-519 EA free 0x4E3F70 (cdecl)" },
+  { 0x0107A538, 4, { 0x00, 0x00, 0x80, 0x3F }, "G-519 footprint hash load factor 1.0" },
+  { 0x00F98A58, 4, { 0x00, 0x00, 0x00, 0x40 }, "G-519 footprint hash growth 2.0" },
   { 0x004E16F0, 8, { 0x53, 0x55, 0x56, 0x8B, 0xF1, 0x80, 0x7E, 0x24 }, "lock enter" },
   { 0x004E17B0, 8, { 0x83, 0x41, 0x20, 0xFF, 0x80, 0x79, 0x24, 0x00 }, "lock leave" },
   { 0x00C686CB, 12, { 0x8B, 0x83, 0xA0, 0x00, 0x00, 0x00, 0x8B, 0xB3, 0x9C, 0x00, 0x00, 0x00 }, "lot list WM+0x9C / +0xA0" },
@@ -1356,6 +1489,13 @@ static void EaLotMoved(DWORD lot, const float* m) { T1(aLotMoved, lot, (DWORD)(D
 static void EaModelWrite(DWORD m, const float* mat) { T1(RD(RD(m) + 0x20), m, (DWORD)(DWORD_PTR)mat); }
 static void EaElemFix(DWORD e) { ((DWORD(__fastcall*)(P, P))(DWORD_PTR)RD(RD(e) + 0x44))((P)(DWORD_PTR)e, 0); }
 static void EaFlood(DWORD R) { T1(aFlood, R + 0x14, R); }
+static void EaClosedInit(DWORD W) { T2(aClosedInit, W + 0x18, RD(W + 0x10), RD(W + 0x14)); }
+static void EaFpClear(DWORD W) {
+  DWORD b, n;
+  FpSwap(W, aFpEmpty, RD(aFpLoad), RD(aFpGrow), &b, &n);
+  T2(aFpFreeNodes, W + 0xC0, b, n);
+  if (n > 1) ((void(__cdecl*)(DWORD))(DWORD_PTR)aEaFree)(b);
+}
 // EA's 0x4E16F0 takes a pointer to an absolute GetTickCount deadline (EA passes 0x1021CF0 = -1, no deadline); ours is 2 s.
 // Called through the entry, so ts3native's [RouteAsync] / [Verify] detour of it runs as for EA's own callers.
 static int EaLockEnter(DWORD lock) { DWORD deadline = GetTickCount() + 2000; return (int)T1(aLockEnter, lock, (DWORD)(DWORD_PTR)&deadline); }
@@ -1626,7 +1766,7 @@ static int Session(int dx, int dz, int oneWay) {
   g_items[3] = (Item*)calloc(nV + 1, sizeof(Item)); g_items[4] = (Item*)calloc(nTr + nRd + nPd + nCe + 1, sizeof(Item)); g_items[5] = (Item*)calloc(nM + 1, sizeof(Item));
   // slots per holder at most: object, shape, camera, model 2; track 3; lot 16; road 8; pond 10 (nodes 4); body 6
   g_capSnap = 2 * (nO + nP + nC + nV + nCe) + 3 * nTr + 16 * nL + 8 * nRd + 10 * nPd + 6 * nM + 16; g_snap = (Snap*)calloc(g_capSnap, sizeof(Snap));
-  r.rt.R = R; r.rt.lock = rw + 0x918; r.rt.w = w; r.rt.h = h;
+  r.rt.R = R; r.rt.lock = rw + 0x918; r.rt.w = w; r.rt.h = h; r.rt.W = RD(rw + 0x960);
   r.rt.tmp = (DWORD*)malloc((size_t)w * h * 4); r.rt.tabCopy = (DWORD*)malloc((size_t)w * h * 4);
   DWORD ib = RD(R + 0x18), ie = RD(R + 0x1C);
   r.rt.idxN = ib && ie > ib ? (int)((ie - ib) / 4) : 0;
@@ -1735,6 +1875,8 @@ static int Session(int dx, int dz, int oneWay) {
       r.slicesMain, r.simSlices, r.reposts, g_sliceWorst, g_sliceWorstPass >= 0 ? kPass[g_sliceWorstPass].tag : "-", r.simSlices > 0);
   if (g_mis > 20) Log("MISMATCH and %d more", g_mis - 20);
   Log("verify: slots %d, mismatches %d, physics drops %ld", slots, mis, drops - drops0);
+  if (g_fcReset) Log("FindClosest: %ld marks, %ld cached search areas marked stale (FindClosestReset=1)", g_fcCalls, g_fcBlocks);
+  Log("G-519: %ld closed-list rebuilds with footprint-hash clears, %ld skipped (W 0x%08X)", g_redoCalls, g_redoSkips, r.rt.W);
   const char* mode = oneWay ? "slide" : r.nDirs == 2 ? "roundtrip" : "identity";
   if (oneWay) Log("slide: routing chunks cleared %d (entered column empty, colours flooded), camera velocities zeroed %d", r.cleared, r.velZeroed);
   if (ran && !mis && drops == drops0 && !r.workerWoke) {
@@ -1879,6 +2021,7 @@ static DWORD WINAPI Boot(LPVOID) {
   g_sliceMs = (int)GetPrivateProfileIntW(L"Rebase", L"SliceMs", 8, ini);
   g_fallbackMs = (int)GetPrivateProfileIntW(L"Rebase", L"FallbackMs", 200, ini);
   g_verbose = (int)GetPrivateProfileIntW(L"Rebase", L"Verbose", 0, ini);
+  g_fcReset = (int)GetPrivateProfileIntW(L"Rebase", L"FindClosestReset", 0, ini) == 1;
   g_inferred = (int)GetPrivateProfileIntW(L"Rebase", L"InferredSlots", 0, ini) == 1;
   g_gridKeys = (int)GetPrivateProfileIntW(L"Rebase", L"GridKeys", 0, ini) == 1;
   g_cellKeys = (int)GetPrivateProfileIntW(L"Rebase", L"CellKeys", 0, ini) == 1;
@@ -1896,7 +2039,7 @@ static DWORD WINAPI Boot(LPVOID) {
   QueryPerformanceFrequency(&g_qpf);
   g_beforeL = BeforeL; g_afterL = AfterL;
   g_now = QpcNow; g_reinsert = EaReinsert; g_lotMoved = EaLotMoved; g_lockEnter = EaLockEnter; g_lockLeave = EaLockLeave;
-  g_modelWrite = EaModelWrite; g_elemFix = EaElemFix; g_flood = EaFlood;
+  g_modelWrite = EaModelWrite; g_elemFix = EaElemFix; g_flood = EaFlood; g_closedInit = EaClosedInit; g_fpClear = EaFpClear;
   g_rcVt[0] = aAddRef; g_rcVt[1] = aRelease; g_rcVt[2] = (DWORD)(DWORD_PTR)RcDtor; g_rcVt[3] = aQuery; g_rcVt[4] = (DWORD)(DWORD_PTR)RcRun;
   g_rc.vt = g_rcVt; g_rc.ref = 1;                // our own reference: EA's Release never reaches 0
   g_ev = CreateEventW(NULL, FALSE, FALSE, NULL);
