@@ -2,7 +2,9 @@
 // native/atlas/fardesc.cpp). Behind atlas.ini [FarDesc] Enable (default 0: no internal call, nothing swapped).
 //
 //   Enable=2 shadow   MH-0 census line and MH-2 related set R, far groups and pin reasons, once per sim hour; no hook,
-//                     nothing moves. The D0 commands (D0Step, D0Pairs) run here too.
+//                     nothing moves out. The D0 commands (D0Step, D0Pairs) run here too. A save with stored groups loads
+//                     every group back (the way to turn the store off: one session at 2, save, then 0). At Enable=0
+//                     nothing is read: stored groups stay unreachable until 1, 2 or 3 again.
 //   Enable=3 test     the by-id hooks go in; a group moves only on a harness command (TestEvict, TestMaterialise). The
 //                     class (b) no-gaps gate and the dependency gate are waived and logged as TEST. Test worlds only.
 //   Enable=1 on       as 3, plus automatic eviction of far groups (MovesPerTick per tick at most). Stands down (logged
@@ -26,8 +28,15 @@
 // resident) are never far; nor anyone related to them, anyone with a Sim object, a home lot in the world, a shared
 // inventory, a role, special households (service, tourist, pet, alien, mermaid, servo, previous traveller, travel,
 // descendants). [Experimental] HouseholdToo never applies.
-// Saves (MH-8): nothing of the store goes into the .sims3; after a kNoError save the native half copies work\ to save\
-// (SaveBracket Post, order 50); at world load work\ = save\. Leaks: every index is dropped at quit (mhQuitReset).
+// Saves (MH-8): nothing of the store goes into the .sims3. Before EA writes it (SaveBracket gate, order 40) the native
+// half copies work\ to save\; a failed copy refuses the save and every group loads back. Materialised groups stay in
+// work\ until the next load, where resident wins (and between two records the newer stamp), so a save that fails after
+// the copy loses nothing. Save As: Post (order 50) copies the store to the new game guid. At world load work\ = save\.
+// Stood down (self-check, hooks, NRaas StoryProgression found later, a failed commit, damage): stored groups load back
+// one per tick, nothing moves out. Household list changes keep List._version (QuietList), so an EA walk over it
+// does not throw. Open: the relationship dictionary has no such guard (a Find miss inside a walk over it), and
+// holders outside R's roots (situations, opportunities, memories) are not enumerated: mhEvictLeft shows them after
+// the fact; Enable=1 stays blocked until MH-6 and a soak with mhEvictLeft 0. Leaks: every index is dropped at quit.
 // Log (atlas.log, tag atlas:fd): start line, stand-down line with reason, one line per move, refusal (reason code),
 // fault; per-item lines only with Verbose=1 (first 5 per kind). State() and Census() for the harness.
 using System;
@@ -142,8 +151,10 @@ namespace Atlas
                 if (sHooksOk != sHooksAll) StandDown("hook-refused " + (sHooksAll - sHooksOk) + " of " + sHooksAll);
             }
             if (sStandDown == null && sEnable == 1 && Unhooked() > 0) StandDown("class-b-unhooked " + Unhooked() + " of " + kPickSites.Length + " (no gaps, MH-6)");
-            sBracket = SaveBracket.Register("fd", 50, delegate(string kind, bool travelling) { sSaving = true; return null; },
-                delegate(object t, string kind, uint result) { SavePost(kind, result); }) ?? "ok";
+            sBracket = SaveBracket.RegisterGate("fd", 40, delegate(string kind, LoadSaveFileInfo info, bool travelling) { return SaveGate(kind, travelling); }) ?? "ok";
+            string post = SaveBracket.Register("fd", 50, delegate(string kind, bool travelling) { sSaving = true; return null; },
+                delegate(object t, string kind, uint result) { SavePost(kind, result); });
+            if (post != null) sBracket = post;
             World.OnWorldLoadStartedEventHandler += delegate { sLoading = true; };
             World.OnWorldLoadFinishedEventHandler += delegate { OnLoadFinished(); };
             World.OnWorldQuitEventHandler += delegate { OnQuit(); };
@@ -172,7 +183,7 @@ namespace Atlas
         static void Inc(string c) { Inc(c, 1); }
         static void Refuse(string what, int code, string detail)
         {
-            if (sLines.Allow("refuse " + what + " " + code)) Say("atlas:fd refused " + what + " reason=" + FarDescCore.Reason(code) + (detail != null ? " " + detail : ""));
+            if (sLines.Allow("refuse " + what.Split(' ')[0] + " " + code)) Say("atlas:fd refused " + what + " reason=" + FarDescCore.Reason(code) + (detail != null ? " " + detail : ""));
         }
         static void Error(string step, Exception e)
         {
@@ -233,20 +244,20 @@ namespace Atlas
             ulong g;
             if (sInMove || !sSimGroup.TryGetValue(id, out g)) return null;
             Inc("mhFindMiss");
-            int gate = Gate();
-            if (gate != FarDescCore.kOk) { Inc("mhFindGated"); Refuse("find " + id, gate, null); return null; }
+            int gate = Gate(true);
+            if (gate != FarDescCore.kOk) { Inc("mhFindGated"); Refuse("find", gate, "sim " + id.ToString("x16")); return null; }
             if (Materialise(g, "find") != FarDescCore.kOk) return null;
             Inc("mhFindLoad");
-            return FdHooks.FindOrig(id);
+            return FdHooks.FindOrig(id);  // only reached with the swap in
         }
 
         internal static Household HouseholdFindMiss(ulong householdId)
         {
             ulong g;
-            if (sInMove || !sHhGroup.TryGetValue(householdId, out g)) return null;
+            if (sInMove || !sHhGroup.TryGetValue(HhKey(householdId), out g)) return null;
             Inc("mhFindMiss");
-            int gate = Gate();
-            if (gate != FarDescCore.kOk) { Inc("mhFindGated"); Refuse("household-find " + householdId, gate, null); return null; }
+            int gate = Gate(true);
+            if (gate != FarDescCore.kOk) { Inc("mhFindGated"); Refuse("household-find", gate, "household " + householdId.ToString("x16")); return null; }
             if (Materialise(g, "household-find") != FarDescCore.kOk) return null;
             Inc("mhFindLoad");
             return FdHooks.HouseholdFindOrig(householdId);
@@ -254,11 +265,12 @@ namespace Atlas
 
         // ---- gate ----
 
-        static int Gate()
+        // restore: loading back (Materialise) is allowed while stood down or in shadow mode; moving out (Evict) is not
+        static int Gate(bool restore)
         {
             FarDescCore.GateInput g = new FarDescCore.GateInput();
-            g.On = sEnable == 1 || sEnable == 3;
-            g.StoodDown = sStandDown != null || sDamaged || !sHooksIn || sKey == null;
+            g.On = restore ? sEnable >= 1 && sEnable <= 3 : sEnable == 1 || sEnable == 3;
+            g.StoodDown = sKey == null || (!restore && (sStandDown != null || sDamaged || !sHooksIn));
             g.SimThread = sSimThread > 0 && SafeSwitch("ThreadId") == sSimThread;
             g.Loading = sLoading; g.Saving = sSaving;
             try
@@ -568,7 +580,7 @@ namespace Atlas
         static string GroupCensus(List<Household> hh)
         {
             List<string> rows = new List<string>();
-            int pairs = 0;
+            int pairs = 0; long liking = 0;
             Dictionary<ulong, bool> ids = new Dictionary<ulong, bool>();
             foreach (Household h in hh) foreach (SimDescription d in h.AllSimDescriptions) ids[d.SimDescriptionId] = true;
             foreach (Household h in hh)
@@ -577,18 +589,22 @@ namespace Atlas
                 foreach (SimDescription d in h.AllSimDescriptions)
                 {
                     Occupation o = d.Occupation;
-                    int skills = 0; try { foreach (Sims3.Gameplay.Skills.Skill s in d.SkillManager.List) if (s != null) skills++; } catch (Exception) { skills = -1; }
+                    int skills = 0; try { foreach (Sims3.Gameplay.Skills.Skill s in d.SkillManager.List) if (s != null) skills = skills * 31 + (int)s.Guid * 7 + s.SkillLevel; } catch (Exception) { skills = -1; }  // which skills at which level
                     int traits = 0; try { foreach (Trait t in d.TraitManager.List) if (t != null) traits++; } catch (Exception) { traits = -1; }
                     rows.Add(d.SimDescriptionId.ToString("x16") + " a" + (uint)d.Age + " g" + (uint)d.Gender + " s" + (uint)d.Species + " t" + traits + " k" + skills
                         + " o" + (o != null ? ((ulong)o.Guid).ToString() + "/" + o.CareerLevel : "-") + " c" + d.CelebrityLevel + " x" + (uint)d.OccultManager.CurrentOccultTypes);
                     Dictionary<SimDescription, Relationship> inner;
-                    if (Relationship.sAllRelationships.TryGetValue(d, out inner)) foreach (SimDescription x in inner.Keys) if (ids.ContainsKey(x.SimDescriptionId)) pairs++;
+                    if (Relationship.sAllRelationships.TryGetValue(d, out inner)) foreach (KeyValuePair<SimDescription, Relationship> x in inner) if (ids.ContainsKey(x.Key.SimDescriptionId)) { pairs++; liking += (long)Math.Round(x.Value.LTR.Liking * 100f); }
                 }
             }
             rows.Sort(StringComparer.Ordinal);
-            return string.Join(";", rows.ToArray()) + "|p" + pairs;
+            return string.Join(";", rows.ToArray()) + "|p" + pairs + "l" + liking;
         }
 
+        // listed: live households leaving (the mini's instantiated bit cleared as EA's emigration does); not listed: the
+        // detached dry-import copy, whose Sims carry the ids of live resident Sims, so their minis are left alone.
+        // EA's SimDescription.Dispose sends its destroyed events either way [verified, static]: for the copy that is an
+        // event about an id that stays live (open, docs/045 §8; the fidelity check is the only caller).
         static void Dispose(List<Household> hh, bool listed)
         {
             foreach (Household h in hh)
@@ -598,11 +614,23 @@ namespace Atlas
                 {
                     SimDescription d = h.AllSimDescriptions[0];
                     h.Remove(d);  // EA's emigration step; the last Remove moves out and destroys the household (dispose next tick)
-                    d.Dispose(true, false, false);  // no mini added; an existing mini stays (MiniSimDescription.Find unchanged)
+                    d.Dispose(listed, false, false);  // no mini added; an existing mini stays (MiniSimDescription.Find unchanged)
                 }
-                if (listed) Household.sHouseholdList.Remove(h);  // now, not at the deferred dispose (docs/361 C6: a save in between)
+                if (listed) QuietList(Household.sHouseholdList, h, false);  // now, not at the deferred dispose (docs/361 C6: a save in between)
                 else { try { h.Destroy(); } catch (Exception) { } }
             }
+        }
+
+        // Add or remove without bumping List<T>._version (Mono mscorlib), so an EA foreach over the household list that is
+        // suspended in another task, or that called Find, does not throw on its next MoveNext. Such a walk may then see
+        // an added household or skip the one after a removed one [inferred from the enumerator: index plus version].
+        static FieldInfo fListVersion;
+        static void QuietList(List<Household> list, Household h, bool add)
+        {
+            if (fListVersion == null) fListVersion = typeof(List<Household>).GetField("_version", kInst);
+            object v = fListVersion != null ? fListVersion.GetValue(list) : null;
+            if (add) { if (!list.Contains(h)) list.Add(h); } else list.Remove(h);
+            if (v != null) fListVersion.SetValue(list, v);
         }
 
         static FarDescCore.Facets FacetsOf(SimDescription d, Household h)
@@ -620,7 +648,7 @@ namespace Atlas
             if (d.IsDead) f.Flags |= FarDescCore.kFDead;
             if (d.IsFemale) f.Flags |= FarDescCore.kFFemale;
             f.World = FarDescCore.Key32(d.HomeWorld.ToString());
-            f.HouseholdKey = (uint)h.HouseholdId;
+            f.HouseholdKey = (uint)h.HouseholdId;  // low 32 bits; sHhGroup is keyed the same way (HhKey)
             f.Stamp = SimClock.CurrentTicks;
             return f;
         }
@@ -630,7 +658,7 @@ namespace Atlas
         {
             gid = 0;
             bool removing = false;
-            int gate = Gate();
+            int gate = Gate(false);
             if (gate != FarDescCore.kOk) return gate;
             GroupContent gc = new GroupContent();
             List<ulong> simIds = new List<ulong>(), hhIds = new List<ulong>();
@@ -645,13 +673,27 @@ namespace Atlas
             }
             if (hhIds.Count == 0) return FarDescCore.kMNotFound;
             gid = hhIds[0];  // group id = the first household's id (stable: ids are restored at materialise)
+            SimDescription selected = null;
+            try { if (PlumbBob.SelectedActor != null) selected = PlumbBob.SelectedActor.SimDescription; } catch (Exception) { return FarDescCore.kRUnknown; }
+            Household act = Household.ActiveHousehold;
+            if (act == null) return FarDescCore.kRUnknown;
             foreach (Household h in gc.Hh)
+            {
+                // re-checked now, never trusted from the pass (it may be older than earlier moves)
+                if (h == act) return FarDescCore.kRHousehold;
+                if (Special(h)) return FarDescCore.kRSpecial;
+                if (h.LotHome != null) return FarDescCore.kRHomeLot;
+                if (HasInventory(h)) return FarDescCore.kRInventory;
                 foreach (SimDescription d in h.AllSimDescriptions)
                 {
-                    if (d.CreatedSim != null || h == Household.ActiveHousehold) return FarDescCore.kRHousehold;  // re-checked now, never trusted from the pass
+                    if (d == selected) return FarDescCore.kRSelected;
+                    if (d.CreatedSim != null) return FarDescCore.kRInstantiated;
+                    if (d.AssignedRole != null) return FarDescCore.kRPinned;
                     simIds.Add(d.SimDescriptionId);
                     ulong[] row = new ulong[8]; FarDescCore.Pack(FacetsOf(d, h), row, 0); facets.AddRange(row);
                 }
+            }
+            bool wasInMove = sInMove;
             sInMove = true;
             try
             {
@@ -664,6 +706,7 @@ namespace Atlas
                 try { imported = Import(copy, keys, ids, script); }
                 catch (Exception e) { Error("fidelity-import", e); }
                 string after = imported ? GroupCensus(copy.Hh) : "import failed";
+                foreach (Household h in copy.Hh) QuietList(Household.sHouseholdList, h, false);  // Create(false) does not list it; to be sure
                 Dispose(copy.Hh, false);
                 if (before != after) { Verbose("fidelity", "group " + gid.ToString("x16") + " before " + before + " after " + after); return FarDescCore.kMFidelity; }
                 FarDescCore.Record rec = new FarDescCore.Record(); rec.GroupId = gid; rec.Stamp = SimClock.CurrentTicks;
@@ -680,6 +723,7 @@ namespace Atlas
                 if (back == null || back.Length != bytes.Length || FarDescCore.Crc32(back, 0, back.Length) != FarDescCore.Crc32(bytes, 0, bytes.Length))
                 { Inc("mhStoreFail"); FarDescNative.Drop(sKey, gid); return FarDescCore.kMStoreGet; }
                 Inc("mhStorePut"); Inc("mhStoreBytes", bytes.Length);
+                DropKept(simIds, gid);  // older records kept after a materialise that hold any of these Sims (one record per Sim)
                 // point of no return: EA's removal. A fault here leaves a half-removed group: the store stands down.
                 foreach (Household h in gc.Hh) { sEvicted.Add(new WeakReference(h)); foreach (SimDescription d in h.AllSimDescriptions) sEvicted.Add(new WeakReference(d)); }
                 removing = true;
@@ -691,7 +735,24 @@ namespace Atlas
                 return sDamaged ? FarDescCore.kMRemove : FarDescCore.kOk;
             }
             catch (Exception e) { Error("evict", e); if (removing) { sDamaged = true; StandDown("damaged: evict threw after the removal began (record kept)"); return FarDescCore.kMRemove; } FarDescNative.Drop(sKey, gid); return FarDescCore.kMRollback; }
-            finally { sInMove = false; }
+            finally { sInMove = wasInMove; }
+        }
+
+        // Records of materialised groups stay in work\ until the next load (a save that fails after the store commit
+        // then still has them; at load, resident wins: LoadIndex drops them). Kept: Sim id -> group of such a record.
+        static readonly Dictionary<ulong, ulong> sKept = new Dictionary<ulong, ulong>();
+        static void DropKept(List<ulong> sims, ulong keep)
+        {
+            List<ulong> groups = new List<ulong>();
+            foreach (ulong s in sims) { ulong g; if (sKept.TryGetValue(s, out g) && !groups.Contains(g)) groups.Add(g); }
+            foreach (ulong s in sims) sKept.Remove(s);  // the new record holds them now
+            foreach (ulong g in groups)
+            {
+                bool rest = false;  // other Sims of the old record still resident: keep it until the load (resident wins there)
+                foreach (ulong v in sKept.Values) if (v == g) { rest = true; break; }
+                if (rest || g == keep) continue;
+                if (FarDescNative.Drop(sKey, g) != 0) { Inc("mhStoreFail"); Say("atlas:fd ERROR step drop-kept: group " + g.ToString("x16") + " not dropped (load resolves it, newest stamp wins)"); }
+            }
         }
 
         static byte[] ReadRecord(ulong gid)
@@ -716,9 +777,11 @@ namespace Atlas
                 }
                 for (int w = 0; w < 8; w++) sFacetWords[row * 8 + w] = facets[i * 8 + w];
             }
-            foreach (ulong h in hhs) sHhGroup[h] = gid;
+            foreach (ulong h in hhs) sHhGroup[HhKey(h)] = gid;
             sC["mhStoreRecords"] = CountGroups();
         }
+
+        static ulong HhKey(ulong householdId) { return (uint)householdId; }  // the facet row holds 32 bits of it
 
         static void IndexRemove(ulong gid)
         {
@@ -734,25 +797,27 @@ namespace Atlas
         static FieldInfo fHhId, fHhCounter;
 
         // Loads one group back. kOk or why not; on a failure nothing stays half-imported and the record is kept.
+        // Gate(true): loading back is allowed while stood down or in shadow mode (the way out), never while paused etc.
         static int Materialise(ulong gid, string why)
         {
-            int gate = Gate();
+            int gate = Gate(true);
             if (gate != FarDescCore.kOk) return gate;
+            bool wasInMove = sInMove;
             sInMove = true;
             GroupContent gc = new GroupContent();
             try
             {
                 byte[] b = ReadRecord(gid);
-                if (b == null) { Inc("mhMaterialiseFail"); Refuse("materialise " + gid.ToString("x16"), FarDescCore.kMStoreGet, why); return FarDescCore.kMStoreGet; }
+                if (b == null) { Inc("mhMaterialiseFail"); Refuse("materialise", FarDescCore.kMStoreGet, "group " + gid.ToString("x16") + " " + why); return FarDescCore.kMStoreGet; }
                 Inc("mhStoreGet");
                 int bad; FarDescCore.Record rec = FarDescCore.Decode(b, b.Length, out bad);
-                if (rec == null) { Inc("mhMaterialiseFail"); Refuse("materialise " + gid.ToString("x16"), bad, why); return bad; }
+                if (rec == null) { Inc("mhMaterialiseFail"); Refuse("materialise", bad, "group " + gid.ToString("x16") + " " + why); return bad; }
                 ulong hhSection; byte[] keys, script; ulong[] ids;
                 ulong[] hhIds = FarDescCore.ToU64s(rec.First(FarDescCore.kSecUpkeep));
                 if (!FarDescCore.ReadHouseholdSection(rec.First(FarDescCore.kSecHousehold), out hhSection, out keys, out ids, out script) || hhIds == null)
                 { Inc("mhMaterialiseFail"); return FarDescCore.kMFrame; }
                 foreach (ulong s in FarDescCore.ToU64s(rec.First(FarDescCore.kSecSims)) ?? new ulong[0])
-                    if (FdHooks.FindOrig(s) != null) { Inc("mhMaterialiseFail"); Refuse("materialise " + gid.ToString("x16"), FarDescCore.kMIdClash, "sim " + s.ToString("x16")); return FarDescCore.kMIdClash; }
+                    if (ResidentFind(s) != null) { Inc("mhMaterialiseFail"); Refuse("materialise", FarDescCore.kMIdClash, "group " + gid.ToString("x16") + " sim " + s.ToString("x16")); return FarDescCore.kMIdClash; }
                 if (!Import(gc, keys, ids, script) || gc.Hh.Count != hhIds.Length) throw new InvalidOperationException("import returned false or " + gc.Hh.Count + " of " + hhIds.Length + " households");
                 // household ids as they were (Create gave new ones): Find by id and saved references stay right
                 if (fHhId == null) { fHhId = typeof(Household).GetField("mHouseholdId", kInst); fHhCounter = typeof(Household).GetField("sHouseholdIdCounter", kStat); }
@@ -762,10 +827,17 @@ namespace Atlas
                     if (fHhCounter != null && Convert.ToUInt64(fHhCounter.GetValue(null)) <= hhIds[i]) fHhCounter.SetValue(null, Convert.ChangeType(hhIds[i] + 1, fHhCounter.FieldType));
                 }
                 Upkeep(gc.Hh, rec.Stamp);
-                foreach (Household h in gc.Hh) if (!Household.sHouseholdList.Contains(h)) Household.sHouseholdList.Add(h);  // one step, no yield since the import
-                FarDescNative.Drop(sKey, gid);
+                foreach (Household h in gc.Hh) QuietList(Household.sHouseholdList, h, true);  // one step, no yield since the import
+                int sims = 0;
+                foreach (Household h in gc.Hh)
+                    foreach (SimDescription d in h.AllSimDescriptions)
+                    {
+                        sims++;
+                        sKept[d.SimDescriptionId] = gid;  // the record stays in work\ (DropKept, LoadIndex)
+                        MiniSimDescription m = MiniSimDescription.Find(d.SimDescriptionId);
+                        if (m != null) m.Instantiated = true;  // evict cleared it as EA's emigration does
+                    }
                 IndexRemove(gid);
-                int sims = 0; foreach (Household h in gc.Hh) sims += h.AllSimDescriptions.Count;
                 Inc("mhMaterialise"); Inc("mhMaterialiseSims", sims);
                 Say("atlas:fd materialise group=" + gid.ToString("x16") + " households=" + gc.Hh.Count + " sims=" + sims + " why=" + why + " days=" + FarDescCore.DaysCrossed(rec.Stamp, SimClock.CurrentTicks, 0));
                 return FarDescCore.kOk;
@@ -773,11 +845,11 @@ namespace Atlas
             catch (Exception e)
             {
                 Error("materialise", e); Inc("mhMaterialiseFail"); Inc("mhRollback");
-                foreach (Household h in gc.Hh) Household.sHouseholdList.Remove(h);
+                foreach (Household h in gc.Hh) QuietList(Household.sHouseholdList, h, false);
                 try { Dispose(gc.Hh, false); } catch (Exception e2) { sDamaged = true; Error("materialise-rollback", e2); StandDown("damaged: materialise rollback threw"); }
                 return FarDescCore.kMImport;
             }
-            finally { sInMove = false; }
+            finally { sInMove = wasInMove; }
         }
 
         // ---- MH-7: closed forms applied at materialisation ----
@@ -862,7 +934,7 @@ namespace Atlas
             {
                 ulong g;
                 if (!sSimGroup.TryGetValue(id, out g) || Materialise(g, "pick") != FarDescCore.kOk) { Inc("mhPickFallback"); return false; }
-                SimDescription d = FdHooks.FindOrig(id);
+                SimDescription d = ResidentFind(id);
                 bool ok = d != null && Test(d);
                 if (ok) Chosen = d;
                 return ok;
@@ -893,59 +965,131 @@ namespace Atlas
 
         // ---- the evictor task, load, save, quit ----
 
+        // low byte of Native.OopState: 2 = armed; -1 when the oop internal calls are not registered (never called then)
+        static int OopState()
+        {
+            if (!AtlasNative.Has(AtlasNative.kOop)) return -1;
+            try { return Native.OopState() & 0xFF; } catch (Exception) { return -1; }
+        }
+
+        // EA's own answer, never the store's (the hook's stub only when the swap is in)
+        static SimDescription ResidentFind(ulong id) { return sHooksIn ? FdHooks.FindOrig(id) : SimDescription.Find(id); }
+
         static void OnLoadFinished()
         {
             sLoading = false;
             if (sEnable < 1) return;
+            if (sTask != null) { sTask.Running = false; sTask = null; }  // a reload without a quit
             IndexReset();
+            if (sStandDown == null && sEnable == 1 && OopState() != 2) StandDown("oop-not-armed (state " + OopState() + "; [PagedLots] Oop=1 is the dependency gate): stored groups load back");
+            if (sStandDown == null && sEnable != 2 && NraasSp()) StandDown("nraas-storyprogression (loaded after boot; no census hook, MH-9): stored groups load back");
             try { sKey = LoadSaveManager.GetCurrentGameGuid().ToString("x16"); } catch (Exception) { sKey = null; }
             if (sKey == null || sKey == "0000000000000000") { Say("atlas:fd load: no game guid, store closed this session"); sKey = null; }
-            if (sKey != null && sEnable != 2)
-            {
-                int n = FarDescNative.Begin(sKey);
-                int loaded = 0, bad = 0;
-                if (n > 0) n = FarDescNative.Scan(sKey);
-                for (int i = 0; i < n; i++)
-                {
-                    ulong gid = FarDescNative.ScanId(i);
-                    int sims = FarDescNative.FacetLoad(sKey, gid);
-                    if (sims <= 0) { bad++; continue; }
-                    List<ulong> ids = new List<ulong>(), facets = new List<ulong>();
-                    for (int s = 0; s < sims; s++) { ids.Add(FarDescNative.FacetWord(s, 0)); for (int w = 0; w < 8; w++) facets.Add(FarDescNative.FacetWord(s, w)); }
-                    // household ids of the group are in the record only; the facet's household key (low 32 bits) finds them
-                    List<ulong> hh = new List<ulong>();
-                    for (int s = 0; s < sims; s++) { ulong k = facets[s * 8 + 6] >> 32; if (!hh.Contains(k)) hh.Add(k); }
-                    IndexAdd(gid, ids, hh, facets);
-                    loaded++;
-                }
-                Say("atlas:fd load key=" + sKey + " begin=" + n + " records=" + loaded + " bad=" + bad + " sims=" + sSimGroup.Count + " kb=" + (n > 0 ? FarDescNative.Bytes(sKey) : 0));
-            }
+            if (sKey != null) LoadIndex();
             sTask = new FarDescTask();
             Simulator.AddObject(sTask);
+        }
+
+        // work\ = save\, then the index from the facet rows. Resident wins: a record holding a Sim the loaded .sims3 has
+        // (a materialised group kept in work\, or an older .sims3 with the same game guid) is dropped. Two records
+        // holding one Sim: the newer stamp wins.
+        static void LoadIndex()
+        {
+            int n = FarDescNative.Begin(sKey);
+            int loaded = 0, bad = 0, resident = 0, older = 0;
+            Dictionary<ulong, long> stampOf = new Dictionary<ulong, long>();
+            if (n > 0) n = FarDescNative.Scan(sKey);
+            List<ulong> gids = new List<ulong>();
+            for (int i = 0; i < n; i++) gids.Add(FarDescNative.ScanId(i));  // ScanId reads the list Scan made; FacetLoad does not touch it
+            foreach (ulong gid in gids)
+            {
+                int sims = FarDescNative.FacetLoad(sKey, gid);
+                if (sims <= 0) { bad++; continue; }
+                List<ulong> ids = new List<ulong>(), facets = new List<ulong>();
+                for (int s = 0; s < sims; s++) { ids.Add(FarDescNative.FacetWord(s, 0)); for (int w = 0; w < 8; w++) facets.Add(FarDescNative.FacetWord(s, w)); }
+                bool live = false;
+                foreach (ulong id in ids) if (ResidentFind(id) != null) { live = true; break; }
+                if (live) { resident++; if (FarDescNative.Drop(sKey, gid) != 0) Inc("mhStoreFail"); continue; }
+                long stamp = (long)facets[7];
+                ulong other = 0;
+                foreach (ulong id in ids) { ulong g; if (sSimGroup.TryGetValue(id, out g)) { other = g; break; } }
+                if (other != 0)
+                {
+                    older++;
+                    ulong loser = stampOf[other] >= stamp ? gid : other;
+                    if (FarDescNative.Drop(sKey, loser) != 0) Inc("mhStoreFail");
+                    if (loser == gid) continue;
+                    IndexRemove(other); stampOf.Remove(other);
+                }
+                // household ids of the group are in the record only; the facet's household key (low 32 bits) finds them
+                List<ulong> hh = new List<ulong>();
+                for (int s = 0; s < sims; s++) { ulong k = facets[s * 8 + 6] >> 32; if (!hh.Contains(k)) hh.Add(k); }
+                IndexAdd(gid, ids, hh, facets);
+                stampOf[gid] = stamp;
+                loaded++;
+            }
+            Say("atlas:fd load key=" + sKey + " begin=" + n + " records=" + loaded + " bad=" + bad + " resident=" + resident + " older=" + older
+                + " sims=" + sSimGroup.Count + " kb=" + (n > 0 ? FarDescNative.Bytes(sKey) : 0) + " thread=" + sSimThread + "/" + SafeSwitch("ThreadId")
+                + (sSimGroup.Count > 0 && (sStandDown != null || sEnable == 2) ? " (loading every group back: " + (sStandDown ?? "Enable=2") + ")" : ""));
+        }
+
+        // Store commit before EA writes the .sims3 (gate, order 40): save\ then holds every group the new .sims3 lacks.
+        // A failed commit refuses a normal save (kRefuseCode; nothing written) and loads every group back; a travel
+        // save cannot be refused (logged). Materialised groups stay in work\ (resident wins at load), so a save that
+        // fails after the commit loses nothing either.
+        static uint SaveGate(string kind, bool travelling)
+        {
+            sSaving = true;
+            if (sKey == null) return 0;
+            int rc = FarDescNative.Commit(sKey, sKey);
+            if (rc == 0) { Inc("mhSaveWrites"); return 0; }
+            Inc("mhSaveFail"); sRestore = true;
+            Say("atlas:fd ERROR step save-commit: rc=" + rc + " (" + kind + ")" + (kind == "save" ? ", save refused" : ", travel save goes on") + "; every group loads back");
+            StandDown("store commit failed (rc " + rc + ")");
+            return kind == "save" ? SaveBracket.kRefuseCode : 0u;
         }
 
         static void SavePost(string kind, uint result)
         {
             sSaving = false;
-            if (sEnable < 1 || sEnable == 2 || sKey == null || result != 0) return;
+            if (sKey == null || result != 0) return;
             string now = sKey;
             try { now = LoadSaveManager.GetCurrentGameGuid().ToString("x16"); } catch (Exception) { }
-            if (now != sKey) Say("atlas:fd save key changed " + kind + ": " + sKey + " -> " + now + " (Save As): the store moves to the new key");
+            if (now == sKey || now == "0000000000000000") return;
+            Say("atlas:fd save key changed " + kind + ": " + sKey + " -> " + now + " (Save As): the store moves to the new key");
             int rc = FarDescNative.Commit(sKey, now);
             if (rc == 0) sKey = now;
-            if (rc == 0) Inc("mhSaveWrites"); else { Inc("mhSaveFail"); Say("atlas:fd save commit rc=" + rc + " (" + kind + ")"); }
+            else { Inc("mhSaveFail"); sRestore = true; Say("atlas:fd ERROR step save-as-commit: rc=" + rc + " (" + kind + "); every group loads back"); StandDown("store commit failed (rc " + rc + ")"); }
         }
+
+        static bool sRestore;
+
+        // Loads every stored group back (stood down, shadow mode, failed commit): from the task, one group per pass
+        static void RestoreStep()
+        {
+            foreach (ulong g in sSimGroup.Values)
+            {
+                if (sRestoreFailed.ContainsKey(g)) continue;
+                int rc = Materialise(g, "restore");
+                bool gateClosed = rc >= FarDescCore.kGOff && rc < FarDescCore.kMExport;
+                if (rc != FarDescCore.kOk && !gateClosed)  // not a closed gate: give up on this group (logged)
+                { if (rc != FarDescCore.kOk) { sRestoreFailed[g] = true; Refuse("restore", rc, "group " + g.ToString("x16") + " stays in the store"); } }
+                return;  // the index changed (or the gate is closed): next pass
+            }
+            sRestore = false;
+        }
+        static readonly Dictionary<ulong, bool> sRestoreFailed = new Dictionary<ulong, bool>();
 
         static void IndexReset()
         {
-            sSimGroup.Clear(); sHhGroup.Clear(); sFacetRow.Clear(); sFacetWords.Clear(); sFreeRows.Clear(); sEvicted.Clear();
+            sSimGroup.Clear(); sHhGroup.Clear(); sFacetRow.Clear(); sFacetWords.Clear(); sFreeRows.Clear(); sEvicted.Clear(); sKept.Clear(); sRestoreFailed.Clear();
             sC["mhStoreRecords"] = 0;
         }
 
         static void OnQuit()
         {
             if (sTask != null) { sTask.Running = false; sTask = null; }
-            IndexReset(); sKey = null; sLastPass = "none"; sLines.Reset();
+            IndexReset(); sKey = null; sLastPass = "none"; sLines.Reset(); sRestore = false;
             Inc("mhQuitReset");
         }
 
@@ -963,18 +1107,20 @@ namespace Atlas
             public bool Running = true;
             public override void Simulate()
             {
-                long nextHour = 0;
+                long nextHour = SimClock.CurrentTicks + FarDescCore.kTicksPerHour;  // not before Sims are instantiated after a load
                 while (Running)
                 {
                     try
                     {
+                        if (sSimGroup.Count > 0 && (sRestore || sStandDown != null || sEnable == 2)) RestoreStep();
                         long now = SimClock.CurrentTicks;
                         if (now >= nextHour)
                         {
                             nextHour = now + FarDescCore.kTicksPerHour;
                             Shadow();
                             CheckEvicted();
-                            if (sEnable == 1 && sStandDown == null) AutoEvict();
+                            if (sEnable == 1 && sStandDown == null && !sRestore && NraasSp()) StandDown("nraas-storyprogression (loaded after boot): stored groups load back");
+                            if (sEnable == 1 && sStandDown == null && !sRestore) AutoEvict();
                         }
                     }
                     catch (Exception e) { Error("task", e); }
@@ -984,15 +1130,22 @@ namespace Atlas
             }
         }
 
+        // MovesPerTick groups per hourly pass; a fresh R pass before every move (an earlier move may change R)
         static void AutoEvict()
         {
-            Pass p = Compute();
-            if (p == null) return;
-            for (int g = 0, done = 0; g < p.Groups && done < sPerTick; g++)
+            for (int done = 0, tries = 0; done < sPerTick && tries < sPerTick + 8; tries++)
             {
-                ulong gid; int rc = Evict(p, g, out gid);
-                if (rc == FarDescCore.kOk) done++;
-                else { Inc("mhEvictRefused"); Refuse("evict group " + g, rc, null); if (rc >= FarDescCore.kGOff && rc < FarDescCore.kMExport) return; }  // gate closed: stop this pass
+                Pass p = Compute();
+                if (p == null || p.Groups == 0) return;
+                bool moved = false;
+                for (int g = 0; g < p.Groups; g++)
+                {
+                    ulong gid; int rc = Evict(p, g, out gid);
+                    if (rc == FarDescCore.kOk) { done++; moved = true; break; }
+                    Inc("mhEvictRefused"); Refuse("evict", rc, "group " + g);
+                    if (rc >= FarDescCore.kGOff && rc < FarDescCore.kMExport) return;  // gate closed: stop this pass
+                }
+                if (!moved) return;
             }
         }
 
@@ -1003,7 +1156,7 @@ namespace Atlas
             Dictionary<string, object> r = new Dictionary<string, object>();
             r["on"] = sEnable >= 1 && sStandDown == null; r["enable"] = sEnable; r["mode"] = Mode(); r["standDown"] = sStandDown ?? "";
             r["damaged"] = sDamaged; r["hooks"] = sHooksOk + "/" + sHooksAll; r["pickSitesHooked"] = kPickSites.Length - Unhooked(); r["pickSites"] = kPickSites.Length;
-            r["key"] = sKey ?? ""; r["lastPass"] = sLastPass; r["gate"] = FarDescCore.Reason(Gate()); r["selfCheck"] = sSelfCheck;
+            r["key"] = sKey ?? ""; r["lastPass"] = sLastPass; r["gate"] = FarDescCore.Reason(Gate(false)); r["selfCheck"] = sSelfCheck;
             foreach (KeyValuePair<string, long> kv in sC) r[kv.Key] = kv.Value;
             r["errors"] = sC.ContainsKey("mhErrors") ? sC["mhErrors"] : 0;
             return r;
