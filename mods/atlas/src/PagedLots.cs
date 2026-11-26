@@ -110,7 +110,8 @@ namespace Atlas
             Freeze.Boot();  // [Regions] FreezeLeftBehind (Freeze.cs): swaps go in here, before the game compiles the methods
             try { Oop.Report(false); } catch (Exception) { } // docs/025 D6 (Oop.cs): idle unless [PagedLots] Oop=1; script load reports a pass only
             SeedSims.Boot();  // [Regions] SeedSims (SeedSims.cs): event handlers only; the switch is read at world load
-            World.OnStartupAppEventHandler += delegate { Freeze.BootLate(); };
+            FarDesc.Boot();  // [FarDesc] Enable (FarDesc.cs, docs/045): by-id swaps go in here, before the game compiles the methods
+            World.OnStartupAppEventHandler += delegate { Freeze.BootLate(); FarDesc.BootLate(); };
             World.OnWorldLoadStartedEventHandler += delegate { try { Oop.Report(true); } catch (Exception) { } }; // first: with Oop=1 the held boots run here
             World.OnWorldLoadStartedEventHandler += delegate { Freeze.BootLate(); };
             World.OnWorldLoadFinishedEventHandler += delegate { try { Oop.NoticeIfNeeded(); } catch (Exception) { } try { PollTask.Start(); } catch (Exception) { } try { RingsTask.Start(); } catch (Exception) { } try { RebaseTask.Start(); } catch (Exception) { } };

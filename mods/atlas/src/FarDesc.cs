@@ -1,0 +1,1065 @@
+// Far description store, game half (docs/045 §3, packages MH-0..MH-9; pure parts in FarDescCore.cs, native half in
+// native/atlas/fardesc.cpp). Behind atlas.ini [FarDesc] Enable (default 0: no internal call, nothing swapped).
+//
+//   Enable=2 shadow   MH-0 census line and MH-2 related set R, far groups and pin reasons, once per sim hour; no hook,
+//                     nothing moves. The D0 commands (D0Step, D0Pairs) run here too.
+//   Enable=3 test     the by-id hooks go in; a group moves only on a harness command (TestEvict, TestMaterialise). The
+//                     class (b) no-gaps gate and the dependency gate are waived and logged as TEST. Test worlds only.
+//   Enable=1 on       as 3, plus automatic eviction of far groups (MovesPerTick per tick at most). Stands down (logged
+//                     reason, nothing moves) unless: [PagedLots] Oop armed, NRaas StoryProgression absent (MH-9), every
+//                     hook in, every class (b) pick site of docs/data/mh1-enumerators.csv hooked (no gaps, MH-6).
+//
+// Moves (MH-4): a far group (households with no edge to R; FarDescCore.Graph) is exported with EA's own household
+// export (DownloadContent.ExportManagedContent over Household.ExportContent, plus the pairs between its households),
+// checked by a dry import into a detached copy (census of members, ages, traits, careers, skills, funds, pairs must
+// match; the copy is disposed), written to the store and read back byte for byte, and only then removed as EA's
+// emigration removes a household (Remove, Dispose; no event, no mini added; existing minis stay so
+// MiniSimDescription.Find answers as before). Any failed step before the removal leaves the game untouched
+// (rollback = drop the record); a fault during the removal marks the store damaged and it stands down.
+// Materialise: the record is read back, CRC checked, imported with EA's travel-import id rule (ids kept), household
+// ids restored, the closed forms applied (MH-7: aging days, pair decay), added to the household list in one step.
+// Moves run on the sim thread only, between ticks (the evictor task) or inside a by-id lookup (synchronous, no
+// yield), never while paused, in CAS, build, menus, travel, a load or a save (FarDescCore.MoveGate). A lookup that
+// hits a far Sim while the gate is closed returns EA's own answer (null) and counts mhFindGated (must stay 0).
+//
+// Household rule: household Sims, the selected Sim and unknown-scope Sims (no active household known: everything is
+// resident) are never far; nor anyone related to them, anyone with a Sim object, a home lot in the world, a shared
+// inventory, a role, special households (service, tourist, pet, alien, mermaid, servo, previous traveller, travel,
+// descendants). [Experimental] HouseholdToo never applies.
+// Saves (MH-8): nothing of the store goes into the .sims3; after a kNoError save the native half copies work\ to save\
+// (SaveBracket Post, order 50); at world load work\ = save\. Leaks: every index is dropped at quit (mhQuitReset).
+// Log (atlas.log, tag atlas:fd): start line, stand-down line with reason, one line per move, refusal (reason code),
+// fault; per-item lines only with Verbose=1 (first 5 per kind). State() and Census() for the harness.
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.IO;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using Sims3.Gameplay;
+using Sims3.Gameplay.Actors;
+using Sims3.Gameplay.ActorSystems;
+using Sims3.Gameplay.CAS;
+using Sims3.Gameplay.Careers;
+using Sims3.Gameplay.Core;
+using Sims3.Gameplay.Objects;
+using Sims3.Gameplay.Socializing;
+using Sims3.Gameplay.Utilities;
+using Sims3.SimIFace;
+using Sims3.SimIFace.CAS;
+using Sims3.SimIFace.CustomContent;
+
+namespace Atlas
+{
+    // Registered by atlas.asi (fardesc.cpp) only with [FarDesc] Enable=1, 2 or 3.
+    public static class FarDescNative
+    {
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int Switch(string name);
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern void Log(string line);
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int Put(string key, ulong group, byte[] data, int length);
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int GetLen(string key, ulong group);
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int GetCopy(byte[] dst);
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int Drop(string key, ulong group);
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int Scan(string key);
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern ulong ScanId(int i);
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int Bytes(string key);
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int Commit(string fromKey, string toKey);
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int Begin(string key);
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int Clean();
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int FacetLoad(string key, ulong group);
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern ulong FacetWord(int i, int w);
+    }
+
+    public static class FarDesc
+    {
+        public const string kVersion = FarDescCore.kVersion;
+        const BindingFlags kInst = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+        const BindingFlags kStat = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+        const uint kChildCount = 0x46440001u, kPairCount = 0x46440002u, kPairBase = 0x10000u, kPairA = 0x46440003u, kPairB = 0x46440004u;
+
+        // class (b) sites of docs/data/mh1-enumerators.csv (MH-1, 64 methods). A site is hooked when its entry in
+        // sPickHooked is true; Enable=1 stands down while any is not (no gaps). Hooks go through Pick (below).
+        public static readonly string[] kPickSites = {
+            "AcademicCareer.RefreshProfessors", "Daycare.UpdateDaycareChildren", "PrivateEye.FindAndAddFirstCoworker", "Career.ChooseBoss",
+            "Occupation.AddCoworker", "PropertyData.PrivateLot.Dispose", "TrickOrTreatSituation.SendNPCTrickOrTreaters",
+            "Athletic.FindSoccerOpponentAndSetSkill", "LogicSkill.FindSuitableChessRankOpponent", "MartialArts.FindSparTournamentOpponent",
+            "AddRoommate.AddRoommate", "AddServoBot.AddServoBot", "AddSim.AddSim", "Demographics.Collect", "KillRoommate.SelectTarget",
+            "RemoveRoommate.SelectTarget", "StoryAction.SelectRandomHousehold", "StoryAction.FindOccultSimDescription",
+            "StoryAction.SelectRandomSimDescription", "FireFightingJob.FindSimToTrap", "PerformanceCareer.OnLevelUp",
+            "NpcParty.GetCandidateHosts", "NpcParty.ScheduleUniversityWelcomeParty", "PromSituation.PushAllNpcTeensToLocationOneShot",
+            "Secrets.GetFormatedString", "Demographics.ElderDensityDemographic.Value", "Demographics.VampirePopulationDemographic.Value",
+            "Demographics.MermaidPopulationDemographic.Value", "Demographics.ServoBotPopulationDemographic.Value",
+            "Demographics.WerewolfPopulationDemographic.Value", "Demographics.FairyPopulationDemographic.Value",
+            "Demographics.WitchPopulationDemographic.Value", "NPCShowManager.GetRandomNPC", "PrivateEyeInteractions.Stakeout.InitiateCrimeToWitness",
+            "LunarCycleManager.TriggerLunarEvents", "RoleManagerTask.Simulate", "ImprovedProtestSituation.ScheduleTodaysprotest",
+            "NpcParty.GetRandomNpcCelebrityGuest", "SocialComponent.FindSimsOfRelationshipType", "OnlineDatingManager.OnlineDatingRecord.PopulateMatches",
+            "SmartphoneModel.UpdateSimsToShow", "SpellBook.CastSpell.SpellSummon", "ShowStage.CreateAnNPCPerformer",
+            "RoommateManager.RoommateValidation", "LunarCycleManager.PossiblySpawnZombie", "ResortManager.TryHaveWedding",
+            "IndustrialOven.HireNewChef", "Household.FindSuitableVirtualHome", "WishingWell.WishForLove.CreateRomanticInterest",
+            "Occupation.TryGetCandidateResidentialLots", "PetAdoption.CreatePetInNeighbor", "AddHorse.AddHorse", "AddPet.AddPet",
+            "Demographics.PetPopulationDemographic.Value", "NpcBonfireParty.StartNpcBonfireParty", "NpcCostumeParty.StartNpcCostumeParty",
+            "NpcFeastParty.StartNpcFeastParty", "NpcHouseParty.StartNpcHouseParty", "NpcJuiceKeggerParty.StartNpcJuiceKeggerParty",
+            "NpcParty.StartNpcParty", "NpcPoolParty.StartNpcPoolParty", "NpcMasqueradeBallParty.StartNpcMasqueradeBallParty",
+            "NpcTailgatingParty.StartNpcTailgatingParty", "NpcVictoryParty.StartNpcVictoryParty" };
+        static readonly bool[] sPickHooked = new bool[kPickSites.Length];
+
+        static int sEnable, sVerbose, sMaxGroup = 64, sPerTick = 1, sSimThread = -1;
+        static bool sBooted, sHooksIn, sDamaged, sLoading, sSaving, sInMove;
+        static string sStandDown;  // null = not stood down
+        static int sHooksOk, sHooksAll, sSelfCheck;
+        static string sBracket = "not registered", sKey;
+        static readonly Dictionary<string, long> sC = new Dictionary<string, long>();
+        static readonly FreezeCore.Limiter sLines = new FreezeCore.Limiter(5);
+
+        // index of the store (dropped at quit): Sim id -> group, household id (original) -> group, facet rows by Sim id
+        static readonly Dictionary<ulong, ulong> sSimGroup = new Dictionary<ulong, ulong>(), sHhGroup = new Dictionary<ulong, ulong>();
+        static readonly Dictionary<ulong, int> sFacetRow = new Dictionary<ulong, int>();
+        static readonly List<ulong> sFacetWords = new List<ulong>();
+        static readonly List<int> sFreeRows = new List<int>();  // rows of Sims loaded back, reused before the list grows
+        static readonly List<WeakReference> sEvicted = new List<WeakReference>();
+        static FarDescTask sTask;
+        static string sLastPass = "none";
+
+        // ---- boot ----
+
+        public static void Boot()
+        {
+            if (sBooted) return;
+            if (!AtlasNative.Has(AtlasNative.kFarDesc)) return;  // never call a missing internal call (AtlasNative.cs); BootLate asks again
+            try { sEnable = FarDescNative.Switch("Enable"); sVerbose = FarDescNative.Switch("Verbose"); sMaxGroup = FarDescNative.Switch("MaxGroupSims"); sPerTick = FarDescNative.Switch("MovesPerTick"); }
+            catch (Exception) { return; }
+            sBooted = true;
+            if (sEnable < 1 || sEnable > 3) return;
+            sSimThread = SafeSwitch("ThreadId");  // the tuning loader runs on the sim thread (no Thread class in the game's mscorlib)
+            foreach (string c in FarDescCore.kCounters) sC[c] = 0;
+            sSelfCheck = SelfCheck();
+            bool nraas = NraasSp();
+            if (sSelfCheck <= 0) StandDown("self-check FAIL");
+            else if (nraas && sEnable != 2) StandDown("nraas-storyprogression (no census hook, MH-9)");
+            if (sStandDown == null && sEnable != 2)
+            {
+                ApplyHooks();
+                if (sHooksOk != sHooksAll) StandDown("hook-refused " + (sHooksAll - sHooksOk) + " of " + sHooksAll);
+            }
+            if (sStandDown == null && sEnable == 1 && Unhooked() > 0) StandDown("class-b-unhooked " + Unhooked() + " of " + kPickSites.Length + " (no gaps, MH-6)");
+            sBracket = SaveBracket.Register("fd", 50, delegate(string kind, bool travelling) { sSaving = true; return null; },
+                delegate(object t, string kind, uint result) { SavePost(kind, result); }) ?? "ok";
+            World.OnWorldLoadStartedEventHandler += delegate { sLoading = true; };
+            World.OnWorldLoadFinishedEventHandler += delegate { OnLoadFinished(); };
+            World.OnWorldQuitEventHandler += delegate { OnQuit(); };
+            Say("atlas:fd on " + kVersion + " (Enable=" + sEnable + " " + Mode() + ", Verbose=" + sVerbose + ", MaxGroupSims=" + sMaxGroup + ", MovesPerTick=" + sPerTick
+                + "), native " + SafeSwitch("Version") + ", self-check " + (sSelfCheck > 0 ? "PASS (" + sSelfCheck + " checks)" : "FAIL") + ", hooks " + sHooksOk + "/" + sHooksAll
+                + ", pick sites " + (kPickSites.Length - Unhooked()) + "/" + kPickSites.Length + " hooked, save bracket " + sBracket
+                + ", nraas storyprogression " + (nraas ? "loaded" : "absent") + (sStandDown != null ? ", STOOD DOWN: " + sStandDown : ""));
+        }
+
+        public static void BootLate() { if (!sBooted) Boot(); }
+
+        static string Mode() { return sEnable == 1 ? "on" : sEnable == 2 ? "shadow" : sEnable == 3 ? "TEST moves" : "off"; }
+        static int SafeSwitch(string n) { try { return FarDescNative.Switch(n); } catch (Exception) { return -1; } }
+        static int Unhooked() { int n = 0; foreach (bool h in sPickHooked) if (!h) n++; return n; }
+
+        static void StandDown(string why)
+        {
+            if (sStandDown != null) return;
+            sStandDown = why;
+            Say("atlas:fd stood down: " + why);
+        }
+
+        internal static void Say(string line) { if (AtlasNative.Has(AtlasNative.kFarDesc)) { try { FarDescNative.Log(line); } catch (Exception) { } } }
+        static void Verbose(string kind, string line) { if (sVerbose == 1 && sLines.Allow(kind)) Say("atlas:fd v " + kind + " " + line); }
+        static void Inc(string c, long n) { long v; sC.TryGetValue(c, out v); sC[c] = v + n; }
+        static void Inc(string c) { Inc(c, 1); }
+        static void Refuse(string what, int code, string detail)
+        {
+            if (sLines.Allow("refuse " + what + " " + code)) Say("atlas:fd refused " + what + " reason=" + FarDescCore.Reason(code) + (detail != null ? " " + detail : ""));
+        }
+        static void Error(string step, Exception e)
+        {
+            Inc("mhErrors");
+            if (sLines.Allow("error " + step)) Say("atlas:fd ERROR step " + step + ": " + e.GetType().Name + ": " + e.Message);
+        }
+
+        static bool NraasSp()
+        {
+            foreach (Assembly a in AppDomain.CurrentDomain.GetAssemblies()) if (a.GetName().Name.StartsWith("NRaasStoryProgression")) return true;
+            return false;
+        }
+
+        // in-game self-check of the pure parts (the offline one is tools/selftest/fardesc)
+        static int SelfCheck()
+        {
+            int n = 0;
+            try
+            {
+                FarDescCore.Facets f = new FarDescCore.Facets(); f.Id = 0x123; f.CareerLevel = 7; f.Flags = FarDescCore.kFPartner;
+                ulong[] row = new ulong[8]; FarDescCore.Pack(f, row, 0);
+                FarDescCore.Facets g = FarDescCore.Unpack(row, 0);
+                if (g.Id != 0x123 || g.CareerLevel != 7 || g.Flags != FarDescCore.kFPartner) return 0; n++;
+                FarDescCore.Record r = new FarDescCore.Record(); r.GroupId = 5; r.Add(FarDescCore.kSecSims, FarDescCore.U64s(new ulong[] { 9 }));
+                byte[] b = FarDescCore.Encode(r); int why;
+                FarDescCore.Record back = FarDescCore.Decode(b, b.Length, out why);
+                if (back == null || back.GroupId != 5) return 0; n++;
+                if (FarDescCore.Crc32(new byte[] { 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39 }, 0, 9) != 0xCBF43926u) return 0; n++;
+                FarDescCore.Graph gr = new FarDescCore.Graph(); gr.AddSim(1, 10, FarDescCore.kSimHousehold); gr.AddSim(2, 20, 0); gr.AddSim(3, 30, 0); gr.AddEdge(1, 2, 1);
+                int[] reason = new int[3], group = new int[3];
+                if (gr.Compute(64, reason, group) != 1 || reason[1] != FarDescCore.kRRelated || reason[2] != FarDescCore.kOk) return 0; n++;
+            }
+            catch (Exception) { return 0; }
+            return n;
+        }
+
+        // ---- hooks (MH-5): by-id lookups; class (b) pick sites go through Pick ----
+
+        static void Hook(Type target, string method, Type[] args, Type hook, string repl, string stub)
+        {
+            sHooksAll++;
+            string why = FreezeSwap.Patch(target, method, args, hook, repl, stub);
+            if (why == null) { sHooksOk++; return; }
+            Inc("mhHookRefused");
+            Say("atlas:fd hook-refused " + (target != null ? target.Name : "?") + "." + method + ": " + why);
+        }
+
+        static void ApplyHooks()
+        {
+            Hook(typeof(SimDescription), "Find", new Type[] { typeof(ulong) }, typeof(FdHooks), "FindHook", "FindOrig");
+            Hook(typeof(Household), "Find", new Type[] { typeof(ulong) }, typeof(FdHooks), "HouseholdFindHook", "HouseholdFindOrig");
+            sHooksIn = sHooksOk == sHooksAll;
+        }
+
+        // SimDescription.Find miss path: a far Sim is loaded back (its group) when the gate is open
+        internal static SimDescription FindMiss(ulong id)
+        {
+            ulong g;
+            if (sInMove || !sSimGroup.TryGetValue(id, out g)) return null;
+            Inc("mhFindMiss");
+            int gate = Gate();
+            if (gate != FarDescCore.kOk) { Inc("mhFindGated"); Refuse("find " + id, gate, null); return null; }
+            if (Materialise(g, "find") != FarDescCore.kOk) return null;
+            Inc("mhFindLoad");
+            return FdHooks.FindOrig(id);
+        }
+
+        internal static Household HouseholdFindMiss(ulong householdId)
+        {
+            ulong g;
+            if (sInMove || !sHhGroup.TryGetValue(householdId, out g)) return null;
+            Inc("mhFindMiss");
+            int gate = Gate();
+            if (gate != FarDescCore.kOk) { Inc("mhFindGated"); Refuse("household-find " + householdId, gate, null); return null; }
+            if (Materialise(g, "household-find") != FarDescCore.kOk) return null;
+            Inc("mhFindLoad");
+            return FdHooks.HouseholdFindOrig(householdId);
+        }
+
+        // ---- gate ----
+
+        static int Gate()
+        {
+            FarDescCore.GateInput g = new FarDescCore.GateInput();
+            g.On = sEnable == 1 || sEnable == 3;
+            g.StoodDown = sStandDown != null || sDamaged || !sHooksIn || sKey == null;
+            g.SimThread = sSimThread > 0 && SafeSwitch("ThreadId") == sSimThread;
+            g.Loading = sLoading; g.Saving = sSaving;
+            try
+            {
+                g.Travel = GameStates.IsTravelling; g.Cas = GameStates.IsCasState; g.Build = GameStates.IsBuildBuyLikeState;
+                g.Live = GameStates.IsLiveState; g.Paused = Sims3.Gameplay.Gameflow.CurrentGameSpeed == Sims3.SimIFace.Gameflow.GameSpeed.Pause;
+            }
+            catch (Exception) { g.Live = false; }
+            g.StoreOk = true;
+            return FarDescCore.MoveGate(g);
+        }
+
+        // ---- MH-0: census and D0 commands ----
+
+        static FieldInfo fMiniSims, fGenSim;
+
+        // Script census of everything the heap holds per Sim (docs/045 §5 D0-a); one atlas:fd census line.
+        public static Dictionary<string, object> Census()
+        {
+            Dictionary<string, object> r = new Dictionary<string, object>();
+            int descs = 0, hhs = 0, sims = 0, pairs = 0, minis = 0, gen = 0, urn = 0, special = 0;
+            try
+            {
+                foreach (Household h in Household.sHouseholdList)
+                {
+                    hhs++; if (Special(h)) special++;
+                    foreach (SimDescription d in h.AllSimDescriptions) { descs++; if (d.CreatedSim != null) sims++; if (d.Genealogy != null) gen++; }
+                }
+                foreach (KeyValuePair<SimDescription, Dictionary<SimDescription, Relationship>> kv in Relationship.sAllRelationships) pairs += kv.Value.Count;
+                pairs /= 2;
+                if (fMiniSims == null) fMiniSims = typeof(MiniSimDescription).GetField("sMiniSims", kStat);
+                IDictionary m = fMiniSims != null ? fMiniSims.GetValue(null) as IDictionary : null;
+                minis = m != null ? m.Count : -1;
+                foreach (Urnstone u in Sims3.Gameplay.Queries.GetObjects<Urnstone>()) if (u.DeadSimsDescription != null && u.DeadSimsDescription.Household == null) urn++;
+            }
+            catch (Exception e) { Error("census", e); }
+            Inc("mhCensus");
+            r["descriptions"] = descs; r["households"] = hhs; r["special"] = special; r["sims"] = sims; r["pairs"] = pairs; r["minis"] = minis;
+            r["genealogy"] = gen; r["urnstones"] = urn; r["far"] = sSimGroup.Count; r["farGroups"] = CountGroups();
+            Say("atlas:fd census descriptions=" + descs + " households=" + hhs + " special=" + special + " sims=" + sims + " pairs=" + pairs + " minis=" + minis
+                + " genealogy=" + gen + " urnstones=" + urn + " far=" + sSimGroup.Count + " farGroups=" + CountGroups());
+            return r;
+        }
+
+        static int CountGroups() { Dictionary<ulong, bool> g = new Dictionary<ulong, bool>(); foreach (ulong v in sSimGroup.Values) g[v] = true; return g.Count; }
+
+        // D0-b (docs/045 §5): n townie households of one adult each, made by EA's own creation (Genetics.MakeSim,
+        // Household.Create, Household.Add), then the census. Test worlds only: refused with a household on screen
+        // unknown, in shadow and test modes only.
+        public static int D0Step(int n)
+        {
+            if (sEnable != 2 && sEnable != 3) { Refuse("d0step", FarDescCore.kGOff, "(Enable 2 or 3 only)"); return -1; }
+            if (Household.ActiveHousehold == null) { Refuse("d0step", FarDescCore.kGNotLive, "(no active household)"); return -1; }
+            int made = 0;
+            try
+            {
+                for (int i = 0; i < n; i++)
+                {
+                    SimDescription d = Genetics.MakeSim(CASAgeGenderFlags.Adult, i % 2 == 0 ? CASAgeGenderFlags.Male : CASAgeGenderFlags.Female, GameUtils.GetCurrentWorld(), 0xFFFFFFFFu);
+                    if (d == null) break;
+                    Household h = Household.Create();
+                    h.Add(d);
+                    made++;
+                }
+            }
+            catch (Exception e) { Error("d0step", e); }
+            Inc("mhStep");
+            Say("atlas:fd d0 step made=" + made + " of " + n);
+            Census();
+            return made;
+        }
+
+        // D0-c: k relationships per NPC description to the next k NPCs in list order (EA's Relationship.Get, create)
+        public static int D0Pairs(int k)
+        {
+            if (sEnable != 2 && sEnable != 3) { Refuse("d0pairs", FarDescCore.kGOff, "(Enable 2 or 3 only)"); return -1; }
+            List<SimDescription> npc = new List<SimDescription>();
+            Household act = Household.ActiveHousehold;
+            if (act == null) { Refuse("d0pairs", FarDescCore.kGNotLive, "(no active household)"); return -1; }
+            foreach (Household h in Household.sHouseholdList) if (h != act && !Special(h)) foreach (SimDescription d in h.AllSimDescriptions) npc.Add(d);
+            int made = 0;
+            try
+            {
+                for (int i = 0; i < npc.Count; i++)
+                    for (int j = 1; j <= k && i + j < npc.Count; j++)
+                        if (Relationship.Get(npc[i], npc[i + j], false) == null && Relationship.Get(npc[i], npc[i + j], true) != null) made++;
+            }
+            catch (Exception e) { Error("d0pairs", e); }
+            Say("atlas:fd d0 pairs made=" + made + " k=" + k + " npc=" + npc.Count);
+            Census();
+            return made;
+        }
+
+        // ---- MH-2: related set R, far groups, pin reasons ----
+
+        static bool Special(Household h)
+        {
+            return h.IsSpecialHousehold || h.IsServiceNpcHousehold || h.IsTouristHousehold || h.IsPreviousTravelerHousehold || h.IsPetHousehold
+                || h.IsAlienHousehold || h.IsMermaidHousehold || h.IsServobotHousehold || h.IsTravelHousehold || h.IsFutureDescendantHousehold;
+        }
+
+        static bool HasInventory(Household h)
+        {
+            try
+            {
+                if (h.SharedFamilyInventory != null && h.SharedFamilyInventory.Inventory != null && !h.SharedFamilyInventory.Inventory.IsEmpty) return true;
+                if (h.SharedFridgeInventory != null && h.SharedFridgeInventory.Inventory != null && !h.SharedFridgeInventory.Inventory.IsEmpty) return true;
+            }
+            catch (Exception) { return true; }  // unknown: keep resident
+            return false;
+        }
+
+        static SimDescription GenSim(Genealogy g)
+        {
+            if (g == null) return null;
+            if (fGenSim == null) fGenSim = typeof(Genealogy).GetField("mSim", kInst);  // the field, never the getter (it calls Find)
+            return fGenSim != null ? fGenSim.GetValue(g) as SimDescription : null;
+        }
+
+        sealed class Pass
+        {
+            public FarDescCore.Graph G = new FarDescCore.Graph();
+            public int[] Reason, Group; public int Groups;
+            public Dictionary<ulong, Household> Hh = new Dictionary<ulong, Household>();
+            public Dictionary<ulong, SimDescription> Desc = new Dictionary<ulong, SimDescription>();
+        }
+
+        // One R pass over EA's roots (sim thread, no yield). null when the active household is unknown (all resident).
+        static Pass Compute()
+        {
+            Household act = Household.ActiveHousehold;
+            if (act == null) return null;
+            SimDescription selected = null;
+            try { if (PlumbBob.SelectedActor != null) selected = PlumbBob.SelectedActor.SimDescription; } catch (Exception) { }
+            Pass p = new Pass();
+            foreach (Household h in Household.sHouseholdList)
+            {
+                bool special = Special(h), home = h.LotHome != null, inv = !special && HasInventory(h);
+                if (special) p.G.SpecialHousehold(h.HouseholdId);
+                p.Hh[h.HouseholdId] = h;
+                foreach (SimDescription d in h.AllSimDescriptions)
+                {
+                    int f = 0;
+                    if (h == act) f |= FarDescCore.kSimHousehold;
+                    if (d == selected) f |= FarDescCore.kSimSelected;
+                    if (d.CreatedSim != null) f |= FarDescCore.kSimInstantiated;
+                    if (home) f |= FarDescCore.kSimHomeLot;
+                    if (inv) f |= FarDescCore.kSimInventory;
+                    if (d.AssignedRole != null) f |= FarDescCore.kSimPinned;
+                    p.G.AddSim(d.SimDescriptionId, h.HouseholdId, f);
+                    p.Desc[d.SimDescriptionId] = d;
+                }
+            }
+            foreach (KeyValuePair<SimDescription, Dictionary<SimDescription, Relationship>> kv in Relationship.sAllRelationships)
+                foreach (SimDescription o in kv.Value.Keys)
+                    if (kv.Key.SimDescriptionId < o.SimDescriptionId) p.G.AddEdge(kv.Key.SimDescriptionId, o.SimDescriptionId, FarDescCore.kEdgeRelationship);
+            foreach (SimDescription d in p.Desc.Values)
+            {
+                Genealogy gn = d.Genealogy;
+                if (gn != null)
+                {
+                    foreach (Genealogy x in gn.Parents) { SimDescription s = GenSim(x); if (s != null) p.G.AddEdge(d.SimDescriptionId, s.SimDescriptionId, FarDescCore.kEdgeGenealogy); }
+                    foreach (Genealogy x in gn.Children) { SimDescription s = GenSim(x); if (s != null) p.G.AddEdge(d.SimDescriptionId, s.SimDescriptionId, FarDescCore.kEdgeGenealogy); }
+                    SimDescription sp = GenSim(gn.Spouse); if (sp != null) p.G.AddEdge(d.SimDescriptionId, sp.SimDescriptionId, FarDescCore.kEdgeGenealogy);
+                }
+                Occupation oc = d.Occupation;
+                if (oc != null)
+                {
+                    if (oc.Boss != null) p.G.AddEdge(d.SimDescriptionId, oc.Boss.SimDescriptionId, FarDescCore.kEdgeCoworker);
+                    if (oc.Coworkers != null) foreach (SimDescription c in oc.Coworkers) if (c != null) p.G.AddEdge(d.SimDescriptionId, c.SimDescriptionId, FarDescCore.kEdgeCoworker);
+                }
+                if (d.Partner != null) p.G.AddEdge(d.SimDescriptionId, d.Partner.SimDescriptionId, FarDescCore.kEdgeRelationship);
+            }
+            foreach (Urnstone u in Sims3.Gameplay.Queries.GetObjects<Urnstone>())
+            {
+                SimDescription dd = u.DeadSimsDescription;
+                if (dd != null && dd.Household == null) p.G.AddSim(dd.SimDescriptionId, 0, FarDescCore.kSimPinned);  // a physical object holds it
+            }
+            p.Reason = new int[p.G.Count]; p.Group = new int[p.G.Count];
+            p.Groups = p.G.Compute(sMaxGroup, p.Reason, p.Group);
+            return p;
+        }
+
+        // Shadow pass (all modes but off): sizes of R by rule, far Sims and groups; one line per sim hour.
+        public static string Shadow()
+        {
+            if (sEnable < 1) return "off";
+            Pass p;
+            try { p = Compute(); }
+            catch (Exception e) { Error("shadow", e); return "error"; }
+            Inc("mhShadowPasses");
+            if (p == null) { sLastPass = "unknown-scope (no active household): all resident"; Say("atlas:fd shadow " + sLastPass); return sLastPass; }
+            int[] by = new int[64];
+            int far = 0;
+            for (int i = 0; i < p.Reason.Length; i++) { if (p.Reason[i] == FarDescCore.kOk) far++; else if (p.Reason[i] < by.Length) by[p.Reason[i]]++; }
+            sC["mhRSize"] = p.Reason.Length - far; sC["mhFarSims"] = far; sC["mhFarGroups"] = p.Groups;
+            sC["mhPinned"] = by[FarDescCore.kRPinned]; sC["mhGroupTooBig"] = by[FarDescCore.kRGroupTooBig];
+            string rules = "";
+            for (int c = 1; c < by.Length; c++) if (by[c] > 0) rules += " " + FarDescCore.Reason(c) + "=" + by[c];
+            sLastPass = "sims=" + p.Reason.Length + " r=" + (p.Reason.Length - far) + " far=" + far + " groups=" + p.Groups + " unknownEdges=" + p.G.UnknownEdges + " stored=" + sSimGroup.Count + rules;
+            Say("atlas:fd shadow " + sLastPass);
+            return sLastPass;
+        }
+
+        // ---- MH-4: evict and materialise ----
+
+        // EA's managed export / import of an IExportableContent (ScriptCore.DownloadContent, private, through reflection)
+        static object sDc; static MethodInfo sExport, sImport;
+        static bool DcReady()
+        {
+            if (sExport != null && sImport != null) return true;
+            sDc = AppDomain.CurrentDomain.GetData("DownloadContent");
+            if (sDc == null) return false;
+            sExport = sDc.GetType().GetMethod("ExportManagedContent", kInst);
+            sImport = sDc.GetType().GetMethod("ImportManagedContent", kInst);
+            return sExport != null && sImport != null;
+        }
+
+        // A group of households and the pairs between them, as EA's export stream (HouseholdContents' shape without the
+        // inventories: far households have none, HasInventory keeps those resident).
+        sealed class GroupContent : IExportableContent
+        {
+            public List<Household> Hh = new List<Household>();
+            public bool Detached;  // import: households not added to the list (the dry import of the fidelity check)
+            public bool ExportContent(ResKeyTable rk, ObjectIdTable oid, IPropertyStreamWriter w)
+            {
+                w.WriteInt32(kChildCount, Hh.Count);
+                Dictionary<ulong, SimDescription> all = new Dictionary<ulong, SimDescription>();
+                for (int i = 0; i < Hh.Count; i++)
+                {
+                    IPropertyStreamWriter c = w.CreateChild((uint)i);
+                    if (!Hh[i].ExportContent(rk, oid, c)) return false;
+                    w.CommitChild();
+                    foreach (SimDescription d in Hh[i].AllSimDescriptions) all[d.SimDescriptionId] = d;
+                }
+                int n = 0;
+                foreach (SimDescription d in all.Values)
+                {
+                    Dictionary<SimDescription, Relationship> inner;
+                    if (!Relationship.sAllRelationships.TryGetValue(d, out inner)) continue;
+                    foreach (KeyValuePair<SimDescription, Relationship> kv in inner)
+                    {
+                        SimDescription o = kv.Key;
+                        if (o.Household == d.Household || d.SimDescriptionId > o.SimDescriptionId || !all.ContainsKey(o.SimDescriptionId)) continue;  // same household: in its own export
+                        IPropertyStreamWriter c = w.CreateChild(kPairBase + (uint)n++);
+                        c.WriteUint64(kPairA, d.SimDescriptionId); c.WriteUint64(kPairB, o.SimDescriptionId);
+                        kv.Value.ExportContent(rk, oid, c);
+                        w.CommitChild();
+                    }
+                }
+                w.WriteInt32(kPairCount, n);
+                return true;
+            }
+            public bool ImportContent(ResKeyTable rk, ObjectIdTable oid, IPropertyStreamReader r)
+            {
+                int count, pairs;
+                r.ReadInt32(kChildCount, out count, 0);
+                Dictionary<ulong, SimDescription> all = new Dictionary<ulong, SimDescription>();
+                bool travel = Household.IsTravelImport;
+                Household.IsTravelImport = true;  // EA's id rule of a travel import: ids kept (Household.Members.ImportContent)
+                try
+                {
+                    for (int i = 0; i < count; i++)
+                    {
+                        IPropertyStreamReader c = r.GetChild((uint)i);
+                        if (c == null) return false;
+                        Household h = Household.Create(false);
+                        Hh.Add(h);
+                        if (!h.ImportContent(rk, oid, c)) return false;
+                        foreach (SimDescription d in h.AllSimDescriptions) all[d.SimDescriptionId] = d;
+                    }
+                }
+                finally { Household.IsTravelImport = travel; }
+                r.ReadInt32(kPairCount, out pairs, 0);
+                for (int j = 0; j < pairs; j++)
+                {
+                    IPropertyStreamReader c = r.GetChild(kPairBase + (uint)j);
+                    ulong a, b; SimDescription da, db;
+                    if (c == null || !c.ReadUint64(kPairA, out a, 0) || !c.ReadUint64(kPairB, out b, 0) || !all.TryGetValue(a, out da) || !all.TryGetValue(b, out db)) return false;
+                    Relationship rel = Relationship.Get(da, db, true);
+                    if (rel == null) return false;
+                    rel.ImportContent(rk, oid, c);
+                }
+                return true;
+            }
+        }
+
+        static bool Export(GroupContent g, out byte[] keys, out ulong[] ids, out byte[] script)
+        {
+            keys = null; ids = null; script = null;
+            if (!DcReady()) return false;
+            object[] a = { g, null, null, null };
+            if (!(bool)sExport.Invoke(sDc, a)) return false;
+            ResKeyTable rk = a[1] as ResKeyTable; ObjectIdTable oid = a[2] as ObjectIdTable; MemoryStream ms = a[3] as MemoryStream;
+            if (rk == null || oid == null || ms == null) return false;
+            keys = rk.ByteArray; ids = oid.ObjectIdArray; script = ms.ToArray();
+            return keys != null && ids != null && script != null;
+        }
+
+        static bool Import(GroupContent g, byte[] keys, ulong[] ids, byte[] script)
+        {
+            if (!DcReady()) return false;
+            return (bool)sImport.Invoke(sDc, new object[] { g, keys, ids, script });
+        }
+
+        // fidelity census of a group (sorted by Sim id): what a lossy export would change
+        static string GroupCensus(List<Household> hh)
+        {
+            List<string> rows = new List<string>();
+            int pairs = 0;
+            Dictionary<ulong, bool> ids = new Dictionary<ulong, bool>();
+            foreach (Household h in hh) foreach (SimDescription d in h.AllSimDescriptions) ids[d.SimDescriptionId] = true;
+            foreach (Household h in hh)
+            {
+                rows.Add("h" + h.AllSimDescriptions.Count + "f" + h.FamilyFunds);
+                foreach (SimDescription d in h.AllSimDescriptions)
+                {
+                    Occupation o = d.Occupation;
+                    int skills = 0; try { foreach (Sims3.Gameplay.Skills.Skill s in d.SkillManager.List) if (s != null) skills++; } catch (Exception) { skills = -1; }
+                    int traits = 0; try { foreach (Trait t in d.TraitManager.List) if (t != null) traits++; } catch (Exception) { traits = -1; }
+                    rows.Add(d.SimDescriptionId.ToString("x16") + " a" + (uint)d.Age + " g" + (uint)d.Gender + " s" + (uint)d.Species + " t" + traits + " k" + skills
+                        + " o" + (o != null ? ((ulong)o.Guid).ToString() + "/" + o.CareerLevel : "-") + " c" + d.CelebrityLevel + " x" + (uint)d.OccultManager.CurrentOccultTypes);
+                    Dictionary<SimDescription, Relationship> inner;
+                    if (Relationship.sAllRelationships.TryGetValue(d, out inner)) foreach (SimDescription x in inner.Keys) if (ids.ContainsKey(x.SimDescriptionId)) pairs++;
+                }
+            }
+            rows.Sort(StringComparer.Ordinal);
+            return string.Join(";", rows.ToArray()) + "|p" + pairs;
+        }
+
+        static void Dispose(List<Household> hh, bool listed)
+        {
+            foreach (Household h in hh)
+            {
+                if (h == null) continue;
+                while (h.AllSimDescriptions.Count > 0)
+                {
+                    SimDescription d = h.AllSimDescriptions[0];
+                    h.Remove(d);  // EA's emigration step; the last Remove moves out and destroys the household (dispose next tick)
+                    d.Dispose(true, false, false);  // no mini added; an existing mini stays (MiniSimDescription.Find unchanged)
+                }
+                if (listed) Household.sHouseholdList.Remove(h);  // now, not at the deferred dispose (docs/361 C6: a save in between)
+                else { try { h.Destroy(); } catch (Exception) { } }
+            }
+        }
+
+        static FarDescCore.Facets FacetsOf(SimDescription d, Household h)
+        {
+            FarDescCore.Facets f = new FarDescCore.Facets();
+            f.Id = d.SimDescriptionId; f.HomeLot = h.LotHome != null ? h.LotHome.LotId : 0;
+            f.AgeGenderSpecies = (uint)d.Age | (uint)d.Gender | (uint)d.Species;
+            try { f.Occult = (uint)d.OccultManager.CurrentOccultTypes; } catch (Exception) { }
+            Occupation o = d.Occupation;
+            if (o != null) { f.CareerKey = FarDescCore.Key32(o.Guid.ToString()); f.CareerLevel = o.CareerLevel; f.Flags |= FarDescCore.kFEmployed; }
+            f.Celebrity = (int)d.CelebrityLevel;
+            try { foreach (Trait t in d.TraitManager.List) if (t != null) FarDescCore.SetTrait(ref f, (ulong)t.Guid); } catch (Exception) { }
+            if (d.Partner != null) f.Flags |= FarDescCore.kFPartner;
+            if (d.IsPregnant) f.Flags |= FarDescCore.kFPregnant;
+            if (d.IsDead) f.Flags |= FarDescCore.kFDead;
+            if (d.IsFemale) f.Flags |= FarDescCore.kFFemale;
+            f.World = FarDescCore.Key32(d.HomeWorld.ToString());
+            f.HouseholdKey = (uint)h.HouseholdId;
+            f.Stamp = SimClock.CurrentTicks;
+            return f;
+        }
+
+        // Evicts one far group. kOk or the reason it was refused; nothing in the game changes on a refusal.
+        static int Evict(Pass p, int group, out ulong gid)
+        {
+            gid = 0;
+            bool removing = false;
+            int gate = Gate();
+            if (gate != FarDescCore.kOk) return gate;
+            GroupContent gc = new GroupContent();
+            List<ulong> simIds = new List<ulong>(), hhIds = new List<ulong>();
+            List<ulong> facets = new List<ulong>();
+            for (int i = 0; i < p.Group.Length; i++)
+            {
+                if (p.Group[i] != group) continue;
+                ulong hid = p.G.Household(i);
+                Household h;
+                if (hid == 0 || !p.Hh.TryGetValue(hid, out h)) return FarDescCore.kRPinned;  // an urnstone ghost cannot leave
+                if (!gc.Hh.Contains(h)) { gc.Hh.Add(h); hhIds.Add(hid); }
+            }
+            if (hhIds.Count == 0) return FarDescCore.kMNotFound;
+            gid = hhIds[0];  // group id = the first household's id (stable: ids are restored at materialise)
+            foreach (Household h in gc.Hh)
+                foreach (SimDescription d in h.AllSimDescriptions)
+                {
+                    if (d.CreatedSim != null || h == Household.ActiveHousehold) return FarDescCore.kRHousehold;  // re-checked now, never trusted from the pass
+                    simIds.Add(d.SimDescriptionId);
+                    ulong[] row = new ulong[8]; FarDescCore.Pack(FacetsOf(d, h), row, 0); facets.AddRange(row);
+                }
+            sInMove = true;
+            try
+            {
+                byte[] keys, script; ulong[] ids;
+                if (!Export(gc, out keys, out ids, out script)) return FarDescCore.kMExport;
+                // fidelity: a dry import into detached households must give the same census
+                string before = GroupCensus(gc.Hh);
+                GroupContent copy = new GroupContent(); copy.Detached = true;
+                bool imported = false;
+                try { imported = Import(copy, keys, ids, script); }
+                catch (Exception e) { Error("fidelity-import", e); }
+                string after = imported ? GroupCensus(copy.Hh) : "import failed";
+                Dispose(copy.Hh, false);
+                if (before != after) { Verbose("fidelity", "group " + gid.ToString("x16") + " before " + before + " after " + after); return FarDescCore.kMFidelity; }
+                FarDescCore.Record rec = new FarDescCore.Record(); rec.GroupId = gid; rec.Stamp = SimClock.CurrentTicks;
+                rec.WorldKey = FarDescCore.Key32(GameUtils.GetCurrentWorld().ToString());
+                rec.Add(FarDescCore.kSecSims, FarDescCore.U64s(simIds));
+                rec.Add(FarDescCore.kSecFacets, FarDescCore.U64s(facets));
+                rec.Add(FarDescCore.kSecHousehold, FarDescCore.HouseholdSection(gid, keys, ids, script));
+                rec.Add(FarDescCore.kSecUpkeep, FarDescCore.U64s(hhIds));
+                byte[] bytes = FarDescCore.Encode(rec);
+                if (bytes == null) return FarDescCore.kMFrame;
+                int rc = FarDescNative.Put(sKey, gid, bytes, bytes.Length);
+                if (rc != 0) { Inc("mhStoreFail"); Verbose("store", "put rc " + rc); return FarDescCore.kMStorePut; }
+                byte[] back = ReadRecord(gid);
+                if (back == null || back.Length != bytes.Length || FarDescCore.Crc32(back, 0, back.Length) != FarDescCore.Crc32(bytes, 0, bytes.Length))
+                { Inc("mhStoreFail"); FarDescNative.Drop(sKey, gid); return FarDescCore.kMStoreGet; }
+                Inc("mhStorePut"); Inc("mhStoreBytes", bytes.Length);
+                // point of no return: EA's removal. A fault here leaves a half-removed group: the store stands down.
+                foreach (Household h in gc.Hh) { sEvicted.Add(new WeakReference(h)); foreach (SimDescription d in h.AllSimDescriptions) sEvicted.Add(new WeakReference(d)); }
+                removing = true;
+                try { Dispose(gc.Hh, true); }
+                catch (Exception e) { sDamaged = true; Error("evict-remove", e); StandDown("damaged: evict removal threw (group " + gid.ToString("x16") + ", record kept)"); }
+                IndexAdd(gid, simIds, hhIds, facets);
+                Inc("mhEvict"); Inc("mhEvictSims", simIds.Count);
+                Say("atlas:fd evict group=" + gid.ToString("x16") + " households=" + hhIds.Count + " sims=" + simIds.Count + " bytes=" + bytes.Length);
+                return sDamaged ? FarDescCore.kMRemove : FarDescCore.kOk;
+            }
+            catch (Exception e) { Error("evict", e); if (removing) { sDamaged = true; StandDown("damaged: evict threw after the removal began (record kept)"); return FarDescCore.kMRemove; } FarDescNative.Drop(sKey, gid); return FarDescCore.kMRollback; }
+            finally { sInMove = false; }
+        }
+
+        static byte[] ReadRecord(ulong gid)
+        {
+            int n = FarDescNative.GetLen(sKey, gid);
+            if (n <= 0) return null;
+            byte[] b = new byte[n];
+            return FarDescNative.GetCopy(b) == n ? b : null;
+        }
+
+        static void IndexAdd(ulong gid, List<ulong> sims, List<ulong> hhs, List<ulong> facets)
+        {
+            for (int i = 0; i < sims.Count; i++)
+            {
+                sSimGroup[sims[i]] = gid;
+                int row;
+                if (!sFacetRow.TryGetValue(sims[i], out row))
+                {
+                    if (sFreeRows.Count > 0) { row = sFreeRows[sFreeRows.Count - 1]; sFreeRows.RemoveAt(sFreeRows.Count - 1); }
+                    else { row = sFacetWords.Count / 8; for (int w = 0; w < 8; w++) sFacetWords.Add(0); }
+                    sFacetRow[sims[i]] = row;
+                }
+                for (int w = 0; w < 8; w++) sFacetWords[row * 8 + w] = facets[i * 8 + w];
+            }
+            foreach (ulong h in hhs) sHhGroup[h] = gid;
+            sC["mhStoreRecords"] = CountGroups();
+        }
+
+        static void IndexRemove(ulong gid)
+        {
+            List<ulong> gone = new List<ulong>();
+            foreach (KeyValuePair<ulong, ulong> kv in sSimGroup) if (kv.Value == gid) gone.Add(kv.Key);
+            foreach (ulong s in gone) { sSimGroup.Remove(s); int row; if (sFacetRow.TryGetValue(s, out row)) { sFacetRow.Remove(s); sFreeRows.Add(row); } }
+            gone.Clear();
+            foreach (KeyValuePair<ulong, ulong> kv in sHhGroup) if (kv.Value == gid) gone.Add(kv.Key);
+            foreach (ulong h in gone) sHhGroup.Remove(h);
+            sC["mhStoreRecords"] = CountGroups();
+        }
+
+        static FieldInfo fHhId, fHhCounter;
+
+        // Loads one group back. kOk or why not; on a failure nothing stays half-imported and the record is kept.
+        static int Materialise(ulong gid, string why)
+        {
+            int gate = Gate();
+            if (gate != FarDescCore.kOk) return gate;
+            sInMove = true;
+            GroupContent gc = new GroupContent();
+            try
+            {
+                byte[] b = ReadRecord(gid);
+                if (b == null) { Inc("mhMaterialiseFail"); Refuse("materialise " + gid.ToString("x16"), FarDescCore.kMStoreGet, why); return FarDescCore.kMStoreGet; }
+                Inc("mhStoreGet");
+                int bad; FarDescCore.Record rec = FarDescCore.Decode(b, b.Length, out bad);
+                if (rec == null) { Inc("mhMaterialiseFail"); Refuse("materialise " + gid.ToString("x16"), bad, why); return bad; }
+                ulong hhSection; byte[] keys, script; ulong[] ids;
+                ulong[] hhIds = FarDescCore.ToU64s(rec.First(FarDescCore.kSecUpkeep));
+                if (!FarDescCore.ReadHouseholdSection(rec.First(FarDescCore.kSecHousehold), out hhSection, out keys, out ids, out script) || hhIds == null)
+                { Inc("mhMaterialiseFail"); return FarDescCore.kMFrame; }
+                foreach (ulong s in FarDescCore.ToU64s(rec.First(FarDescCore.kSecSims)) ?? new ulong[0])
+                    if (FdHooks.FindOrig(s) != null) { Inc("mhMaterialiseFail"); Refuse("materialise " + gid.ToString("x16"), FarDescCore.kMIdClash, "sim " + s.ToString("x16")); return FarDescCore.kMIdClash; }
+                if (!Import(gc, keys, ids, script) || gc.Hh.Count != hhIds.Length) throw new InvalidOperationException("import returned false or " + gc.Hh.Count + " of " + hhIds.Length + " households");
+                // household ids as they were (Create gave new ones): Find by id and saved references stay right
+                if (fHhId == null) { fHhId = typeof(Household).GetField("mHouseholdId", kInst); fHhCounter = typeof(Household).GetField("sHouseholdIdCounter", kStat); }
+                for (int i = 0; i < gc.Hh.Count; i++)
+                {
+                    fHhId.SetValue(gc.Hh[i], hhIds[i]);
+                    if (fHhCounter != null && Convert.ToUInt64(fHhCounter.GetValue(null)) <= hhIds[i]) fHhCounter.SetValue(null, Convert.ChangeType(hhIds[i] + 1, fHhCounter.FieldType));
+                }
+                Upkeep(gc.Hh, rec.Stamp);
+                foreach (Household h in gc.Hh) if (!Household.sHouseholdList.Contains(h)) Household.sHouseholdList.Add(h);  // one step, no yield since the import
+                FarDescNative.Drop(sKey, gid);
+                IndexRemove(gid);
+                int sims = 0; foreach (Household h in gc.Hh) sims += h.AllSimDescriptions.Count;
+                Inc("mhMaterialise"); Inc("mhMaterialiseSims", sims);
+                Say("atlas:fd materialise group=" + gid.ToString("x16") + " households=" + gc.Hh.Count + " sims=" + sims + " why=" + why + " days=" + FarDescCore.DaysCrossed(rec.Stamp, SimClock.CurrentTicks, 0));
+                return FarDescCore.kOk;
+            }
+            catch (Exception e)
+            {
+                Error("materialise", e); Inc("mhMaterialiseFail"); Inc("mhRollback");
+                foreach (Household h in gc.Hh) Household.sHouseholdList.Remove(h);
+                try { Dispose(gc.Hh, false); } catch (Exception e2) { sDamaged = true; Error("materialise-rollback", e2); StandDown("damaged: materialise rollback threw"); }
+                return FarDescCore.kMImport;
+            }
+            finally { sInMove = false; }
+        }
+
+        // ---- MH-7: closed forms applied at materialisation ----
+
+        static PropertyInfo pAgingYears; static FieldInfo fAgingYears;
+
+        // Aging: every day callback EA ran while the group was away adds 1 / SimDaysPerAgingYear to each aging state
+        // (AgingManager.DayPassedCallback); a transition that fell due runs at EA's next callback [inferred: the add
+        // branch read, the transition branch not]. Pairs between members decay as EA's daily pass would (DecayPairs).
+        static void Upkeep(List<Household> hh, long stamp)
+        {
+            long now = SimClock.CurrentTicks, days = FarDescCore.DaysCrossed(stamp, now, 0);
+            if (days <= 0) return;
+            Inc("mhUpkeepDays", days);
+            float perDay = 0f;
+            try { perDay = 1f / AgingManager.Singleton.SimDaysPerAgingYear; } catch (Exception) { }
+            foreach (Household h in hh)
+                foreach (SimDescription d in h.AllSimDescriptions)
+                {
+                    object st = d.AgingState;
+                    if (st == null || perDay <= 0f) continue;
+                    if (pAgingYears == null && fAgingYears == null)
+                    {
+                        pAgingYears = st.GetType().GetProperty("AgingYearsPassedSinceLastTransition", kInst);
+                        if (pAgingYears == null || !pAgingYears.CanWrite) { pAgingYears = null; fAgingYears = st.GetType().GetField("AgingYearsPassedSinceLastTransition", kInst); }
+                    }
+                    if (pAgingYears != null) pAgingYears.SetValue(st, (float)pAgingYears.GetValue(st, null) + perDay * days, null);
+                    else if (fAgingYears != null) fAgingYears.SetValue(st, (float)fAgingYears.GetValue(st) + perDay * days);
+                }
+            DecayPairs(hh, days);
+        }
+
+        static FieldInfo fGenie;
+        static bool Genie(Relationship r)
+        {
+            if (fGenie == null) fGenie = typeof(Relationship).GetField("mIsGenieWishRelationship", kInst);
+            return fGenie == null || (bool)fGenie.GetValue(r);  // field missing: treat as a skipped pair (no decay)
+        }
+
+        // EA's DecayAll for a pair of NPCs without Sim objects, k days: pairs that EA's pass skips are skipped (long
+        // distance friend, boarding school, genie wish, a state younger than its hold time); liking above 0 falls by
+        // (STC decay + LTR decay) x the NPC multiplier per day, through EA's own UpdateLiking (which moves the LTR state).
+        // Not done (inferred harmless for Sims nobody sees, docs/045 §3.5 open): the super-friendly skip, the
+        // learn-info step for blood relatives, romance visibility decay, the distant-friend bit.
+        static void DecayPairs(List<Household> hh, long days)
+        {
+            Dictionary<ulong, SimDescription> mine = new Dictionary<ulong, SimDescription>();
+            foreach (Household h in hh) foreach (SimDescription d in h.AllSimDescriptions) mine[d.SimDescriptionId] = d;
+            foreach (SimDescription d in mine.Values)
+            {
+                Dictionary<SimDescription, Relationship> inner;
+                if (!Relationship.sAllRelationships.TryGetValue(d, out inner)) continue;
+                foreach (KeyValuePair<SimDescription, Relationship> kv in inner)
+                {
+                    SimDescription o = kv.Key; Relationship r = kv.Value;
+                    if (d.SimDescriptionId >= o.SimDescriptionId || !mine.ContainsKey(o.SimDescriptionId)) continue;
+                    try
+                    {
+                        if (Genie(r) || d.TraitManager.HasElement(TraitNames.LongDistanceFriend) || o.TraitManager.HasElement(TraitNames.LongDistanceFriend)
+                            || d.IsEnrolledInBoardingSchool() || o.IsEnrolledInBoardingSchool()) continue;
+                        for (long k = 0; k < days && r.LTR.Liking > 0f; k++)
+                        {
+                            float step = (STCData.Get(r.STC.CurrentSTC).LTRDecayFromAbove + LTRData.Get(r.LTR.CurrentLTR).LTRDecayFromAbove) * SocialComponent.NPCRelationshipDecayMultiplier;
+                            r.LTR.UpdateLiking(step);
+                            if (r.LTR.Liking < 0f) r.LTR.SetLiking(0f);
+                        }
+                        Inc("mhUpkeepPairs");
+                    }
+                    catch (Exception e) { Error("decay", e); }
+                }
+            }
+        }
+
+        // ---- MH-6: class (b) picks over the full pool ----
+
+        sealed class PickSource : FarDescCore.IPickSource
+        {
+            public IList<SimDescription> Residents; public Predicate<SimDescription> Test; public SimDescription Chosen;
+            public int Rand(int n) { return RandomUtil.GetInt(0, n - 1); }
+            public bool AcceptResident(int i) { bool ok = Test(Residents[i]); if (ok) Chosen = Residents[i]; return ok; }
+            public bool AcceptFar(ulong id)
+            {
+                ulong g;
+                if (!sSimGroup.TryGetValue(id, out g) || Materialise(g, "pick") != FarDescCore.kOk) { Inc("mhPickFallback"); return false; }
+                SimDescription d = FdHooks.FindOrig(id);
+                bool ok = d != null && Test(d);
+                if (ok) Chosen = d;
+                return ok;
+            }
+        }
+
+        // For a class (b) site hook: uniform pick over EA's resident candidates plus every far Sim whose facets pass the
+        // site's superset filter; EA's own test decides every drawn candidate (far ones after they are loaded back).
+        public static SimDescription Pick(int site, IList<SimDescription> residents, FarDescCore.FacetFilter filter, Predicate<SimDescription> eaTest)
+        {
+            Inc("mhPick");
+            List<ulong> far = new List<ulong>();
+            if (filter != null && sSimGroup.Count > 0)
+            {
+                ulong[] row = new ulong[8];
+                foreach (KeyValuePair<ulong, int> kv in sFacetRow)
+                {
+                    for (int w = 0; w < 8; w++) row[w] = sFacetWords[kv.Value * 8 + w];
+                    if (filter.Accepts(FarDescCore.Unpack(row, 0))) far.Add(kv.Key);
+                }
+            }
+            else if (filter == null && sSimGroup.Count > 0) { Inc("mhUnhookedPick"); Refuse("pick " + (site >= 0 && site < kPickSites.Length ? kPickSites[site] : "?"), FarDescCore.kPNoFacets, null); }
+            PickSource src = new PickSource { Residents = residents, Test = eaTest };
+            FarDescCore.PickResult r = FarDescCore.Pick(residents.Count, far, src, new int[residents.Count + far.Count]);
+            Inc("mhPickFar", r.FarLoads); Inc("mhPickFarRejected", r.FarRejected);
+            return r.Found ? src.Chosen : null;
+        }
+
+        // ---- the evictor task, load, save, quit ----
+
+        static void OnLoadFinished()
+        {
+            sLoading = false;
+            if (sEnable < 1) return;
+            IndexReset();
+            try { sKey = LoadSaveManager.GetCurrentGameGuid().ToString("x16"); } catch (Exception) { sKey = null; }
+            if (sKey == null || sKey == "0000000000000000") { Say("atlas:fd load: no game guid, store closed this session"); sKey = null; }
+            if (sKey != null && sEnable != 2)
+            {
+                int n = FarDescNative.Begin(sKey);
+                int loaded = 0, bad = 0;
+                if (n > 0) n = FarDescNative.Scan(sKey);
+                for (int i = 0; i < n; i++)
+                {
+                    ulong gid = FarDescNative.ScanId(i);
+                    int sims = FarDescNative.FacetLoad(sKey, gid);
+                    if (sims <= 0) { bad++; continue; }
+                    List<ulong> ids = new List<ulong>(), facets = new List<ulong>();
+                    for (int s = 0; s < sims; s++) { ids.Add(FarDescNative.FacetWord(s, 0)); for (int w = 0; w < 8; w++) facets.Add(FarDescNative.FacetWord(s, w)); }
+                    // household ids of the group are in the record only; the facet's household key (low 32 bits) finds them
+                    List<ulong> hh = new List<ulong>();
+                    for (int s = 0; s < sims; s++) { ulong k = facets[s * 8 + 6] >> 32; if (!hh.Contains(k)) hh.Add(k); }
+                    IndexAdd(gid, ids, hh, facets);
+                    loaded++;
+                }
+                Say("atlas:fd load key=" + sKey + " begin=" + n + " records=" + loaded + " bad=" + bad + " sims=" + sSimGroup.Count + " kb=" + (n > 0 ? FarDescNative.Bytes(sKey) : 0));
+            }
+            sTask = new FarDescTask();
+            Simulator.AddObject(sTask);
+        }
+
+        static void SavePost(string kind, uint result)
+        {
+            sSaving = false;
+            if (sEnable < 1 || sEnable == 2 || sKey == null || result != 0) return;
+            string now = sKey;
+            try { now = LoadSaveManager.GetCurrentGameGuid().ToString("x16"); } catch (Exception) { }
+            if (now != sKey) Say("atlas:fd save key changed " + kind + ": " + sKey + " -> " + now + " (Save As): the store moves to the new key");
+            int rc = FarDescNative.Commit(sKey, now);
+            if (rc == 0) sKey = now;
+            if (rc == 0) Inc("mhSaveWrites"); else { Inc("mhSaveFail"); Say("atlas:fd save commit rc=" + rc + " (" + kind + ")"); }
+        }
+
+        static void IndexReset()
+        {
+            sSimGroup.Clear(); sHhGroup.Clear(); sFacetRow.Clear(); sFacetWords.Clear(); sFreeRows.Clear(); sEvicted.Clear();
+            sC["mhStoreRecords"] = 0;
+        }
+
+        static void OnQuit()
+        {
+            if (sTask != null) { sTask.Running = false; sTask = null; }
+            IndexReset(); sKey = null; sLastPass = "none"; sLines.Reset();
+            Inc("mhQuitReset");
+        }
+
+        // weak references of evicted objects still alive after collections ran (checked hourly, no forced GC)
+        static void CheckEvicted()
+        {
+            int alive = 0;
+            for (int i = sEvicted.Count - 1; i >= 0; i--) { if (sEvicted[i].IsAlive) alive++; else sEvicted.RemoveAt(i); }
+            sC["mhEvictLeft"] = alive;
+            if (alive > 0 && sLines.Allow("evict-left")) Say("atlas:fd evict-left " + alive + " evicted object(s) still referenced");
+        }
+
+        public class FarDescTask : Task
+        {
+            public bool Running = true;
+            public override void Simulate()
+            {
+                long nextHour = 0;
+                while (Running)
+                {
+                    try
+                    {
+                        long now = SimClock.CurrentTicks;
+                        if (now >= nextHour)
+                        {
+                            nextHour = now + FarDescCore.kTicksPerHour;
+                            Shadow();
+                            CheckEvicted();
+                            if (sEnable == 1 && sStandDown == null) AutoEvict();
+                        }
+                    }
+                    catch (Exception e) { Error("task", e); }
+                    Simulator.Sleep(30);
+                }
+                Simulator.DestroyObject(ObjectId);
+            }
+        }
+
+        static void AutoEvict()
+        {
+            Pass p = Compute();
+            if (p == null) return;
+            for (int g = 0, done = 0; g < p.Groups && done < sPerTick; g++)
+            {
+                ulong gid; int rc = Evict(p, g, out gid);
+                if (rc == FarDescCore.kOk) done++;
+                else { Inc("mhEvictRefused"); Refuse("evict group " + g, rc, null); if (rc >= FarDescCore.kGOff && rc < FarDescCore.kMExport) return; }  // gate closed: stop this pass
+            }
+        }
+
+        // ---- harness ----
+
+        public static Dictionary<string, object> State()
+        {
+            Dictionary<string, object> r = new Dictionary<string, object>();
+            r["on"] = sEnable >= 1 && sStandDown == null; r["enable"] = sEnable; r["mode"] = Mode(); r["standDown"] = sStandDown ?? "";
+            r["damaged"] = sDamaged; r["hooks"] = sHooksOk + "/" + sHooksAll; r["pickSitesHooked"] = kPickSites.Length - Unhooked(); r["pickSites"] = kPickSites.Length;
+            r["key"] = sKey ?? ""; r["lastPass"] = sLastPass; r["gate"] = FarDescCore.Reason(Gate()); r["selfCheck"] = sSelfCheck;
+            foreach (KeyValuePair<string, long> kv in sC) r[kv.Key] = kv.Value;
+            r["errors"] = sC.ContainsKey("mhErrors") ? sC["mhErrors"] : 0;
+            return r;
+        }
+
+        // Test mode (Enable=3): evict the first far group of a fresh pass; the group id as hex, or the reason refused.
+        public static string TestEvict()
+        {
+            if (sEnable != 3) return "refused: Enable=3 only";
+            Pass p = Compute();
+            if (p == null) return "refused: unknown scope";
+            if (p.Groups == 0) return "refused: no far group (" + Shadow() + ")";
+            for (int g = 0; g < p.Groups; g++)
+            {
+                ulong gid; int rc = Evict(p, g, out gid);
+                if (rc == FarDescCore.kOk) return gid.ToString("x16");
+                Inc("mhEvictRefused"); Refuse("test evict group " + g, rc, null);
+                if (rc >= FarDescCore.kGOff && rc < FarDescCore.kMExport) return "refused: " + FarDescCore.Reason(rc);
+            }
+            return "refused: every group refused (atlas.log)";
+        }
+
+        // Test mode: loads every stored group back (by-id path is exercised by TestFind); the count or -reason
+        public static int TestMaterialise()
+        {
+            if (sEnable != 3) return -FarDescCore.kGOff;
+            List<ulong> groups = new List<ulong>();
+            foreach (ulong g in sSimGroup.Values) if (!groups.Contains(g)) groups.Add(g);
+            int n = 0;
+            foreach (ulong g in groups) { int rc = Materialise(g, "test"); if (rc == FarDescCore.kOk) n++; else return -rc; }
+            return n;
+        }
+
+        // Test mode: SimDescription.Find of the first stored Sim (the by-id miss path); its id as hex or "null"
+        public static string TestFind()
+        {
+            if (sEnable != 3) return "refused: Enable=3 only";
+            foreach (ulong id in sSimGroup.Keys) { SimDescription d = SimDescription.Find(id); return d != null ? d.SimDescriptionId.ToString("x16") : "null"; }
+            return "refused: nothing stored";
+        }
+
+        // test cleanup: every store folder deleted (native), the index dropped
+        public static int TestClean()
+        {
+            if (sEnable < 1) return -1;
+            IndexReset();
+            try { return FarDescNative.Clean(); } catch (Exception) { return -1; }
+        }
+    }
+
+    // Swapped bodies (FreezeSwap): the hook calls EA's body through the stub; a miss asks the store.
+    public static class FdHooks
+    {
+        public static SimDescription FindHook(ulong id) { return FindOrig(id) ?? FarDesc.FindMiss(id); }
+        public static SimDescription FindOrig(ulong id) { return null; }  // stub: receives EA's body
+        public static Household HouseholdFindHook(ulong id) { return HouseholdFindOrig(id) ?? FarDesc.HouseholdFindMiss(id); }
+        public static Household HouseholdFindOrig(ulong id) { return null; }  // stub: receives EA's body
+    }
+}
