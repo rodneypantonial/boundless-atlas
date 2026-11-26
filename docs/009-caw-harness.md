@@ -169,6 +169,8 @@ because they come from the registry, not from our copy [inferred: the plain `CAW
 without the host and sat at its start-up message; the installed one was not started]. Repairing the registration
 (Install Dir, ExePath, Locale `en-US`) is a registry change and is his call; the harness does not need it.
 
+**Repaired 2026-11-26 (Rodney approved, UAC accepted).** In `HKLM\SOFTWARE\WOW6432Node\Sims\The Sims 3` (the 32-bit view of `SOFTWARE\Sims`; the 64-bit view has no key there): `Install Dir` `D:\SteamLibrary\steamapps\common\The Sims 3\` -> `C:\Program Files (x86)\Steam\steamapps\common\The Sims 3\`; `ExePath` added (`...\Game\Bin\TS3.exe`). `Locale` left at `en_US`: TS3W's launcher reads the same value (docs/256, `0x401070`) and the Steam game works with it; start CAW with `-l:en-US` (shortcut argument). Backup: `probe-out/registry-backup-1126/` (`Sims-WOW6432Node.reg`; undo = import it elevated, then delete `ExePath`). Not changed: `GDFBinary` and the CAW tool's own key (`The Sims 3 Create a World`, `Install Dir` on D:, exists).
+
 Known dialogs are in a table in `caw-run.ts` (`KNOWN_DIALOGS`): "game data was not found" and "already running" give
 VOID with a hint; "Error saving layer ... Old version restored" (docs/005 §2) and CAW's crash box give FAIL with the
 cause. Each has a regex test in the self-check, the first one on the line copied from the real log.
