@@ -21,7 +21,7 @@ static FakeStr Str(const char* a) { FakeStr s = {}; s.len = (int)strlen(a); for 
 
 static ApexOopHandler g_h;
 static unsigned char g_io[256 << 10];
-static bool g_lost;
+static bool g_lost, g_hang;  // lost: the host ended; hang: it stops answering but goes on running
 static int g_lostAfter = -1;  // >= 0: the host is lost after this many more calls
 static long g_calls;
 static uint32_t __cdecl FakeAbi() { return kApexOopAbi; }
@@ -39,6 +39,7 @@ static uint32_t __cdecl FakeCall(uint32_t svc, uint32_t op, uint32_t arg, const 
   }
   if (g_lostAfter > 0) g_lostAfter--;
   if (g_lost) return kOopHostGone;
+  if (g_hang) return kOopTimeout;
   if (svc != 16 || inLen > sizeof g_io) return kOopFailed;
   g_calls++;
   if (inLen) memcpy(g_io, in, inLen);
@@ -50,6 +51,11 @@ static uint32_t __cdecl FakeCall(uint32_t svc, uint32_t op, uint32_t arg, const 
   return kOopOk;
 }
 static void HostLog(const wchar_t*) {}
+static bool Direct(uint32_t op, uint32_t arg, const void* in, uint32_t inLen) {  // the plugin itself, past the client
+  uint32_t n = 0;
+  memcpy(g_io, in, inLen);
+  return g_h(op, arg, g_io, inLen, &n);
+}
 
 static FakeArr a, b, c, big, out;
 static bool SameFile(const wchar_t* path, const unsigned char* d, int n) {
@@ -140,6 +146,27 @@ int wmain(int argc, wchar_t** argv) {
   g_lost = false, g_lostAfter = -1, g_fdLost = false;
   Check(IcFdBegin(&key2) == 4 && Round(&key2, 8, b, 100), "the save holds the put made before the loss");
 
+  // hung host (not dead): calls time out, the game falls back; later the host wakes up with the old epoch, takes a
+  // late put and a commit and writes them. Only host\ may change: work\ and save\ keep what the game side wrote.
+  Check(IcFdPut(&key2, 9, &b, 100) == 0 && IcFdCommit(&key2, &key2) == 0, "group 9 saved through the host");
+  g_hang = true;
+  Check(IcFdPut(&key2, 9, &c, 500) == 0 && IcFdSwitch(&sw) == kFdFellBack && g_fdLost && g_fdFinished, "put at a hang: timeout, fallback, replay");
+  {
+    unsigned char req[sizeof(AoFdIn) + 100];
+    AoFdIn late = { g_fdEpoch, 0, 0xf2, 9, 100, 0 };
+    memcpy(req, &late, sizeof late); memcpy(req + sizeof late, a.d, 100);
+    Check(Direct(kAoFdPut, 0, req, sizeof req) && Direct(kAoFdCommit, 0, &(late = AoFdIn{ g_fdEpoch, 0, 0xf2, 0xf2, 0, 0 }), sizeof late), "the woken host takes a late put and a commit");
+    for (int i = 0; i < 5000; i++) { AoFdIn q = {}; if (Direct(kAoFdStatus, 0, &q, sizeof q) && !((AoFdStatus*)g_io)->busy && ((AoFdStatus*)g_io)->durable == ((AoFdStatus*)g_io)->seq) break; Sleep(1); }
+  }
+  wchar_t w9[MAX_PATH], s9[MAX_PATH], h9[MAX_PATH];
+  _snwprintf(w9, MAX_PATH, L"%s\\00000000000000f2\\work\\0000000000000009.fdr", fd); _snwprintf(s9, MAX_PATH, L"%s\\00000000000000f2\\save\\0000000000000009.fdr", fd);
+  _snwprintf(h9, MAX_PATH, L"%s\\00000000000000f2\\host\\0000000000000009.fdr", fd);
+  Check(SameFile(h9, a.d, 100), "the late write landed, in host\\ only");
+  Check(SameFile(w9, c.d, 500) && SameFile(s9, b.d, 100), "work\\ and save\\ untouched by the late host");
+  Check(Round(&key2, 9, c, 500) && IcFdCommit(&key2, &key2) == 0 && SameFile(s9, c.d, 500), "the game side's version is read and saved");
+  g_hang = false, g_fdLost = false;
+  Check(IcFdBegin(&key2) == 5 && IcFdSwitch(&sw) == kFdHost && Round(&key2, 9, c, 500), "next begin: host again, loads the saved version");
+
   // world quit drops the host copy; Host=0 never asks the host
   long q0 = g_calls;
   Check(IcFdQuit() == 0 && IcFdSwitch(&sw) == kFdFile && g_calls > q0, "quit: the host drops its copy");
@@ -148,7 +175,7 @@ int wmain(int argc, wchar_t** argv) {
   Check(FdCall(kAoFdStatus, 0, &st, sizeof st, g_fdIo, kFdIo, &n) && ((AoFdStatus*)g_fdIo)->records == 0 && ((AoFdStatus*)g_fdIo)->bytes == 0, "host holds nothing after quit");
   g_fdHostOn = 0;
   q0 = g_calls;
-  Check(IcFdBegin(&key2) == 4 && IcFdSwitch(&sw) == kFdFile && g_calls == q0, "Host=0: the file store, no call");
+  Check(IcFdBegin(&key2) == 5 && IcFdSwitch(&sw) == kFdFile && g_calls == q0, "Host=0: the file store, no call");
   Check(IcFdClean() == 2, "clean");
   printf("fardesc host client selftest: %s (%d checks, %d failed), %ld channel calls, %ld fallbacks, %ld ops replayed\n", g_fails ? "FAIL" : "PASS", g_checks, g_fails, g_calls,
          g_fdFallbacks, g_fdReplayed);

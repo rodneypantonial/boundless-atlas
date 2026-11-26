@@ -121,7 +121,7 @@ static void FarDescStore(const std::wstring& work) {
   CHECK(Op(kAoFdList, 0, &in, sizeof in, &out) && ((AoFdListOut*)out.data())->n == 1);
   CHECK(FdPut(1, K1, G3, r3, &ack) && ack.seq == 3);
 
-  // Commit: everything on disk first, then save\ as the file store writes it
+  // Commit: everything flushed to host\; the host never writes save\ (the game side promotes host\)
   in = {1, 0, K1, K1, 0, 0};
   const uint32_t commits = FdStat().commits;
   CHECK(Op(kAoFdCommit, 0, &in, sizeof in));
@@ -130,29 +130,30 @@ static void FarDescStore(const std::wstring& work) {
   CHECK(s.commits == commits + 1 && s.commitRc == 0 && s.durable == 3 && s.state == kAoFdReady);
   CHECK(lines.find("fd commit key 00000000000000f1 -> 00000000000000f1: rc 0, 3 records") != std::string::npos);
   const std::wstring save1 = root + L"00000000000000f1\\save\\";
-  CHECK(FdFile(save1 + L"1122334455667788.fdr") == r1 && FdFile(save1 + L"0000000000000005.fdr") == r2 && FdFile(save1 + L"0000000000000006.fdr") == r3);
-  CHECK(GetFileAttributesW((root + L"00000000000000f1\\save.new").c_str()) == INVALID_FILE_ATTRIBUTES &&
-        GetFileAttributesW((root + L"00000000000000f1\\save.old").c_str()) == INVALID_FILE_ATTRIBUTES);
+  CHECK(FdFile(host1 + L"0000000000000006.fdr") == r3 && GetFileAttributesW(save1.c_str()) == INVALID_FILE_ATTRIBUTES);
+  // the game side promotes host\ to save\ (here: a copy, as FdRotate does)
+  CreateDirectoryW(save1.c_str(), nullptr);
+  for (const wchar_t* f : {L"1122334455667788.fdr", L"0000000000000005.fdr", L"0000000000000006.fdr"}) CHECK(CopyFileW((host1 + f).c_str(), (save1 + f).c_str(), FALSE));
 
   // a drop after the save: gone from memory and host\, still in save\; a new Begin restores the saved set
   in = {1, 0, K1, G3, 0, 0};
   CHECK(Op(kAoFdDrop, 0, &in, sizeof in, &out) && out.size() == sizeof ack);
   s = FdWaitIdle(nullptr);
   CHECK(s.records == 2 && GetFileAttributesW((host1 + L"0000000000000006.fdr").c_str()) == INVALID_FILE_ATTRIBUTES);
-  // a commit cut between its renames (save -> save.old done): Begin puts save.old back
-  CHECK(MoveFileExW((root + L"00000000000000f1\\save").c_str(), (root + L"00000000000000f1\\save.old").c_str(), 0));
+  // Begin only reads save\ (a cut commit is the game side's to repair)
   in = {2, 0, K1, 0, 0, 0};
   CHECK(Op(kAoFdBegin, 0, &in, sizeof in));
   s = FdWaitIdle(nullptr);
   CHECK(s.state == kAoFdReady && s.beginRc == 3 && s.records == 3 && s.epoch == 2 && s.bytes == r1.size() + r2.size() + r3.size());
   CHECK(FdGet(2, K1, G3, &got, &found) && found && got == r3 && !FdGet(1, K1, G3, &got, &found));  // the old epoch is refused
 
-  // Save As: host\ copied to the new key, saved there; the store goes on under it
+  // Save As: host\ copied to the new key's host\ (the game side saves it there); the store goes on under it
   in = {2, 0, K1, K2, 0, 0};
   CHECK(Op(kAoFdCommit, 0, &in, sizeof in));
   s = FdWaitIdle(nullptr);
   CHECK(s.commitRc == 0 && s.key == K2);
-  CHECK(FdFile(root + L"00000000000000f2\\save\\0000000000000005.fdr") == r2 && FdFile(root + L"00000000000000f2\\host\\0000000000000006.fdr") == r3);
+  CHECK(FdFile(root + L"00000000000000f2\\host\\0000000000000005.fdr") == r2 && FdFile(root + L"00000000000000f2\\host\\0000000000000006.fdr") == r3 &&
+        GetFileAttributesW((root + L"00000000000000f2\\save").c_str()) == INVALID_FILE_ATTRIBUTES);
   CHECK(FdGet(2, K2, G1, &got, &found) && found && got == r1 && !FdGet(2, K1, G1, &got, &found));
 
   // world quit: the store leaves memory (leak check), files stay for the next Begin
@@ -163,11 +164,11 @@ static void FarDescStore(const std::wstring& work) {
   CHECK(s.records == 0 && s.bytes == 0 && s.key == 0 && s.state == kAoFdNone && s.epoch == 0);
   CHECK(lines.find("fd quit key 00000000000000f2: 3 records") != std::string::npos);
   CHECK(!FdGet(2, K2, G1, &got, &found));
-  // world change: a Begin of another key drops the old store first
+  // world change: a Begin of another key drops the old store first (K2 has no save yet: the host never writes one)
   in = {3, 0, K2, 0, 0, 0};
   CHECK(Op(kAoFdBegin, 0, &in, sizeof in));
   s = FdWaitIdle(nullptr);
-  CHECK(s.records == 3 && s.key == K2);
+  CHECK(s.records == 0 && s.key == K2 && s.beginRc == 0);
   in = {4, 0, K1, 0, 0, 0};
   CHECK(Op(kAoFdBegin, 0, &in, sizeof in));
   s = FdWaitIdle(nullptr);

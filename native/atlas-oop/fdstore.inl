@@ -4,9 +4,9 @@
 // number; the fd thread writes them behind to <fdRoot>\<key16>\host\<group16>.fdr (.tmp, flush, rename) and reports
 // the highest number below which every op is on disk (durable). The game client keeps each op until it is durable, so
 // a host loss loses nothing: it copies host\ to work\ and replays what was not durable yet (fardesc.cpp).
-// Begin (world load): a cut commit is repaired, host\ = save\, every record loaded. Commit (save gate, before EA writes
-// the .sims3): everything flushed, then save\ is replaced as a whole from host\ (save.new\, two renames) exactly as
-// the file store does, so the file store reads it as its own. Save As: host\ is copied to the new key first.
+// Begin (world load): host\ = save\, every record loaded. Commit (save gate, before EA writes the .sims3): everything
+// flushed to host\ (Save As: copied to the new key's host\); the game side then promotes host\ to save\ with the file
+// store's own rotation. The host writes host\ folders only: never work\ or save\ (hung-host safety).
 //
 // Threads: the handler (host workers, g_mu held) only copies under g_fdMu; the fd thread does every file operation
 // without g_fdMu and never takes g_mu. Quit or a new Begin changes the epoch: the fd thread stops at the next file.
@@ -129,30 +129,11 @@ int FdCopyRecords(const std::wstring& from, const std::wstring& to) {  // to\ em
   return rc < 0 ? -1 : n;
 }
 
-void FdRemoveTree(const std::wstring& dir) {  // dir ends with a backslash
-  WIN32_FIND_DATAW w;
-  HANDLE h = FindFirstFileW((dir + L"*").c_str(), &w);
-  if (h != INVALID_HANDLE_VALUE) {
-    do {
-      if (!wcscmp(w.cFileName, L".") || !wcscmp(w.cFileName, L"..")) continue;
-      if (w.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) { if (!(w.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) FdRemoveTree(dir + w.cFileName + L"\\"); }
-      else DeleteFileW((dir + w.cFileName).c_str());
-    } while (FindNextFileW(h, &w));
-    FindClose(h);
-  }
-  RemoveDirectoryW(FdNoSlash(dir).c_str());
-}
-
-// Begin's file part: a cut commit put back, host\ = save\, every record read. Records or -(step).
+// Begin's file part: host\ = save\ (save\ only read: the game side repaired it first), every record read. Records or -(step).
 int FdBeginFiles(const std::wstring& root, uint64_t key, std::unordered_map<uint64_t, std::pair<FdBlob, uint64_t>>& out, uint64_t* bytes) {
-  std::wstring host, save, nw, old;
-  if (!FdDirOf(root, key, L"host", host, true) || !FdDirOf(root, key, L"save", save, false) || !FdDirOf(root, key, L"save.new", nw, false) ||
-      !FdDirOf(root, key, L"save.old", old, false)) return -1;
-  const std::wstring s = FdNoSlash(save), o = FdNoSlash(old);
-  if (!FdExists(s) && FdExists(o) && !MoveFileExW(o.c_str(), s.c_str(), MOVEFILE_WRITE_THROUGH)) return -2;
-  if (FdExists(nw)) FdRemoveTree(nw);
-  if (FdExists(o)) FdRemoveTree(old);
-  const int n = FdExists(s) ? FdCopyRecords(save, host) : (FdEmptyFiles(host) ? 0 : -1);
+  std::wstring host, save;
+  if (!FdDirOf(root, key, L"host", host, true) || !FdDirOf(root, key, L"save", save, false)) return -1;
+  const int n = FdExists(FdNoSlash(save)) ? FdCopyRecords(save, host) : (FdEmptyFiles(host) ? 0 : -1);
   if (n < 0) return -3;
   WIN32_FIND_DATAW w;
   HANDLE h = FindFirstFileW((host + L"*.fdr").c_str(), &w);
@@ -176,20 +157,14 @@ int FdBeginFiles(const std::wstring& root, uint64_t key, std::unordered_map<uint
   return rc < 0 ? rc : (int)out.size();
 }
 
-// The file store's Commit on host\ (fardesc.cpp IcFdCommit, same step codes): 0 ok.
+// Commit's file part after the flush: on Save As host\ of the old key is copied to the new key's host\. The host never
+// writes save\ or work\ (the game side promotes host\ to save\ after this answer), so a host that hangs and wakes up
+// late can only touch host\ folders, which the game no longer reads once it fell back. 0 ok, 5 copy failed.
 int FdCommitFiles(const std::wstring& root, uint64_t from, uint64_t to) {
-  std::wstring work, toWork, save, nw, old;
-  if (!FdDirOf(root, from, L"host", work, true) || !FdDirOf(root, to, L"host", toWork, true) || !FdDirOf(root, to, L"save", save, false) ||
-      !FdDirOf(root, to, L"save.new", nw, false) || !FdDirOf(root, to, L"save.old", old, false)) return 1;
-  if (from != to && FdCopyRecords(work, toWork) < 0) return 5;
-  if (FdExists(nw)) FdRemoveTree(nw);
-  if (FdCopyRecords(work, nw) < 0) { FdRemoveTree(nw); return 2; }
-  if (FdExists(old)) FdRemoveTree(old);
-  const std::wstring s = FdNoSlash(save), n = FdNoSlash(nw), o = FdNoSlash(old);
-  if (FdExists(s) && !MoveFileExW(s.c_str(), o.c_str(), MOVEFILE_WRITE_THROUGH)) { FdRemoveTree(nw); return 3; }
-  if (!MoveFileExW(n.c_str(), s.c_str(), MOVEFILE_WRITE_THROUGH)) { if (FdExists(o)) MoveFileExW(o.c_str(), s.c_str(), MOVEFILE_WRITE_THROUGH); return 4; }
-  FdRemoveTree(old);
-  return 0;
+  if (from == to) return 0;
+  std::wstring work, toWork;
+  if (!FdDirOf(root, from, L"host", work, true) || !FdDirOf(root, to, L"host", toWork, true)) return 1;
+  return FdCopyRecords(work, toWork) < 0 ? 5 : 0;
 }
 
 // Writes the dirty records of the epoch (lock taken and given back). False: a write failed (the store turns bad).

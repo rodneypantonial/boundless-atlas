@@ -21,16 +21,17 @@ enum AtlasOp : uint32_t {
   kAoDrain = 8,    // nothing -> AoDrain + key log lines (NUL-terminated, back to back); also the client's liveness ping
   // 9-18: terrain and paint stores (feature/terrain-tile-pager-1126); never reuse them here.
   // Far description store (docs/045 §3.8, fardesc.cpp): records of one game key in host memory, written behind to
-  // fd\<key16>\host\ on the plugin's fd thread; Commit writes save\ the way the file store does. Every op takes AoFdIn
+  // fd\<key16>\host\ on the plugin's fd thread. The host writes host\ folders only; the game side promotes
+  // host\ to save\ after Commit. Every op takes AoFdIn
   // and needs FdHello first (not the page Hello); an op whose epoch is not the current Begin's fails.
   kAoFdHello = 19,   // AoFdHelloIn -> AoFdHelloOut; ends a stand-down
-  kAoFdBegin = 20,   // AoFdIn (epoch, key) -> nothing; drops any other store, then on the fd thread: repair, host\ = save\, load (poll FdStatus)
+  kAoFdBegin = 20,   // AoFdIn (epoch, key) -> nothing; drops any other store, then on the fd thread: host\ = save\ (read only), load (poll FdStatus)
   kAoFdStatus = 21,  // AoFdIn (epoch ignored) -> AoFdStatus + fd key log lines (NUL-terminated, back to back)
   kAoFdPut = 22,     // AoFdIn (key, group, total, offset) + bytes -> AoFdAck; the record goes in on its last chunk (seq != 0)
   kAoFdGet = 23,     // AoFdIn (key, group, offset) -> AoFdGetOut + up to one payload of the record
   kAoFdDrop = 24,    // AoFdIn (key, group) -> AoFdAck
   kAoFdList = 25,    // AoFdIn (key, offset = first row) -> AoFdListOut + rows AoFdRow[n]
-  kAoFdCommit = 26,  // AoFdIn (key = from, group = to) -> nothing; on the fd thread: flush, Save As copy, save\ rotation (poll FdStatus)
+  kAoFdCommit = 26,  // AoFdIn (key = from, group = to) -> nothing; on the fd thread: flush to host\, Save As copy to the new key's host\ (poll FdStatus)
   kAoFdQuit = 27,    // AoFdIn (arg 1: stand down until the next FdHello) -> nothing; drops the store from memory (world quit, fallback)
 };
 

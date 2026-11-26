@@ -24,8 +24,10 @@
 //
 // Host (docs/045 §3.8, protocol 5): with [FarDesc] Host=1 (default) and the Atlas plugin answering in Apex's 64-bit
 // restart host, Begin opens the store there and every call above goes to it (atlas-oop fdstore.inl): records live in
-// host memory, written behind to fd\<key16>\host\, and Commit writes save\ through the host before EA writes the
-// .sims3, in the file store's own layout. This side keeps each Put and Drop until the host reports it on disk; on any
+// host memory, written behind to fd\<key16>\host\; Commit makes the host flush host\ before EA writes the .sims3,
+// then this side promotes host\ to save\ with the file store's own rotation. The host writes host\ folders only, so a
+// host that hangs and wakes up after a fallback cannot change work\ or save\.
+// This side keeps each Put and Drop until the host reports it on disk; on any
 // host failure (lost, timeout, refused) it stands the host down, copies host\ to work\, replays what was not on disk
 // yet and goes on as the file store: nothing is lost and no call sees half of either store. The next Begin tries the
 // host again (unless Apex latched it lost). Quit() (world quit) drops the host's copy. Switch("Host"): 0 file store,
@@ -185,7 +187,8 @@ static int WriteWhole(const wchar_t* path, const void* data, DWORD n) {
 
 // ---- host client (protocol 5): the store in atlas-oop.dll; every call from the thread the script half calls on ----
 static int CopyRecords(const wchar_t* from, const wchar_t* to);
-static int __cdecl IcFdCommit(const void* fromKey, const void* toKey);
+static int FdRotate(const wchar_t* src, const char* toK);
+static bool Exists(const wchar_t* dir);
 static const DWORD kFdCallMs = 500;      // as oop.cpp: below the channel's 2 s
 static const uint32_t kFdIo = 256u << 10, kFdChunk = kFdIo - sizeof(AoFdIn);
 typedef uint32_t(__cdecl* FdAbiFn)();
@@ -458,7 +461,14 @@ static bool FdHostCommit(const void* toKey, int* rc) {
     return false;
   }
   *rc = s.commitRc;
-  if (s.commitRc == 0) { FdPendTrim(s.durable); g_fdKey = to; memcpy(g_fdKeyHex, hex, sizeof hex); }
+  if (s.commitRc == 0) {
+    FdPendTrim(s.durable);
+    g_fdKey = to; memcpy(g_fdKeyHex, hex, sizeof hex);
+    // every op is in host\ now and the host is idle (nothing puts during a save); only this side promotes it to save\.
+    // A copy, not a rename: the host goes on writing host\ after the save.
+    wchar_t host[MAX_PATH];
+    *rc = FdDirK(hex, L"host", host, false) ? FdRotate(host, hex) : 1;
+  }
   FdLog("atlas:fd host commit %s: rc %d, %u records, %llu KB, %lu ms, %d ops kept", hex, s.commitRc, s.records, s.bytes >> 10, GetTickCount() - t0, g_fdPendN);
   return true;
 }
@@ -613,7 +623,22 @@ static bool RemoveTree(const wchar_t* dir) {  // dir ends with a backslash; one 
 static bool Exists(const wchar_t* dir) { return GetFileAttributesW(dir) != INVALID_FILE_ATTRIBUTES; }
 static void NoSlash(wchar_t* d) { size_t n = wcslen(d); if (n && d[n - 1] == L'\\') d[n - 1] = 0; }
 
-// save\ is replaced as a whole: save.new\ filled, save\ -> save.old\, save.new\ -> save\, save.old\ removed
+// save\ is replaced as a whole from src\ (work\, or host\ after the host flushed it): save.new\ filled, save\ ->
+// save.old\, save.new\ -> save\, save.old\ removed. Only the game side ever writes save\ (a hung host cannot touch it).
+static int FdRotate(const wchar_t* src, const char* toK) {
+  wchar_t save[MAX_PATH], nw[MAX_PATH], old[MAX_PATH];
+  if (!FdDirK(toK, L"save", save, false) || !FdDirK(toK, L"save.new", nw, false) || !FdDirK(toK, L"save.old", old, false)) return 1;
+  if (Exists(nw)) RemoveTree(nw);
+  if (CopyRecords(src, nw) < 0) { RemoveTree(nw); return 2; }
+  if (Exists(old)) RemoveTree(old);
+  wchar_t s[MAX_PATH], n[MAX_PATH], o[MAX_PATH];
+  wcscpy(s, save); NoSlash(s); wcscpy(n, nw); NoSlash(n); wcscpy(o, old); NoSlash(o);
+  if (Exists(s) && !MoveFileExW(s, o, MOVEFILE_WRITE_THROUGH)) { RemoveTree(nw); return 3; }
+  if (!MoveFileExW(n, s, MOVEFILE_WRITE_THROUGH)) { if (Exists(o)) MoveFileExW(o, s, MOVEFILE_WRITE_THROUGH); return 4; }
+  RemoveTree(old);
+  return 0;
+}
+
 // fromKey: the key the session loaded (its work folder holds the store now); toKey: the key of the save just written
 // (Save As gives the save another game guid). from == to: the plain case. from != to: the work folder is copied to the
 // new key too, so play goes on under it.
@@ -624,38 +649,44 @@ static int __cdecl IcFdCommit(const void* fromKey, const void* toKey) {
     if (FdHostCommit(toKey, &rc)) return rc;
   }
   if (!FdFileReady()) return 9;
-  wchar_t work[MAX_PATH], save[MAX_PATH], nw[MAX_PATH], old[MAX_PATH], toWork[MAX_PATH];
-  if (!FdDir(fromKey, L"work", work, true) || !FdDir(toKey, L"work", toWork, true) || !FdDir(toKey, L"save", save, false)
-      || !FdDir(toKey, L"save.new", nw, false) || !FdDir(toKey, L"save.old", old, false)) return 1;
+  wchar_t work[MAX_PATH], toWork[MAX_PATH];
+  unsigned long long k;
+  char to[17];
+  if (!FdKeyOf(toKey, &k, to) || !FdDir(fromKey, L"work", work, true) || !FdDir(toKey, L"work", toWork, true)) return 1;
   if (wcscmp(work, toWork) && CopyRecords(work, toWork) < 0) return 5;
-  if (Exists(nw)) RemoveTree(nw);
-  if (CopyRecords(work, nw) < 0) { RemoveTree(nw); return 2; }
-  if (Exists(old)) RemoveTree(old);
-  wchar_t s[MAX_PATH], n[MAX_PATH], o[MAX_PATH];
-  wcscpy(s, save); NoSlash(s); wcscpy(n, nw); NoSlash(n); wcscpy(o, old); NoSlash(o);
-  if (Exists(s) && !MoveFileExW(s, o, MOVEFILE_WRITE_THROUGH)) { RemoveTree(nw); return 3; }
-  if (!MoveFileExW(n, s, MOVEFILE_WRITE_THROUGH)) { if (Exists(o)) MoveFileExW(o, s, MOVEFILE_WRITE_THROUGH); return 4; }
-  RemoveTree(old);
-  return 0;
+  return FdRotate(work, to);
 }
 
-// world load: a save.old\ without save\ is a commit cut between its renames (put it back); then work\ = save\ (copied)
-static int __cdecl IcFdBegin(const void* key) {
-  // a new world: nothing of the last one is kept (its ops not on disk were never saved), then the host if it answers
-  if (g_fdMode == kFdHost) { AoFdIn q = {}; FdCall(kAoFdQuit, 0, &q, sizeof q, NULL, 0, NULL); }
-  FdPendFree();
-  g_fdMode = kFdFile, g_fdKey = 0, g_fdFinished = true;
-  int hrc;
-  if (FdHostBegin(key, &hrc)) return hrc;
-  wchar_t work[MAX_PATH], save[MAX_PATH], nw[MAX_PATH], old[MAX_PATH];
-  if (!FdDir(key, L"work", work, true) || !FdDir(key, L"save", save, false) || !FdDir(key, L"save.new", nw, false) || !FdDir(key, L"save.old", old, false)) return -1;
+// a save.old\ without save\ is a commit cut between its renames: put it back; leftovers of a cut commit go
+static int FdRepair(const char* k) {
+  wchar_t save[MAX_PATH], nw[MAX_PATH], old[MAX_PATH];
+  if (!FdDirK(k, L"save", save, false) || !FdDirK(k, L"save.new", nw, false) || !FdDirK(k, L"save.old", old, false)) return -1;
   wchar_t s[MAX_PATH], o[MAX_PATH];
   wcscpy(s, save); NoSlash(s); wcscpy(o, old); NoSlash(o);
   if (!Exists(s) && Exists(o)) { if (!MoveFileExW(o, s, MOVEFILE_WRITE_THROUGH)) return -2; FdLog("atlas:fd store: save.old put back as save (commit cut between renames)"); }
   if (Exists(nw)) RemoveTree(nw);
   if (Exists(o)) RemoveTree(old);
+  return 0;
+}
+
+// world load: repair, then work\ = save\ (copied), or the host loads save\ into host\ and memory
+static int __cdecl IcFdBegin(const void* key) {
+  // a new world: nothing of the last one is kept (its ops not on disk were never saved), then the host if it answers
+  if (g_fdMode == kFdHost) { AoFdIn q = {}; FdCall(kAoFdQuit, 0, &q, sizeof q, NULL, 0, NULL); }
+  FdPendFree();
+  g_fdMode = kFdFile, g_fdKey = 0, g_fdFinished = true;
+  unsigned long long k;
+  char hex[17];
+  wchar_t work[MAX_PATH], save[MAX_PATH];
+  if (!FdKeyOf(key, &k, hex) || !FdDir(key, L"work", work, true) || !FdDir(key, L"save", save, false)) return -1;
+  int r = FdRepair(hex);
+  if (r < 0) return r;
+  int hrc;
+  if (FdHostBegin(key, &hrc)) return hrc;
+  wchar_t s[MAX_PATH];
+  wcscpy(s, save); NoSlash(s);
   if (!Exists(s)) return EmptyFiles(work) ? 0 : -3;  // no save of this key yet: an empty store
-  int r = CopyRecords(save, work);
+  r = CopyRecords(save, work);
   return r < 0 ? -3 : r;
 }
 
