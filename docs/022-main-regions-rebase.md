@@ -1412,8 +1412,9 @@ save / reload, T5 east-then-west compare, T3 clean ticks).
 
 Built (native/atlas/rebase-r7.inl, `RB_VERSION 5`), behind `[Rebase] Enable=0` and the new switch `CellKeys=0`, through
 the install gate (rebase's boot thread, `AtlasPatchRegister("rebase")`). Branch base: P3 `db91505` plus main 0.3.10
-(the shared internal-call wait and `AtlasNative.Groups`; without it no rebase internal call registers). Offline
-self-check 346 of 346 (P3's 307 plus 39 R-7 checks). Static work with capstone on the Steam 1.67 copy, no Ghidra.
+(the shared internal-call wait and `AtlasNative.Groups`; without it no rebase internal call registers); since
+2026-11-27 P3 `2051e8e` (main 0.3.11 `88a440c` merged) and the safe-point install (§8.8.13.1). Offline self-check 349
+of 349 (P3's 307 plus 42 R-7 checks). Static work with capstone on the Steam 1.67 copy, no Ghidra.
 
 **The two-site design was incomplete.** The cell's +4 / +8 also feed five play-time builds of a second resource type,
 `0xB2D882`, through the key builders `0xC321B0` / `0xC32110` (both `(z << 16) + x` from their arguments). Patching only
@@ -1472,10 +1473,83 @@ Claims:
   cell constructor was not located.
 - I-022-46 No key build of the old world runs at the `WorldManager_LoadWorld` entry, where the side table is cleared.
 
-Open: cell +0xC / +0x10 feed `0xC32110` at `0xC82E6B` (meaning unknown, not shifted); other readers of +4 / +8 as
-positions; S3SS, S3PP and Apex bytes at the seven sites (a differing byte refuses all). Terrain tables stay in
-`kUnmapped` (heights, paint, type map, grids), so one-way slides stay refused; with `CellKeys=1` a one-way precheck
-counts the cells in the dropped column (`dropped-column-occupied`, -9) before the unmapped refusal (-10).
+The open points of this build (cell +0xC / +0x10, other readers, the cell constructor, other mods at the sites) are
+answered in §8.8.13.1. Terrain stays in `kUnmapped`, so one-way slides stay refused; with `CellKeys=1` a one-way
+precheck counts the cells in the dropped column (`dropped-column-occupied`, -9) before the unmapped refusal (-10).
+
+#### 8.8.13.1 R-7 follow-ups (2026-11-27): install safe point, cell layout, readers, other mods
+
+**Install safe point.** With `[PagedLots] Oop=1` the registry is released on the sim thread at world load start and the
+rebase boot thread is waited for only 10 s (atlas.cpp `AtlasStartBoot`), so R-7's writes could land while the world
+loads; a thread whose EIP lies inside a site past its first byte would resume in the middle of our jmp or skip an EA
+instruction behind the NOPs. `R7InstallAt` now writes only at a held safe point: a Toolhelp snapshot, every other
+thread of the process suspended, `GetThreadContext` for each; if any EIP lies in `(site, site + 8)` all are resumed and
+it retries (2 ms apart, at most 500 tries), else the seven writes run while the threads are held and they are resumed.
+Only syscalls run while threads are held (a held thread may own the heap or the CRT lock); the lines are logged after
+the resume: `R-7 safe point: N other threads held, none inside a site, after T tries (H with a thread inside, last EIP
+...)`, or `R-7 REFUSED r7-thread-inside | r7-hold: ...; nothing written`. Chosen over "install at startup whatever
+Oop says" because it keeps the Oop=1 rule (nothing patched before the region store gate passes) and needs no claim
+about which threads can reach the sites. Not held: a thread created after the snapshot (it starts in ntdll, far from
+the terrain code) [inferred]. Self-check (3 new): a never-started thread parked with its EIP inside fake site A blocks
+the hold and the install with the bytes untouched; on the site's first byte or at byte 8 it is held and resumed.
+
+**Cell layout and constructor** [verified, capstone]. Cells are 0x140-byte slots of one 16-aligned block (owner
++0xCC, `0x4E6A20`), each constructed by `0xC86170` and filled in the loop of `0xC815E0` from the chunk descriptor
+`0xC29EB0(i)` = {x, z, w, h}: +4 x, +8 z, +0x14 w, +0x18 h, **+0xC = x + w / 2, +0x10 = z + h / 2 (the cell centre)**,
++0x40 / +0x44 / +0x48 / +0x4C = x, z, x + w, z + h (rect), bytes +0x50..+0x57, +0x5C = 0. The cell pointer goes to
+owner +0xB0 at index (z / [owner+0xC8]) * [owner+0xC0] + x / [owner+0xC8] ([owner+0xC8] = 0x100, so the vector is
+position-indexed). Call chain: `0xC815E0` <- `0xC85360` (only caller) <- `0xC622D0` (only caller), which
+`WorldManager_LoadWorld` `0xC6CF80` passes as a callback at `0xC6D16E`. Neither `0xC815E0` nor `0xC85360` has a
+pointer in the image. So cells are built only in world load; no other writer of cell +4 / +8 was found (§8.8.13).
+
+**+0xC / +0x10: the centre, a key input and a position, not shifted.** `0xC825F0` copies them to the stack at
+`0xC82637` / `0xC8263E` and builds a `0xB2D882` key from them at `0xC82E6B` (`0xC32110`, instance (cz << 16) + cx,
+flag 1); `0xC24800` and `0xC254E0` (called at `0xC82DC9`, `0xC82CFF`, `0xC82F0C`) and `0xC2C080` (from `0xC7EC38`)
+take them as a position and look up the chunk descriptor through `0xC2A470` (index (z >> 8) * [+0xCC] + (x >> 8) into
+[+0xBC], bounds-checked, 0 outside). Both uses want the source value while the descriptor grid stays unshifted, so R-7
+leaves +0xC / +0x10 alone and needs no I-patch at `0xC82E6B`. They move with the terrain tables (P of the cell table,
+§8.8.3 group L), and then `0xC82E6B` needs its own I-patch.
+
+**Other readers of the cell position** [verified sites; effect inferred]:
+
+| Reader | Reads | Use | With R-7 shifted cells |
+|---|---|---|---|
+| `0xC80150`, `0xC801B0`, `0xC7EC50` (callers `0xB87F70`, `0x6B9E40`, `0xB88B80`) | owner +0xB0 at the index of a query (x, z) | position -> cell lookup (bounds- and null-checked) | finds the cell by its source index: the vector is not permuted (P not built) |
+| `0xC801B0` after the lookup | +4 / +8, +0x14 / +0x18 | (z, x, 1 / h, 1 / w) for cell-local coordinates | uses the shifted origin of the source cell: offset by the step, visual only [inferred] |
+| `0xC83D00` (site B's function) | +4 / +8 | road network queries | shifted, as the roads (§8.8.13) |
+| `0xC7EBD0` | rect +0x40..+0x4C, centre | rect overlap test, marks +0x53, `0xC2C080` | rect not shifted (source) |
+
+None of them builds a resource key from +4 / +8, so the seven-site set stays complete (V-022-65) and nothing was added
+to R-7. They are terrain-table readers: they become consistent only with P (the cell vector permuted by the step) plus
+the rect and centre moved with the descriptor grid, which belongs to the terrain tables still in `kUnmapped`.
+
+**Other mods at the seven sites.** S3SS (local source copy `a4e505f`, 2026-11-20): its 51 byte patterns all resolve
+in the Steam 1.67 `.text` and none lies within 64 bytes of a site; none of its 580 fixed addresses is within 0x200
+[verified]. S3PP 2.1: its nine features are Mono, stage profiler, isinst, string cache, STBL, arena, package warm-up,
+thread stacks and wait spin (sims-3-modernization docs/69 §1); none touches terrain code [verified, source 1.1 + 2.1
+class list]. Apex (sims-3-modernization `docs/data/apex-hooks.csv`, 387 rows): nearest are Night Lights `LotPassSite`
+`0xC7F87D` (call/bytes on a 6-byte `mov`, 0x4D bytes before site D), `LotPassNullBind` `0xC7F8B7` (read/call, before
+D), `ChunkRenderFn` `0xC7E7A0` and `ChunkRenderCall` `0xC8504C` (bytes, outside every site), and the developer frame
+profiler at `0xC845C0` (the entry of site F's function, off by default). No row lies on a site [verified]; that
+Apex's write at `0xC7F87D` ends before `0xC7F8CA` is [inferred] (no Apex source here). A differing byte still refuses
+all seven sites.
+
+**Can terrain leave the unmapped list? No.** R-7 keeps the cell keys exact, but a one-way slide stays refused by:
+the cell vector is position-indexed and not permuted (lookups above); cell centre and rect are not moved; heights,
+paint, type map, footprint and water grids and the descriptor grid `[+0xBC]` are not shifted or re-keyed; the key at
+`0xC82E6B` has no I-patch for the day the centre moves. Round trips stay as built (restored in the same run).
+
+Claims:
+
+- V-022-67 Cells are 0x140-byte slots built in `0xC815E0` (ctor `0xC86170`) from `0xC29EB0(i)`; +0xC / +0x10 are the
+  centre, +0x40..+0x4C the rect; the only call chain is `0xC815E0` <- `0xC85360` <- `0xC622D0` <- callback from
+  `0xC6CF80`. Upgrades I-022-45 for the constructor half.
+- V-022-68 The centre feeds the `0xB2D882` key at `0xC82E6B` and chunk-descriptor lookups through `0xC2A470`.
+- V-022-69 `0xC80150`, `0xC801B0`, `0xC7EC50` find a cell by position through the owner vector index; `0xC7EBD0` tests
+  the cell rect.
+- V-022-70 No S3SS pattern or address and no Apex hook row lies on an R-7 site; S3PP has no terrain feature.
+- I-022-47 Apex's `LotPassSite` write at `0xC7F87D` ends before site D.
+- I-022-48 With the safe point, a thread created after the snapshot cannot reach a site before the writes end.
 
 ### 8.9 Routing tiles beyond the live window (design, Rodney 2026-11-26; not built)
 

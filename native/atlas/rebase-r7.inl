@@ -19,7 +19,8 @@
 // Not R-7 [verified]: 0xC2EDF2 (world-init loop over a different list, owner +0xAC, x at +0, once per load), 0xC274A0
 // and 0xC24100..0xC29AE0 (world-builder and paint layers: x / z of other structures at +8 / +0xC), 0xC302D0..0xC317E0,
 // 0xC60240, 0x67DCC0..0x67EE90 (type plumbing, no key build), 0xC64ED0 (lists every 0xAE39399F key at save).
-// Open: cell +0xC / +0x10 feed 0xC32110 at 0xC82E6B (meaning unknown, not shifted); other readers of +4 / +8 as positions.
+// Cell layout (built only in world load, 0xC815E0 <- 0xC85360 <- 0xC622D0 <- 0xC6CF80, docs/022 §8.8.13.1): +4 / +8 x / z,
+// +0x14 / +0x18 size, +0xC / +0x10 centre (key at 0xC82E6B, lookups 0xC2A470), +0x40..+0x4C rect. R-7 shifts +4 / +8 only.
 //
 // Patch: one locked 8-byte write per site (E9 rel32 + NOPs to the site length + the original bytes after it), all sites
 // or none: every site's bytes are compared first; a write that loses a race rolls back the sites written before it.
