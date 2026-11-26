@@ -8,7 +8,7 @@ committed; methods are named and paraphrased, no code is quoted). EA 1.69 not ch
 
 Tags: **[verified]** = read in the disassembly or the decompile in this pass; **[verified NN]** = verified in that
 doc, not re-read; **[inferred]** = reasoned from verified facts, with the test that settles it; **[community]** =
-player or modder report. Claims are numbered V-046-n / I-046-n (§8); gaps are G-493..G-505 (§9, docs/030).
+player or modder report. Claims are numbered V-046-n / I-046-n (§8); gaps are G-493..G-506 (§9, docs/030).
 
 ## 0. Verdict
 
@@ -313,6 +313,62 @@ module, two outputs.**
 - **Ids:** region graphs at 4,096 chunks and tiles at 256 chunks sit far below the 14-bit portal field and the
   16-bit chunk id; the wrap only matters in a joined block at 8192 m, where the docs/010 reader hooks handle it.
 
+### 4.6 LR-1 results (static, 2026-11-26, capstone on Steam 1.67)
+
+Scope as asked: the H-1 call contract, the `W+0xC0` clear, the world-lot tree keys, the native walk / car choice.
+Record room (a) vs (b) is not part of this pass and stays in LR-1's remainder.
+
+**1. H-1: closed-list re-init contract** [verified]
+- Call: `0x6735C0` is `add ecx, 4; jmp 0x673500`, `ret 8`. Thiscall with `ecx = W + 0x18` (the PathContainer),
+  two stack arguments pushed as at `0x6540E9`: `push G; push R` (`PathPlannerWorld_Init 0x654060` loads R from its
+  third argument into `edi` and G from its fourth into `ebp`, stores them at `W+0x10` / `W+0x14`, then pushes
+  `ebp`, `edi`). So the live call is `0x6735C0(ecx = W+0x18; R = [W+0x10], G = [W+0x14])`.
+- Body `0x673500`: frees the old offset table (container `+0x08`) and bitset (`+0x0C`) through `0x4E3F70`,
+  allocates a new table of (w x h + 1) dwords (tag `0xFEF6A4`, `0x4E3F90`), fills the prefix sums from R's offset
+  table and per-chunk u16 counts, allocates the bitset (size kept at `+0x04`), stores R at `+0x00` (container
+  `+4`, matching s3 I-94-224), zero-fills the bitset (`0xF7E8B8`). G is not read here.
+- So the re-init is self-contained and re-entrant: old buffers freed, new ones sized from the live R. It must run
+  where no search can hold the old pointers: under `world+0x918` with the s3 route worker drained (the A* takes
+  `+0x08` / `+0x0C` at its entry, s3 142 §2.1). Cost: one pass over w x h chunk entries (65,536 at 8192 m) plus
+  one zero-fill of the bitset (0x100 bytes plus about one byte per 8 waypoints, rounded up per chunk; tens of KB): microseconds to well
+  under 1 ms [inferred from the loop shape; timed in T-L2].
+- Our clones: s3 `[RouteSnap]` W' runs this init on its own container (s3 68 row "P4 private world planner"), so a
+  clone remade after the DISCARD of G-497 is right by construction.
+
+**2. `W+0xC0` clear** [verified idiom, inferred safety]
+- The hash at `W+0xC0` (named "ObjectFootprints" by its allocator tag, s3 91 row 11; filled per chunk from R's type
+  `0x0E` outline rings by `0x6580F0`, s3 I-99-26) has buckets `+0xC4`, count `+0xC8`, size `+0xCC`, rehash policy
+  `+0xD0..+0xD8`.
+- EA's W reset `0x657EA0` clears it by **swap with empty**: it moves the bucket pointer, count and size into a
+  stack temporary, writes the shared empty array `0x114C900`, count 1, size 0 into W, re-sets the policy words
+  (`0x657F43..0x657FDB`), and later destroys the temporary (`0x657650` on the stack copy at `0x658095`). The same
+  reset also re-inits the container (`0x6741D0`) and releases the FindClosest object (`0x654110`), so the full
+  reset is too broad for a tile enter.
+- Our clear: the same swap-with-empty on `W+0xC0` only, then `0x657650` on the swapped-out copy, under the routing
+  lock. The cache refills lazily on the next closest-waypoint test (EA's own behaviour after a world load).
+- New, small: the FindClosest object `W+0xE0` ("FindClosestParams" list, s3 91) keeps cached search areas between
+  plans; whether they hold waypoint references that outlive a re-key is unread (G-506).
+
+**3. World-lot tree keys** [verified docs/022 §8.7.8 item 1; closes G-498]
+- The routing world-lot quadtree (`LotQuadTree_SetBounds 0x6646F0`) stores **no coordinate and no chunk id**:
+  nodes hold children by quadrant and leaves hold footprint entries with cell masks relative to the leaf; the cell
+  comes from the walk path. Tile enter and leave change content, not place, so they go through EA's own footprint
+  insert and remove as the tile's open-ground objects load and unload; nothing to re-key. Only a window slide
+  moves it (docs/022 P on depth-d subtrees). Remove `kUnmapped` for this holder in the tile design.
+
+**4. Native walk / car choice** [compares verified; meaning of the field inferred; partly closes G-501]
+- Script `Route.SetMinimumDistanceForCarTravel` -> internal call `RouteManager_SetMinimumDistanceForCarTravel`
+  `0x74B500` -> `0x82A590` writes the float to `world+0x968` and `W+0x8C` (the s3 116 `tune` finding).
+- `EnablePlanningAsCar` turns travel mode 1 into 3 (pedestrian + car, s3 11 Q2): the A* searches walking and road
+  edges together and chooses by cost. The minimum distance is read only in the street-run post pass `0x659BC0`
+  (one caller `0x66196B`): at `0x65A44D` and `0x65A6A0` a run whose length field (`+0x1C` of a 32-byte run record)
+  is below `W+0x8C` is not kept as a car run [compares verified; that `+0x1C` is the run length inferred].
+- For legs: walk or car is EA's choice per leg, per road run, from the same options; a leg whose road run is under
+  30 m walks it. The leg driver therefore picks the trip mode once (caller's options: car planning off = walk the
+  whole way, as the 50 % community-lot walkers do; on = car legs with road entrances, §3.2) and passes the
+  caller's options unchanged to every leg. Car legs end at road entrances, so a car leg never ends in a short
+  road stub that EA would walk [inferred, T-L6].
+
 ## 5. Hard stops
 
 | Candidate | Result | Tag |
@@ -333,7 +389,7 @@ no realistic big-world judgments yet).
 | Package | Work | Hours | Game jobs |
 |---|---|---|---|
 | LR-0 | census of R on Sunset Valley and an Atlas test world (waypoints per chunk, refs, seam links per 512 m tile); freeze the tile format; read the band width of `0x654790` per try | 2-3 | 1 (census dump) |
-| LR-1 | static: record room (a) vs (b), `0x6735C0` call contract, `W+0xC0` clear, world-lot tree keys, lot-edge hash re-key | 3-5 | 0 |
+| LR-1 | static: record room (a) vs (b) (left); `0x6735C0` call contract, `W+0xC0` clear, world-lot tree keys, walk / car choice (**done 2026-11-26, §4.6**) | 3-5 (about 1 h left) | 0 |
 | LR-2 | compact-on-leave into a tile, host protocol (put, verify-before-drop) | 4-6 | 0 (offline) |
 | LR-3 | re-key-on-enter incl. §4.4 steps 3-7, `[RouteSnap]` discard | 5-8 | 1 (T-L2) |
 | LR-4 | host tile graph: entrances, per-tile distance tables, per-mode graphs, query | 4-6 | 0 (offline vs full A*) |
@@ -377,6 +433,10 @@ LR-3 depends on the rebase P3 code (seam stash) running in game first.
 | I-046-4 | stale `W+0xC0` rings change closest-waypoint answers in a reused slot | §4.3 | inferred, T-L3 |
 | I-046-5 | `[RouteSnap]` replay does not see our R writes and keeps a stale clone | §4.2 | inferred, LR-3 |
 | I-046-6 | a region graph built alone in CAW holds no reference across its edge, so a chunk re-map join walls every region seam | §4.5 | inferred, LR-9 |
+| V-046-6 | `0x6735C0` = `add ecx,4; jmp 0x673500`, `ret 8`; called as `ecx = W+0x18`, args R and G (pushed G, R at `0x6540E9`); `0x673500` frees and re-allocates the table and bitset from the live R and zero-fills the bitset | capstone | verified |
+| V-046-7 | the W reset clears `W+0xC0` by swap with the empty array `0x114C900` (count 1) and destroys the old copy through `0x657650` | capstone `0x657F43..0x657FDB`, `0x658095` | verified |
+| V-046-8 | `MinimumDistanceForCarTravel` is written by `0x82A590` to `world+0x968` and `W+0x8C` and read in the street-run pass `0x659BC0` at `0x65A44D` and `0x65A6A0` (only `+0x8C` float reads in `0x620000..0x680000` besides `0x641360` on another object) | capstone scan | verified |
+| I-046-8 | `+0x1C` of the street-run record is the run length; runs under the minimum are walked | §4.6 | inferred, T-L6 |
 | I-046-7 | CAW's builder is local: a pair build's waypoints and edges away from the seam band equal the single-region build | §4.5 | inferred, LR-9 |
 
 ## 9. Gaps (registered in docs/030)
@@ -386,5 +446,5 @@ G-493 band width of the closest-waypoint gather per try (LR-0); G-494 straight g
 reset (LR-1); G-497 `[RouteSnap]` / routehost discard on re-key (LR-3); G-498 world-lot tree keys (LR-1, was
 `kUnmapped`); G-499 how often a household Sim's cross-window route pins the window (H-2, measurement only, not a blocker);
 G-504 region seams walled by a re-map-only join (LR-9); G-505 seam bands from CAW pair builds: builder locality
-and band width (LR-9); G-500 NPC hand-off at EA's off-screen exits (LR-7); G-501 native walk / car choice (LR-1); G-502 (closed by decision) save during a
+and band width (LR-9); G-506 FindClosest cached areas across a re-key (LR-3); G-500 NPC hand-off at EA's off-screen exits (LR-7); G-501 native walk / car choice (LR-1); G-502 (closed by decision) save during a
 cross-window trip (LR-6); G-503 bike and horse choice (LR-7).
