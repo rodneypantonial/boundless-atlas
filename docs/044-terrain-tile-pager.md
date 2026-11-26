@@ -215,7 +215,17 @@ agent resumes from §5.
 
 ## 5. Status and handoff
 
-- 2026-11-26: TP-0 written. Next: TP-1.
+- 2026-11-26: TP-0 written.
+- 2026-11-26: **TP-1 built.** `native/atlas/terrainopt.h` (our implementation of the copy, error pass, chunk
+  recursion count and threshold search; shape check `k` 2..14, `count <= N`), `tools/selftest/terrainopt/`
+  (`driver.cpp`, `build.cmd`, `oracle.py`). The oracle runs EA's own `0xC88330` (with `0xC87C60`) and `0xC88B30`
+  from the Steam 1.67 game copy in Unicorn and compares: **108 / 108 cases bit-identical** (counts 5..513, six
+  height patterns incl. full 16-bit random and spikes on 64-sample seams, flag 0 and 1, padded strides, chunk sizes
+  4..256, budgets 10..2^30, caps 50 / 15000 / 35000; every slot and every field) [verified]. Mutation check: one
+  flipped diagonal sign fails 20 / 96 [verified]. Run: `tools/selftest/terrainopt/build.cmd`, then
+  `python oracle.py <TS3W.exe> out\driver.exe` (about 10 s). Chunk size the game passes: 256 at all four callers
+  (`0xC242C5`, `0xC2431C`, `0xC2435E`, `0xC24F33`), caps 15000 / 35000 [verified] (G-488 closed). Not covered:
+  sizes above 513 (same code path, levels only deeper) [inferred exact]. Next: TP-2.
 
 ## 6. Claims
 
@@ -235,5 +245,5 @@ agent resumes from §5.
 - G-486: thread of the load job and the chunk builds that reach O4 / O5 (s3 360 O3); the tile cache is built for
   more than one reader thread either way.
 - G-487: value of the flag byte `[0x118454C]` in the game (the error pass's second phase); TP-1 covers both values.
-- G-488: chunks per side (`[+0x20]`) and the budget arguments the game passes to `0xC88B30`; sets the prefetch box.
+- G-488: closed by TP-1: chunk size 256 vertices (32 chunks per side at 8192 m; a chunk box spans 5 x 5 tiles of 64).
 - G-481 (docs/043): residency of the per-cell terrain resources.
