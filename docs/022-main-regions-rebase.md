@@ -1356,6 +1356,10 @@ Claims:
 - V-022-61 the A* neighbour decode `0x67659B` reads chunk c + dz * w + dx with no bounds check and no count check.
 - I-022-39 a count-0 wrapped chunk is safe: content at the window edge has no neighbour across it, so after the
   rotation no live chunk refers into the wrapped column, and a position lookup in it finds no waypoint.
+  **Refuted** (docs/038 §7.2, V-038-13): links reach up to 3 chunks, and an R built over more than one region (CAW
+  multi-region worlds, EA's runtime rebuild `0x8349C0`) holds 100-200 references across each seam into what becomes the
+  dropped column. It held only at the window edge. P2 lists R-3 and R-6 in `kUnmapped`, so every one-way slide stays
+  refused; the seam compaction is P3.
 - I-022-40 the queued FrameDatabase frames carry pre-slide positions for at most two frames after a one-way slide,
   under the black layer; the next published frames carry the moved transforms (pass O). Unmapped: a one-way slide is
   refused while it is.

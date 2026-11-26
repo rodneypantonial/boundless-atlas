@@ -94,7 +94,10 @@ typedef void* P;
 // ---- log ----
 
 static wchar_t g_dir[MAX_PATH];
-static int g_verbose, g_quiet;   // g_quiet: the self-check's own runs log nothing but its FAIL and result lines
+static int g_verbose, g_quiet;
+// [Rebase] InferredSlots (default 0): the sticker's second point +0x40 and the pond lookup nodes are [inferred] slots;
+// off = not shifted, and a one-way slide with stickers or ponds present is refused (Unmapped)
+static int g_inferred;   // g_quiet: the self-check's own runs log nothing but its FAIL and result lines
 void AtlasLogV(const char* fmt, va_list a);  // atlas.cpp: the one writer of atlas.log
 static void Log(const char* fmt, ...) {
   if (g_quiet && strncmp(fmt, "self-check", 10)) return;
@@ -149,7 +152,7 @@ static int Slots(const Item& it, SlotRef* s) {
     case H_ROAD:                                                      // 2D points: lane 0 x, lane 1 z
       S(0x30, 0, 0); S(0x34, 1, 0);
       if (it.a == 0) { S(0x40, 0, 0); S(0x44, 1, 0); S(0x50, 0, 0); S(0x54, 1, 0); S(0x60, 0, 0); S(0x64, 1, 0); }
-      if (it.a == 2) { S(0x40, 0, 0); S(0x44, 1, 0); }
+      if (it.a == 2 && g_inferred) { S(0x40, 0, 0); S(0x44, 1, 0); }  // sticker second point [inferred]
       break;
     case H_BRIDGE: break;                                             // no stored position: EA's recompute from its object
     case H_POND:
@@ -397,7 +400,7 @@ static int EnumPonds(DWORD wm, Item* out, int cap) {
     if (out) { if (n >= cap) return -3; out[n].p = pd; out[n].a = 0; out[n].id = (q - b) / 4; out[n].holder = H_POND; }
     n++;
     DWORD nb = RD(pd + 0x480 + 0x5C), ne = RD(pd + 0x480 + 0x60);
-    if (!nb) continue;
+    if (!nb || !g_inferred) continue;  // lookup nodes [inferred]: only with InferredSlots=1
     if (ne < nb || (ne - nb) % 0x28 || (ne - nb) / 0x28 > 100000) return -1;
     for (DWORD k = nb; k < ne; k += 0x28) {
       if (out) { if (n >= cap) return -3; out[n].p = k; out[n].a = 0; out[n].id = (u64)((q - b) / 4) << 32 | (k - nb) / 0x28; out[n].holder = H_PNODE; }
@@ -455,11 +458,13 @@ static const struct { const char* tag; const char* name; int built, atomic; } kP
 // Holders a one-way slide would leave in the old frame (not mapped yet). A round trip is exact without them (each
 // returns to where it was); a one-way slide is refused while any is present (§8.8.10 P2 notes). Live ones are counted.
 static const char* const kUnmapped[] = {
-  "terrain tables (heights, footprint and water grids, type map, cell and paint tables)",
+  "terrain tables (heights, footprint and water grids, type map, cell and paint tables; cell x / z +4 / +8 are also resource keys: I-patches at 0xC8035E / 0xC83D70 not built, R-7)",
   "routing world-lot tree, footprint polygons, portals, finished paths, lot planner matrices",
   "FrameDatabase queued frames (positions of streamed models)",
   "unparented effects and Swarm particles",
-  "scene maps SceneObjectLocationMap, regional fog map, lot scene node map" };
+  "scene maps SceneObjectLocationMap, regional fog map, lot scene node map",
+  "routing references into the dropped column (R-3, docs/038 §7.2: links reach 3 chunks across the seam)",
+  "EA whole-world routing rebuild (WM+0x46, 0xC6BE75) or Edit Town BuildRoutingData replaces the rebased graph (R-6)" };
 static int g_stubsMapped;   // self-check only: the static list counts as mapped
 
 struct RunState {
@@ -480,7 +485,7 @@ struct RunState {
   int slices, slicesMain, reposts; double worstMs; int worstPass;
   int stubLogged[PS_N];
   int camSkip, camMis, camSlots, workerWoke;
-  int wrote, simSlices, rollingBack; const char* abortWhy; volatile LONG rbDone, rbOk, rbFault;
+  int wrote, simSlices, rollingBack, rbMainWait; const char* abortWhy; volatile LONG rbDone, rbOk, rbFault;
 };
 static RunState g_r;
 static bool CamFixed(int holder, DWORD off) { return g_r.oneWay && holder == H_CAM && (off == 0x840 || off == 0x850); }
@@ -660,8 +665,8 @@ static int Verify(int holderMask, int* slots) {
     DWORD now = RD(s.addr);
     if (now != s.want) Mismatch(kHolder[s.holder], s.id, s.off, s.want, now, s.isInt != 0);
   }
-  if ((holderMask & 0x100) && g_r.rt.R && g_r.rt.tabCopy && g_r.oneWay) {
-    // one-way: the table is the gate copy rotated by the step, the wrapped chunks hold a count of 0; the colour
+  if ((holderMask & 0x100) && g_r.rt.R && g_r.rt.tabCopy && g_r.oneWay && !g_r.rollingBack) {
+    // one-way (not after a rollback, which puts both tables back as on a round trip): the table is the gate copy rotated by the step, the wrapped chunks hold a count of 0; the colour
     // index was rebuilt by EA's flood (not compared)
     Route& rt = g_r.rt; int n = rt.w * rt.h, dcx = (int)(g_r.d[0][0] / 32.0f), dcz = (int)(g_r.d[0][1] / 32.0f);
     DWORD* want = (DWORD*)malloc((size_t)n * 4);
@@ -737,13 +742,14 @@ static int CheckStep(int dx, int dz, const char** why, int oneWay = 0) {
   return 1;
 }
 // one-way: the holders still unmapped (static list) plus live unmapped ones; writes a list, returns how many
-static int Unmapped(int otherBodies, int ponds, char* out, size_t cap) {
+static int Unmapped(int otherBodies, int ponds, int stickers, char* out, size_t cap) {
   int n = 0; size_t o = 0; out[0] = 0;
 #define ADD(s) do { if (o < cap) o += _snprintf(out + o, cap - o, "%s%s", n ? "; " : "", s); n++; if (o >= cap) o = cap - 1; } while (0)
   if (!g_stubsMapped) for (int i = 0; i < (int)(sizeof kUnmapped / sizeof kUnmapped[0]); i++) ADD(kUnmapped[i]);
   char b[96];
   if (otherBodies) { _snprintf(b, sizeof b, "%d locomotion bodies of other kinds (paddle boat, simple body)", otherBodies); b[95] = 0; ADD(b); }
   if (ponds) { _snprintf(b, sizeof b, "%d ponds: lookup +0x8C..+0x9C / +0xB8 and the terrain registration", ponds); b[95] = 0; ADD(b); }
+  if (stickers && !g_inferred) { _snprintf(b, sizeof b, "%d road stickers: second point +0x40 [inferred] (InferredSlots=0)", stickers); b[95] = 0; ADD(b); }
 #undef ADD
   out[cap - 1] = 0;
   return n;
@@ -797,6 +803,7 @@ static bool SelfCheck() {
   g_beforeL = NULL; g_afterL = NULL;
   g_now = FakeNow; g_reinsert = FakeReinsert; g_lotMoved = FakeLotMoved; g_lockEnter = FakeLock; g_lockLeave = FakeUnlock;
   int savedVerbose = g_verbose; g_verbose = 0; g_quiet = 1;
+  int savedInferred = g_inferred; g_inferred = 1;   // the fakes carry the inferred slots too
 
   // exactness (§8.1)
   Chk(Exact(4100.5f, 2048.0f), "exact: top binade +2048");
@@ -986,7 +993,7 @@ static bool SelfCheck() {
   _aligned_free(wm); _aligned_free(lots); _aligned_free(lotVec); _aligned_free(camSvc); _aligned_free(glue); _aligned_free(ctl);
   _aligned_free(R); _aligned_free(tab); _aligned_free(idx);
   ResetRun();
-  g_now = now0; g_reinsert = ri; g_lotMoved = lm; g_lockEnter = le; g_lockLeave = ll; g_beforeL = bl; g_afterL = al; g_verbose = savedVerbose; g_quiet = 0;
+  g_now = now0; g_reinsert = ri; g_lotMoved = lm; g_lockEnter = le; g_lockLeave = ll; g_beforeL = bl; g_afterL = al; g_verbose = savedVerbose; g_quiet = 0; g_inferred = savedInferred;
   Log("self-check: %s (%d checks, %d failed)", g_fails ? "FAIL" : "PASS", g_checks, g_fails);
   return !g_fails;
 }
@@ -1117,9 +1124,11 @@ static void SelfCheckP2(Item* objItems, int nObj, Item* shItems, int nSh, Item* 
     Pre pr; PrecheckAll(it, n, w, dx, dz, &pr);
     Chk(pr.dropped == 0 && pr.inexact == 0, "slide precheck: nothing in the dropped column");
     char list[1024];
-    g_stubsMapped = 0; Chk(Unmapped(0, 0, list, sizeof list) == (int)(sizeof kUnmapped / sizeof kUnmapped[0]), "slide: static unmapped list counted");
-    Chk(Unmapped(1, 1, list, sizeof list) == (int)(sizeof kUnmapped / sizeof kUnmapped[0]) + 2 && strstr(list, "paddle boat"), "slide: live unmapped bodies and ponds counted");
-    g_stubsMapped = 1; Chk(Unmapped(0, 0, list, sizeof list) == 0, "slide: nothing unmapped when the list is mapped");
+    g_stubsMapped = 0; Chk(Unmapped(0, 0, 0, list, sizeof list) == (int)(sizeof kUnmapped / sizeof kUnmapped[0]), "slide: static unmapped list counted");
+    Chk(Unmapped(1, 1, 0, list, sizeof list) == (int)(sizeof kUnmapped / sizeof kUnmapped[0]) + 2 && strstr(list, "paddle boat"), "slide: live unmapped bodies and ponds counted");
+    g_stubsMapped = 1; Chk(Unmapped(0, 0, 0, list, sizeof list) == 0, "slide: nothing unmapped when the list is mapped");
+    { int inf = g_inferred; g_inferred = 0; Chk(Unmapped(0, 0, 2, list, sizeof list) == 1 && strstr(list, "stickers"), "slide: stickers unmapped with InferredSlots=0");
+      g_inferred = 1; Chk(Unmapped(0, 0, 2, list, sizeof list) == 0, "slide: stickers mapped with InferredSlots=1"); g_inferred = inf; }
     g_fakeFloods = 0;
     DWORD x0 = RD(objItems[3].p + 0x20), m0 = vItems[5].ox, t0 = RD(tItems[0].p), pz = RD(A(pond) + 0x21C);
     int guard = 0; while (!Slice(0.05) && ++guard < 100000) {}
@@ -1136,7 +1145,7 @@ static void SelfCheckP2(Item* objItems, int nObj, Item* shItems, int nSh, Item* 
     Chk(g_r.velZeroed == 1 && *(float*)(ctl + 0x7E0) == 0.0f && *(float*)(ctl + 0x7FC) == 0.0f, "slide: camera velocities zeroed");
     Chk(RollbackBody() == 1, "slide rollback: done");
     for (int i = 0; i < g_nSnap; i++) g_snap[i].want = g_snap[i].old;
-    vs = 0; mis = Verify(all & ~0x100, &vs);
+    g_r.rollingBack = 1; vs = 0; mis = Verify(all, &vs);
     bool tabBack = !memcmp((const void*)(DWORD_PTR)RD(R + 8), g_r.rt.tabCopy, 64 * 64 * 4), cntBack = true;
     for (int c = 0; c < 64 * 64; c++) cntBack &= *(WORD*)(rec + tab[c]) == (WORD)(1 + c % 9);
     Chk(mis == 0 && tabBack && cntBack && g_fakeFloods == 2 && *(float*)(ctl + 0x7E0) == 1.5f, "slide rollback: slots, table, counts and velocities back, flooded again");
@@ -1387,6 +1396,18 @@ static const volatile LONG* MonoState() {
   return p && p[0] >= 8 ? p : NULL;
 }
 static bool MonoBusy() { const volatile LONG* p = MonoState(); return p && p[0x38 / 4] == 3; }
+// the slice the sim thread would claim needs the main thread: pass V or T next in a run, or V / T items to restore in a
+// rollback
+static bool MainOnlyPending() {
+  const RunState& r = g_r;
+  if (r.rollingBack) {
+    for (int d = 0; d < 2; d++) if (r.st[d][PS_V].slices || r.st[d][PS_T].slices) return true;
+    return false;
+  }
+  if (r.dir >= r.nDirs) return false;
+  int p = PassAt(r.dir, r.step);
+  return (p == PS_V && r.n[PS_V]) || (p == PS_T && r.n[PS_T]);
+}
 static int Drive() {
   RunState& r = g_r;
   double t0 = g_now(), tFrame = t0; LONG fr = g_frame();
@@ -1407,6 +1428,14 @@ static int Drive() {
       if (InterlockedCompareExchange(&g_job, 3, 1) != 1 && InterlockedCompareExchange(&g_job, 3, 0) != 0) continue;
       if (late) { Log("ERROR ceiling: %.0f ms in the %s without finishing, at dir %d pass %s cursor %d", now - t0, r.rollingBack ? "rollback" : "run", r.dir, PassTag(), r.cursor); return 2; }
       if (!r.wrote && !r.rollingBack) return 1;
+      // V and T call EA's main-thread writers (model writer, road recompute): never on the sim thread. A run stops and
+      // rolls back; a rollback that has V or T work waits for the main thread (the ceiling marks the session damaged)
+      if (MainOnlyPending()) {
+        InterlockedExchange(&g_job, 0);
+        if (!r.rollingBack) { r.abortWhy = "main-only-pass-on-sim"; Log("ERROR fallback refused: pass %s needs the main thread (dir %d cursor %d); rolling back", PassTag(), r.dir, r.cursor); break; }
+        if (!r.rbMainWait++) Log("rollback waits for the main thread: scene models or road elements to rewrite (no sim-thread fallback)");
+        Sleep(1); break;
+      }
       sim = true; break;
     }
     if (sim) {
@@ -1569,7 +1598,8 @@ static int Session(int dx, int dz, int oneWay) {
   Log("precheck: exact %d, inexact %d, caught on the way back %d, outside the window %d, physics root %g m, outside the root after the step %d",
       pr.exact, pr.inexact, pr.caught, pr.outside, root, rootOut);
   if (oneWay) {
-    char list[1024]; int un = Unmapped(otherBodies, ponds, list, sizeof list);
+    int stickers = 0; for (int i = 0; i < r.n[PS_T]; i++) stickers += r.items[PS_T][i].holder == H_ROAD && r.items[PS_T][i].a == 2;
+    char list[1536]; int un = Unmapped(otherBodies, ponds, stickers, list, sizeof list);
     Log("precheck slide: dropped column items %d, unmapped holders %d%s%s", pr.dropped, un, un ? ": " : "", list);
     if (pr.dropped) {
       const Item* d = pr.firstDrop;
@@ -1663,11 +1693,13 @@ static void SelfCheckDrive(const Item* objItems, int nObj, const Win& w) {
   if (!g_ev) g_ev = CreateEventW(NULL, FALSE, FALSE, NULL);
   g_fakeMainEv = CreateEventW(NULL, FALSE, FALSE, NULL); g_fakeMainQuit = 0;
   HANDLE t = CreateThread(NULL, 0, FakeMain, NULL, 0, NULL);
-  for (int k = 0; k < 2; k++) {
-    // k 0: the main thread runs jobs but the frame never moves (give-backs); k 1: it runs nothing before the first write
+  for (int k = 0; k < 3; k++) {
+    // k 0: the main thread runs jobs but the frame never moves (give-backs); k 1: it runs nothing before the first write;
+    // k 2: no main thread, a write already done and pass V next: the fallback must not run V on the sim thread
     ResetRun(); RunState& r = g_r;
     r.nDirs = 2; r.win[0] = w; r.d[0][0] = 32; r.win[1] = Moved(w, 32, 0); r.d[1][0] = -32;
     r.items[PS_O] = (Item*)objItems; r.n[PS_O] = nObj;
+    if (k == 2) { r.items[PS_V] = (Item*)objItems; r.n[PS_V] = 1; r.step = PS_V; r.wrote = 1; }
     SnapTake(objItems, nObj, -1);
     InterlockedExchange(&g_job, 0); g_lastFrame = -1; g_sameFrame = 0; g_fakeRuns = 0; g_fakeMainOn = k == 0;
     double t0 = QpcNow(); int d = Drive(); double ms = QpcNow() - t0;
@@ -1675,6 +1707,9 @@ static void SelfCheckDrive(const Item* objItems, int nObj, const Win& w) {
       int vs = 0;
       Chk(d == 0 && r.done && r.simSlices > 0 && r.slicesMain >= 1 && g_fakeRuns > 1 && ms < 5000, "driver: frozen frame with give-backs falls back to the sim thread and ends");
       Chk(Verify(1 << H_OBJ, &vs) == 0 && vs > 0, "driver: round trip exact after the fallback");
+    } else if (k == 2) {
+      Chk(d == 0 && r.abortWhy && !strcmp(r.abortWhy, "main-only-pass-on-sim") && r.simSlices == 0 && r.st[0][PS_V].slices == 0,
+          "driver: the sim-thread fallback stops before V (main-thread writers) and asks for a rollback");
     } else {
       Chk(d == 1 && !r.wrote && r.slices == 0 && g_job == 3, "driver: no main thread before the first write refuses, nothing written");
     }
@@ -1727,6 +1762,7 @@ static DWORD WINAPI Boot(LPVOID) {
   g_sliceMs = (int)GetPrivateProfileIntW(L"Rebase", L"SliceMs", 8, ini);
   g_fallbackMs = (int)GetPrivateProfileIntW(L"Rebase", L"FallbackMs", 200, ini);
   g_verbose = (int)GetPrivateProfileIntW(L"Rebase", L"Verbose", 0, ini);
+  g_inferred = (int)GetPrivateProfileIntW(L"Rebase", L"InferredSlots", 0, ini) == 1;
   if (g_sliceMs < 0) g_sliceMs = 0; if (g_sliceMs > 50) g_sliceMs = 50;
   if (g_fallbackMs < 50) g_fallbackMs = 50;
   if (en != 1) { Log("off (Enable=%d)", en); return 0; }
