@@ -13,6 +13,10 @@
 //   0x044735DD cell list
 //   0x06DC847E instance 1 (4 m grid): removed. CAW source worlds carry it with a payload its u32 plane points into
 //     (count at +12, not decoded); the shipped Sunset Valley has no such resource, so none is the known-good form
+//     --uniform-grid writes it instead, all uniform: header (1, size, size, 0 block bytes), one 0x80000000 entry and one 0 byte
+//     per 4 m cell (layout: docs/018 §4; CAW writes the same for an unpainted world). With it the game loads the id grids
+//     and does not run the blend-layer pass 0xC2C0D0, which reads a null terrain cell in a grown world (docs/017 §2)
+//     [inferred until one load job passes]
 //   0x9063660D WTXT: size fields only (paint data not grown)
 //   0x033B2B66 / 0xAE39399F per-256 m cells: template cells kept, new cells cloned from the smallest one
 // What it leaves: paint maps 0x3D8632D0 / 0x05DA8AF6 at template size (EA format, so only the first 65,536 tiles
@@ -24,7 +28,7 @@
 // Refuses: a template with lot records (without --strip-lots), a template whose origin is not (0, 0), sizes over 8192 m
 // (R chunk index is 16-bit on the file side) or not a multiple of 256 m.
 //
-// Usage: node tools/world-empty.ts build <template.world> <out.world> --size 2048|4096|8192 [--height-pct 75] [--strip-lots] [--thin]
+// Usage: node tools/world-empty.ts build <template.world> <out.world> --size 2048|4096|8192 [--height-pct 75] [--strip-lots] [--thin] [--uniform-grid]
 //          [--keep height,r,grid4]   bisect aid: leave those template parts as they are (same size only; rules not checked)
 //        node tools/world-empty.ts check <file.world> --size N     exit 1 when a P0 world rule fails
 //        node tools/world-empty.ts --self-check                     synthetic template, no game data
@@ -41,7 +45,7 @@ const T = wg.T as Record<string, number>;
 const LOT = 0xd063545b, CELL = 256, CHUNK = 32, MAX_SIZE = 8192;
 
 // keep (bisect aid for a load failure, same size as the template only): template parts left as they are, of height, r, grid4
-export function build(pkg: Buffer, to: number, heightPct = 75, keep: string[] = [], stripLots = false, thin = false): { out: Buffer; log: string[] } {
+export function build(pkg: Buffer, to: number, heightPct = 75, keep: string[] = [], stripLots = false, thin = false, uniformGrid = false): { out: Buffer; log: string[] } {
   const world = wg.readWorld(pkg), log: string[] = [];
   const need = (type: number) => { const r = world.get(type); if (!r) throw new Error(`template has no 0x${type.toString(16).toUpperCase()} instance 1`); return r; };
   const set = (r: any, data: Buffer) => { r.data = data; delete r.memSize; delete r.raw; };
@@ -76,6 +80,13 @@ export function build(pkg: Buffer, to: number, heightPct = 75, keep: string[] = 
   const cl = need(T.cells); set(cl, wg.growCellList(world.body(cl), to));
   const g4 = world.get(T.grid4);
   if (g4 && keep.includes('grid4')) log.push('0x06DC847E instance 1 kept'); else if (g4) { world.res.splice(world.res.indexOf(g4), 1); log.push('0x06DC847E instance 1 removed'); }
+  if (uniformGrid) {
+    if (keep.includes('grid4')) throw new Error('--uniform-grid and --keep grid4 exclude each other');
+    const cells = (to / 4) ** 2, g = Buffer.alloc(16 + cells * 5); // entries, then one uniform byte per cell (0 = first id); no blocks
+    g.writeUInt32LE(1, 0); g.writeUInt32LE(to, 4); g.writeUInt32LE(to, 8);
+    for (let i = 0; i < cells; i++) g.writeUInt32LE(0x80000000, 16 + i * 4);
+    world.res.push({ type: T.grid4, group: 0, instance: 1n, data: g }); log.push(`0x06DC847E instance 1 written: ${to / 4} x ${to / 4} cells, all uniform`);
+  }
   const wt = need(T.wtxt), wb = Buffer.from(world.body(wt)); wb.writeUInt32LE(to, 6); wb.writeUInt32LE(to, 10); set(wt, wb);
   for (const type of [T.cellA, T.cellB]) { const add = wg.cloneCells(world, type, from, to); world.res.push(...add); if (add.length) log.push(`0x${type.toString(16).toUpperCase()} +${add.length} cloned cells`); }
   return { out: dbpf.writePackage(world.res), log };
@@ -143,16 +154,21 @@ function selfCheck() {
     assert.equal(tw.res.filter((r: any) => r.type === LOT).length, 1, 'thin keeps the lot');
     assert.equal(rt.parse(tw.body(tw.get(T.R))).chunks[0].length, 1, 'thin keeps the template waypoint');
     assert.equal((tw.body(tw.get(T.height)) as Buffer).readUInt16LE(20 + 2 * 2), 2000, 'thin keeps template heights'); }
+  { const u = wg.readWorld(build(tpl, 1024, 75, [], false, false, true).out), g = u.body(u.get(T.grid4)) as Buffer;
+    assert.equal(g.length, 16 + 256 * 256 * 5); assert.deepEqual([g.readUInt32LE(0), g.readUInt32LE(4), g.readUInt32LE(8), g.readUInt32LE(12)], [1, 1024, 1024, 0]);
+    assert.equal(g.readUInt32LE(16 + (256 * 256 - 1) * 4), 0x80000000); assert.equal(g[g.length - 1], 0);
+    assert.equal(u.res.filter((r: any) => r.type === T.grid4 && r.instance === 1n).length, 1, 'one uniform grid, the template one replaced');
+    assert.throws(() => build(tpl, 512, 75, ['grid4'], false, false, true), /exclude/); }
   const stripped = wg.readWorld(build(withLot, 512, 75, [], true).out);
   assert.deepEqual(stripped.res.filter((r: any) => r.type === 0x77 || r.type === LOT).map((r: any) => r.instance), [6n], 'lot 5 and its resource gone, instance 6 kept');
   console.log('world-empty self-check OK');
 }
 
 if (process.argv[1]?.endsWith('world-empty.ts')) {
-  const { values, positionals: [cmd, a, b] } = parseArgs({ allowPositionals: true, options: { size: { type: 'string' }, 'height-pct': { type: 'string', default: '75' }, keep: { type: 'string', default: '' }, 'strip-lots': { type: 'boolean' }, thin: { type: 'boolean' }, 'self-check': { type: 'boolean' } } });
+  const { values, positionals: [cmd, a, b] } = parseArgs({ allowPositionals: true, options: { size: { type: 'string' }, 'height-pct': { type: 'string', default: '75' }, keep: { type: 'string', default: '' }, 'strip-lots': { type: 'boolean' }, thin: { type: 'boolean' }, 'uniform-grid': { type: 'boolean' }, 'self-check': { type: 'boolean' } } });
   if (values['self-check'] || !cmd) selfCheck();
   else if (cmd === 'build' && a && b && values.size) {
-    const r = build(readFileSync(a), Number(values.size), Number(values['height-pct']), values.keep ? values.keep.split(',') : [], values['strip-lots'], values.thin);
+    const r = build(readFileSync(a), Number(values.size), Number(values['height-pct']), values.keep ? values.keep.split(',') : [], values['strip-lots'], values.thin, values['uniform-grid']);
     writeFileSync(b, r.out);
     const bad = values.keep ? [] : check(r.out, Number(values.size), values.thin);
     for (const l of [...r.log, `wrote ${b} (${(r.out.length / 1048576).toFixed(1)} MB)`, ...wg.check(r.out), bad.length ? `RULES FAIL: ${bad.join('; ')}` : 'rules OK']) console.log(l);
@@ -160,5 +176,5 @@ if (process.argv[1]?.endsWith('world-empty.ts')) {
   } else if (cmd === 'check' && a && values.size) {
     const bad = check(readFileSync(a), Number(values.size), values.thin);
     console.log(bad.length ? `RULES FAIL: ${bad.join('; ')}` : 'rules OK'); if (bad.length) process.exit(1);
-  } else { console.error('usage: build <template.world> <out.world> --size N [--height-pct 75] | check <file.world> --size N | --self-check'); process.exit(2); }
+  } else { console.error('usage: build <template.world> <out.world> --size N [--height-pct 75] [--strip-lots] [--thin] [--uniform-grid] | check <file.world> --size N | --self-check'); process.exit(2); }
 }

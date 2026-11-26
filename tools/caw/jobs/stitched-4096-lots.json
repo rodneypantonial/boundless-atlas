@@ -1,0 +1,122 @@
+{
+  "id": "stitched-4096-lots",
+  "note": "docs/017 §1: the stitched 4096 m terrain (docs/004 step 1) with one empty lot per quadrant, so the saved world can be packed (tools/world-pack.ts) and loaded by the game: a world with no lots does not leave the loading screen (docs/014 §3.1). Lot positions and sizes are four kept rows of the stitcher lot table (lots.csv), one per source world. Save, close, reopen and read size and lot count back. NOT RUN yet.",
+  "readyTimeoutS": 300,
+  "timeoutMin": 60,
+  "runs": [
+    {
+      "steps": [
+        {
+          "op": "new",
+          "image": "${modernization}/game-copy/worlds/stitched/stitched-4096.png",
+          "heightScale": 300,
+          "timeoutS": 1800
+        },
+        {
+          "op": "info",
+          "expect": {
+            "sizeX": 4096,
+            "sizeZ": 4096,
+            "lots": 0
+          }
+        },
+        {
+          "op": "layer"
+        },
+        {
+          "op": "lot",
+          "x": 723,
+          "z": 1388,
+          "w": 20,
+          "h": 30
+        },
+        {
+          "op": "lot",
+          "x": 3196,
+          "z": 1224,
+          "w": 30,
+          "h": 20
+        },
+        {
+          "op": "lot",
+          "x": 621,
+          "z": 3689,
+          "w": 30,
+          "h": 30
+        },
+        {
+          "op": "lot",
+          "x": 2990,
+          "z": 2997,
+          "w": 40,
+          "h": 40
+        },
+        {
+          "op": "wait",
+          "s": 5
+        },
+        {
+          "op": "screenshot",
+          "path": "${out}/created.png"
+        },
+        {
+          "op": "save",
+          "path": "${out}/Stitched4096L.world",
+          "timeoutS": 1800
+        },
+        {
+          "op": "info",
+          "expect": {
+            "sizeX": 4096,
+            "sizeZ": 4096,
+            "lots": 4
+          }
+        },
+        {
+          "op": "close"
+        }
+      ]
+    },
+    {
+      "steps": [
+        {
+          "op": "open",
+          "path": "${out}/Stitched4096L.world",
+          "timeoutS": 1800
+        },
+        {
+          "op": "info",
+          "expect": {
+            "sizeX": 4096,
+            "sizeZ": 4096,
+            "lots": 4
+          }
+        },
+        {
+          "op": "sea",
+          "level": 29,
+          "timeoutS": 1200,
+          "expect": {
+            "seaLevel": 29
+          }
+        },
+        {
+          "op": "save",
+          "timeoutS": 1800
+        },
+        {
+          "op": "close"
+        }
+      ]
+    }
+  ],
+  "expect": {
+    "files": [
+      {
+        "path": "${out}/Stitched4096L.world",
+        "minBytes": 1000000
+      }
+    ],
+    "maxPeakVirtMB": 3800
+  }
+}

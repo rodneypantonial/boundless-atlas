@@ -11,15 +11,22 @@
 // version or an already patched image is skipped, not written); the value must be a power of two (the tree halves
 // it 10 times) from 4096 to 65536. Household Sims: not affected, the write changes no Sim behaviour and with the
 // switch off nothing is written.
+//
+// B5 read-back (docs/015 §5, read only): the renderer's scene quadtree is sized from the config key SceneQuadTree when
+// the scene manager is made (0xEC9CD0). A helper thread waits for the scene manager pointer at 0x11D1860, follows
+// [+8] -> [+0x2C] to the quadtree and logs its size (f32 at +0x30 / +0x34 / +0x38) and depth (int at +0x60) once. It
+// writes nothing to the game. The pointer chain is [inferred] until the first job shows a sane line.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <stdio.h>
 #include <string.h>
 
-#define ATLAS_VERSION "0.1.0-p0"
+#define ATLAS_VERSION "0.1.1-p0"
 
 static const DWORD kRootAddr = 0x00FEFBCC, kRootReader = 0x00682337; // reader: 2 opcode bytes, then the address
+static const DWORD kSceneMgrPtr = 0x011D1860, kSceneMgrSetter = 0x006E8340; // setter: 4 bytes, opcode A1, then the address
 static FILE* g_log;
+static char g_logPath[MAX_PATH];
 
 static void Log(const char* fmt, ...) {
   if (!g_log) return;
@@ -49,6 +56,27 @@ static void PhysicsRoot(const char* ini) {
   Log("physics root: %g -> %d m at 0x%08X, read back 0x%08X", have, want, kRootAddr, bits);
 }
 
+static bool Rd(DWORD addr, void* out) { if (!Readable(addr, 4)) return false; memcpy(out, (void*)(DWORD_PTR)addr, 4); return true; }
+
+// One line, appended after the start-up lines: the scene quadtree the renderer built, or why it could not be read.
+static DWORD WINAPI SceneQuadTree(LPVOID) {
+  const char* why = "scene manager not made in 300 s";
+  DWORD ref = 0, sm = 0, scene = 0, tree = 0; float sz[3] = { 0, 0, 0 }; int depth = 0; bool ok = false;
+  if (!Rd(kSceneMgrSetter + 5, &ref) || ref != kSceneMgrPtr) why = "not the expected game image";
+  else for (int i = 0; i < 600 && !ok; i++) {
+    Sleep(500);
+    if (!Rd(kSceneMgrPtr, &sm) || !sm) continue;
+    if (!Rd(sm + 8, &scene) || !scene || !Rd(scene + 0x2C, &tree) || !tree) { why = "scene manager has no quadtree"; continue; }
+    ok = Rd(tree + 0x30, &sz[0]) && Rd(tree + 0x34, &sz[1]) && Rd(tree + 0x38, &sz[2]) && Rd(tree + 0x60, &depth) && sz[0] > 0 && depth > 0;
+    if (!ok) why = "quadtree fields not readable";
+  }
+  g_log = fopen(g_logPath, "a");
+  if (ok) Log("scene quadtree: root %g x %g x %g m, depth %d", sz[0], sz[1], sz[2], depth);
+  else Log("scene quadtree: SKIP %s", why);
+  if (g_log) { fclose(g_log); g_log = NULL; }
+  return 0;
+}
+
 BOOL WINAPI DllMain(HINSTANCE self, DWORD why, LPVOID) {
   if (why != DLL_PROCESS_ATTACH) return TRUE;
   DisableThreadLibraryCalls(self);
@@ -65,5 +93,8 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD why, LPVOID) {
   strcpy(path + n - 3, "ini");
   PhysicsRoot(path);
   if (g_log) { fclose(g_log); g_log = NULL; }
+  strcpy(path + n - 3, "log"); strcpy(g_logPath, path);
+  HANDLE t = CreateThread(NULL, 0, SceneQuadTree, NULL, 0, NULL); // runs once the loader lock is released; read only
+  if (t) CloseHandle(t);
   return TRUE;
 }
