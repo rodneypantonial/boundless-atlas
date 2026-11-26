@@ -55,7 +55,7 @@
 #include <string.h>
 #include <math.h>
 
-#define RINGS_VERSION 1
+#define RINGS_VERSION 2  // 2: the save guard decides in the managed SaveBracket gate; 0x742A50 is the backstop
 extern const int g_verRings = RINGS_VERSION;  // atlas.cpp start line
 typedef unsigned __int64 u64;
 
@@ -401,10 +401,10 @@ static DWORD __cdecl SaveEntry(DWORD handle, DWORD travelSave, DWORD traveling) 
   if (!g_guardLive) return g_saveOrig(handle, travelSave, traveling);
   bool travel = travelSave || traveling;
   char why[160] = ""; int src = BlockReason(why, sizeof why);
-  if (src >= 0 && !travel) {
+  if (src >= 0 && !travel) {  // the SaveBracket gate (IcGate) allowed this save or is not in: a race or a missing script half
     InterlockedIncrement(&g_refused);
     InterlockedExchange(&g_refusePending, src);
-    Log("atlas:saveguard refuse src=%s why=%s code=%lu (EA's save-failed dialog; the file on disk is untouched)", kSrc[src], why, kRefuseCode);
+    Log("atlas:saveguard backstop-refused src=%s why=%s code=%lu (the save bracket allowed it or is not in; EA's save-failed dialog)", kSrc[src], why, kRefuseCode);
     return kRefuseCode;
   }
   if (src >= 0) { InterlockedIncrement(&g_travel); Log("atlas:saveguard travel-unrefusable src=%s why=%s: saved anyway", kSrc[src], why); }
@@ -428,6 +428,19 @@ static DWORD __cdecl SaveEntry(DWORD handle, DWORD travelSave, DWORD traveling) 
   if (Allow(kSaveDecide) || nPaged || g_verbose) Log("atlas:saveguard allow travel=%d paged=%d dirty-held=%d result=%lu", travel ? 1 : 0, nPaged, nHeld, r);
   return r;
 }
+
+// SaveBracket gate (Rings.cs): the same block list, asked before any save handler runs. travel = 1 for SaveTravel:
+// the code is returned so the bracket can log travel-unrefusable, the save still runs. 0 = allow.
+static DWORD __cdecl IcGate(int travel) {
+  if (!g_guardLive) return 0;
+  char why[160] = ""; int src = BlockReason(why, sizeof why);
+  if (src < 0) return 0;
+  if (!travel) InterlockedIncrement(&g_refused);
+  Log("atlas:saveguard %s src=%s why=%s code=%lu", travel ? "gate travel-unrefusable" : "gate refuse", kSrc[src], why, kRefuseCode);
+  return kRefuseCode;
+}
+// source of the current block (-1 none), for the gate owner's notification text
+static int __cdecl IcBlockSource() { char why[160]; return g_guardLive ? BlockReason(why, sizeof why) : -1; }
 
 // ---- hook sites ----
 struct Hook { const char* name; DWORD addr; BYTE len; BYTE want[10]; void* to; };
@@ -547,7 +560,9 @@ static bool SelfCheck() {
   Chk(SaveEntry(1, 0, 0) == kRefuseCode && g_fakeSaveCalls == 1, "block set: normal save refused with our code");
   Chk(IcRefused() == 3 && IcRefused() == -1, "refusal: the script half reads its source once");
   Chk(SaveEntry(1, 1, 0) == 0 && g_fakeSaveCalls == 2, "block set: travel save still runs");
+  Chk(IcGate(0) == kRefuseCode && IcGate(1) == kRefuseCode && IcBlockSource() == 3 && g_fakeSaveCalls == 2, "gate: a block refuses (travel: code for the log), EA not called");
   AtlasSaveBlock(3, NULL);
+  Chk(IcGate(0) == 0 && IcGate(1) == 0 && IcBlockSource() == -1, "gate: no block allows");
   AtlasPagedLot(0x1122334455667788ull, (DWORD)(DWORD_PTR)lot, 1);
   g_seenBA = 9;
   Chk(SaveEntry(1, 0, 0) == 0 && g_seenBA == 0 && lot[0xBA] == 1, "paged lot: lot+0xBA held 0 during the save, put back after");
@@ -768,7 +783,8 @@ static DWORD WINAPI Boot(LPVOID) {
     { "Atlas.RingsNative::MaxClouds", (const void*)IcMaxClouds }, { "Atlas.RingsNative::D1Rings", (const void*)IcD1Rings },
     { "Atlas.RingsNative::Bound", (const void*)IcBound }, { "Atlas.RingsNative::WorldStart", (const void*)IcWorldStart },
     { "Atlas.RingsNative::Refused", (const void*)IcRefused }, { "Atlas.RingsNative::Clouds", (const void*)IcClouds },
-    { "Atlas.RingsNative::IniSet", (const void*)IcIniSet } };
+    { "Atlas.RingsNative::IniSet", (const void*)IcIniSet }, { "Atlas.RingsNative::Gate", (const void*)IcGate },
+    { "Atlas.RingsNative::BlockSource", (const void*)IcBlockSource } };
   for (int i = 0; i < (int)(sizeof kIcs / sizeof kIcs[0]); i++) ((void(__cdecl*)(const char*, const void*))(DWORD_PTR)0x00E82550)(kIcs[i].name, kIcs[i].fn);
   Log("atlas:rings icalls %d registered", (int)(sizeof kIcs / sizeof kIcs[0]));
   return 0;

@@ -56,6 +56,9 @@ namespace Atlas
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern void Clouds(int n);
         // harness: write a [Rings] switch into atlas.ini (0 Fog, 1 ImposterPager, 2 EdgeClouds); live within 200 ticks
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int IniSet(int which, int value);
+        // SaveBracket gate: 0 allow, else the refusal code (travel = 1: logged only, the save runs); block source, -1 none
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern uint Gate(int travel);
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int BlockSource();
     }
 
     public class RingsTask : Task
@@ -72,6 +75,7 @@ namespace Atlas
             if (live == 0) return;
             Rings.CloudsClear(null);
             try { RingsNative.WorldStart(); } catch (Exception e) { Rings.Fault("world-start", e); }
+            if ((live & 4) != 0) Rings.RegisterGate();
             sInstance = new RingsTask();
             Simulator.AddObject(sInstance);
             Rings.Say("atlas:rings script ready (" + Rings.kBuild + ") live=" + live);
@@ -113,7 +117,7 @@ namespace Atlas
 
     public static class Rings
     {
-        public const string kBuild = "rings-2"; // read back by the queue
+        public const string kBuild = "rings-3"; // read back by the queue
         const int kOk = 0, kNotLive = 1, kMapView = 2, kNoHousehold = 3, kSave = 4, kTravel = 7;
         static int sFaults;
         static bool sPagerOff;
@@ -146,19 +150,41 @@ namespace Atlas
 
         static readonly string[] kRefuseWhy = { "the paged-lot world is damaged", "a lot page-out is still open", "a lot load is still releasing", "a test block is on", "too many paged lots to hold their pictures" };
 
-        // every sim tick: clouds go before a save writes anything; a refused save tells the player
+        // every sim tick: clouds go before a save writes anything; a save the native backstop refused tells the player
         public static void EveryTick()
         {
             try
             {
                 if (sClouds.Count > 0 && SaveInProgress()) CloudsClear("save");
                 int src = RingsNative.Refused();
-                if (src < 0) return;
-                string why = src < kRefuseWhy.Length ? kRefuseWhy[src] : "source " + src;
-                Say("atlas:saveguard notify src=" + src + " shown");
-                Sims3.UI.StyledNotification.Show(new Sims3.UI.StyledNotification.Format("Boundless Atlas refused this save: " + why + ". Your last save is intact. Quit to the menu and load it, or try again later.", Sims3.UI.StyledNotification.NotificationStyle.kSystemMessage));
+                if (src >= 0) Notify(src, "backstop");
             }
             catch (Exception e) { Fault("every-tick", e); }
+        }
+
+        static void Notify(int src, string by)
+        {
+            string why = src >= 0 && src < kRefuseWhy.Length ? kRefuseWhy[src] : "source " + src;
+            Say("atlas:saveguard notify src=" + src + " by=" + by + " shown");
+            Sims3.UI.StyledNotification.Show(new Sims3.UI.StyledNotification.Format("Boundless Atlas refused this save: " + why + ". Your last save is intact. Quit to the menu and load it, or try again later.", Sims3.UI.StyledNotification.NotificationStyle.kSystemMessage));
+        }
+
+        // [PagedLots] SaveGuard=1: the save-block check runs as a SaveBracket gate (order 10), before loader A's drain and
+        // freeze's release; 0x742A50 stays in as the native backstop. The gate owner notifies the player.
+        static bool sGate;
+        internal static void RegisterGate()
+        {
+            if (sGate) return;
+            sGate = true;
+            string why = SaveBracket.RegisterGate("rings", 10, delegate(string kind, LoadSaveFileInfo info, bool travelling)
+            {
+                bool travel = kind == "travel-save";
+                int src = RingsNative.BlockSource();
+                uint code = RingsNative.Gate(travel ? 1 : 0);
+                if (code != 0 && !travel) { try { Notify(src, "gate"); } catch (Exception e) { Fault("gate-notify", e); } }
+                return code;
+            });
+            if (why != null) Say("atlas:saveguard gate not active: " + why + " (the native backstop still refuses)");
         }
 
         static void Viewer(Vector3 p) { RingsNative.Viewer((int)Math.Floor(p.x), (int)Math.Floor(p.z)); }
