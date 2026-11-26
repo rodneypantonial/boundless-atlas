@@ -18,6 +18,9 @@ static int g_armed = 1, g_failTiles, g_failBegin, g_ends, g_quiet;
 void AtlasLogV(const char* fmt, va_list a) { if (!g_quiet) { vprintf(fmt, a); printf("\n"); } }
 bool AtlasOopArmed() { return g_armed != 0; }
 int AtlasRingsViewers(float* xm, float* zm, int max) { if (max < 1) return 0; xm[0] = 700, zm[0] = 300; return 1; }
+bool AtlasHeightIsPaged(const void*) { return false; }  // heightpager.cpp (TP-5), never paged here
+bool AtlasHeightRows(const void*, uint32_t, uint32_t, uint32_t, BYTE*) { return false; }
+const void* AtlasHeightFullView(const void*) { return NULL; }
 
 static struct { AoTerBegin b; std::vector<uint16_t> h; std::vector<uint32_t> grid; uint32_t state, thrSeq; AoTerThr thr; } H;
 bool AtlasOopTerCall(uint32_t op, uint32_t, const void* in, uint32_t inLen, void* out, uint32_t cap, uint32_t* outLen, const char*) {

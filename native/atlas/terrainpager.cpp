@@ -38,6 +38,10 @@ void AtlasLogV(const char* fmt, va_list a);
 bool AtlasOopArmed();
 bool AtlasOopTerCall(uint32_t op, uint32_t arg, const void* in, uint32_t inLen, void* out, uint32_t cap, uint32_t* outLen, const char* name);
 int AtlasRingsViewers(float* xm, float* zm, int max);
+// heightpager.cpp (TP-5): a paged height map's sample pointer is a fake; its rows come through these
+bool AtlasHeightIsPaged(const void* src);
+bool AtlasHeightRows(const void* src, uint32_t row, uint32_t rows, uint32_t rowBytes, BYTE* dst);
+const void* AtlasHeightFullView(const void* src);
 #ifdef TP_TEST
 extern uint32_t g_tpTestFlag;
 static uint32_t ErrorPassFlag() { return g_tpTestFlag; }
@@ -249,11 +253,15 @@ static bool HostBuild(Opt* o, const uint16_t* src, uint32_t stride, uint32_t cou
   }
   if (!ok) { LogKey(kKeyBuild, "build gen %u: Begin refused", g_gen); return false; }
   const uint32_t rowBytes = count * 2, per = ((256u << 10) - (uint32_t)sizeof(AoTerPut)) / rowBytes;
+  const bool paged = AtlasHeightIsPaged(src);
   for (uint32_t r = 0; r < count; r += per) {
     const uint32_t rows = per < count - r ? per : count - r;
     AoTerPut p{g_gen, r, rows, 0};
     memcpy(g_putBuf, &p, sizeof p);
-    for (uint32_t i = 0; i < rows; i++) memcpy(g_putBuf + sizeof p + (size_t)i * rowBytes, (const BYTE*)src + (size_t)(r + i) * stride, rowBytes);
+    if (paged) {
+      if (!AtlasHeightRows(src, r, rows, rowBytes, g_putBuf + sizeof p)) { LogKey(kKeyBuild, "build gen %u: paged height rows %u.. unreadable", g_gen, r); End(g_gen); return false; }
+    } else
+      for (uint32_t i = 0; i < rows; i++) memcpy(g_putBuf + sizeof p + (size_t)i * rowBytes, (const BYTE*)src + (size_t)(r + i) * stride, rowBytes);
     if (!AtlasOopTerCall(kAoTerPut, 0, g_putBuf, (uint32_t)(sizeof p + (size_t)rows * rowBytes), NULL, 0, NULL, "terput")) {
       LogKey(kKeyBuild, "build gen %u: Put failed at row %u", g_gen, r);
       End(g_gen);
@@ -282,6 +290,15 @@ static bool HostBuild(Opt* o, const uint16_t* src, uint32_t stride, uint32_t cou
   return true;
 }
 
+// EA's own copy build reads the source in place: a paged height map (TP-5) is mapped whole for it (null if no room).
+static const uint16_t* RealSrc(const uint16_t* src) {
+  if (!AtlasHeightIsPaged(src)) return src;
+  const uint16_t* p = (const uint16_t*)AtlasHeightFullView(src);
+  if (!p) LogKey(kKeyRollback, "EA's copy build needs the whole paged height map and there is no room for it: it will fault");
+  return p ? p : src;
+}
+bool AtlasTilePagerOn() { return g_on == 1 && g_van1 != NULL; }
+
 // Rebuild `o` in process by EA's own code from the saved height map (host failure). With g_cs held.
 static void Rollback(Opt* o, const char* why) {
   if (o != g_obj) return;
@@ -294,7 +311,7 @@ static void Rollback(Opt* o, const char* why) {
   InterlockedIncrement(&c_rollbacks);
   LogKey(kKeyRollback, "rollback gen %u (%s): the copy is built in process by EA's code, N %u", gen, why, g_n);
   o->rows = NULL, o->n = 0;  // EA's sizing sees a new N and frees nothing
-  g_van1(o, NULL, g_src, g_stride, g_arg3, g_scale);
+  g_van1(o, NULL, RealSrc(g_src), g_stride, g_arg3, g_scale);
   Summary("rollback");
 }
 
@@ -311,7 +328,7 @@ static void __fastcall O1(Opt* o, void*, const uint16_t* src, uint32_t stride, u
     if (ours) o->rows = NULL, o->n = 0;  // EA's code must not free our sentinel
     InterlockedIncrement(&c_vanilla);
     LeaveCriticalSection(&g_cs);
-    g_van1(o, NULL, src, stride, arg3, scale);
+    g_van1(o, NULL, RealSrc(src), stride, arg3, scale);
     return;
   }
   // EA's field writes (0xC883E0): scale and k always; on a new N +0x14/+0x10/+0x34 are cleared. An EA block of an
@@ -330,7 +347,7 @@ static void __fastcall O1(Opt* o, void*, const uint16_t* src, uint32_t stride, u
   InterlockedIncrement(&c_rollbacks);
   LogKey(kKeyRollback, "build failed: the copy is built in process by EA's code, N %u", n);
   LeaveCriticalSection(&g_cs);
-  g_van1(o, NULL, src, stride, arg3, scale);
+  g_van1(o, NULL, RealSrc(src), stride, arg3, scale);
 }
 
 static void Fold(const Opt* o, uint32_t budget, uint32_t cs, uint32_t cap) {

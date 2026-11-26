@@ -195,9 +195,9 @@ Wall-clock for Claude with agents and Rodney's help. Game jobs listed separately
 | TP-2 | host side: tile store ops in `atlas-oop.dll` (protocol 3): `OptBegin` (N, k, count, flag, scale, generation), `OptPut` (rows), `OptBuild`, `OptTiles` (up to 16 tiles per call), `OptThreshold` (O9 arguments -> threshold + fields), `OptEnd`; counters in `Drain` | 45-60 min | 0 | TP-1 | |
 | TP-3 | game side: `[Terrain] TilePager=0` in `atlas.ini`, detours O1 / O9 / O10, load patches O4 / O5, tile cache, prefetch worker, sync miss with counter, stand-down to vanilla on host loss, drop everything on unload and quit, light-key log lines, shape checks (N, k, chunk box), install through main's install gate (`tools/atlas-oop-install.ts`); offline self-check: synthetic maps through the stub path vs the flat array | 1.5-2 h | 0 | TP-2 | |
 | TP-4 | queue on the s3 branch from `feature/atlas-main3-queues-1126`, dry-run only: 8192 m strip world and 2048 m world, pager on vs off, largest free block, misses, fetch latency, frame / tick p99, exactness compare (pick, routing, terrain height at fixed points, chunk triangle counts) | 30-45 min | 4-6 (when run) | TP-3 | |
-| TP-5 | height samples in tiles (H1-H5, H9) | 3-5 h | 2-3 | TP-4 result; s3 360 O1 | census done (§9), build gated on TP-4 `big=` |
+| TP-5 | height samples in tiles (H1-H5, H9) | 3-5 h | 2-3 | TP-4 result; s3 360 O1 | **built** (§9.7), with the guard (§9.6); queue dry-run only |
 | TP-6 | paint tile pager (docs/015 §1.4) | 3-4 h | 2-3 | sidecar of resource 0x3D8632D0 | **built** (§8.7), queue dry-run only |
-| TP-7 | water grid second height map (H7): build from the host or tiles | 1-2 h | 1-2 | TP-5 | reserve |
+| TP-7 | water grid second height map (H7): build from the host or tiles | 1-2 h | 1-2 | TP-5 | **done by TP-5** (§9.8): paged by the same sites |
 
 **Handoff rule:** each package ends with a commit, a status line in §5 and the next package's first step. A new
 agent resumes from §5.
@@ -358,6 +358,8 @@ Effort for TP-3: 1.5-2 h build plus the self-check; the TP-4 queue 30-45 min aft
 - 2026-11-27: **TP-6 built** (paint pager, protocol 4, §8.7) and its queue pair added (§8.8). Next: TP-5 census (§9).
 - 2026-11-27: **TP-5 census** (§9): H1 redirect is one vtable slot plus a shape side table; build only if TP-4's
   on arm still lacks room at `tp-edittown`; TP-7 may go first.
+- 2026-11-27: **TP-5 built** (§9.7: section + bands, 17 call sites and 2 vtable slots, no host) with
+  the EA fix `HeightShapeGuard` (§9.6); TP-7 is covered by it (§9.8). Offline: 96 / 96, oracle 1,000 / 1,000.
 
 ## 6. Claims
 
@@ -696,3 +698,82 @@ at `0xC2A2E7` (stored at `holder+0x08`) and `0xC2A3A5` (the water loader's own m
 `0x1064068` has one slot, its destructor `0xAA87E0`, so none of the 30 vtable slots can be reached with a height map
 as `this`. The 19 direct calls take `this` from fields that never hold a holder's map [verified for the field reads
 listed; the argument of `0x5C8390` (one caller `0x5C882E`) and `0x9DF713` (`[edi+0x3C]`) were followed one level only].
+
+### 9.7 TP-5 and the guard built (2026-11-27)
+
+`native/atlas/heightpager.cpp` in `atlas.asi` (install `height-pager`). No host and no protocol change: the samples are
+read-only after the load, so a pagefile-backed section does what the host would (the scarce resource is address
+space; the bytes sit in RAM or the page file). This replaces the host store of 9.4.
+
+**What was built [verified offline unless marked]:**
+
+- 17 call sites, each a `call rel32` whose target is compared before anything is written, plus two vtable dwords
+  (slot 0 `0x107690C` destructor, slot 10 `0x1076934` sampler); all or none. Every site goes through one stub that saves
+  the registers, eflags and XMM0-7, and a dispatcher that either answers as the getter would (`eax`), changes `ecx` and
+  jumps on to EA's function, or returns with EA's `ret N`.
+- **Load:** `0xAA86FB` (EA's allocation of `w x h x 2`) makes a section of `(h + 8) x stride` bytes (4 zero rows above and
+  below) and returns S, a 64 KB no-access reservation; `0xAA8717` (EA's single file read) streams the file into the
+  section 1 MB at a time through EA's own stream read (vtable `+0x30`) and swaps bytes as `0xAA8300` does. Maps under
+  `[Terrain] HeightMinMb=32` (2048 m worlds) stay in EA's heap. No section or no S: that map stays in EA's heap.
+- **Readers:** each getter site names its rows from the registers at the call: H3 `0xC243A9` the cell rect in `edi`
+  (rows z0 .. z0 + h), H4 `0xC245F7` `[ebp+0x10]` / `[ebp+0x18]`, `0xC2815C` the caller's `[esp+0x48]` / `[esp+0x50]`, `0xC25C53`
+  the rect in `ebx` (`+0xC` / `+0x14`), H2 `0xC29F69` the row in `ebx` and the next. The pager maps a band of whole rows
+  (64-row steps, at least 336 rows, the site's rows plus 4 each side) and returns B' with B' + row x stride = that row.
+  H5 `0xAA83D0` / `0xAA8410` (sites `0xC875AD`, `0xC251F7`) run on a per-thread copy of the map whose `+0x38` is B'. Each
+  thread keeps its last two bands pinned (never evicted); a hit on them takes no lock (44 ns per point read through
+  the dispatcher in the self-check). Views share `[Terrain] HeightViewMb=24`.
+- **H1:** the shape base site `0xC2A9B8` returns S, so a shape holds S + its cell offset; the constructor site `0xC2AA32`
+  and the clone site `0xC2AB18` record shape -> map; the sampler slot reads the sample at (offset, clamped x, z) from a
+  band, with EA's clamp. Shapes of maps in EA's heap go to EA's `0xC29C60`.
+- **H6:** the copy source sites `0xC2422C` / `0xC24F9C` return S when TP-3 (`TilePager=1`) runs: TP-3 reads the rows
+  through `AtlasHeightRows`. When EA's own copy build runs (TP-3 off or falling back), the whole section is mapped for
+  it (134 MB of address space for that build, as vanilla); if that fails the build faults at S (logged).
+- **H8 / H9:** the saver site `0xAA83BC` writes band by band (the same byte stream); the map destructor's free site
+  `0xAA87ED` closes the section, its views and S.
+- **No leaks:** every section, view and shape entry goes with its map (self-check: none left).
+- **Guard `[Terrain] HeightShapeGuard=1` (9.6):** shape -> map counts from the same constructor, clone and destructor
+  sites; the map drop site `0xC62C49`: a map with shapes is parked (EA's field writes, no delete) and deleted with its
+  last shape. With the pager on and the guard off, a sampler read on a map that was freed under its shapes returns 0
+  and counts `refused` instead of reading freed memory.
+- Logs `atlas:heights` (on / off / SKIP, `load gen`, view failures, refusals, sentinel faults, BUG, summary at world
+  quit) and `atlas:hshape` (parked, freed, summary). Start line `heights=1`.
+
+**Checks [verified offline]:**
+
+- `native/atlas/test-heights/` (x86; fakes with EA's semantics): load from a big-endian stream, rows and whole view
+  equal; 3,000 getter-site calls of every kind with random rects including the map edges, every row in the rect +- 4
+  equal through B' under eviction (8 MB budget), and two threads at once; the copy source both ways; 2,000 calls of
+  each accessor; sampler on shapes and clones of every cell, out-of-range coordinates included; the saver's byte stream
+  equal to EA's; guard park, sampler on the parked map, delete with the last shape; refusal after a free without the
+  guard; a small map stays vanilla; no view, section or shape left: **96 / 96**. Mutation (band margin 3 rows): fails.
+- `tools/selftest/terrainopt/heights_oracle.py` (EA's bytes in Unicorn): **sampler 1,000 / 1,000 equal** to ours on the
+  paged map; every height row EA's code read lies in the site's rows +- 4: H2 `0xC29EE0` 0 rows outside, H5 `0xAA83D0`
+  0, `0xAA8410` 0, H4 inner readers `0xC320C0` 0, `0xC32250` 1, `0xC32480` 1 (neighbour rows).
+- H3 `0xC24380` reads rows `[edi+4] .. [edi+4] + [edi+0xC]` (its loop, `0xC24453..0xC244E2`) [verified by reading, not
+  run]. TP-3's paged-source path (`AtlasHeightRows` in its upload) is [not run offline]; the rows it reads are.
+- `atlas.asi` builds clean with `/W4 /WX`; TP-3 `test-tiles` 24 / 24.
+
+### 9.8 TP-7: the water grid's second height map (2026-11-27)
+
+**Census [verified this pass]:** the water grid build `0x6729D0` (one caller, `0x6734B9`) loads its own map with
+`0xC2A370` (`0x672B19`), which constructs it at `0xC2A3A5` and fills it through the same loader `0xAA8640` (`0xC2A3EB`).
+The build reads that map only through the bilinear `0xC29EE0` (`0x672C95` passes it as the map argument, `0x672CAF`)
+and releases it at `0x673216..0x673236` (reference count, then the virtual destructor `0xAA87E0`). s3's `watergrid.cpp`
+calls `0xC29EE0` too, with the same map. [Other reads of the pointer in `0x6729D0`: none at the function's base stack
+depth; the `lea` of `[esp+0x18]` at `0x673094..0x67310F` are other locals, inferred from the stack depth.]
+
+**Build:** none beyond TP-5. With `HeightPager=1` the second map is paged by the same loader sites, read through the
+H2 site and freed through the free site: the 134.3 MB transient block at 8192 m (33.6 MB at 4096 m) leaves EA's heap.
+Exact by construction, including with unsaved edits: the build reads exactly the bytes EA loads (the saved height
+resource), as vanilla does; building it from the host's copy or the main map's tiles would change that. Not built:
+sharing one section between the main map and the water copy when both come from the same resource (both load the same
+bytes; it would save the second file read, not address space).
+
+**Risk G-493:** the water build sweeps the world with one `0xC29EE0` call per grid point, each through the stub and
+dispatcher (about 44 ns in the self-check plus the stub). The queue's load-time compare decides.
+
+| ID | Claim | Based on | Tag |
+|---|---|---|---|
+| V-044-16 | The height pager's sampler gives EA's `0xC29C60` result on a paged map | `heights_oracle.py`, 1,000 cases | verified offline |
+| V-044-17 | EA's H2, H4 and H5 readers read no height row outside their site's rows +- 4 (worst 1) | `heights_oracle.py` read hooks | verified offline on that sample |
+| V-044-18 | The water grid build reads its own height map only through `0xC29EE0` and frees it through the map destructor | `0x6729D0..0x673300` | verified (stack-depth caveat) |

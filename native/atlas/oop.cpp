@@ -420,11 +420,13 @@ bool AtlasOopTerCall(uint32_t op, uint32_t arg, const void* in, uint32_t inLen, 
 }
 void AtlasTilePagerWorldQuit();  // terrainpager.cpp
 void AtlasPaintPagerWorldQuit();  // paintpager.cpp
+void AtlasHeightPagerWorldQuit();  // heightpager.cpp
 
 // World quit (script half): the verify slots belong to the old world; the plugin's cache entries go too.
 void AtlasOopWorldQuit() {
   AtlasTilePagerWorldQuit();
   AtlasPaintPagerWorldQuit();
+  AtlasHeightPagerWorldQuit();
   if (!g_on) return;
   InterlockedIncrement(&g_worldQuits);  // D8
   int n = 0;
