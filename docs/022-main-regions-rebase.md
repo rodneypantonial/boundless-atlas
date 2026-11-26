@@ -31,7 +31,7 @@ re-read; **[measured]** = counted in this pass; **[inferred]**; **[community]**.
   |---|---|---|---|---|
   | **Switch** (docs/019 option (b)) | one region world at a time, neighbours as baked proxies | EA's world switch, loading screen | any number of regions | by construction (§2.2) |
   | **Block** (docs/019 option (a)) | one EA world built by the tool from main + neighbour regions, main at the origin corner | none: paged lots and terrain | 8192 m (4 x 4 regions) with the docs/008 / 010 patches | needs checks C1-C3 (§2.3) |
-  | **Window** (§8, new) | a block that slides: far region slots are recycled and every position is shifted | a stall of about 0.05-0.25 s [inferred, §8.7.7] every 2048 m of travel, under a short fade | unbounded | as block |
+  | **Window** (§8, new) | a block that slides: far region slots are recycled and every position is shifted | a stall of about 0.05-0.25 s [inferred, §8.7.7] every 2048 m of travel, under a short fade; or the same work in 10-27 slices of 8 ms over 12-29 black frames (§8.8) | unbounded | as block |
 
 - **Recommended order:** build the files, the manifest and the repair first (they serve all three modes);
   ship **switch** as the mode that always works and keeps Rodney's no-mod guarantee by construction; **block** is
@@ -593,6 +593,9 @@ them to the census. **[verified]** here = read in the disassembly or decompile i
   route worker and wait for the job manager to go idle. No second thread writes, so the lock-free stores are
   safe. Passes that are plain memory moves can still be split over helper threads inside the handler.
   [inferred design; the call primitive and the owners are verified]
+  **Corrected in §8.8.1:** EA's synchronous wait runs the waiting thread's queued jobs (lot adds included), so the
+  slide posts async and waits on its own event; and `+0x918` is taken inside each routing pass by the thread that
+  runs it, not by the sim thread before the hand-over.
 
 #### 8.7.4 Stall, counted on a filled 4096 m window
 
@@ -995,6 +998,212 @@ The range stands: RB-2 added small passes and removed at most the scene tree reb
 All are typed stores or have an EA fallback; none blocks the design. The vacated-range scan of the RB-2 game
 job proves items 1-3.
 
+### 8.8 Multi-tick rebase: the slide in slices (Rodney 2026-11-26)
+
+Rodney: "For stalls, can't we spread them over multiple ticks?" Design only; static reads on the Steam 1.67
+`TS3W.exe` copy (capstone) where marked; no game run; EA 1.69 not checked.
+
+#### 8.8.1 Verdict
+
+- **Yes, under the fade, with frozen sim time.** The §8.7.8 passes split into 10-27 slices of at most 8 ms,
+  one per frame. The render thread, the UI drawing and the audio mixer keep running between slices; the sim
+  thread does nothing. Every store that a between-slice reader touches is either changed in one slice (an
+  **atomic group**, §8.8.3) or stays valid at every cut point. Frames needed: **12-29** (slices plus gate entry
+  and resume), **0.2-0.5 s at 60 fps, 0.4-1.0 s at 30 fps** [inferred, from the §8.7.8 counts].
+- **What it buys and what it costs.** Under a black screen a single 0.05-0.24 s stall is not seen either.
+  Slicing removes the frozen frame (cursor, UI spinner, audio and the Apex bridge stay live) and caps the tail
+  on dense windows, where the single stall can grow past the estimate. It costs **0.15-0.75 s more black**
+  (fade-out 0.25 s + slices + fade-in 0.25 s = 0.7-1.5 s against 0.55-0.75 s for one stall), and at driving
+  speed a slide comes about every 100 s [inferred: 2048 m at about 20 m/s].
+- **Recommendation:** write every pass of RB-2 / RB-3 as a **cursor with a time budget** from the start (one
+  code path; about 2-4 h on top of RB-2 / RB-3). Switch `[Rebase] SliceMs`: 0 = one stall (first builds), 8 =
+  thin slices; the default is set by RB-4 timing (thin slices when the single stall's p99 is over about 100 ms
+  or the frozen frame is visible in the fade). Both modes run the same passes in the same order.
+- **Two findings that also change the single-stall design (§8.7.3):** (1) EA's synchronous wait in `0x7D98C0`
+  runs the waiting thread's own queued jobs, lot adds included (docs/28 §5.2 [verified s3 28: `0x59A220`];
+  s3 I-61-3 / I-61-4 [inferred]), so a sim thread that waits there could run a lot add in the middle of a slide.
+  The slide posts **async** and waits on **its own event**. (2) The routing lock `+0x918` is a per-thread
+  critical section (s3 docs/60), so it is taken by the thread that runs a routing pass, inside that pass, never
+  by the sim thread before it hands work to the main thread (that would deadlock as soon as the main thread
+  calls an EA routing function that takes it) [inferred].
+- **No fade (per-object epoch, §8.8.6): not now.** It needs a reader census and hooks at every direct transform
+  read, two-frame queries on every spatial structure and the script boundary translation; weeks of work for
+  removing a black dip. Revisit only if RB-4 shows players reject the dip.
+
+#### 8.8.2 Holding everything: EA's pause is not enough
+
+| What | EA's pause (clock bit 1, speed 0) | Our gate | Tag |
+|---|---|---|---|
+| Sim steps: locomotion, animation actors, `ServiceList_SimUpdate`, `OneShotObjects`, `ThreadedObjects` (physics stepping, routing follow, autonomy, alarms are under these) | stopped: Simulate computes 0 steps when the paused copy `host+0xA64+0x10` is set (`0xD81B38`) | stopped | [verified s3 85 §2, s3 36] |
+| `ScriptTick`, `TaskObjects` (every Task-type script task), GC step, finalizers, SACS pass, remote-call pump | **still run** every iteration while paused | stopped: the sim thread does not leave our gate | [verified s3 85, s3 36] |
+| Game dt and the step backlog `host+0xC14` | `GameClock_SetPauseFlags 0x594300` zeroes game dt; no backlog builds | we set a pause bit of our own, **`0x8`**, so the backlog stays 0 and the player's pause and speed (bit 1, managed speed) are untouched | [verified] direct callers of `0x594300` / `0x594330` pass only 1, 2 and 4 (`0x76B37D`, `0x76B452`, `0xEC1240`, `0xECAA1B` and their clears); writes to `clock+0x40` by other code not scanned |
+| Route worker (s3), `[MonoThread]` worker, our height pager (s3 docs/360), the Atlas pager | run | drained and parked before the gate: s3 `[Rewind] Park` is the existing "no job starts, worker idle" state | [verified s3 270 §19]; reuse [inferred] |
+| Household time | frozen with the clock | frozen; no tick runs, so household Sims stay exact by construction | design |
+
+**The gate.** Our script task (the slide hub) runs the §8.5 household stack scan, ducks audio, puts up the black
+window and the input blocker (below), then calls into native and does not return until the slide is done. Inside:
+set clock bit `0x8`; drain and park the workers; drain the render message queue (`FrameDb+0xD0`); then for each
+slice post the slice to the main thread and wait on our own event. The sim thread runs no managed code, no GC
+and no job while it waits [design; that nothing else runs on the sim thread inside a native call is the
+single-thread model of s3 docs/36, verified].
+
+**Where the slice runs: the main thread**, at the start of a frame (our main-loop frame hook, the frame-stage
+timer site of s3 docs/167, or an async `0x7D98C0` job with selector 0), so the draw and the cull jobs are not
+running. One slice per frame, enforced by the frame counter `clock+0x4C` [verified s3 41]. Stores owned by the
+sim thread are written there too: their owner is parked, so there is one writer and no reader in flight.
+
+**Deadlock check.** Two direct synchronous calls **to the sim thread** exist: `0x84170F` (in `0x8416D0`, called
+from `0x8422AF`) and `0xC65AFE` (in `0xC65AD0`, address taken at `0xC677E2`); `0x869111` sends to the sim
+thread with the async flag in a register; five callers are async (constant 1); the other 13 pass the selector in
+a register [verified, capstone scan of the 21 direct callers of `0x7D98C0`]. Their calling threads were not
+read. If the main thread ever blocks on one while a slice is pending, it never reaches the frame hook.
+Rule: the gate waits in 2 ms steps; when the frame counter has not moved for 200 ms and a main-to-sim call is in
+flight (the s3 instrumentation on `0x7D98C0`, docs/15 slots 60-63, sees it), the sim thread runs the remaining
+slices itself (the main thread is parked inside its wait, so there is still one writer), then serves the call.
+Counter `rebaseFinishOnSim`. [inferred; the main-only functions used by the render pass have no thread check
+found, not proven]
+
+**Fade, audio, input.** EA has no script screen fade (no `FadeToBlack` or screen fade in `UI`, `SimIFace` or
+gameplay; `FadeEffect` is a UI window effect) [verified grep]. The fade is a full-screen black UI window of the
+mod with EA's `FadeEffect`, made modal so clicks and keys are swallowed; the UI draws on the main thread, its
+managed handlers run on the sim thread and so wait [inferred]. Audio: duck by `Audio_PauseGroupImpl 0x8639F0`
+per group before the gate, restore after the fade-in [verified s3 35 for the IC]. Fallback for the fade: a
+black quad at present time in ts3native.
+
+#### 8.8.3 Atomic groups and free splits
+
+A slice boundary is safe for a store when every reader that runs between slices finds valid memory there.
+Between slices only main-thread code, the audio mixer, the resource loader threads and the Apex bridge run.
+
+| Store | Readers between slices | Rule | Tag |
+|---|---|---|---|
+| Object transform + rig pose root + rail `+0x100` + motion rows + steering notice and field reset | none (sim parked; render reads its own copy) | per object; free split by hash bucket | [verified] owners §8.7.3 |
+| Physics shape position + tree link | main-thread ray tests (camera collision `0x686FD0`) | **per shape**: shift and EA's re-insert `0x6819B0` together, never apart (a stale link breaks a later remove); free split between shapes | [verified] link; main reader [inferred] |
+| Scene model matrix, bound, `+0x40` list, quadtree node | draw and cull | per model through EA's writer `0x6FCF50`, which re-hangs it itself (§8.7.8 item 5); free split | [verified] |
+| Scene quadtree rebuild `0x6E4770` (only when the root does not cover the window) | draw and cull | **one EA call, 5-20 ms: indivisible**. Answer: size the root to the window at load (docs/006 ini line) so it is never needed | [verified] builder; cost [inferred] |
+| **Lot group L:** float bounds, integer bounds, origin, lot matrix by `0xAB8CF0` for every kept lot, `WM+0x1CC`, lot planner matrices `+0xA0 / +0xE0` (copied from `0xAB2F00 / 0xAB2E30`), camera (three controllers, copies, speed ring, velocities), terrain cell table P and re-key, paint pointer tables P | `WorldService_Update`: lot stage functions read `lot+0x1B0` and the loaded byte under `lot+0xD0`, camera streaming and lot scoring compare camera and lot bounds, terrain update streams cells around the camera, terrain draw reads paint tiles | **one slice, 1-4 ms.** Camera, lots and the terrain cell table must agree, or streaming loads or drops lots and cells for the wrong frame; the lot index must never be rebuilt (`0xC68680`, on the next query) from half-shifted lots; the paint table holds pointers and is moved whole | [verified] the reads (s3 23 §9.8.4, §8.2 rows); the churn [inferred] |
+| Height, footprint and water grids, type map (raw values) | terrain draw, camera ray | free split by rows; chunks run in the direction of the shift so no source row is overwritten before it is read; mid-way the values are a mix of frames: visual only, no index is derived from them on the main thread | [inferred] |
+| Routing: chunk offset table `+0x08` + colour index `+0x18` | none (sim and route worker parked) | together in one slice (256 KB, under 1 ms) because colours are indexed by chunk | [verified s3 99] layout |
+| Routing: world-lot tree P (after the pin / unpin flush `0x627100`), world-lot polygons S, portals S, finished paths S, blocker records, rail track table | none | free split; each takes `+0x918` inside its own slice | [verified] §8.7.8 |
+| Routing colours of the new column (EA's flood `0x66CE10`) | - | **not in the slide**: the colour index is permuted with its chunks, so the kept column keeps its components; the flood runs when the new column's records are appended (page-in time, after the fade). Components that ran through the dropped column are stale until then: a search may fail slowly, not wrongly [inferred]. The flood is one EA call of unmeasured cost, so it is an open indivisible piece (§8.8.8) | [inferred] |
+| Road elements + partition clear and re-insert + road dirty path `0xB890C0` | road draw (main) | one slice, 2-8 ms | [verified] partitions; draw reader [inferred] |
+| Ponds: vertices, `+0x230`, lookup origin | water draw | one slice with roads, 1-3 ms | [verified] |
+| Managed typed walk, three dictionaries re-keyed | none (no managed code runs) | free split by heap block cursor; one dictionary inside one slice | [measured] census; [inferred] walk |
+| Frame database interpolation, Apex history | draw | at resume: interpolation cut and the Apex camera cut | [inferred] |
+
+**Order inside the plan.** Render models and lots meet in one place: EA's lot-moved handler (posted by
+`0xAB8CF0`, run on the main thread between slices) writes **absolute** matrices into the three lot models and the
+floor pieces (§8.7.8 item 5). If the render pass then added the step again, those models would move twice. The
+vacated-half test below removes that order dependency; L still runs last for the camera reason of §8.8.4.
+
+**Idempotent shift: the vacated-half test.** The window drops one column and shifts the other: on a slide east
+the kept column is [6144, 8192) and lands in [4096, 6144). So before the shift every live value of a store whose
+dropped column has already been unloaded lies in the kept half, and after it in the other half. A pass that
+shifts a value **only when it lies in the kept half** (and in the window on the other axis) is idempotent: a
+slice can run twice, EA's lot-moved handler can run before or after the render pass, and a model added by the
+main thread in the middle of the pass (async model finalisation, a lot stage) is caught by a **closing sweep**
+over the scene vector in slice L (one read per model, about 1 ms; counter `rebaseSweepHits`). This rule is used
+for objects, physics shapes and scene models. Stores in which values of the dropped column survive (managed
+fields, finished routes, lot shells, road elements, ponds) use a fixed list or a block cursor taken at the gate
+and the full-window test of §8.3; they get no new entries while the sim thread is parked. [inferred; exact by
+§8.1]
+
+#### 8.8.4 Slice plan
+
+Budget 8 ms per slice, hard cap 10 ms (the cursor checks the time every 256 items); 60 fps for the frame
+counts. Costs are the §8.7.8 counts, paged lots to every lot resident [inferred].
+
+| # | Thread | Slice | Work | Slices |
+|---|---|---|---|---|
+| G | sim | gate entry | household stack scan (§8.5, veto), clock bit `0x8`, workers drained and parked, render messages drained, lists and cursors taken | 1 frame (a wait on a route job in flight can add frames; the screen is black) |
+| 1 | main | O | object walk, vacated-half test | 1-2 |
+| 2 | main | P | physics shift + re-insert per shape | 1-3 |
+| 3 | main | V | render copy through the writer (zero-translation models counted, their lots marked for `0x519BAB5`) | 1-8 |
+| 4 | main | T | grids and type map, row chunks | 2-5 |
+| 5 | main | Rt | routing table + colours (one slice), then world-lot tree, polygons, portals, paths, track table | 1-2 |
+| 6 | main | M | managed walk by block cursor, dictionary re-keys, native paths of each `Route` met (visited set) | 2-5 |
+| 7 | main | Rd | roads and ponds | 1 |
+| 8 | main | L | lot group, camera, terrain cell and paint tables, scene closing sweep | 1 |
+| Z | sim | resume | `Lot.mWorldToLotTransform` refetched, interpolation cut and Apex camera cut, unparented effects restarted (§8.7.8 item 6), clock bit cleared, workers and pagers released, fade-in, audio back | 1 frame |
+| | | **Total** | | **10-27 slices, 12-29 frames: 0.2-0.5 s at 60 fps** |
+
+L runs last on purpose: until it runs, camera and lots agree in the old frame; after it, in the new frame; the
+render pass before it is invisible under the black.
+
+#### 8.8.5 What runs between slices, and the harm
+
+| Who | Runs | Reads | Harm |
+|---|---|---|---|
+| Main: draw and cull jobs | yes | scene models, quadtree, lot renderer, terrain cells and paint | visual only, under black; every model and tree node is consistent per model |
+| Main: `WorldService_Update` (world manager update, lot stages, terrain update, camera streaming, lot scoring) | yes | lot `+0x1B0`, `+0xC0` under `lot+0xD0`, camera, lot bounds | none while camera, lots and cell table move together (group L). Camera streaming posts to the sim thread (`0xABD3C0 / 0xABD3E0`, s3 docs/348) queue up and run after resume, on a consistent frame; churn of one decision at most [inferred] |
+| Main: camera controller | yes | its controllers | input blocked; slots written only in L |
+| Main: UI drawing | yes | UI | none; UI script handlers wait on the sim thread |
+| Main: async model finalise (5 ms slice `0x7297C0`, s3 docs/278) | yes | attaches loaded data to models | a new root model in the old frame is caught by the closing sweep |
+| Audio mixer | yes | its own copies of positions | ducked; listener and emitters disagree until resume; corrected by the next audio update [verified s3 audio row of §8.2] |
+| Apex bridge | yes | per-frame matrices | models jump over several frames under black; instance and history churn, no crash expected; camera cut at resume [inferred, Apex area] |
+| Sim thread, route worker, `[MonoThread]`, our pagers | **no** | - | - |
+
+No reader between slices dereferences a value that a slice changes half-way: every pointer table is moved inside
+one slice, and value tables are only read for drawing. A crash between slices needs a main-thread reader that
+derives an index or pointer from a position in a value table (heights, grids); none is known [inferred; the
+main-thread readers of the height array were not enumerated].
+
+#### 8.8.6 Pre-computed off the thread, before the fade
+
+| Item | When, where | Memory | Saves in the slices |
+|---|---|---|---|
+| Typed field index (managed) | once per assembly load (§8.7.7 item 7) | about 6,000 classes x a few offsets: under 0.5 MB | already designed |
+| New column data: heights strip, paint tiles, cells, routing chunks, lot pages | worker, seconds ahead (§8.4) | 20-40 MB per column [inferred: 17 MB heights strip plus the rest]; exists in every design | not part of the slide |
+| Dropped column unloaded (lots paged out, objects gone) | pager, in the seconds before the fade | frees memory | removes every dropped object from passes O, P, V (the vacated-half test depends on it) |
+| Plans: routing chunk permutation, world-lot tree child-slot plan, row chunk list of each grid, per-pass item counts for cursor sizing | worker, from the manifest and the window | under 1 MB | microseconds per slice; mainly sizing |
+| Object, shape and model **lists** | **not staged**: taken at the gate | 1-3 MB if staged | little: the walk is as cheap as reading a list, and a list taken before the freeze holds dangling pointers of objects destroyed meanwhile |
+| Managed hit list | not staged | 1 MB | the 10-40 ms walk would shrink to under 2 ms, but objects allocated after the pre-scan are missed; Boehm's write watch could give the delta, but the collector resets it itself (s3 docs/270 §15), so not used |
+| New values | **not staged**: adding 2048 is one exact add | - | staging would only add a stale-value risk |
+
+**Staging memory for the slide itself: 1-2 MB.** The column data (20-40 MB) belongs to the column load and is
+needed with or without slices. Slices still read before they write (the range test), which is what keeps them
+correct when something moved between staging and freeze.
+
+#### 8.8.7 The alternative without a fade: per-object epoch
+
+Objects migrate one by one while the game runs; each carries an epoch; every reader adds (epoch of the reader's
+frame - epoch of the object) x 2048 m. Shifts inside the window stay exact both ways (§8.1). What it takes:
+
+| Need | Size | Tag |
+|---|---|---|
+| Epoch per object: a spare flag bit in the transform (`+0x34`) or a side table by id | small | [inferred]; flag bits not read |
+| Hooks on the native world getter `0x958EE0` / `0x959000` **and every direct read of transform `+0x20`** that bypasses it (`0x940430`, `0x9436A0`, the steering bodies, physics owners, routing) | census not done; likely hundreds of sites | [inferred] |
+| Script boundary: the 139 world-space calls translate by epoch (the §8.5 lag shim, per object instead of per world) | 139 calls + every native-to-script path that is not a call signature | [measured] count, §8.3 |
+| Spatial structures keyed by position (physics tree, scene tree, routing chunks and world-lot tree, lot index, road partitions): mixed epochs need two queries near every seam, or the structure migrates whole, which is a stall again | every query site | [inferred] |
+| Grids (heights, paint, footprint, water, type map) cannot migrate per object: an index offset in each sampler (`0xC29C60` plus the 8 raw-pointer sites, three paint readers, the routing chunk lookups), and the grid is moved once when the last object has migrated | per sampler | [verified 015] sites |
+| Managed fields: thousands of read sites; only the walk can move them, and a managed position read between two halves of the walk sends a Sim 2048 m off. So the managed side needs the lag shim anyway | - | [inferred] |
+| Render: models get the reader offset in the render copy; the camera-relative draw is unchanged | per model | [inferred] |
+
+The docs/356 choke points (`0xD798F0` get, `0xD74C00` count, the `Queries` forwarders) are whole-world **list**
+queries: they hand out objects, not positions, so they are not where positions are read. They would only serve
+to migrate in batches. **When it is worth it:** if RB-4 shows that a dip of 0.7-1.5 s every 2 km is rejected by
+players, and the lag shim of §8.5 exists (it is the managed half of this design). Effort [inferred]: census 2-4 h,
+hooks and dual queries 40-80 h, 15-30 game jobs. Until then the fade stays.
+
+#### 8.8.8 Pieces still indivisible, and the split for each
+
+| Piece | Size | Split | Tag |
+|---|---|---|---|
+| Scene quadtree rebuild `0x6E4770` | 5-20 ms | never needed when the root covers the window (ini box at load) | [inferred] |
+| Road fallback: EA's clear-all `0xB7DC30` + loader | tens of ms | only when the S pass cannot be used (spline slots unread); the vacated-range scan decides | [verified] functions |
+| EA's flood `0x66CE10` for the new column | not measured | runs at the column append, after the fade-in; if over budget, flood only the new chunks and join colours at the border by union over border waypoints (our code) | [inferred] |
+| One lot's `0xAB8CF0` + handler | microseconds | - | [verified] |
+| Route job in flight at the gate | one plan | the gate waits under black; no split needed | [verified s3 270 §19] park |
+
+#### 8.8.9 Added claims
+
+V-022-47 pause bits: direct callers use 1, 2, 4; `0x8` free for our gate. V-022-48 two direct synchronous calls to
+the sim thread (`0x84170F`, `0xC65AFE`). I-022-27 EA's synchronous wait in `0x7D98C0` can run a lot add on the
+waiting sim thread, so slides post async and wait on their own event. I-022-28 the vacated-half test makes O, P
+and V idempotent once the dropped column is unloaded. I-022-29 group L (camera, lots, terrain cell and paint
+tables) is the only store set that main-thread code compares across stores between slices. I-022-30 no
+main-thread reader derives a pointer from a height or grid value.
+
 ## 9. Phases and effort
 
 Wall-clock for Claude with agents. CAW jobs run with no game; game jobs on Apex + bridge. No 4096 m game loads
@@ -1018,6 +1227,7 @@ before the purpose-built test world exists (standing rule).
 | RB-2 | native permute + shift on a thin 8192 m world, no Sims; scan to zero unexplained hits; east-then-west identity | 6-10 h | 3-4 game jobs |
 | RB-3 | managed typed walk, stack veto; one household on an empty window | 6-10 h | 2-3 game jobs |
 | RB-4 | with paged lots, NPCs, routes in flight, save and load, the Apex cut | 10-20 h | 4-7 game jobs |
+| RB-M | multi-tick mode (§8.8): every RB-2 / RB-3 pass as a cursor with a budget, the gate (clock bit `0x8`, own event), group L, closing sweep, `[Rebase] SliceMs`; one RB-4 job per mode | 2-4 h on top of RB-2 / RB-3 | +1-2 game jobs in RB-4 |
 
 Files and repair (F0, MR-1..4): about 9-16 h. Freeze: 6-11 h after RG-3. Block: 5-8 h plus the docs/012 path.
 Rebase: 27-48 h, after block mode loads an 8192 m world with paged lots.
@@ -1045,6 +1255,9 @@ Rebase: 27-48 h, after block mode loads an 8192 m world with paged lots.
     identical -> stop until explained.
 11. Slide stall over 1 s at the 99th percentile, or any household counter non-zero, or any script error within
     60 s of a slide -> not default on.
+12. **RB-M:** a crash or hang between slices, `rebaseFinishOnSim` above 0, or a slid world that differs from
+    the single-stall slide of the same start (memory compare of the shifted stores) -> sliced mode off,
+    `SliceMs=0`.
 
 ## 11. First static check
 
@@ -1469,6 +1682,12 @@ deeper callees of the H2 sites, and EA 1.69.
 | V-022-45 | `0x705B70` re-hangs a model in the scene quadtree inside the writer, with no lock and no post | verified (RB-2); corrects s3 docs/48 "static tree" |
 | V-022-46 | A yielded task keeps one cell per depth at `state+0x3C + 4 * depth` with the arena base `+0x20` and size `+0x24`; the arena is not copied | verified (s3 130 §1.6, §10.5) |
 | I-022-26 | Parented effects follow their object; unparented ones are restarted under the fade | inferred, particle layout open |
+| V-022-47 | Direct callers of `GameClock_SetPauseFlags 0x594300` / `ClearPauseFlags 0x594330` pass only bits 1, 2, 4; bit `0x8` is free for the slide gate | verified (capstone, direct calls; other writers of `clock+0x40` not scanned) |
+| V-022-48 | Two direct synchronous calls to the sim thread: `0x84170F` (in `0x8416D0`) and `0xC65AFE` (in `0xC65AD0`); `0x869111` targets the sim with a register async flag | verified (capstone, 21 direct callers of `0x7D98C0`); calling threads open |
+| I-022-27 | A sim thread waiting in EA's synchronous `0x7D98C0` can run queued lot adds mid-slide; slides post async and wait on their own event | inferred (s3 28 §5.2 verified help-run; s3 I-61-3 / I-61-4) |
+| I-022-28 | With the dropped column unloaded first, the vacated-half test makes the object, physics and render passes idempotent | inferred, exact by §8.1 |
+| I-022-29 | Camera, lots, terrain cell table and paint tables (group L) are the only stores main-thread code compares between slices | inferred |
+| I-022-30 | No main-thread reader derives a pointer or index from a height or grid value | inferred; height readers on the main thread not enumerated |
 | I-022-9 | EA tolerates saved lot state for lots the world file lacks (C1); has a fixup for a Sim outside the world (C2) | open, BK-0 |
 
 ## 14. Method

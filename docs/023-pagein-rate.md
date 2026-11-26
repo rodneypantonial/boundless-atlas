@@ -43,6 +43,10 @@ estimate until the timers of §6 have run.
   allow-list per page and the delegate records moved to the attach step, or with a reader of our own. Proxies
   park with a state value in the host's own pending node, no hook. `PostLoad` does not run in `0xD80BC0`
   (correction to step 8).
+- **Multi-tick check (§9.9, 2026-11-26): build A covers both L0 stalls except one piece.** Stall 1 (steps
+  1-7) and stall 2 (step 8) become slices of a few objects; what stays whole is the managed read of one script
+  stream (4-20 ms ordinary, 20-150 ms dense) when build B does not take the page. Split: a cursor reader of our
+  own (K records per slice, fix-ups instead of EA's recursion), which also serves build B.
 - **Next: the probe timers of §6**, on three lots (small, median, dense), two cycles each. They replace every
   estimate of §4.
 
@@ -624,3 +628,34 @@ index does not see reflection or delegate calls].
 
 Proposed for the sims3-modernization ledger (docs/51), not entered by this package: V-023-10, V-023-13,
 V-023-14 (the last one corrects the reading that `0xD80BC0` invokes `PostLoad`).
+
+### 9.9 Multi-tick check: what build A slices and what stays whole (Rodney 2026-11-26)
+
+Rodney: "For stalls, can't we spread them over multiple ticks?" The rebase answer is docs/022 §8.8. For a lot
+page-in, §4 had two stalls per ordinary lot under L0: steps 1-7 in one call (12-40 ms) and step 8 on the next
+tick (8-40 ms). Against build A (§9.2, W1 on a plain worker, W2 on the sim thread):
+
+| L0 piece | Build A | Largest piece left | Tag |
+|---|---|---|---|
+| Steps 1-3 file, package reads, stream begin | W1 on a worker; `0x94FF00` not called | 0 on the sim thread | [verified §9.8.1 row 1] |
+| Step 4 managed read | W2 on the sim thread: EA's `PersistReader` over the whole stream, **one call** | **4-20 / 20-150 ms** | [verified §3.2] |
+| Step 5 native create | A1, N objects per frame | one object, 25-70 us; a cold object definition is a synchronous resource get (read + decode under `g_ResourceLock`) | [verified §1 step 5a] |
+| Step 6a bind, 6b post-loads | A2, A3 in slices | one record's `PersistPostLoad` (gameplay code) | [verified §9.8.2] parking |
+| Step 7 lot lists | in A4, `lot+0xD0` per slice | microseconds | [verified §9.8.4] |
+| Step 8 init | A4, N parked proxies per tick | one object's `PostLoad`: a heavy `OnStartup` is as long as in vanilla | [verified §9.8.2] |
+
+So stall 2 is gone into slices, and stall 1 leaves one indivisible piece: the stream read. The others below are
+smaller or not part of a page-in.
+
+| Piece still whole | Size | Split proposed | Tag |
+|---|---|---|---|
+| **Managed read of one stream** (step 4, EA's reader) | 4-20 ms ordinary, 20-150 ms dense | **Our own cursor reader** of the same format: reads K records per slice and leaves a fix-up entry for each reference instead of EA's recursion (a reference pulls its target in, PersistReader.cs:366-381, which is why EA's reader cannot stop between records). Delegates, `IPersistable` classes and not-allowed classes become fix-ups resolved in A3. The same reader is build B's worker reader (§9.8.1 "needs our own replacement"), so the work is shared. Fallback: L2 chunked pages | [inferred] |
+| S0 class table, first page with cold classes | not measured; class resolve, static constructors, first-time transforms | one class per slice (the cache is per class); warm the classes named by the region manifest's class list in idle frames after world load | [inferred] |
+| Cold object definition in A1 (`0xC6E490` synchronous get) | one read + decode, up to milliseconds on a cold disk | the `AsyncLoader` requests of S0 (§2.1) make it a hit; a slice that still meets a miss stops before that object and retries next frame (cache test before the call) | [verified 39] path; retry [inferred] |
+| One object's `PostLoad` / `OnStartup` | vanilla size | not split (gameplay code); a heavy class gets a frame of its own, by the §6 per-class timers | [inferred] |
+| Script heap collection started by A2-A4 allocations | tens of ms when it happens | s3 GC budget (docs/13); not a page-in step | [verified s3 13] |
+| Routing colours when region chunks are appended | EA's flood `0x66CE10`, not measured | flood the new chunks only and join colours at the border (docs/022 §8.8.8) | [inferred] |
+| Lot activation (`Lot_SetActive`, scene add, a routing rebuild `0x835110` if the lot's routing is dirty) | not a page-in; S3SS spreads the scene add | out of scope here | [cited s3 60, 68] |
+
+Added claim: I-023-12 with our own cursor reader no page-in piece is larger than one object's init or one record
+[inferred, build A plus the reader].
