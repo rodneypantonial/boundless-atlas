@@ -67,8 +67,10 @@ Tags: **[verified]** = read in the header, decompiled code or disassembly of our
 - `World::InitFromImage 0x10240110`: loads the image (`0x1025DDC0`, PNG through libpng), fails only when width or
   height is below 1, then writes min = 0, size = pixel width / height (`+0xCC / +0xD0`) and max = size x grid scale
   (`+0xBC / +0xC0`), and builds weather, sky, terrain (`0x10259DD0`), road network and sea. **No upper bound and no
-  multiple-of-256 check at this level** [verified]. The terrain init below it (`0x10259DD0` -> `0x101FE600`) shows no
-  size compare in a constants scan; a full read is open (§7).
+  multiple-of-256 check at this level** [verified]. The terrain data init below it (`0x10259DD0` -> `0x101FE600`, Ghidra
+  decompile) has no size compare either: it allocates the heightmap at (width + 1) x (height + 1) samples
+  (`0x10069BC0`) and sizes the blend map with `0x101F3130` as ceil(w / 16) x ceil(h / 16) tiles, no cap [verified].
+  The allocator and the per-cell geometry build under it are unread (§7).
 - Loading a world: `0x102390C0` reads 0x90624C1B into the same fields (`+0xB4`, `+0xB8`, `+0xCC`, `+0xD0`);
   `0x10234820` writes them on save [verified]. The field layout matches the game reader at TS3W `0xC65E00`.
 
@@ -82,7 +84,7 @@ Tags: **[verified]** = read in the header, decompiled code or disassembly of our
 | "No objects past 2048 m" (SandrineD, MTS 453513) | - | no 2048.0f in `Sims3Common.dll` except the houseboat strip (`0x10A7ED94`, read once at `0x1023A84A` in the World constructor into `+0xC4`) | not a constant. Her resource list lacks 0x90624C1B and 0x06CE4804, so the bounds stayed 2048 and every bounds check refused the new area | not in TS3W either | scan [verified]; cause [inferred] |
 | Lot size | `LotWrap_GetMaxSize 0x1036BD80` | 64 (returns 0x40; `PlaceNewLotTool.sMaxLotSize`) | one byte, but lot grids and the game assume it; do not touch | 64 | [verified] value |
 | Lot count | - | no cap found in the managed code (no count check in `World.CreateNewLot`, `CmdPlaceNewLot`) | - | game caps are ours to measure (sims3-modernization docs/321) | [verified] managed; native `WorldWrap_CreateNewLot` unread |
-| Blend / paint map 0x3D8632D0 | writer `0x101FA0F0`, reader `0x101F3190` (16-tile check as in the game loader) | 16 x 16 m tiles, u16 tile index = **4096 m** | format limit, shared with the game | same cap at TS3W `0xC23BD4` | reader shape [verified]; u16 index in the CAW writer [inferred] |
+| Blend / paint map 0x3D8632D0 | writer `0x101FA0F0`, reader `0x101F3190` (16-tile check as in the game loader) | 16 x 16 m tiles, u16 tile index = **4096 m** | format limit, shared with the game | same cap at TS3W `0xC23BD4` | [verified] reader: the tile index is two bytes, checked against the tile count (`+0x18`); init `0x101F3130` gives 65,536 tiles at 4096 m, so the index fits exactly. Writer unread [inferred same] |
 | Physics LooseQuadTree | 4096.0f at `0x10ABF334`, read once at `0x10477549` (next to the `Physics/Realm/LooseQuadTree` tag use `0x104774F9`) | root **4096 m** | one float, same as the game | TS3W `0xFEFBCC` | [verified] |
 | Routing graph 0x05CD4BB3 | sites `0x10232EB8`, `0x1046217C`, `0x10462683` | 16-bit chunk index = 8192 m | format limit | same | ids [verified]; index width from docs/320 |
 | Scene quadtree (culling) | - | game default box 0..2048 m, soft | ini key on the game side | `SceneQuadTree=4096,512,7` | CAW side not located (§7) |
@@ -192,20 +194,22 @@ Two routes, not exclusive:
 
 - The REA Ghidra provider on Windows opens PE applications only and refused the DLL, so the native reads here come
   from a capstone script over the export table (exports name every `*Wrap_*` entry point) plus string and constant
-  reference scans. A full Ghidra import of `Sims3Common.dll` was started for decompiles (project next to the local
-  copy); findings that need it are listed in §7.
+  reference scans. A full Ghidra import of `Sims3Common.dll` finished late in the pass (project next to the local
+  copy) and gave the decompiles of §2.1 and V-002-10 / 11; the rest of §7 can use it.
 - Managed reads: `ilspycmd` project decompile of `CAW.exe`, `CSHostWrap.dll` and the tool assemblies.
 
 ## 7. Open
 
-1. Full read of terrain init (`0x10259DD0`, `0x101FE600`) and the heightmap loader for limits at 4097 samples.
+1. Below terrain data init: heightmap allocation `0x10069BC0` and the per-256 m cell / geometry build at 4097
+   samples (init itself is read, §2.1).
 2. Layer save refusal SandrineD saw. The layer saver (function at `0x1006D540`) copies the layer's object records
    from the old file into memory, writes a `.temp` file and, on any failure, restores the old file and logs "Error
    saving layer" [verified strings and order]. No size compare was seen in a constants scan, so the refusal is a
    failed record or object write, not a cap [inferred]; which write fails for objects outside the bounds is unread.
-3. CAW writer of 0x3D8632D0: confirm the u16 tile index.
+3. CAW writer of 0x3D8632D0 (under `0x101FA0F0`): confirm it writes the two-byte tile index the reader expects.
 4. Scene quadtree box in `Sims3Common.dll` and whether CAW reads the same ini key.
-5. `WorldWrap_CreateNewLot`: native lot count or id limits.
+5. Lot count or id limits: `WorldWrap_CreateNewLot` -> `0x102323F0` only allocates and calls the lot init
+   `0x10093900` (no count check there, [verified]); the init and the world's lot list are unread.
 6. Road network resource type and its size fields.
 7. Can `Sims3.CSHost.World` be driven without the main form (headless build / save / export for the CAW harness)?
 8. What `Default.ini` cache budgets reserve at start; measured CAW memory on a 2048 m world.
@@ -226,5 +230,7 @@ Two routes, not exclusive:
 | V-002-9 | User-mode export merges packages in the CAW process | `Sims3WorldPackagerCmd.RunUserModePackageTools` | verified (decompiled) |
 | I-002-1 | SandrineD's placement limit came from stale bounds (0x90624C1B not replaced), not from a CAW constant | V-002-4, V-002-7, her resource list | inferred |
 | I-002-2 | Replacing the PNG between the dialog check and OK creates a world of any size | V-002-2 (file reopened by the native loader) | inferred; one CAW run confirms |
-| I-002-3 | A 4096 m world can be created by CAW once the list is lifted | V-002-3; terrain init not fully read | inferred |
+| V-002-10 | Terrain data init `0x101FE600` has no size cap: heightmap (w + 1) x (h + 1), blend map ceil(w / 16) x ceil(h / 16) tiles (`0x101F3130`) | Ghidra decompile | verified |
+| V-002-11 | The blend-map reader `0x101F3190` takes a two-byte tile index and checks it against the tile count | Ghidra decompile | verified |
+| I-002-3 | A 4096 m world can be created by CAW once the list is lifted | V-002-3, V-002-10; allocation and cell build below not read | inferred |
 | I-002-4 | CAW's 0x3D8632D0 writer uses the game's u16 tile index | same reader shape as the game loader | inferred |
