@@ -511,6 +511,10 @@ static int PageOk(u64 lotId) {
 static bool LoaderAPage(PageHeader* h, wchar_t* page, double* ms);
 static void LoaderABefore();
 static void LoaderAAfter(DWORD lot);
+// born paged (born.inl, docs/036): the lot of the born page-in in flight; In and loader A's W1 then take the world file as the page
+static u64 g_bornReq;
+static bool BornPage(PageHeader* h, wchar_t* page);
+static DWORD __fastcall BornThunk(P lot, P, DWORD ctx, DWORD table, DWORD set, BYTE* flag);
 
 // Return codes: -1..-6 and -10..-12 = refused, nothing loaded; -20 / -21 = the load ran and did not give the page's
 // objects (the lot may be partly created). mode 0: the probe's page-in. mode 1: loader A's call (docs/023 §9): the
@@ -522,14 +526,15 @@ static int In(u64 guid, const char* world, int mode) {
   if (AtlasOopPagingStopped(false)) return -7; // [PagedLots] Oop=1 and the store is not armed (logged there)
   PageHeader h; wchar_t page[MAX_PATH];
   double tFile = Now(), tOpen = 0, tTable = 0, tLoad = 0, tNames = 0, tScene = 0, tEa = -1;
-  const char* why = mode ? (LoaderAPage(&h, page, &tFile) ? NULL : "loader A has no checked page") : LastPage(&h, page);
+  const char* why = mode ? (LoaderAPage(&h, page, &tFile) ? NULL : "loader A has no checked page") : g_bornReq ? (BornPage(&h, page) ? NULL : "born source not usable") : LastPage(&h, page);
   if (!mode) tFile = Now() - tFile;
   if (why) { Log("p1 in: REFUSED page: %s", why); return -3; }
   char wk[128]; Key(world, "world", wk, sizeof wk);
-  if (h.gameGuid != guid || h.worldHash != Fnv(wk)) { Log("p1 in: REFUSED the page was written by another game or world (guid %s, world %s)", h.gameGuid == guid ? "same" : "differs", h.worldHash == Fnv(wk) ? "same" : "differs"); return -6; }
+  if (!g_bornReq && (h.gameGuid != guid || h.worldHash != Fnv(wk))) { Log("p1 in: REFUSED the page was written by another game or world (guid %s, world %s)", h.gameGuid == guid ? "same" : "differs", h.worldHash == Fnv(wk) ? "same" : "differs"); return -6; }
   DWORD lot = FindLot(h.lotId);
   if (!lot || !RD(lot + 0x2D0)) { Log("p1 in: REFUSED lot 0x%016I64X not found or without object layer", h.lotId); return -4; }
   int before = LotObjects(lot, NULL);
+  if (g_bornReq && before != 0) { Log("p1 in: REFUSED born lot 0x%016I64X is not empty (%d objects)", h.lotId, before); return -7; }
   tOpen = Now();
   DWORD pkg = OpenPackage(page, false);
   if (!pkg) { Log("p1 in: FAIL package not opened: %S", Rel(page)); return -5; }
@@ -565,7 +570,7 @@ static int In(u64 guid, const char* world, int mode) {
       EnterCriticalSection(cs); locked = true;               // as Lot_FinishLoad
       g_step = "lot object load (vtable +0x24)";
       DWORD slot = VT(lot, 0x24);
-      if (slot != aLotLoad) Log("p1 in: lot vtable +0x24 is 0x%08X, not 0x%08X (another module's hook; called as it is)", slot, aLotLoad);
+      if (slot != aLotLoad && slot != (DWORD)(DWORD_PTR)BornThunk) Log("p1 in: lot vtable +0x24 is 0x%08X, not 0x%08X (another module's hook; called as it is)", slot, aLotLoad);
       if (mode) LoaderABefore();
       tLoad = Now();
       r = T4(slot, lot, g.ctx, g.table, g.set, &flag);
@@ -574,7 +579,9 @@ static int In(u64 guid, const char* world, int mode) {
       ctxOk = g.ctx[0x14];
       if (Readable(script, 0x5C)) { eaRaw = *(const unsigned __int64*)(DWORD_PTR)(script + 0x50); eaMode = RD(script + 0x58); } // EA's own stopwatch, before the set goes
       // the scene part of Lot_LoadObjectLayer 0xACE0D0; 0xAB5130 runs only when the flag stays set (old record versions)
-      if (flag) Log("p1 in: load left the transform flag set (record version <= 0x11), 0xAB5130 not called");
+      // born: EA's world load runs the transform fix-up when the flag stays set (0xACE1B2, ecx = lot, plain ret 0xAB5288)
+      if (flag && g_bornReq) { g_step = "transform fix-up (0xAB5130)"; T0(0x00AB5130, lot); }
+      else if (flag) Log("p1 in: load left the transform flag set (record version <= 0x11), 0xAB5130 not called");
       tNames = Now();
       g_step = "object names (0xC71740)"; if (ctxOk) T3(aLotNames, lot, g.ctx, (DWORD)h.lotId, (DWORD)(h.lotId >> 32));
       tNames = Now() - tNames; tScene = Now();
@@ -597,6 +604,7 @@ static int In(u64 guid, const char* world, int mode) {
   Log("p1 time in: file %.2f open %.2f table %.2f load %.2f (begin %.2f create %.2f end %.2f, ea %.2f) names %.2f scene %.2f ms; %d objects, list %lu B, script %lu B",
       tFile, tOpen, tTable, tLoad, g_tBegin, tLoad - g_tBegin - g_tEnd, g_tEnd, tEa, tNames, tScene, (int)h.objectCount, g_lastList, g_lastScript);
   if (!(r & 1) || !ctxOk) return -20;
+  if (g_bornReq) return after == (int)h.objectCount ? 0 : -21;   // born: the lot was empty (-7 above), so all or nothing
   return after - before == (int)h.objectCount ? 0 : -21;
 }
 
@@ -667,7 +675,7 @@ static int Inspect() {
     DWORD lot = RD(p);
     if (!lot || RD(lot) != kLotVtable) continue;
     lots++; groups += RB(lot + 0x75); layers += RD(lot + 0x2D0) != 0;
-    if (VT(lot, 0x24) != aLotLoad || VT(lot, 0x28) != aLotSave) hooked++;
+    if ((VT(lot, 0x24) != aLotLoad && VT(lot, 0x24) != (DWORD)(DWORD_PTR)BornThunk) || VT(lot, 0x28) != aLotSave) hooked++;
   }
   Log("p1 inspect: %d nodes in the world list, %d plain lots, %d with a script object group (lot+0x75), %d with an object layer, %d with a foreign load/save slot", nodes, lots, groups, layers, hooked);
   g_step = "inspect io set";
@@ -753,6 +761,7 @@ static int Fault(const char* what, const EXCEPTION_POINTERS* x) {
   return r;
 
 #include "loadera.inl" // loader A, build A of docs/023 §9: compiled here so it shares this file's helpers
+#include "born.inl"    // born paged, docs/036: skip far lots at a first-visit load, page them in from the world file
 
 static int __cdecl IcVersion() { return P1_VERSION; }
 static int __cdecl IcFarM() { return g_farM; }
@@ -809,6 +818,8 @@ void AtlasPatchRegister(const char* name, AtlasInstallFn fn);  // atlas.cpp
 // Loader A through the patch registry: until it is released g_loaderA stays 0 and "loadA" takes EA's path.
 static wchar_t g_laIni[MAX_PATH];
 static bool LoaderAInstall() { LoaderAInit(g_laIni); return g_loaderA && g_laShape; }
+// born paged (docs/036) through the same registry: the slot swap happens only when the registry releases it
+static bool BornInstall() { return BornInit(g_laIni); }
 
 static DWORD WINAPI Boot(LPVOID) {
   wchar_t ini[MAX_PATH]; _snwprintf(ini, MAX_PATH, L"%satlas.ini", g_dir); ini[MAX_PATH - 1] = 0;
@@ -836,9 +847,19 @@ static DWORD WINAPI Boot(LPVOID) {
     { "Atlas.Native::LoadAStatus", (const void*)IcLoadAStatus }, { "Atlas.Native::LoadAHurry", (const void*)IcLoadAHurry },
     { "Atlas.Native::LoadASaveDrain", (const void*)IcLoadASaveDrain } };
   if (!AtlasIcallsAdd(kIcGroupP1, "p1", kIcs, (int)(sizeof kIcs / sizeof kIcs[0]))) { Log("paged lots: SKIP internal calls not registered"); return 0; }
+  // born paged (docs/036): its own group so the script half and the harness ask for it apart from P1; registered with
+  // Probe=1 whatever BornPaged says ("born mark" writes the skip list from an off run; BornCount is -1 while off)
+  static const AtlasIcall kBornIcs[] = {
+    { "Atlas.Native::BornCount", (const void*)IcBornCount }, { "Atlas.Native::BornId", (const void*)IcBornId },
+    { "Atlas.Native::BornExpect", (const void*)IcBornExpect }, { "Atlas.Native::BornBegin", (const void*)IcBornBegin },
+    { "Atlas.Native::BornDone", (const void*)IcBornDone }, { "Atlas.Native::BornGate", (const void*)IcBornGate },
+    { "Atlas.Native::BornSave", (const void*)IcBornSave }, { "Atlas.Native::BornOpen", (const void*)IcBornOpen },
+    { "Atlas.Native::BornMark", (const void*)IcBornMark }, { "Atlas.Native::BornQuit", (const void*)IcBornQuit } };
+  AtlasIcallsAdd(kIcGroupBorn, "born", kBornIcs, (int)(sizeof kBornIcs / sizeof kBornIcs[0]));  // false: its line says why; P1 stays on
   Log("paged lots: probe on (Probe=1, FarM=%d), %d internal calls registered, command file atlas-cmd.txt next to the asi", g_farM, (int)(sizeof kIcs / sizeof kIcs[0]));
   wcscpy(g_laIni, ini);
   AtlasPatchRegister("loader-a", LoaderAInstall);
+  AtlasPatchRegister("born", BornInstall);
   return 0;
 }
 
