@@ -68,6 +68,7 @@ namespace Atlas
             sInstance = new RebaseTask();
             Simulator.AddObject(sInstance);
             try { CommandSystem.RegisterCommand("rebase", "Atlas: rebase dx dz (0 0 identity, else a round trip) | rebase slide dx dz", new CommandHandler(Rebase.OnCheat)); } catch (Exception) { }
+            Rebase.RegisterGate();
             Rebase.Say("script half ready (rebase-3), native version " + RebaseNative.Version());
         }
 
@@ -137,6 +138,27 @@ namespace Atlas
             try { sResult = Execute(text); }
             catch (Exception e) { sResult = "RESULT FAIL " + e.GetType().Name + ": " + e.Message; Say(sResult); }
             finally { sBusy = false; }
+        }
+
+        // SaveBracket gate "rebase" (order 20, after rings): a damaged session refuses every normal save until restart
+        // (g_damaged is sticky; rings' block list is reset at world load, this gate is not). The owner notifies the player.
+        static bool sGate;
+        internal static void RegisterGate()
+        {
+            if (sGate) return;
+            sGate = true;
+            string why = SaveBracket.RegisterGate("rebase", 20, delegate(string kind, LoadSaveFileInfo info, bool travelling)
+            {
+                if (RebaseNative.Damaged() == 0) return 0;
+                if (kind == "save")
+                {
+                    Say("save refused by the gate: the session is damaged (an earlier fault or a failed rollback)");
+                    try { StyledNotification.Show(new StyledNotification.Format("Boundless Atlas refused this save: a world move (rebase) may have damaged the world. Your last save is intact. Quit to the menu and load it.", StyledNotification.NotificationStyle.kSystemMessage)); }
+                    catch (Exception) { }
+                }
+                return SaveBracket.kRefuseCode;
+            });
+            if (why != null) Say("save gate not active: " + why + " (the native backstop still refuses)");
         }
 
         // "rebase dx dz" or "rebase slide dx dz" in metres, whole routing chunks (32 m)
