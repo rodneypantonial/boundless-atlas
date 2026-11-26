@@ -7,6 +7,7 @@ are simple objects (low-poly proxies, simulated as data by the far-Sim and far-o
 
 Added the same day and now the **target model** (§T): a grid of 512 x 512 m squares around the viewer, detail
 stepping down in rings with fog over the far ones, and squares stepping up one level at a time ahead of arrival.
+Since docs/023 §5 (same day) the near levels use 128 m cells inside those squares; §0, §T and §H carry the sizes.
 
 Design only. No game run, no code. Two new reads of our Steam 1.67 `TS3W.exe` copy: the paint index site (§2.2,
 capstone) and a string scan for fog and distance names (§T.3); everything else is built from docs/006, 008, 010-016 and sims3-modernization ("s3") docs/44, 99,
@@ -41,20 +42,22 @@ here; **[measured NNN]**; **[inferred]**.
   "each region is its own EA world", which is level 2.
 - **Scale:** level 1 = 8192 m (64 km², 16 towns' worth), seamless, with one to two towns' worth of lot contents
   resident (docs/012 §3). Level 2 = any number of such worlds (or of smaller ones), each crossing a world load.
-- **Target model (§T): 512 m squares in four detail levels around every viewer point** (the camera and each
-  household Sim): full in the 3 x 3 squares around the point, reduced in the next ring, imposters in the next two,
-  terrain only under fog beyond. It is level 1 with a finer unit and fits option (a) only: the steps need one
-  coordinate space, resident terrain and one routing graph. One viewer cluster costs about what an EA town costs
-  today (+28-67 MB over it [inferred]); each further cluster far away costs +108-243 MB at full detail, so ring
-  sizes come from measured free memory and shrink from the outside in, never inside a household Sim's own squares.
+- **Target model (§T): four detail levels around every viewer point** (the camera and each household Sim), in
+  two unit sizes since docs/023 §5 (2026-11-26): **128 m cells for the near levels** (full within 640-768 m of the
+  point, reduced in the next 256 m and along the lead segment) and **512 m squares for the far levels**
+  (imposters out to 2-2.5 km, terrain only under fog beyond). A lot belongs to the cell that holds its centre.
+  It is level 1 with a finer unit and fits option (a) only: the steps need one coordinate space, resident
+  terrain and one routing graph. One standing viewer cluster is 137-308 MB of lot content, less than the
+  192-432 MB an EA town holds today [inferred]; each further cluster far away costs the same again, so ring
+  sizes come from measured free memory and shrink from the outside in, never inside a household Sim's own cells.
 - **First step: static check S1** (§7), the display path of stored lot imposters: does a lot shell draw its
   stored imposter when its objects are not loaded, and what one shown imposter costs. It decides how the
   imposter ring, map view and paged regions look.
 - **Rodney's answers (2026-11-26).** Q1: a split household is allowed at the world-switch level; the Sims left
   behind are frozen as in EA's travel, exact and never faked (§4.3). Q7, the hard limit for a spread household
-  (§H): EA allows 10 members (8 humans, 6 pets at most). One own square each is 96-270 MB, less than the 16
-  squares a vanilla town holds, so the full spread **fits at the minimum**; four squares each fits on 4096 m and
-  in the lower half of the ranges on 8192 m; a full 3 x 3 each does not fit. Under the square there is a harder
+  (§H): EA allows 10 members (8 humans, 6 pets at most). A 3 x 3 block of 128 m cells each is 54-152 MB, less than the 16
+  squares a vanilla town holds, so the full spread **fits at the minimum** everywhere; 5 x 5 cells each fits on
+  4096 m and at the middle of the ranges on 8192 m; a full D3 ring each does not fit. Under the block there is a harder
   floor (the Sim's lot and targets, 10-50 MB for ten Sims) that always fits.
 
 ## T. Target model: 512 m squares, detail rings, progressive preload
@@ -63,6 +66,15 @@ Rodney 2026-11-26. This is the fog-of-war streaming goal of s3 docs/320 §5 and 
 levels. All numbers are [inferred] from docs/011 §2 and docs/012 §3.1 at even density (a town = 16 squares, about
 9 lots, 700 objects and 4-6 Sim objects per square); a downtown square is several times the average, so the
 scheduler budgets in bytes and lots, not in squares.
+
+**Two unit sizes (2026-11-26, docs/023 §5).** Rodney asked whether 512 m is too big to load fast. As a step it
+is: a built-up square is 0.8 s of sim-thread time and a centre square several seconds, all committed at once.
+The near levels D2 and D3 now use **128 m cells** (16 per square); the far levels D0 and D1 keep the **512 m
+square**, whose steps carry no sim-thread work. A lot belongs to the cell that holds its centre (the largest lot
+is 64 m, so it reaches at most 45 m into a neighbour). A square is at least D1 when any of its cells is D2 or
+D3. The cell size does not change the cost of a lot or the lots per second for a given reach; it makes each
+step-up small (0.6-1.9 lots) and stops the D3 reach from rounding up to whole squares. Content per cell is the
+per-square rate below divided by 16: D3 0.75-1.7 MB, D2 0.44-1.0 MB.
 
 ### T.1 Levels and rings
 
@@ -77,26 +89,28 @@ in squares (ring 0 = the point's own square).
 | **D2** reduced | D1 + lot contents paged in: objects exist, per-lot routing data exists, lots are `FarParked` or `FarLight`, EA's lot streaming keeps their scene nodes out until the camera asks | lot pages through lot vtable `+0x24` (docs/016) | 7-16 (rows 1, 5-8, 10, 13: 115-253 per town) | objects do not tick; no NPC Sim objects |
 | **D3** full | D2 + lots `Live`, NPC Sims of the square gone live | far-object go-near, far-Sim go-live (s3 docs/350 §9.2, docs/355 §4) | 12-27 (D2 + rows 2-4: 84-177 per town) | EA's own, vanilla |
 
-| Ring (squares from a viewer point) | Reach from the point | Level | Squares | MB |
-|---|---|---|---|---|
-| 0-1 | 512-768 m | D3 | 9 | 108-243 |
-| 2 | 1,024-1,280 m | D2 | 16 | 112-256 |
-| 3-4 | 1,536-2,304 m | D1 | 56 | about 34 of paint + imposters |
-| 5 and out | - | D0, fog complete from ring 5 | the rest (256 squares at 8192 m) | 0 |
+| Ring from a viewer point | Unit | Reach from the point | Level | Units | MB |
+|---|---|---|---|---|---|
+| cells 0-5 | 128 m cell | 640-768 m | D3 | 121 cells (1.98 km²) | 91-204 |
+| cells 6-7, plus up to 4 more cells along the lead segment of a moving point | 128 m cell | 896-1,024 m standing | D2 | 104 cells standing (1.70 km²) | 46-104 |
+| squares 0-4 that hold no D2 or D3 cell | 512 m square | 2,048-2,560 m | D1 | up to 81 squares less the near ones | paint about 0.6 per square, imposters 1.9-3.7 per square (docs/021) |
+| squares 5 and out | 512 m square | - | D0, fog complete from square ring 5 | the rest (256 squares at 8192 m) | 0 |
 
-- Ring 0-1 covers the far-Sim live radius with its ring (450 m + 175 m, s3 docs/324, docs/355 §0) from any place
-  in the centre square, so the far-Sim boundary keeps working inside D3 and never meets a D2 square.
+Before docs/023 the near rings were whole squares (D3 = 9 squares, D2 = 16 squares, 220-499 MB for one viewer).
+
+- Cell rings 0-5 cover the far-Sim live radius with its ring (450 m + 175 m, s3 docs/324, docs/355 §0) from any
+  place in the centre cell, so the far-Sim boundary keeps working inside D3 and never meets a D2 cell.
 - **Under the ceiling.** A 2048 m EA world holds 16 squares at D3: 192-432 MB by the same rates, already in
-  today's baseline. One viewer cluster is 220-499 MB, so **+28-67 MB** over today. On top comes the terrain floor
-  of the world (+233-607 MB at 8192 m, docs/012, lower if s3 docs/360 holds live; much less at 4096 m) and the page manager (+10-30 MB).
-  Against the docs/012 line (+700 MB growth keeps 800 MB free) one cluster fits at the middle of the ranges at
-  8192 m and with room at 4096 m.
-- **A second cluster far away** (household split, or the camera away from the household) adds a full 3 x 3 at D3
-  (+108-243 MB) plus its D2 ring (+112-256 MB). That is docs/012's K = 2 and misses the line at the middle.
-  So the rings are not constants: the scheduler sizes them from the largest free block after load and during play
-  (docs/012 §3.1 "K is not a constant") and shrinks in this order: D2 rings of points with no camera, D2 ring of
-  the camera, D1 rings (paint only), the D3 ring of the camera down to ring 0, the D3 rings of household Sims
-  that are not selected down to the squares within the live radius of the Sim. **Never below that** (§T.5).
+  today's baseline. One standing viewer cluster is 137-308 MB, so **55-124 MB less** than today. On top comes the
+  terrain floor of the world (+233-607 MB at 8192 m, docs/012, lower if s3 docs/360 holds live; much less at
+  4096 m) and the page manager (+10-30 MB). Against the docs/012 line (+700 MB growth keeps 800 MB free) one
+  cluster fits at 8192 m except at the top of the floor range, and with room at 4096 m.
+- **A second cluster far away** (household split, or the camera away from the household) adds the same
+  137-308 MB. Two clusters at the middle (445 MB) are about what the old model needed for one. The rings are
+  still not constants: the scheduler sizes them from the largest free block after load and during play
+  (docs/012 §3.1 "K is not a constant") and shrinks in this order: D2 cells of points with no camera, D2 cells
+  of the camera, D1 squares (paint and imposters), the D3 cells of the camera down to rings 0-1, the D3 cells of
+  household Sims that are not selected down to the 3 x 3 block of §H. **Never below that** (§T.5).
 
 ### T.2 Progressive preload
 
@@ -120,8 +134,14 @@ real step only at level 2 of §0.
 | D2 to D3 | evaluate the far-object model for the lot (pure function, s3 docs/350 §7.1); evaluate far Sims | apply through EA setters, release `FarHold`; Sim go-live at `GoLiveOpsPerFrame` per sim frame | a few ms per lot and per Sim [inferred]; budgeted already (contract line 7) |
 | any step down | write the page (docs/007), after the sim-thread save cycle of docs/016 §3 | per lot: `0x94ED90`, lot vtable `+0x28`, `0xAB1EB0(lot, 0)` for the routing node (docs/015 §3), object destroy through EA | as D1 to D2, never urgent |
 
-A square of 9 lots raised to D2 inside its 30 s lead needs one lot every 3 s. A car heading into fresh squares
-raises three squares per 512 m, about 27 lots in 25-35 s: the 1-2 lots per second of §4.1. If RG-2 shows the lot
+In the D1 to D2, D2 to D3 and step-down rows the unit that steps is the 128 m cell (0.6 lots at even density,
+1.1 built-up, 1.9 in a centre); the D0 to D1 row steps 512 m squares. Step-down needs two cells of slack plus
+the dwell, since a car leaves a cell in 7.5 s. docs/023 has the page-in steps, their threads and the estimate
+per lot (ordinary 20-80 ms, dense 95-455 ms, unsliced; our own staged loader 15-57 ms in pieces of one object).
+
+A car heading into fresh ground raises a strip of cells about 1.5 km wide per 128 m: about 27 lots per 512 m
+driven, in 25-35 s: the 1-2 lots per second of §4.1, the same as with whole squares but in 6-11 lots per
+border instead of 27-45. If RG-2 shows the lot
 step cannot hold that under the slice budget, the D2 lead grows (rings 2-3 at D2, more memory) or cars see
 imposters for a few seconds after arrival. Household results do not change either way: the destination square of
 a household route is raised before the route is planned.
@@ -171,7 +191,7 @@ tied to camera distance; it never lowers the simulation level of a square (§T.5
 | Camera jump (map view click on a far lot, follow, Tab camera) | Jump rule of s3 docs/355 §2.7. The target lot's square goes to the head of the queue at TTV 0 and is raised straight through the levels, target lot first (under 1 s for the lot [inferred]); the 3 x 3 follows at 1-2 lots per second, 40-80 s to complete [inferred]. No loading screen: the camera arrives over imposters and lots fill in, as EA's own lot streaming fills a lot (floors and walls first). NPC restores at the target use the out-of-view rule. |
 | Household Sim sent far (taxi, teleport, a route across the map) | Destination 3 x 3 is raised to D3 before the route is planned; the wait is before the plan, the route is vanilla. Squares along the way rise by the Sim's lead segment. |
 | Travel (EA's world switch, vacation, university) | No step during travel. Before EA's travel save: pending steps are dropped, D2 and D3 lots are saved or paged by the rule of §8 item 9, far machines flush their snapshots (s3 docs/345 §9.4). After the return load every square starts at D0 or D1 and the rings are rebuilt, viewer points first. |
-| Household Sims in two (or eight) distant squares | Each household Sim is a viewer point: its ring 0-1 is D3, always. **A square holding a household, selected or unknown-scope Sim, its lot, or a target of its route or alarms is never below D3 and is never a shrink candidate.** Fog is by camera distance and is only drawn; the camera looking at a far household Sim sees its squares in full because the camera is then a viewer point there too. Memory: eight Sims in eight distant places is 72 squares at D3, 4.5 towns, which does not fit. The rule per Sim and the numbers are §H: own square (1-4 near an edge) fits for all ten members, and the hard floor under it (the Sim's lot and targets) is never dropped. |
+| Household Sims in two (or eight) distant squares | Each household Sim is a viewer point: its 3 x 3 block of cells is D3, always. **A cell holding a household, selected or unknown-scope Sim, its lot, or a target of its route or alarms is never below D3 and is never a shrink candidate.** Fog is by camera distance and is only drawn; the camera looking at a far household Sim sees its squares in full because the camera is then a viewer point there too. Memory: eight Sims in eight distant places with full D3 rings are 968 cells, 3.8 towns, which does not fit. The rule per Sim and the numbers are §H: a 3 x 3 block of cells fits for all ten members, and the hard floor under it (the Sim's lot and targets) is never dropped. |
 | Save during a preload | The sim-thread part of a step is one lot and returns before a save can start (the save runs on the same thread), so a save never sees half a lot [inferred]. Queue entries and worker buffers are not state: they are dropped and rebuilt. The save holds the lots that are resident at that moment; the write-ahead manifest (docs/007 §6) records level and stamp per lot, so a load restores resident lots from the `.sims3` and everything else from pages. No step runs between the manifest write and the end of EA's save. |
 | Pause, CAS, Build / Buy, menus | No D2 to D3 step and no machine work (s3 docs/345 §11). D0 to D2 steps may go on while paused only if they change no sim state; first build: they stop too. |
 | Mod missing, or pages missing | As docs/007: far lots load unfurnished; logged; clean-up on load. |
@@ -179,6 +199,7 @@ tied to camera distance; it never lowers the simulation level of a square (§T.5
 ## H. Hard limit: a household spread over distant squares (Rodney's Q7, answered 2026-11-26)
 
 Question: with one 512 m square per Sim, what is the hard limit for a household whose Sims all stand far apart?
+Recomputed 2026-11-26 for the 128 m near cells of docs/023 §5; the per-Sim unit is now a block of cells.
 
 ### H.1 Inputs
 
@@ -186,7 +207,7 @@ Question: with one 512 m square per Sim, what is the hard limit for a household 
   humans and at most 6 pets. Pets are household Sims for our rule, so the worst case is **10 viewer points**
   (8 humans + 2 pets), or 11 when the camera looks at a place with none of them. Mods that lift the cap (NRaas)
   lift this number with it.
-- **Content per square at even density** (§T.1) [inferred]: D3 12-27 MB (low and high rate), D2 7-16 MB. One lot
+- **Content at even density** (§T.1) [inferred]: per 512 m square D3 12-27 MB (low and high rate), D2 7-16 MB; per 128 m cell D3 0.75-1.7 MB (1.22 in the middle), D2 0.44-1.0 MB. One lot
   with its share of everything: 0.8-1.7 MB (115-253 MB per town of about 150 lots).
 - **Free address space today** [measured, s3 docs/320 §4.2]: largest free block 1,531-1,676 MB after 10 minutes
   on EA worlds, Apex + bridge, our mods on. That number already contains one town of content, i.e. 16 squares at
@@ -197,48 +218,54 @@ Question: with one 512 m square per Sim, what is the hard limit for a household 
 
 Content budget for D3 squares: **B = 700 - floor - page manager + the town already counted.**
 
-| World | B low | B middle | B high | In average squares (19.5 MB) at the middle |
+| World | B low | B middle | B high | In average cells (1.22 MB) at the middle |
 |---|---|---|---|---|
-| 4096 m | 770 | 934 | 1,098 | 48 |
-| 8192 m | 255 | 572 | 1,089 | 29 |
+| 4096 m | 770 | 934 | 1,098 | 766 |
+| 8192 m | 255 | 572 | 1,089 | 469 |
 
 ### H.2 The three cases
 
 MB of D3 content, low rate - high rate. "8" = eight humans, "10" = the EA maximum with pets.
 
-| Case | Squares (8 / 10) | MB, 8 points | MB, 10 points | 4096 m (B 770-1,098) | 8192 m (B 255-1,089) |
-|---|---|---|---|---|---|
-| 1. Minimum: own square only | 8 / 10 | 96-216 | 120-270 | fits everywhere | fits, except in the worst corner (floor at its high end **and** dense squares: 270 against 255) |
-| 2. Every Sim on a corner: 4 squares each | 32 / 40 | 384-864 | 480-1,080 | fits at the middle (780 against 934); fails only at high rate with a high floor | fits only in the lower half: 780 at the middle rate against 572 at the middle floor |
-| 3. Full ring 0-1: 9 squares each | 72 / 90 | 864-1,944 | 1,080-2,430 | does not fit past the low end | **does not fit** |
+| Case | Cells per Sim | Cells (8 / 10) | MB, 8 points | MB, 10 points | 4096 m (B 770-1,098) | 8192 m (B 255-1,089) |
+|---|---|---|---|---|---|---|
+| 1. Minimum: 3 x 3 cells (every lot within 128 m whole) | 9 | 72 / 90 | 54-122 | 68-152 | fits everywhere | **fits everywhere**, the worst corner included (152 against 255) |
+| 2. 5 x 5 cells (256 m around the Sim) | 25 | 200 / 250 | 150-338 | 188-422 | fits everywhere | fits at the middle (305 against 572); fails only with the floor at its high end and dense cells |
+| 3. Full D3 ring, cells 0-5 | 121 | 968 / 1,210 | 726-1,636 | 908-2,045 | 8 points fit at the low rate only | **does not fit** |
 
-For comparison, the game today holds 16 squares at D3 on every EA world. Case 1 is **less** content than a
-vanilla town.
+With whole squares the same three cases were 96-270 MB (own square), 384-1,080 MB (four squares) and
+864-2,430 MB (3 x 3 squares); the minimum failed in the worst corner at 8192 m.
+
+For comparison, the game today holds 16 squares (256 cells) at D3 on every EA world. Cases 1 and 2 are **less**
+content than a vanilla town.
 
 ### H.3 Answers
 
-- **Does a full spread fit at the minimum?** Yes. 8 or 10 own squares are 96-270 MB, under what one town holds
-  today. On 4096 m there is room for about 4 squares per Sim at the middle; on 8192 m for 2-3.
+- **Does a full spread fit at the minimum?** Yes. 8 or 10 blocks of 3 x 3 cells are 54-152 MB, under what one
+  town holds today. **Budget per Sim with 10 points, at the middle:** 8192 m 57 MB = 47 average cells, cell
+  rings 0-3 (7 x 7, 448-576 m around the Sim); 4096 m 93 MB = 76 cells, rings 0-3 to 0-4 (9 x 9). With 8
+  points: 72 MB = 59 cells and 117 MB = 96 cells, rings 0-3 and 0-4.
 - **At what density does it break?** Per viewer point the allowance is B / points. With 10 points: 8192 m
-  26 / 57 / 109 MB (low / middle / high B), 4096 m 77 / 93 / 110 MB. An average square is 12-27 MB, so at the
-  middle the own square may be **2-4 times the average density** on 8192 m and 3-7 times on 4096 m before case 1
-  breaks. It breaks at average density only when the 8192 m floor sits at its high end (+607 MB).
+  26 / 57 / 109 MB (low / middle / high B), 4096 m 77 / 93 / 110 MB. A 3 x 3 block is 6.8-15 MB at average
+  density, so at the middle it may be **4-8 times the average density** on 8192 m and 6-14 times on 4096 m
+  before case 1 breaks. At average density it never breaks, the high end of the 8192 m floor included.
 - **Is there a harder floor under the square?** Yes, and it is what the household rule really needs: the lot the
   Sim is on, the lots it routes to or has alarms on, and the pinned lots (docs/012 §4). That is 1-3 lots,
-  1-5 MB per Sim, 10-50 MB for ten. It always fits. The 512 m square is a quality level above it (live
+  1-5 MB per Sim, 10-50 MB for ten. It always fits. The block of cells is a quality level above it (live
   neighbours within sight), not the rule. So **there is no spread that forces us to touch a household Sim**; the
-  worst outcome is a household Sim whose street is at D2 (objects there, parked) instead of D3.
+  worst outcome is a household Sim whose street beyond 128 m is at D2 (objects there, parked) instead of D3.
 - **Rule per Sim, grow and shrink in this order** (the scheduler recomputes B from the largest free block at
   load and when it changes by more than 50 MB):
   1. Hard floor for every household, selected and unknown-scope Sim: its lot, route and alarm targets, pinned
      lots. Never dropped, not counted against B.
-  2. Own square at D3 for each, plus the neighbour squares within 64 m of the Sim (the largest lot is 64 m,
-     docs/002), so the lots at hand are whole: 1-4 squares.
-  3. Ring 0-1 (3 x 3) for the selected Sim and the camera.
-  4. Ring 0-1 for the other household Sims, nearest to the camera first.
-  5. D2 ring for the camera, then for the Sims; D1 rings last (paint only, cheap).
+  2. A 3 x 3 block of 128 m cells at D3 for each (the largest lot is 64 m, docs/002, so every lot within
+     128 m of the Sim is whole): 9 cells. Under pressure it can drop to the own cell plus the neighbour cells
+     within 64 m (1-4 cells), which is the hard floor's lots again.
+  3. Cell rings 0-5 for the selected Sim and the camera.
+  4. Cell rings 0-3, then 0-5, for the other household Sims, nearest to the camera first.
+  5. D2 cells for the camera, then for the Sims; D1 squares last (paint and imposters).
   Shrinking runs 5 to 2. A step below 2 is taken only when the block is under the line anyway; it is logged
-  (`ringFloor` counter) and the squares come back first.
+  (`ringFloor` counter) and the cells come back first.
 - **To measure before these numbers are trusted:** (a) the largest free block after load on the big world itself
   with one town resident (docs/008 P0 gives the floor; docs/012 F1 the filled case); (b) MB per lot and per
   square from a real page-out (docs/007 P1 memory line, docs/012 M2), split dense against suburban, because the
@@ -557,7 +584,7 @@ Order: S1 now (no game, no dependency), RG-F's static half beside it. RG-1 and R
 | I-019-9 | A step from D1 to D2 stalls the sim thread 20-100 ms per ordinary lot | inferred, nothing measured | RG-2 |
 | I-019-10 | EA's distance fog is not drawn by the path-traced bridge | inferred | RG-F |
 | V-019-3 | A household holds at most 10 members, at most 8 humans and at most 6 pets | verified (decompiled `Household.CanAddSpeciesToHousehold`) | - |
-| I-019-11 | Ten own squares at D3 are 120-270 MB and fit on 4096 m and 8192 m, except at the high floor with dense squares on 8192 m | inferred (rates of docs/011, floor of docs/012, free block measured in s3 docs/320 §4.2) | §H.3 measurements |
+| I-019-11 | Ten blocks of 3 x 3 cells (128 m) at D3 are 68-152 MB and fit on 4096 m and 8192 m everywhere (before docs/023: ten own 512 m squares, 120-270 MB, failing at the high floor with dense squares on 8192 m) | inferred (rates of docs/011, floor of docs/012, free block measured in s3 docs/320 §4.2) | §H.3 measurements |
 | I-019-12 | A world holding a frozen household Sim must be frozen as a whole for that Sim to stay exact | inferred | RG-3 |
 
 ## 10. Method

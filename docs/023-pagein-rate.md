@@ -1,0 +1,490 @@
+# 023. Page-in rate: steps of a lot page-in, threads, slicing, lots per second, cell size (2026-11-26)
+
+Static design for docs/019 §T.2 ("1-2 lots per second while driving") and docs/020 (P1 probe). Static only:
+`TS3W.exe` 1.67 (Steam) in the Ghidra project of sims3-modernization (headless, read-only, three decompile runs,
+about 130 functions), capstone for the host method table and two vtables, the local script decompile. No game
+run, no code. Earlier reads are cited, not repeated: docs/016, docs/020, docs/021 here; s3 docs/28 §5, docs/38,
+docs/39, docs/45, docs/50, docs/278.
+
+Tags: [verified] = read in the disassembly, the decompile or the decompiled script code (local only);
+[inferred] = reasoning, not read or not run. **No time in this doc is measured.** Every ms figure is an
+estimate until the timers of §6 have run.
+
+## 0. Verdict
+
+- **Throughput: yes for ordinary lots, no for dense ones.** An ordinary lot (130 objects, 116 KB page) is
+  20-80 ms of sim-thread time, a dense lot (700 objects, 0.5-1 MB page) 95-455 ms [inferred, §4]. At 2-4 ms per
+  frame and 30-60 frames per second that is 1.3-5.3 ordinary lots per second at the middle estimate, and
+  0.24-0.96 dense lots per second. Driving needs about 1 lot per second on average, so suburbs hold and a dense
+  centre needs a lead of 60 s or more, or imposters stay up after arrival.
+- **Hitch-free: not with one call per lot.** `0xC70320` is one native call and the script side has two more
+  blocks that EA runs without a budget (§1, §3). Unsliced, an ordinary lot is two stalls of 12-45 ms; that is
+  10 times the frame budget. With our own create loop the largest piece left is the script stream read
+  (4-20 ms ordinary, 20-150 ms dense). Under 4 ms per piece needs pages cut into small streams, which is a P2
+  format item.
+- **Off the sim thread: little.** File read, checksum, index parse, id check against a snapshot and the resource
+  prefetch can leave; together 5-15% of a lot [inferred]. Script read, object create, bind and init are bound
+  to the sim thread by the script VM and the object service. Models and textures are not part of a page-in at
+  all: they load at scene add, through EA's asynchronous loader.
+- **A lot is not usable half-loaded and does not need to be**: it stays out of the scene (imposter up,
+  docs/021) and out of reach of every Sim until its last piece is done (§3.3).
+- **Cell size (coordinator's question): 128 m cells for the near levels, 512 m squares for the far levels,
+  a lot belongs to the cell of its centre.** Accepted, with two corrections: the cell size does not change ms
+  per lot or lots per second for a given reach, and the per-Sim minimum is set by a 3 x 3 block of cells, not by
+  one cell (§5). docs/019 §T and §H carry the new sizes.
+- **Own loader for region lots (§9, Rodney 2026-11-26): go, as a staged build.** EA's `0xC70320` stays for
+  main-world lots. Ours runs the script stream read on the second script thread and attaches in slices of a
+  few objects: sim-thread share 15-57 ms per ordinary lot instead of 20-80 (about 30% less), largest piece one
+  object instead of one stream. Native object construction stays in the attach step: detaching it buys 3-9 ms
+  for an audit of 15 component classes.
+- **Next: the probe timers of §6**, on three lots (small, median, dense), two cycles each. They replace every
+  estimate of §4.
+
+## 1. The steps
+
+Order as the game runs them when the probe calls lot vtable `+0x24` and then the scene half (docs/020 §2).
+
+| # | Step | Code | Tag |
+|---|---|---|---|
+| 1 | Open the object list: resource (`0x4D1A5589`, lot id) of the page package through the stream context | `0x7D8290` at the top of `0xC70320` | [verified 016] |
+| 2 | Version table, lot transform compare, native reference table `0x7D47B0` | `0xC70320` | [verified 016] |
+| 3 | **Script begin.** Section pass `0x937260` -> script context slot `+8` `0x950240` -> `0x94FF00`: opens (`0x06B981ED`, 1) through the package (vtable `+0x34`), takes its size, allocates a buffer (`0x405410`) and reads the **whole stream** into it, then host `+0xE8` `0x769B80` wraps it in a memory stream ("Scripting/TempMemStream") and invokes `LoadSaveManager.BeginLoadObjects` | `0x94FF00`, `0x769B80` | [verified] |
+| 4 | **Managed read.** `BeginLoadObjects` makes a `PersistReader` and calls `Load`: class table, object table, resource key table, then `ReadObjects`: two loops over **every** record (precreate, then create). One managed call, no yield (LoadSaveManager.cs:236-249, PersistReader.cs:56-108, 254-277) | script | [verified] |
+| 5 | **Native create loop.** Per object: header read (`0x4DD660`), `ObjectService_CreateFromStream 0x939B60`, on failure script message `0x7E44AD3`, progress tick `0xC5FB60`. The loop keeps its state in locals and appends the created object to a local list (`0x8621C0`) | `0xC70320` (call at `0xC71067`) | [verified] |
+| 5a | Inside `0x939B60`: `ReserveId 0x9399F0`; component type list (at most 32, `0x938B10` each); spec key read; spec resolve `0x93BD50` (for an object definition: `0xC6E490`, a **synchronous** resource manager get, slot `+0xC`); `Object_Allocate 0x9361D0`; components from the stream `0x935A70`; event `0x27` (veto); event 1 or `0x935E30` (component `+0x18`, event 7); map insert and event 4 (`0x939830`) | `0x939B60` | [verified; s3 docs/50 row C agrees] |
+| 5b | The script component's part of 5a only **queues** (id, index, stack index) or (id, class name) in the script context | `0x950280` | [verified s3 50] |
+| 6 | **Script drain.** End pass `0x936DF0` -> slot `+0xC` `0x94FB60` -> `0x94EF80`. Per queued entry: host `+0xEC` `0xD7EC50` (bind) and, with a stack index, host `+0xF0` `0xD74390` (`LoadObjectStack`). Then host `+0xF8` `0x769470` (`EndLoadObjects`), release of the reader, then host `+0xE4` for each class-name entry | `0x94EF80`, `0x94FB60` | [verified] |
+| 6a | Bind `0xD7EC50`: new `ScriptProxy` object and constructor, `Simulator.RefObj`, `LoadSaveManager.BindLoadedObject` (takes the record by index, `ScriptProxy.Load` only stores the target), `ScriptProxy.get_Target`; then the proxy is queued in the host (`0xD736F0` on `host+0xBDC`). Four managed invokes per object, **no init** | host method table `+0x1624` `BindLoadedObject`, `+0x162C` `LoadObjectStack`, `+0x1638` `RefObj`, `+0x163C` `DerefObj`, `+0x1640` `get_Target`, `+0x1644` `Load`, `+0x1648` `PostLoad`, `+0x164C` `CreateLogic` (lookups at `0xD7E7A7..0xD7E8A3`) | [verified] |
+| 6b | `EndLoadObjects`: `ExecutePostLoads` walks every record once (`IPersistPostLoad`, `IRenamePostLoad`), disposes the reader, clears the statics (LoadSaveManager.cs:377-392, PersistReader.cs:109-140) | script | [verified] |
+| 7 | Per created object lot vtable `+0x30` `0xACDFC0`: lot slot `+0x74`, `0xACD140` (object id into the lot's cell lists per level, `0xACCD00`, and `0xC89730`), `0xAB4630` (world call `0xC8ADD0`, lot flags `+0x425` and `+0x334`, object event 9). Objects flagged `0x400000` are destroyed instead | `0xC70320` tail | [verified calls; what the two flags trigger later is not read] |
+| 8 | **Script init, on the next script tick.** `ScriptHost_ScriptTick 0xD80BC0` (two call sites, both in `MonoScriptHost_Simulate 0xD81840`: `0xD818FF`, `0xD81CF5`) walks the host's pending list `host+0xBD8` and the pre-init map `host+0x1684` and invokes `ScriptProxy.PostLoad` (`+0x1648`) for every entry that is a `ScriptProxy`. **One loop over all entries, no budget.** `PostLoad` is `Init(postLoad: true)`: for a game object `OnLoad`, `LotManager.PlaceObjectOnLot`, `OnStartup`, then `OnLoad` and `OnStartup` of every component (ScriptProxy.cs:261-273, GameObject.cs:6157-6182) | `0xD80BC0` | [verified loop and method; that a bound object is reached through the map and not the list is inferred] |
+| 9 | Object names `0xC71740` | probe, as `Lot_LoadObjectLayer` | [verified 020] |
+| 10 | **Scene add** `0xAC1130`: script message scope, `Lot_UpdateObjectSceneNode 0xABFAC0` per object: a deferred LOD record (`0xABEFE0`) or the lot renderer call `0xAB1730`. Model and texture requests start here | s3 docs/28 §5 | [verified 28; decompile re-read here] |
+
+Two facts change docs/016 §4 and docs/019 §T.2:
+
+- **The managed cost is split over three places**, not one "bind, post-load": the stream read in step 4 (before
+  any native object exists), bind and persist post-loads in step 6, and the gameplay init (`OnLoad`,
+  `OnStartup`) in step 8, one script tick later. The other caller of `PostLoad`, host slot `+0x19C` `0xD77920`,
+  is the single-object create and is not on this path [verified].
+- **EA times the script part itself.** `0x94FF00` and `0x94EF80` start and stop a stopwatch in the script
+  context (`ctx+0x48` start, `ctx+0x50` 64-bit sum, `ctx+0x58` = 1 for `rdtsc`, else the performance counter;
+  `0x408700`, `0x4F3220`) [verified for the drain; the begin calls the same two functions, its `this` not read].
+
+## 2. Thread, locks and cost per step
+
+"Sim" = the sim thread, where the probe's script task runs. Cost columns are per lot.
+
+| Step | Thread needed | Locks | Allocations and loops | Off the sim thread? |
+|---|---|---|---|---|
+| File bytes of the page (read, CRC, index) | none: plain file I/O. Today the probe does it on the sim thread (`LastPage`: `ReadAll` + `Crc32`) | none | one buffer of the page size | **yes, all of it** (worker) |
+| 1-2 object list open and reads | caller (sim). The package reads through EA's package code | `g_PackedFileLock 0xFB24F8` during a record open and decode (s3 docs/39) [verified 39] | record buffer; RefPack decode when the record is compressed | no, but it becomes a copy from the file cache when a worker read the file first [inferred] |
+| 3 script stream read | caller (sim) | as above | one buffer of the stream size (median 18 KB, 90th percentile 75 KB, largest 160 KB: 15-16% of the page, docs/013) | same as above |
+| 4 managed read | **sim only**: one script VM context per thread, the five `LoadSaveManager` statics (docs/016 §3), the script heap | none; the allocations can start a collection | every script record of the lot; two passes; field by field through the interpreter | **no.** A pre-parse on a worker cannot build script objects; it could only re-encode the stream, and EA's reader is the consumer |
+| 5 native create | **sim**: the object service map is written without a lock (s3 docs/45 row "insert") | lot critical section `lot+0xD0` held by the caller (docs/020); `g_ResourceLock 0xFB2CD0` inside the object definition get | per object: 1 object block, one block per component, two small vectors ("Objects/SpecificationFields", "SpecificationStorage"); 3 events through the listener chain `0x936C90` | no. The object definition get can be made a cache hit ahead of time (§2.1) |
+| 6 bind, post-loads | **sim only** (managed invokes) | none | per object 1 `ScriptProxy` + 4 invokes; one pass over all records | no |
+| 7 lot cell lists | sim | lot critical section | cells x levels of the object's bounds | no (microseconds) |
+| 8 init tick | **sim only** | whatever the scripts take: portal and footprint calls go through the routing lock `+0x918` (s3 docs/60), so a running route job can make this step wait [inferred, s3 docs/150] | per object: `OnLoad`, `OnStartup`, components; interactions, alarms, broadcasters | no |
+| 9 names | sim | - | one read per object | no (small) |
+| 10 scene add | sim, through the remote-call pump; the render side is the main thread (s3 docs/28 §5) | script message scope | per object one LOD record or one renderer call | not needed at page-in: a D2 lot is not active, EA's streaming adds it when the camera asks. Model and texture loads behind it are already asynchronous |
+
+**Main / render thread:** no step needs it. A page-in is not `Lot_Load` (that one posts the renderer create to
+the main thread and waits, s3 docs/38 step 3); the lot shell and its renderer are resident. The render thread
+keeps drawing during a sim-thread stall. Not read: whether the main thread ever takes `lot+0xD0` while scoring
+lots; if it does, it would wait for the length of one slice [open].
+
+### 2.1 What can be done ahead, off the thread
+
+| Item | How | Gain per lot | Tag |
+|---|---|---|---|
+| File read | A worker reads the whole page file (and keeps the buffer until page-in so the file cache holds it). The sim-thread reads of steps 1 and 3 become memory copies | cold disk: the whole seek and read (1-50 ms by device); warm: nothing | [inferred] |
+| Checksum, header, package index | Move `LastPage` (`ReadAll`, `Crc32`, `Dbpf`) to the worker; the sim thread gets "page good" and the resource sizes | 0.2-2 ms (CRC-32 of 0.1-1 MB plus the read) | [verified that the probe does it on the sim thread today] |
+| Decompression | Write pages with uncompressed records, or let the worker inflate into a second file. EA's writer decides today; the record flags of a real page are not read | 0-3 ms | [open, first page] |
+| Id clash check (docs/016 §4 step 6) | Worker against a snapshot of live ids, recheck of the hits on the sim thread | microseconds | [inferred] |
+| Object definition resources | The page's resource key table (`0x05ED1226`, docs/020 V-020-2) names them. Ask `AsyncLoader` for each (`0x729E10` / `0x729CD0`) one frame ahead: read and decode run on the loader's I/O and job threads, the factory step on the frame that services the loader (s3 docs/39 §1.4, §2.2). Calling the request from our own worker is not shown safe; from the sim thread it costs a queue insert | removes synchronous misses in step 5a (each a read + decode under two global locks); after a world load most definitions are cached, so the gain is for object types the session has not met | [verified 39 for the path; inferred gain] |
+| Models, textures | Not needed for D2. For the D2 to D3 step EA's scene add requests them asynchronously and finalizes in a 5 ms slice (`0x7297C0`, s3 docs/278) | - | [verified 278] |
+| Pre-parse of the script stream | Not possible in a way that saves sim time (table above) | 0 | [inferred] |
+| Order and budget | Worker sorts lots by time to view and hands the sim thread one prepared lot at a time | - | design |
+
+**Off-thread share: 5-15% of a lot's cost on a warm file cache** (file, checksum, part of the resource gets), more
+only on a cold disk. The rest is the script VM and the object service.
+
+## 3. Slicing the sim-thread part
+
+### 3.1 Where the call can be cut
+
+| Level | What we call | Largest piece, ordinary / dense lot | Needs | Tag |
+|---|---|---|---|---|
+| L0 | `0xC70320` once (the probe today) | steps 1-7 in one piece 12-40 / 55-245 ms, then step 8 on the next tick 8-40 / 40-210 ms | nothing | [verified structure] |
+| L1 | Our own loop instead of `0xC70320`: its body is small and each part is already an EA function. Frame 1: steps 1-3 and 4 (section pass `0x937260`). Frames 2..k: N objects each through `0x939B60` (the same 11 arguments, `ret 0x2C`). Last frame: end pass `0x936DF0`, slot `+0x30` per object. The stream context, the I/O set and the reader live on the heap between frames | step 4: 4-20 / 20-150 ms; step 6: 4-10 / 15-45 ms; step 8: as L0 | no hook. Between frames the native objects exist without a script object: `GetProxy` does not return them, the object service does by id. The `LoadSaveManager` statics stay set, so **no save, load, travel or Edit Town may start between frames**: the pager finishes the lot in one go when one is asked for (same thread, so it can) | [inferred], probe |
+| L1b | Spread step 8 by spreading step 6a: bind N objects per frame from our own loop (host `+0xEC` per entry), so each script tick finds only N new proxies | N x 60-300 us | no hook. **Not** a detour on `0xD80BC0`: S3PP's SimulatorStageProfiler detours that entry and s3 `[HostMapIterFix]` patches a call site inside it (s3 docs/68). Changes EA's order (all binds, all post-loads, all inits) unless the proxies are parked first (§9.2) | [inferred], risk |
+| L2 | **Chunked pages**: page-out writes the lot as K small pages (16-32 objects each, own script stream), page-in loads one chunk per frame through plain `0xC70320` | every step scales with the chunk: 2-8 ms | docs/016 I-016-3 (vector bounds swapped for the save call), and a rule for references between chunks: our object token resolves by id, so a reference into a chunk that is not loaded yet needs a second pass or an order without cycles. P2 format work | [inferred] |
+
+Safe yield points today, without any new code path: **between lots**, and **between the call and the next script
+tick** (EA's own seam). Inside `0xC70320` there is none: a script task cannot sleep under a native frame.
+
+### 3.2 What is not sliceable in EA's code
+
+- Step 4, the managed read of one stream (`PersistReader.Load` is one call; driving its private per-record
+  method by reflection over frames is possible on paper but keeps EA's reader and statics open across frames).
+- Step 6b, the persist post-loads of one stream.
+- Step 8 without L1b.
+
+So the stream is the unit of indivisible script work, and only smaller streams (L2) bring every piece under the
+frame budget.
+
+### 3.3 Half-loaded lots
+
+A lot between its first and last piece must be invisible, and it is, if the pager keeps four rules:
+
+1. **Not in the scene.** The scene add (step 10) is not part of page-in; the lot stays inactive (`lot+0xC1` = 0)
+   and shows its imposter (docs/021 §2). `lot+0xBA` is kept clear so nothing rebuilds the imposter from a
+   half-filled lot (docs/020 §9).
+2. **No Sim there.** A D2 lot is at least one cell ring from every D3 cell; NPC Sims of the cell are not
+   instantiated before D3; a household route raises its destination before the plan (docs/019 §T.5).
+3. **Activation waits.** If the camera or a Sim asks for the lot while pieces are missing, the pager finishes
+   that lot at once (queue head) and only then lets `Lot_SetActive` through. The cost is one stall of the size
+   of the rest of the lot.
+4. **Save, travel, Edit Town, quit:** finish or drop the lot in flight first (L1), never across.
+
+Under these rules nothing reads a half lot, so there is no "usable half-loaded" case to design.
+
+## 4. Estimates
+
+Sizes [verified, docs/013]: 92 / 82 / 119 lots hold 11,948 / 11,132 / 11,336 objects (Sunset Valley, Bridgeport,
+Isla Paradiso): 95-136 objects per lot on average. Page 80-211 KB median, 425-478 KB at the 90th percentile,
+0.7-1.0 MB largest; script records 15-16% of it. "Ordinary" below = 130 objects, 116 KB, 18 KB of script
+stream. "Dense" = 700 objects, 0.5-1 MB, 75-160 KB of script stream.
+
+Rates [inferred, no measurement behind them]: scripts run in the interpreter (s3 docs/04 F6); a managed invoke
+from native costs 5-12 us; a record read 20-60 us; `OnLoad` + `OnStartup` of an object with its components
+60-300 us; a native create with five to ten components 25-70 us.
+
+| Step | Ordinary lot, ms | Dense lot, ms | After the off-thread work |
+|---|---|---|---|
+| File, CRC, index | 0.3-2 | 1-6 | 0 (worker) |
+| 1-3 package reads | 0.3-1.5 | 1-5 | same, from the file cache |
+| 4 managed read | 4-20 | 20-150 | same |
+| 5 native create | 3-9 | 18-50 | same minus definition misses |
+| 6 bind and post-loads | 4-10 | 15-45 | same |
+| 7, 9 | under 1 | 1-5 | same |
+| 8 init tick | 8-40 | 40-210 | same |
+| **Sim thread, sum** | **20-80, middle 45** | **95-455, middle 250** | |
+| 10 scene add (D2 to D3, not page-in) | not estimated here; S3SS spreads it (detour on `0xAC1130`, s3 docs/68) | | |
+
+Not in the table: a script heap collection started by step 4 or 8 (tens of ms when it happens), and waits on
+the routing lock in step 8.
+
+**Lots per second** = budget per second / ms per lot, when the work can be cut to the budget:
+
+| Budget | ms per second | Ordinary (80 / 45 / 20 ms) | Dense (455 / 250 / 95 ms) |
+|---|---|---|---|
+| 2 ms x 30 frames | 60 | 0.75 / 1.3 / 3.0 | 0.13 / 0.24 / 0.63 |
+| 4 ms x 30, or 2 ms x 60 | 120 | 1.5 / 2.7 / 6.0 | 0.26 / 0.48 / 1.3 |
+| 4 ms x 60 | 240 | 3.0 / 5.3 / 12 | 0.53 / 0.96 / 2.5 |
+
+**Against the need.** docs/019 §T.2: a car raises about 27 lots in 25-35 s, 0.8-1.1 lots per second on average,
+1-2 at the peak.
+
+- Ordinary lots: met from 2 ms x 30 at the middle estimate; at the slow end (80 ms) it needs 4 ms x 30.
+- A dense centre: 27 x 250 ms = 6.8 s of sim time; at 120 ms per second that is 56 s. The D2 lead of 30 s is
+  too short there. Either the lead grows with the lot weight in the queue (the scheduler budgets in bytes
+  already, docs/019 §T), or the car arrives over imposters for up to half a minute.
+- **Stall size, not throughput, is the open risk.** L0 gives two stalls of 12-45 ms per ordinary lot, once or
+  twice a second while driving: a visible clock stutter, camera unaffected. L1 leaves 4-20 ms pieces. Only L2
+  holds 2-4 ms.
+
+## 5. Cell size: 128, 256 or 512 m for the near levels
+
+The coordinator's proposal: 128 m cells for D2 and D3, 512 m squares for D0 and D1, a lot belongs to the cell
+of its centre. Checked against §4. Speeds: car 17 m/s (512 m in 30 s, docs/019 §T.2), walk 2 m/s [inferred],
+camera 50 m/s (s3 docs/355 §0). Density: 9 lots per 512 m square at even density (docs/019 §T), 18 in a
+built-up square, 30 in a centre [inferred from 82-119 lots on the built part of a 2048 m world].
+
+| | 512 m | 256 m | 128 m |
+|---|---|---|---|
+| Lots per cell: even / built-up / centre | 9 / 18 / 30 | 2.3 / 4.5 / 7.5 | 0.6 / 1.1 / 1.9 |
+| Sim ms per step-up D1 to D2, ordinary lots (45 ms): even / built-up | 405 / 810 | 101 / 203 | 25 / 51 |
+| Same, centre with dense lots (250 ms) | 7,500 | 1,875 | 470 |
+| Wall time per step-up at 120 ms per second: even / built-up / centre | 3.4 / 6.8 / 63 s | 0.8 / 1.7 / 16 s | 0.2 / 0.4 / 3.9 s |
+| Border crossings per minute, straight: walk / car / camera | 0.23 / 2.0 / 5.9 | 0.47 / 4.0 / 12 | 0.94 / 8.0 / 23 |
+| Lots entering D2 per crossing (a strip one cell deep across the ring) | 27-45 | 13-21 | 6-11 |
+| Lots per second while driving | the same for all three: strip width x density x speed | | |
+| Extra lead from loading a whole cell early: car | up to 30 s | 15 s | 7.5 s |
+| D2 lead of 30 s by car (510 m) in cells | 1 | 2 | 4 |
+| D3 reach that covers the far-Sim live radius with its ring (625 m, docs/019 §T.1) | ring 0-1: 512-768 m, 9 squares, 2.36 km² | ring 0-3: 768-1,024 m, 49 cells, 3.21 km² | ring 0-5: 640-768 m, 121 cells, 1.98 km² |
+| D2 around it for a standing point | ring 2: 16 squares, 4.19 km² | ring 4: 32 cells, 2.10 km² | rings 6-7: 104 cells, 1.70 km² |
+| Content of one standing viewer, D3 + D2 (rates of docs/019 §T.1) | 220-499 MB | 203-459 MB | **137-308 MB** |
+| Minimum per household Sim (lots within 64 m whole) | 1-4 squares, 12-108 MB | 1-4 cells, 3-27 MB | 3 x 3 cells, **6.8-15 MB** (own cell alone 0.75-1.7 MB) |
+| Cell records for an 8192 m world (64 bytes each) | 256, 16 KB | 1,024, 64 KB | 4,096, 256 KB |
+| Alignment | all three are multiples of 64 m (largest lot, docs/002) and of 16 m, so no tile or lot grid line falls inside a cell differently; the tile sizes were not re-read here | | |
+
+What the table says:
+
+- **ms per lot and lots per second do not depend on the cell size.** The lot is the load unit either way and
+  the queue is ordered by time to view. A smaller cell makes each step-up smaller (25-51 ms of sim time instead
+  of 405-810) and removes the burst at a border (6-11 lots instead of 27-45), which is what the slice budget
+  wants; it does not make a lot cheaper.
+- **Is 512 m too big to load fast?** As a step, yes in a centre: one square is 7.5 s of sim time, a minute of
+  wall time, and all of it is committed when the square's time to view comes up, including lots 500 m further
+  than needed. As a far unit (paint tiles, imposters, fog) it is fine: those steps carry no sim-thread work
+  (docs/019 §T.2 row D0 to D1).
+- **Memory is the larger gain.** One standing viewer drops from 220-499 MB to 137-308 MB (38% less), because
+  the D3 reach no longer rounds up to whole 512 m squares and the D2 ring can be 256 m deep for a point that
+  does not move and stretch along the lead segment for one that does.
+- **"Minimum area drops 16 times"** holds for the cell itself (0.262 to 0.0164 km²). The rule the household
+  needs is "every lot within reach of the Sim is whole", which is a 3 x 3 block of 128 m cells (0.147 km²,
+  0.56 of a 512 m square). That is the per-Sim minimum of docs/019 §H now: 6.8-15 MB per Sim, 68-152 MB for ten.
+- **256 m** has no advantage over 128 m except four times fewer records (192 KB at 8192 m), and its D3 ring
+  rounds up further than 512 m does. Dropped.
+- **Costs of 128 m:** eight border crossings a minute by car (each a ring diff over about 225 cells,
+  microseconds); flapping, since a car leaves a cell in 7.5 s: step-down needs two cells of slack plus the
+  dwell time (docs/019 §T.2), not one; a lot of 64 m reaches 32 m (45 m on the diagonal) into its neighbours,
+  so a ring measured in cells is short by up to that much, which the 3 x 3 minimum and the D3 reach of 640 m
+  against the 625 m need already cover.
+
+**Verdict: two sizes. 128 m cells for D2 and D3, lot by centre; 512 m squares for D0 and D1.** A 512 m square
+is at least D1 when any of its cells is D2 or D3. Rings: D3 = cell rings 0-5, D2 = rings 6-7 standing and up to
+four more cells along the lead segment, D1 = square rings 0-4 around the point's square, D0 beyond.
+
+## 6. Probe change: per-step timers
+
+Add to the `in` command of the P1 probe (docs/020). No hook, no code patch; one vtable pointer of **our own**
+context object is replaced for the length of the call.
+
+Native, in `In()` of `native/atlas/pagedlots.cpp`, all with `QueryPerformanceCounter`:
+
+| Timer | Around | Step |
+|---|---|---|
+| `file` | `LastPage` (`ReadAll`, `Crc32`, `Dbpf`, header) | off-thread candidate |
+| `open` | `OpenPackage` and the stream context | 1 |
+| `table` | the resource table load `0x7D71C0` | 2 |
+| `load` | the lot vtable `+0x24` call | 1-7 |
+| `begin` | script context slot `+8` (`0x950240`), see below | 3-4 |
+| `end` | script context slot `+0xC` (`0x94FB60`) | 6 |
+| `create` | `load - begin - end` | 5, 7 and the list reads |
+| `eaScript` | the context's own stopwatch: read the 64-bit sum at `ctx+0x50` and the mode at `ctx+0x58` after the load and **before** `0x936CE0`; convert with the performance frequency, or log raw ticks when the mode is 1 | cross-check of the managed part of `begin + end` |
+| `names` | `0xC71740` | 9 |
+| `scene` | `0xAC1130` | 10 |
+
+`begin` and `end` without a hook: after `0x9375A0` and before the load, copy the nine slots of the script
+context's vtable (`0x1043F8C`, found by `ScriptCtx`) into a static table of ours, put two `__fastcall` thunks in
+slots `+8` and `+0xC` that stamp the counter, call the saved EA slot with the same arguments (`0x950240` takes
+one stack argument, `ret 4`; `0x94FB60` two, `ret 8`; both to be rechecked with capstone before the build, as
+docs/020 §9 did for the others) and stamp again, write the table's address into the context's first word, and
+put the EA vtable back in the `__finally` before `0x936CE0`. The slot is called only by `0x937260` and
+`0x936DF0` [verified]; `0x937260` runs twice (the first call with a null stream), so the thunk sums.
+
+Script half, in `PagedLots.cs`:
+
+- Before `in`: 20 times `Simulator.Sleep(0)` with a `Stopwatch` around each; keep the mean (`tickBase`).
+- After the native `in` returns: one `Simulator.Sleep(0)` with the stopwatch (`tickInit`). `tickInit - tickBase`
+  is step 8. Log `GC.CollectionCount(0)` before `in`, after `in` and after the tick.
+- If `tickInit` is not above `tickBase`, step 8 ran at another point of the tick than assumed: log it, and time
+  the next two ticks as well.
+
+Lines (one each, `atlas.log`):
+
+```
+p1 time in: file %.2f open %.2f table %.2f load %.2f (begin %.2f create %.2f end %.2f, ea %.2f) names %.2f scene %.2f ms; %d objects, list %lu B, script %lu B
+p1 time init: tick after page-in %.2f ms, base %.2f ms (20 ticks), gc %d / %d / %d
+```
+
+Queue: `inspect` lists object counts already; run `out`, `drop`, `in`, `verify` on the lot nearest the 10th
+percentile, the median and the largest pageable lot, two cycles each (the second shows the warm file cache and
+warm resource caches). Pass for this doc's purpose = both lines present for all six page-ins. The numbers
+replace §4; the verdict of §0 is redone from them. The timers cost seven counter reads and stay in the probe.
+
+## 7. Claims
+
+| ID | Claim | Tag |
+|---|---|---|
+| V-023-1 | `0x94FF00` reads the whole script stream into a heap buffer and `0x769B80` invokes `BeginLoadObjects` on it; `PersistReader.Load` reads every record in that call | [verified] |
+| V-023-2 | Host method table: `+0x1624` `BindLoadedObject`, `+0x162C` `LoadObjectStack`, `+0x1638` `RefObj`, `+0x163C` `DerefObj`, `+0x1640` `get_Target`, `+0x1644` `Load`, `+0x1648` `PostLoad`, `+0x164C` `CreateLogic` | [verified] capstone, `0xD7E7F4..0xD7E8A3` |
+| V-023-3 | Bind `0xD7EC50` creates the proxy and binds the record; it does not run `PostLoad` | [verified] |
+| V-023-4 | `PostLoad` is invoked from `0xD80BC0` (script tick, callers `0xD818FF`, `0xD81CF5`) and from `0xD77920` (host slot `+0x19C`) only; the tick loop has no budget | [verified] byte scan for `+0x1648` and decompile |
+| V-023-5 | The script context has its own stopwatch at `+0x48..+0x58`, used by the drain | [verified]; begin [inferred] |
+| V-023-6 | The create loop of `0xC70320` holds no state between objects except the stream position and a local list | [verified] |
+| V-023-7 | Lot vtable `+0x30` is `0xACDFC0` (`0xACD140`, `0xAB4630`, event 9) | [verified] |
+| V-023-8 | An object definition is resolved in `0x939B60` by a synchronous resource manager call (`0xC6E490`) | [verified] |
+| I-023-1 | ms per lot of §4 | [inferred], §6 timers |
+| I-023-2 | Off-thread share 5-15% | [inferred], §6 `file` against the sum |
+| I-023-3 | Our own loop over `0x939B60` across frames (L1) leaves the world consistent | [inferred], probe after the timers |
+| I-023-4 | Bound objects reach `PostLoad` through the pre-init map on the next script tick | [inferred], §6 `tickInit` |
+| I-023-5 | Chunked pages (L2) can carry references between chunks | [inferred], P2 |
+| I-023-6 | Nothing but the page-in reads a lot kept under the four rules of §3.3 | [inferred] |
+| I-023-7 | 128 m near cells cut one viewer's content to 137-308 MB | [inferred] from the docs/019 rates |
+
+Proposed for the sims3-modernization ledger (docs/51), not entered by this package: V-023-2 to V-023-5.
+V-023-3 and V-023-4 answer s3 docs/50 "the consumer that drains the list is not traced".
+
+## 8. Open
+
+1. The §6 timers (first).
+2. Whether the main thread takes `lot+0xD0` (§2).
+3. What lot flags `+0x425` and `+0x334` start, and what `0xC89730` marks (step 7).
+4. Record compression in a page written by EA's writer.
+5. Which of the two script-tick call sites runs after the probe's task in the same simulate pass.
+6. EA 1.69 addresses: none mapped.
+
+## 9. Our own loader for region lots (Rodney 2026-11-26)
+
+Rodney: "Can't we just patch that and add guards around the original method? We keep EA's for existing lots in
+the main world but use our version for out of main world." Rule: the closed exe is not a blocker. This section
+is the design; nothing is built. "Main thread" in the question is the **sim thread** here: objects and scripts
+live there, the main thread renders (s3 docs/28 §5).
+
+### 9.1 What a loader of ours can and cannot move
+
+Read against §1 and §2, step by step:
+
+| Step | Share of an ordinary lot (§4) | Can it leave the sim thread? | How |
+|---|---|---|---|
+| File, CRC, index, record bytes | 0.6-3.5 ms | yes, fully | worker, plain I/O; the two records land in memory buffers and the attach step reads from memory streams (`io_MemoryStream_Construct 0x4DF120`, the class `0x769B80` already uses) |
+| 4 managed read | 4-20 ms | **yes, on the second script thread** | s3 `[MonoThread]` (M5, s3 docs/120, docs/30): a registered worker interprets managed code beside the sim thread, allocation under the P3 lock, arena fix; it is what `[AutShadow]` runs on. Rules there: no reflection lookups (the reflection hash `0x11F46F0` has no lock), no `GCHandle`, no first-time transform, class init or static constructor, every EA internal call behind a guard thunk (worker: allow-listed or abort) |
+| 5 native create | 3-9 ms | **not as it is** | `0x939B60` reads the unlocked object map (`ReserveId`), runs each component's load (15 component classes, each with its own service) and fires events `0x27`, 1 or 7, and 4 through listener chains that reach the scene, routing and the script host. A detached build needs every component's slots `+8` and `+0x18` audited and the events replayed at attach. Gain at most the 3-9 ms |
+| 6a bind | 3-7 ms | no | host maps (`0xD726F0`, unlocked), proxy objects, `Simulator.RefObj` |
+| 6b persist post-loads | 1-4 ms | no | gameplay code of any class |
+| 7 lot lists | under 1 ms | no | lot state under `lot+0xD0` |
+| 8 init | 8-40 ms | no | gameplay code: `OnLoad`, `OnStartup`, event and alarm registration, portals, footprints |
+
+So the loader is: **worker = file + script read; sim thread = create, bind, post-loads, init, each in slices of
+our own size.** The second half is level L1 of §3 with the bind sliced as well; the first half is new.
+
+### 9.2 Stages
+
+| Stage | Thread | Does | State it leaves |
+|---|---|---|---|
+| W1 file | worker (plain) | read page, check header and CRC, parse the index, copy out object list, script stream and resource table; list the resource keys | three buffers |
+| S0 class table | sim, one slice | for the stream's class table: resolve each class and its fields once (EA's `ReadClassTable`, by reflection on the reader's private members, as the probe already does for the writer's visited table), run the class's static constructor and first-time transforms by touching it; cache by class name for all later pages. Ask `AsyncLoader` for the resource keys | a reader with header and class table done; warm classes |
+| W2 script read | second script thread | `ReadObjects` of **our own** `PersistReader` instance over the memory buffer. `LoadSaveManager`'s five statics are not used, so no save cycle is disturbed. A record of our `PageToken` becomes a fix-up entry (object, field or slot, token) instead of a lookup. The reader and the fix-up list are rooted in a static of the Atlas mod | a detached object graph: no proxy, no id, in no manager, referenced by nothing in the game |
+| A1 create | sim, N objects per frame | our loop: `0x4DD660` header, `0x939B60`, failure message, exactly as `0xC70320` lines it up, over the memory stream; the script component queues its entries in our set's context | native objects, no script side yet |
+| A2 bind | sim, N per frame | per queued entry host `+0xEC` and `+0xF0`, with `LoadSaveManager.mObjectGroupReader` (and `sTaskStates`) pointing at our reader for the length of the slice only. The new proxies are taken off the host's pending structures and parked in a list of ours | bound, parked, not yet initialised |
+| A3 fix-ups and post-loads | sim, M records per frame | resolve the token fix-ups (object ids to live objects), then `PersistPostLoad` / `RenamePostLoad` per record: EA's `ExecutePostLoads` loop, run by us in slices | graph complete |
+| A4 init | sim, N per script tick | hand N parked proxies back to the host's pending structures; EA's script tick runs `PostLoad` on them. Then lot slot `+0x30` per object, names | objects live, lot not in the scene |
+| A5 publish | sim, one slice | clear the "in flight" mark of the lot, let `Lot_SetActive` through; the scene add is EA's own when the camera asks | lot is D2 |
+
+EA's order (all binds, then all post-loads, then all inits) is kept: nothing is initialised before the last
+post-load of the lot. Until A5 the lot follows the four rules of §3.3 (imposter up, no Sim, activation waits,
+save finishes it).
+
+### 9.3 Guards: what is unsafe off the thread, and what we do
+
+| EA internal | State | On the worker | Tag |
+|---|---|---|---|
+| Main heap (`GeneralAllocator 0x4E5E40`, the `Malloc` helper `0x5C32D0` of s3 docs/344 §9, `EA_AllocTagged 0x4E3F90`) | one lock per call (s3 docs/39 §3); S3SS's mimalloc hook is thread-safe too | may be called; W1 uses the CRT heap anyway | [verified 39] |
+| Script heap | allocation lock compiled out by EA; safe only under s3's P3 lock (17 detours) | W2 allocates under P3; requires `[MonoThread] Enabled=1`, else W2 runs on the sim thread | [verified s3 120] |
+| Reflection hash `0x11F46F0`, type lookups, loader lock `0x11F43A8` | no lock on the hash | **defer**: all lookups in S0 on the sim thread; W2 only sets fields through handles resolved there. Whether `FieldInfo.SetValue` (PersistReader.cs:460, 474) touches the hash again is the first static check (§9.7) | [verified 120 for the hash; inferred for the setter] |
+| First-time transform, class init, static constructors | shared interpreter tables | warm in S0; a cold hit on the worker **aborts the page** to EA's path (s3 docs/214 has the detector flags) | [verified 214 for the mechanism] |
+| EA internal calls from managed code | 1,775 guarded names in `[AutShadow]`'s thunk table | allow only the stream reads the reader needs (the reader is given a managed byte array, so ideally none); anything else aborts | [inferred] |
+| Custom formatters, EA marshalers (`SharedObjectMarshaler`), classes with group affinity | gameplay code | a page whose class table names one is not staged: EA's path. The class list per page is known at page-out and goes into the header | [inferred] |
+| Id generator `0x7CFC00` | not read for thread safety | **not called**: a page restores saved ids (`ReserveId 0x9399F0`), in A1 | [verified 016] |
+| Object service map and id lookups | no lock (s3 docs/45) | attach only (A1) | [verified 45] |
+| Resource manager | synchronous get holds `g_ResourceLock` and `g_PackedFileLock` for read and decode; any thread may call it, and it then blocks every other load | **replace with requests**: `AsyncLoader` from the sim thread in S0; the gets in A1 are then cache hits | [verified 39] |
+| Scene graph, lot renderer | main thread and remote-call pump | not touched: no scene add in this loader | [verified §1 step 10] |
+| Routing world (lock `+0x918`), footprints, portals | sim, under the lock | attach only: they happen inside component finish (A1) and `OnStartup` (A4) | [inferred where exactly] |
+| Event tracker, alarms, broadcasters, `LotManager.PlaceObjectOnLot` | script statics | attach only (A3, A4) | [verified §1 step 8 for the last] |
+| Lot cell lists `0xACD140`, lot object vector, lot flags | lot critical section `+0xD0` | attach only (A4), lock held per slice, not across frames | [verified call] |
+| Lot hash grid, lot manager | shell is resident, not changed by a page-in | nothing to do | [verified 012 §4] |
+| `LoadSaveManager` statics | free outside a save or load (docs/016 §3) | set only inside an A2 slice, cleared at its end; never visible to a save | [verified 016] |
+
+### 9.4 Dispatch and fallback
+
+- **By lot origin, in the pager, not in EA's function.** A region lot's contents are never in the main world
+  file: at world load `0xC70320` finds no object list for it and returns (docs/016 §4 step 1). After that the
+  only caller that ever loads its objects is our pager. So the choice "EA's path or ours" is one `if` in our own
+  code: main-world lot (origin in the manifest of docs/022 = grid (0, 0)) -> lot vtable `+0x24`, unchanged;
+  region lot -> stages of §9.2.
+- **A guard detour on `0xC70320` all the same** (entry `55 8B EC 83 E4 F0 81 EC 34 03 00 00`, 12 bytes without a
+  relative operand [verified bytes]; no hook of ours, S3SS or S3PP there, docs/016 V-016-13; three vtables hold
+  the address: `0x10641D4`, `0x106528C`, `0x1079D8C`). It does not load anything: if EA or a mod calls the
+  function for a lot of ours that is in flight, it finishes our stages first, synchronously, and then lets EA's
+  body run (which finds the objects' ids live and skips them). Default: pass through. Switch
+  `[PagedLots] OwnLoader=0`, default off.
+- **Fallback on any guard failure:** the page stays an EA package (docs/020 §4), so at every point before A1
+  the pager can drop the detached graph and call EA's path on the same page: W2 abort (cold class, formatter,
+  internal call), `[MonoThread]` off or standing down (s3 `S3mmStandDown`), a class-table miss, a save request
+  while W2 runs. From A1 on there is no way back, only forward: the remaining slices run at once.
+- **Household rule:** the pager never stages a lot that fails the refusal list of docs/020 §3 (household lots,
+  owned lots, lots with a household Sim's target; unknown scope counts as household). Those lots are pinned and
+  never paged, so no household-owned object passes through this loader. `[Experimental] HouseholdToo` has no
+  effect.
+
+### 9.5 Sim-thread share after staging
+
+Same rates as §4 [inferred, none measured]. Removed from the sim thread: file and package reads and the managed
+read; added: S0 after warm-up, fix-ups, parking (0.5-2 ms per ordinary lot, 3-10 ms per dense lot).
+
+| | EA path, one call (L0) | EA path sliced (L1) | Chunked pages (L2) | **Own loader (§9.2)** |
+|---|---|---|---|---|
+| Sim ms, ordinary lot | 20-80, middle 45 | same | same | **15-57, middle 32** |
+| Sim ms, dense lot | 95-455, middle 250 | same | same | **73-294, middle 175** |
+| Largest single piece, ordinary / dense | 12-45 / 55-245 ms | 4-20 / 20-150 ms | 2-8 ms | **one object: 0.1-1 ms typical**; a heavy `OnStartup` is as long as it is in vanilla |
+| Ordinary lots per second at 60 / 120 / 240 ms per second | 1.3 / 2.7 / 5.3 | same | same | **1.9 / 3.8 / 7.5** |
+| Dense lots per second | 0.24 / 0.48 / 0.96 | same | same | **0.34 / 0.69 / 1.4** |
+| Holds a 2-4 ms slice | no | no | at 16-32 objects per chunk | **yes** |
+| Needs | nothing | own loop | page format with references between chunks | own loop, parked proxies, `[MonoThread]` for the worker half |
+
+The throughput gain is about 40%, all of it from the script read leaving the thread. The larger gain is the
+slice size. Without `[MonoThread]` the loader still works: W2 runs on the sim thread as one piece per lot
+(4-20 ms, 20-150 ms dense), which is level L1 with a sliced init.
+
+Detaching the native create as well (§9.1 row 5) would take another 3-9 ms per ordinary lot: middle 26 ms,
+2.3 / 4.6 / 9.2 lots per second. Not in the first build.
+
+### 9.6 Risks
+
+| Risk | Answer |
+|---|---|
+| Objects visible half-built | A1-A4 objects sit on an inactive lot under the rules of §3.3. The detached graph has no proxy at all; a parked proxy is in none of the host's structures. Native id lookups find A1 objects; nothing holds their ids except the page [inferred] |
+| Script code that assumes the sim thread | none runs on the worker: W2 is field copies only. Post-loads, `OnLoad`, `OnStartup` and every marshaler run in attach |
+| Parked proxies | EA never keeps a bound proxy uninitialised across ticks. What reads the host's pending structures between bind and tick is the second static check |
+| Worker graph and the collector | the graph is reachable only from our static; s3's P2 pushes the worker's stack at every collection (s3 docs/120). A collection during W2 stops the worker like any thread |
+| Order change against EA | none in the visible order (bind, post-loads, init). Differences: time passes between them, and the class table is resolved earlier |
+| Mods on the entries | calls go through vtables and the host table, so a mod's hook is honoured. S3SS's `0xAC1130` detour is not on this path. S3PP's `0xD80BC0` detour is passed through unchanged |
+| Save, travel, Edit Town, quit in mid flight | before A1: drop. From A1: finish at once. The pager's save guard (docs/020 §9 gap, P3) covers both |
+| Household | §9.4 |
+| EA 1.69 | no address mapped: the loader stands down, as the probe does |
+
+### 9.7 Verdict, effort, kill criteria, first check
+
+**Verdict: go, in two builds, after the §6 timers.** Build A (attach half: own loop, sliced bind with parked
+proxies, sliced post-loads and init, W1 on a plain worker) needs nothing from s3 and already brings every piece
+except the script read under the budget. Build B (W2 on the second script thread) is the 30%.
+
+| Item | Effort | Game jobs |
+|---|---|---|
+| Static checks 1-3 below | 1-2 h | 0 |
+| §6 timers in the probe, three lots, two cycles | 30-60 min | 2-3 |
+| Build A, default off, with a compare mode (same lot through EA's path and ours, census and field walk of docs/020 `verify`) | 3-5 h | 4-6 |
+| Build B on `[MonoThread]` | 6-12 h | 5-8, plus one clean night |
+
+Kill criteria:
+
+1. The §6 timers show step 4 under 10% of a lot: build B is not worth its guards. Build A stands.
+2. The timers show step 8 over 70%: the lever is the gameplay init, and that is s3 work (far-object models),
+   not a loader.
+3. `FieldInfo.SetValue` or the reader's record path needs the reflection hash or the loader lock per call and
+   the s3 lane will not lock them: W2 stays on the sim thread.
+4. A parked proxy is read by EA code between bind and init in a way that fails (check 2, then the compare mode).
+5. More than a third of the pages name a class with a custom formatter or marshaler: the staged share is too
+   small; fall back to L2.
+6. Any household-visible difference in the compare mode.
+
+First static checks, in this order:
+
+1. **`PersistReader`'s record path against the M5 rules**: every call `LoadObject(PersistedTypeCode, ...)` makes
+   (PersistReader.cs:312-754) and the two field setters, down to the internal calls behind `FieldInfo.SetValue`
+   and array and string creation in the exe: which touch the reflection hash, the loader lock, class init. Output:
+   the allow-list for W2 or kill criterion 3.
+2. **The host's pending structures**: node layout and states of the list `host+0xBD8` (states 0-3 in `0xD80BC0`)
+   and of the map `host+0x1684`, the insert `0xD736F0`, and every reader of both (`GetProxyPreInit` path
+   included). Output: how to park and release a proxy without a hook.
+3. **Component load and finish slots** (`+8`, `+0x18`) of the 15 component classes (s3 docs/45 table): which
+   services each touches. Output: where footprints and portals register (closes the "[inferred where]" of §9.3)
+   and whether a detached native create is ever worth a build.
+
+Added claims: I-023-8 the staged order of §9.2 gives the same objects as `0xC70320` [inferred, compare mode];
+I-023-9 `ReadObjects` of a private reader instance runs on the second script thread under the M5 rules
+[inferred, check 1]; I-023-10 a bound proxy can be parked across ticks [inferred, check 2]; V-023-9 entry bytes
+of `0xC70320` and its three vtable references [verified].
