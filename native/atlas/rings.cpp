@@ -314,8 +314,8 @@ static void Commit(int why) {
 
 // ---- save guard ----
 static CRITICAL_SECTION g_cs;
-static const int kSources = 6;  // 5 "rebase-damaged": rebase.cpp SetDamaged (docs/031 C6)
-static const char* const kSrc[kSources] = { "p1-damaged", "p1-pageout-open", "loadA", "harness-test", "paged-list-full", "rebase-damaged" };
+static const int kSources = 7;  // 5 "rebase-damaged": rebase.cpp SetDamaged (docs/031 C6); 6 "born-partial": born.inl (docs/036)
+static const char* const kSrc[kSources] = { "p1-damaged", "p1-pageout-open", "loadA", "harness-test", "paged-list-full", "rebase-damaged", "born-partial" };
 static volatile LONG g_refusePending = -1;  // source of the last refusal, read by the script half for its notification
 static char g_block[kSources][160];
 struct Paged { u64 id; DWORD lot; bool owed; };

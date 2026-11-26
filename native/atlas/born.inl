@@ -1,0 +1,380 @@
+// Born paged, BP-1 and BP-2 of docs/036 (Rodney 2026-11-26: any save may hold skipped far lots empty, their contents
+// in our page files). Included by pagedlots.cpp after loadera.inl; not a translation unit.
+//
+// Switch: [PagedLots] BornPaged=0 (default off). Needs Probe=1 (the internal calls are registered with the probe's)
+// and Steam 1.67 (the probe's gate). Off: one start line, the lot vtable is never written.
+//
+// BP-1, first-visit skip. The plain-lot vtable slot +0x24 (0x0106528C, EA's 0xC70320, the object load that
+// Lot_LoadObjectLayer 0xACE0D0 calls at 0xACE19F once the empty layer lot+0x2D0 exists) points at BornThunk. The
+// thunk skips a lot (returns 1, clears the transform flag; EA then names and scene-adds the empty layer) only when all
+// hold, else it calls EA's 0xC70320 unchanged:
+//   - a world load is running (world manager +0x41 still 0), so P1's and loader A's own page-ins are never touched;
+//   - plain lot vtable, not the active lot (lot+0xC1);
+//   - per-lot script state (script context of the set: +0x42 = 0, nothing begun): a load from a .world file. A save
+//     load (+0x42 = 1, one world-level stream) is never skipped (docs/036 §2);
+//   - the source package in lot+0x3A8 is an EA DBPF file package (vtable 0xFB2600), its path read from the string
+//     at +0x24 (begin) / +0x28 (end), as its slot +0x28 0x6E8400 returns it;
+//   - the lot is on the skip list of that world file, ts3native\lw\born-skip\<world file key>.txt, written by the
+//     script half's "born mark" with P1's rules (community lot, no household, not a purchasable venue type, no
+//     rabbit hole, urnstone or houseboat, only EA gameplay classes). Lines "<lot id hex> <objects> <class census>".
+// The page of a skipped lot is the world file itself: page-in = P1's In with the world file opened read-only as the
+// page (key table group 0xF0B54D, lot vtable +0x24, transform fix-up 0xAB5130 as EA, names), through loader A when
+// LoaderA=1 (W1 checks the file's size and time instead of a page header).
+//
+// BP-2, saves. A lot still empty is saved empty (allowed). Per save, ts3native\lw\<save key>\<world key>\
+// born.<clock ticks hex>.txt names the empty lots and the world file (size, time, path); the newest 5 per world are
+// kept (docs/027 rule 6). A load from a save reads the manifest whose game guid and clock ticks match; none = the lots
+// stay empty, logged, one notice. The save gate refuses a normal save while a born page-in is in flight (the travel
+// save drains through loader A's handler); a page-in that left a lot partly built sets save-guard source 6.
+//
+// Household Sims: household, active and near-household lots are never skipped or left empty: the active lot natively
+// here, the rest by the script half, which pages a lot in at once when the household or selected Sim nears it,
+// refers to it, owns it, or a Sim of unknown scope does. [Experimental] HouseholdToo has no effect.
+//
+// Logging: one start line; one "atlas:born load-summary" line per world load with counters; one line per page-in,
+// manifest written or read; one line per skipped lot only with [PagedLots] Verbose=1.
+
+static const DWORD kBornSlot = 0x0106528C, kBornTransformFix = 0x00AB5130;
+static const int kBornVersion = 1, kBornMax = 512, kBornKeep = 5;
+static int g_born, g_bornVerbose;
+static bool g_bornLive;                        // the slot holds BornThunk
+struct BornLot { u64 id; DWORD count, census; };
+static BornLot g_skip[kBornMax]; static int g_skipN;          // skip list of g_skipFor
+static wchar_t g_skipFor[MAX_PATH];
+static BornLot g_set[kBornMax]; static int g_setN;            // lots empty by born paged in this world
+static wchar_t g_bornSrc[MAX_PATH]; static u64 g_bornSrcSize, g_bornSrcTime;  // the world file of every lot in g_set
+static struct { LONG calls, skipped, why[10]; double eaMs; bool summarised; DWORD srcVt; } bc;
+static const char* const kBornWhy[10] = { "skip", "world loaded", "not a plain lot", "active lot", "save load (world-level script state)",
+                                         "source not a DBPF file", "not listed", "set full", "other world file", "fault" };
+
+// ---- pure helpers (self-checked) ----
+
+static void BornNarrow(const wchar_t* w, char* out, size_t cap) {
+  size_t i = 0; for (; w[i] && i + 1 < cap; i++) out[i] = w[i] >= 0x20 && w[i] < 0x7F ? (char)w[i] : '_';
+  out[i] = 0;
+}
+// skip-list file of a world file: lw\born-skip\<file name as a key>.txt
+static bool BornListPath(const wchar_t* world, wchar_t* out) {
+  char n[MAX_PATH], k[128]; BornNarrow(world, n, sizeof n); Key(n, "world", k, sizeof k);
+  return Root() && _snwprintf(out, MAX_PATH, L"%sborn-skip\\%S.txt", g_root, k) > 0;
+}
+// "<id hex> <objects> <census hex>" lines, '#' comments; returns entries read
+static int BornParseList(const char* p, size_t n, BornLot* out, int cap) {
+  int k = 0; char line[160];
+  for (size_t i = 0; i < n && k < cap;) {
+    size_t j = 0; while (i < n && p[i] != '\n') { if (j + 1 < sizeof line) line[j++] = p[i]; i++; } i++; line[j] = 0;
+    u64 id = 0; unsigned long c = 0, h = 0;
+    if (line[0] == '#' || sscanf(line, "%I64x %lu %lx", &id, &c, &h) < 1 || !id) continue;
+    out[k].id = id; out[k].count = c; out[k].census = h; k++;
+  }
+  return k;
+}
+static int BornFind(const BornLot* a, int n, u64 id) { for (int i = 0; i < n; i++) if (a[i].id == id) return i; return -1; }
+// manifest text: header line, then one line per lot; the path is the rest of the header line (UTF-8)
+static int BornFormat(char* out, size_t cap, u64 guid, u64 ticks, u64 size, u64 time, const wchar_t* src, const BornLot* lots, int n) {
+  char path[MAX_PATH * 3]; if (!WideCharToMultiByte(CP_UTF8, 0, src, -1, path, sizeof path, NULL, NULL)) return -1;
+  int k = _snprintf(out, cap, "atlas-born 1 guid=%016I64x ticks=%016I64x size=%I64u time=%016I64x src=%s\n", guid, ticks, size, time, path);
+  for (int i = 0; i < n && k > 0 && (size_t)k < cap; i++) {
+    int m = _snprintf(out + k, cap - k, "%016I64x %lu %08lx\n", lots[i].id, lots[i].count, lots[i].census);
+    k = m < 0 ? -1 : k + m;
+  }
+  return k > 0 && (size_t)k < cap ? k : -1;
+}
+static int BornParse(const char* p, size_t n, u64* guid, u64* ticks, u64* size, u64* time, wchar_t* src, BornLot* lots, int cap) {
+  const char* e = (const char*)memchr(p, '\n', n);
+  if (!e) return -1;
+  char head[MAX_PATH * 3 + 200]; size_t hl = (size_t)(e - p); if (hl >= sizeof head) return -1;
+  memcpy(head, p, hl); head[hl] = 0;
+  int at = 0;
+  if (sscanf(head, "atlas-born 1 guid=%I64x ticks=%I64x size=%I64u time=%I64x src=%n", guid, ticks, size, time, &at) != 4 || !at) return -1;
+  if (!MultiByteToWideChar(CP_UTF8, 0, head + at, -1, src, MAX_PATH) || !src[0]) return -1;
+  return BornParseList(e + 1, n - hl - 1, lots, cap);
+}
+static const char* BornSwap(DWORD at, DWORD want, DWORD put) {
+  if (!Readable(at, 4)) return "slot not mapped";
+  if (RD(at) != want) return "slot does not hold the expected function (another module's hook or another build)";
+  DWORD old = 0;
+  if (!VirtualProtect((void*)(DWORD_PTR)at, 4, PAGE_READWRITE, &old)) return "VirtualProtect failed";
+  InterlockedExchange((LONG*)(DWORD_PTR)at, (LONG)put);
+  VirtualProtect((void*)(DWORD_PTR)at, 4, old, &old);
+  return RD(at) == put ? NULL : "read-back differs";
+}
+
+// ---- the skip decision ----
+
+// path of the DBPF file package a lot was loaded from (lot+0x3A8 stream context, +0 package)
+static bool BornSource(DWORD lot, wchar_t* out) {
+  DWORD pkg = RD(lot + 0x3A8);
+  if (!pkg || !Readable(pkg, 0x30)) return false;
+  if (RD(pkg) != kPkgVtable) { bc.srcVt = RD(pkg); return false; }
+  DWORD b = RD(pkg + 0x24), e = RD(pkg + 0x28), n = (e - b) / 2;
+  if (!b || e <= b || n >= MAX_PATH || !Readable(b, n * 2)) return false;
+  memcpy(out, (const void*)(DWORD_PTR)b, n * 2); out[n] = 0;
+  return true;
+}
+static void BornReadList(const wchar_t* world) {
+  if (!_wcsicmp(world, g_skipFor)) return;
+  wcscpy(g_skipFor, world); g_skipN = 0;
+  wchar_t f[MAX_PATH]; DWORD n = 0; BYTE* p = BornListPath(world, f) ? ReadAll(f, &n) : NULL;
+  if (p) { g_skipN = BornParseList((const char*)p, n, g_skip, kBornMax); free(p); }
+  Log("atlas:born list world=%S lots=%d%s", Rel(f), g_skipN, p ? "" : " (no list file)");
+}
+// 0 = skip; else the reason (kBornWhy)
+static int BornWhy(DWORD wm, DWORD lot, DWORD set, u64* id, wchar_t* src) {
+  if (!wm || !Readable(wm, 0xB4) || RB(wm + 0x41)) return 1;
+  if (!Readable(lot, 0x3C0) || RD(lot) != kLotVtable) return 2;
+  if (RB(lot + 0xC1)) return 3;
+  DWORD sc = set && Readable(set, 0x40) ? ScriptCtx((const BYTE*)(DWORD_PTR)set, NULL, NULL) : 0;
+  if (!sc || RB(sc + 0x42) || RB(sc + 0x40) || RB(sc + 0x41)) return 4;
+  if (!BornSource(lot, src)) return 5;
+  BornReadList(src);
+  *id = RD(lot + 0x48) | (u64)RD(lot + 0x4C) << 32;
+  if (BornFind(g_skip, g_skipN, *id) < 0) return 6;
+  if (g_setN >= kBornMax) return 7;
+  if (g_setN && _wcsicmp(src, g_bornSrc)) return 8;
+  return 0;
+}
+static bool BornStat(const wchar_t* path, u64* size, u64* time) {
+  WIN32_FILE_ATTRIBUTE_DATA a;
+  if (!GetFileAttributesExW(path, GetFileExInfoStandard, &a)) return false;
+  *size = (u64)a.nFileSizeHigh << 32 | a.nFileSizeLow; *time = (u64)a.ftLastWriteTime.dwHighDateTime << 32 | a.ftLastWriteTime.dwLowDateTime;
+  return true;
+}
+static DWORD __fastcall BornThunk(P lot, P, DWORD ctx, DWORD table, DWORD set, BYTE* flag) {
+  InterlockedIncrement(&bc.calls);
+  u64 id = 0; int why = 9; wchar_t src[MAX_PATH];
+  __try { why = BornWhy(World(), (DWORD)(DWORD_PTR)lot, set, &id, src); }
+  __except (OurFault(GetExceptionInformation()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) { why = 9; }
+  if (why) {
+    bc.why[why]++;
+    if (why == 1) return T4(aLotLoad, lot, ctx, table, set, flag);   // not a world load: no timing, no counting noise
+    double t = Now(); DWORD r = T4(aLotLoad, lot, ctx, table, set, flag); bc.eaMs += Now() - t;
+    return r;
+  }
+  if (!g_setN) { wcscpy(g_bornSrc, src); if (!BornStat(src, &g_bornSrcSize, &g_bornSrcTime)) g_bornSrcSize = g_bornSrcTime = 0; }
+  int k = BornFind(g_skip, g_skipN, id);
+  g_set[g_setN++] = g_skip[k];
+  bc.skipped++; bc.summarised = false;
+  if (flag) *flag = 0;                         // no transform fix-up on the empty layer
+  if (g_bornVerbose) Log("atlas:born skip lot=0x%016I64X vanilla objects %lu", id, g_skip[k].count);
+  return 1;
+}
+
+// ---- page-in source (In and loader A's W1) ----
+
+static bool BornPage(PageHeader* h, wchar_t* page) {
+  int k = BornFind(g_set, g_setN, g_bornReq);
+  u64 size = 0, time = 0;
+  if (k < 0 || !g_bornSrc[0] || !BornStat(g_bornSrc, &size, &time) || size != g_bornSrcSize || time != g_bornSrcTime) return false;
+  memset(h, 0, sizeof *h);
+  h->lotId = g_bornReq; h->objectCount = g_set[k].count; h->censusHash = g_set[k].census;
+  wcscpy(page, g_bornSrc);
+  return true;
+}
+
+// ---- internal calls ----
+
+static void BornSummary() {
+  if (bc.summarised || !bc.calls) return;
+  bc.summarised = true;
+  char w[400]; int k = 0;
+  for (int i = 1; i < 10; i++) if (bc.why[i]) k += _snprintf(w + k, sizeof w - k, "%s%s %ld", k ? ", " : "", kBornWhy[i], bc.why[i]);
+  w[k > 0 ? k : 0] = 0;
+  Log("atlas:born load-summary lots %ld, skipped %ld, EA's load %.1f ms for the rest; not skipped: %s%s", bc.calls - bc.why[1], bc.skipped, bc.eaMs, k ? w : "none",
+      bc.why[5] && bc.srcVt ? " (a source package had vtable other than 0xFB2600)" : "");
+}
+static int __cdecl IcBornCount() { if (!g_bornLive) return -1; BornSummary(); return g_setN; }
+static u64 __cdecl IcBornId(int i) { return i >= 0 && i < g_setN ? g_set[i].id : 0; }
+static DWORD __cdecl IcBornExpect(DWORD lo, DWORD hi, int what) {
+  int k = BornFind(g_set, g_setN, lo | (u64)hi << 32);
+  return k < 0 ? 0 : what ? g_set[k].census : g_set[k].count;
+}
+static int BornBeginImpl(u64 id, u64 guid, const void* world, int base, int pace) {
+  if (!g_bornLive || BornFind(g_set, g_setN, id) < 0) return -40;
+  if (g_bornReq) return -41;
+  g_bornReq = id;
+  char w[128]; Str(world, w, sizeof w);
+  int r = LoadABegin(guid, w, base, pace);  // 1 = loader A in flight (LoadAStep each tick), else the final code
+  return r;
+}
+static int __cdecl IcBornBegin(DWORD lo, DWORD hi, DWORD gLo, DWORD gHi, const void* world, int base, int pace) {
+  GUARDED("BornBegin", BornBeginImpl(lo | (u64)hi << 32, gLo | (u64)gHi << 32, world, base, pace))
+}
+// the page-in is over (rc as LoadAStep / In): the lot leaves the set unless nothing was loaded
+static int __cdecl IcBornDone(DWORD lo, DWORD hi, int rc) {
+  u64 id = lo | (u64)hi << 32;
+  int k = BornFind(g_set, g_setN, id);
+  g_bornReq = 0;
+  if (k < 0) return -1;
+  DWORD lot = FindLot(id);
+  int now = lot ? LotObjects(lot, NULL) : -1;
+  DWORD vanilla = g_set[k].count;
+  if (rc == 0 || now != 0) g_set[k] = g_set[--g_setN];       // loaded, or partly: either way no longer an empty born lot
+  if (rc != 0 && now > 0) AtlasSaveBlock(6, "a born page-in left a lot partly built");
+  Log("atlas:born pagein-native lot=0x%016I64X rc=%d objects=%d vanilla=%lu left=%d", id, rc, now, vanilla, g_setN);
+  return now;
+}
+// the save gate: 1 = a born page-in is in flight (refuse a normal save). Born lots still empty get lot+0xBA (imposter
+// dirty) 0, so the save does not bake an empty imposter for them.
+static int __cdecl IcBornGate() {
+  if (g_bornReq) return 1;
+  int held = 0;
+  for (int i = 0; i < g_setN; i++) { DWORD lot = FindLot(g_set[i].id); if (lot && RB(lot + 0xBA)) { RB(lot + 0xBA) = 0; held++; } }
+  if (held) Log("atlas:born save-gate lots=%d imposter dirty cleared on %d empty born lots", g_setN, held);
+  return 0;
+}
+static bool BornDir(const void* saveId, const void* world, wchar_t* dir) {
+  char s[300], w[128], key[128], wk[128]; Str(saveId, s, sizeof s); Str(world, w, sizeof w);
+  Key(s, w, key, sizeof key); Key(w, "world", wk, sizeof wk);
+  if (!Root() || !key[0] || !wk[0]) return false;
+  _snwprintf(dir, MAX_PATH, L"%s%S", g_root, key); dir[MAX_PATH - 1] = 0; CreateDirectoryW(dir, NULL);
+  wchar_t t[160]; _snwprintf(t, 160, L"\\%S", wk); t[159] = 0; wcscat(dir, t); CreateDirectoryW(dir, NULL);
+  return true;
+}
+// keep the newest kBornKeep manifests of the folder (by file time)
+static void BornPrune(const wchar_t* dir) {
+  wchar_t pat[MAX_PATH]; _snwprintf(pat, MAX_PATH, L"%s\\born.*.txt", dir); pat[MAX_PATH - 1] = 0;
+  for (;;) {
+    WIN32_FIND_DATAW d; HANDLE f = FindFirstFileW(pat, &d);
+    if (f == INVALID_HANDLE_VALUE) return;
+    int n = 0; FILETIME old = { 0xFFFFFFFF, 0xFFFFFFFF }; wchar_t name[MAX_PATH] = L"";
+    do { n++; if (CompareFileTime(&d.ftLastWriteTime, &old) < 0) { old = d.ftLastWriteTime; wcscpy(name, d.cFileName); } } while (FindNextFileW(f, &d));
+    FindClose(f);
+    if (n <= kBornKeep || !name[0]) return;
+    wchar_t p[MAX_PATH]; _snwprintf(p, MAX_PATH, L"%s\\%s", dir, name); p[MAX_PATH - 1] = 0;
+    if (!DeleteFileW(p)) return;
+  }
+}
+static int BornSaveImpl(const void* saveId, const void* world, u64 guid, u64 ticks) {
+  BornLot empty[kBornMax]; int n = 0;
+  for (int i = 0; i < g_setN; i++) { DWORD lot = FindLot(g_set[i].id); if (lot && LotObjects(lot, NULL) == 0) empty[n++] = g_set[i]; }
+  wchar_t dir[MAX_PATH], f[MAX_PATH];
+  if (!n) return 0;
+  if (!BornDir(saveId, world, dir)) { Log("atlas:born manifest-fail lots=%d page root or key not available", n); return -1; }
+  _snwprintf(f, MAX_PATH, L"%s\\born.%016I64x.txt", dir, ticks); f[MAX_PATH - 1] = 0;
+  static char buf[kBornMax * 40 + MAX_PATH * 3 + 200];
+  int len = BornFormat(buf, sizeof buf, guid, ticks, g_bornSrcSize, g_bornSrcTime, g_bornSrc, empty, n);
+  bool ok = len > 0 && WriteAll(f, buf, (DWORD)len);
+  if (ok) BornPrune(dir);
+  Log("atlas:born manifest-%s lots=%d %S", ok ? "written" : "fail", n, Rel(f));
+  return ok ? n : -1;
+}
+static int __cdecl IcBornSave(const void* saveId, const void* world, DWORD gLo, DWORD gHi, DWORD tLo, DWORD tHi) {
+  GUARDED("BornSave", BornSaveImpl(saveId, world, gLo | (u64)gHi << 32, tLo | (u64)tHi << 32))
+}
+// a load from a save: the manifest of this game and clock time fills the set. -2 = manifests exist, none usable
+static int BornOpenImpl(const void* saveId, const void* world, u64 guid, u64 ticks) {
+  if (!g_bornLive) return -1;
+  if (g_setN) return g_setN;                   // a first-visit load: the thunk filled the set
+  wchar_t dir[MAX_PATH], f[MAX_PATH], pat[MAX_PATH];
+  if (!BornDir(saveId, world, dir)) return -1;
+  _snwprintf(pat, MAX_PATH, L"%s\\born.*.txt", dir); pat[MAX_PATH - 1] = 0;
+  WIN32_FIND_DATAW d; HANDLE h = FindFirstFileW(pat, &d);
+  if (h == INVALID_HANDLE_VALUE) return 0;     // never had born lots
+  FindClose(h);
+  _snwprintf(f, MAX_PATH, L"%s\\born.%016I64x.txt", dir, ticks); f[MAX_PATH - 1] = 0;
+  DWORD n = 0; BYTE* p = ReadAll(f, &n);
+  static BornLot lots[kBornMax];
+  u64 gid = 0, t = 0, size = 0, time = 0; wchar_t src[MAX_PATH];
+  int k = p ? BornParse((const char*)p, n, &gid, &t, &size, &time, src, lots, kBornMax) : -1;
+  free(p);
+  const char* why = !p ? "no manifest for this save's clock time" : k < 0 ? "manifest unreadable" : gid != guid || t != ticks ? "manifest of another game" : NULL;
+  u64 s2 = 0, t2 = 0;
+  if (!why && (!BornStat(src, &s2, &t2) || s2 != size || t2 != time)) why = "world file missing or changed";
+  if (why) { Log("atlas:born pages-missing %S: %s; empty lots stay empty", Rel(f), why); return -2; }
+  wcscpy(g_bornSrc, src); g_bornSrcSize = size; g_bornSrcTime = time;
+  int notEmpty = 0, gone = 0;
+  for (int i = 0; i < k; i++) {
+    DWORD lot = FindLot(lots[i].id);
+    int c = lot ? LotObjects(lot, NULL) : -1;
+    if (c == 0) g_set[g_setN++] = lots[i]; else if (c > 0) notEmpty++; else gone++;
+  }
+  Log("atlas:born manifest-read lots=%d of %d (not empty %d, not found %d) %S", g_setN, k, notEmpty, gone, Rel(f));
+  return g_setN;
+}
+static int __cdecl IcBornOpen(const void* saveId, const void* world, DWORD gLo, DWORD gHi, DWORD tLo, DWORD tHi) {
+  GUARDED("BornOpen", BornOpenImpl(saveId, world, gLo | (u64)gHi << 32, tLo | (u64)tHi << 32))
+}
+// "born mark": op 0 begin (needs a world-file session: the lots' source is a DBPF file), 1 add, 2 write the skip list
+static BornLot g_mark[kBornMax]; static int g_markN; static wchar_t g_markFor[MAX_PATH];
+static int BornMarkImpl(int op, u64 id, DWORD count, DWORD census) {
+  if (op == 0) {
+    g_markN = 0; g_markFor[0] = 0;
+    DWORD lot = FindLot(id);
+    return lot && BornSource(lot, g_markFor) ? 0 : -1;
+  }
+  if (!g_markFor[0]) return -1;
+  if (op == 1) { if (g_markN >= kBornMax) return -2; g_mark[g_markN].id = id; g_mark[g_markN].count = count; g_mark[g_markN].census = census; return ++g_markN; }
+  wchar_t f[MAX_PATH]; if (!BornListPath(g_markFor, f)) return -3;
+  wchar_t dir[MAX_PATH]; wcscpy(dir, f); *wcsrchr(dir, L'\\') = 0; CreateDirectoryW(dir, NULL);
+  static char buf[kBornMax * 40 + 64]; int k = _snprintf(buf, sizeof buf, "# atlas born-skip 1: lot id, vanilla objects, class census\n");
+  for (int i = 0; i < g_markN; i++) k += _snprintf(buf + k, sizeof buf - k, "%016I64x %lu %08lx\n", g_mark[i].id, g_mark[i].count, g_mark[i].census);
+  bool ok = WriteAll(f, buf, (DWORD)k);
+  g_skipFor[0] = 0;                            // read again at the next load
+  Log("atlas:born mark-%s lots=%d %S", ok ? "written" : "fail", g_markN, Rel(f));
+  return ok ? g_markN : -4;
+}
+static int __cdecl IcBornMark(int op, DWORD lo, DWORD hi, DWORD count, DWORD census) { GUARDED("BornMark", BornMarkImpl(op, lo | (u64)hi << 32, count, census)) }
+static int __cdecl IcBornQuit() {
+  int n = g_setN;
+  g_setN = 0; g_bornReq = 0; g_bornSrc[0] = 0; memset(&bc, 0, sizeof bc);
+  AtlasSaveBlock(6, NULL);
+  return n;
+}
+
+// ---- self-check and start ----
+
+static int BornSelfCheck() {
+  int c0 = g_checks, f0 = g_fails;
+  BornLot l[4];
+  const char* txt = "# x\n00000000004f3a21 214 0a0b0c0d\r\nzz\n0000000000000007 3\n\n";
+  int n = BornParseList(txt, strlen(txt), l, 4);
+  Chk(n == 2 && l[0].id == 0x4F3A21 && l[0].count == 214 && l[0].census == 0x0A0B0C0D && l[1].id == 7 && l[1].count == 3 && l[1].census == 0, "born: skip list parsed, junk and comments left out");
+  Chk(BornParseList(txt, strlen(txt), l, 1) == 1, "born: skip list capped");
+  static char buf[4096]; static BornLot back[4]; u64 gid, t, s, tm; wchar_t src[MAX_PATH];
+  int k = BornFormat(buf, sizeof buf, 0x1122334455667788ull, 0x99, 123456789ull, 0xABCDEFull, L"C:\\G\\Sunset Valley.world", l, 2);
+  Chk(k > 0 && BornParse(buf, (size_t)k, &gid, &t, &s, &tm, src, back, 4) == 2 && gid == 0x1122334455667788ull && t == 0x99 && s == 123456789ull && tm == 0xABCDEF
+      && !wcscmp(src, L"C:\\G\\Sunset Valley.world") && back[0].id == 0x4F3A21 && back[1].count == 3, "born: manifest round trip (path with a space)");
+  Chk(BornParse("atlas-born 2 guid=1\n", 20, &gid, &t, &s, &tm, src, back, 4) < 0 && BornParse("x", 1, &gid, &t, &s, &tm, src, back, 4) < 0, "born: bad manifest refused");
+  DWORD slot = 0x00C70320, mine = 0x12345678;
+  Chk(!BornSwap((DWORD)(DWORD_PTR)&slot, 0x00C70320, mine) && slot == mine, "born: slot swap writes and reads back");
+  Chk(BornSwap((DWORD)(DWORD_PTR)&slot, 0x00C70320, 1) != NULL && slot == mine, "born: slot swap refused on another value");
+  // the decision on synthetic memory: world manager, lot, package with a path, I/O set with a script context
+  static BYTE wm[0xB4], lot[0x430], pkg[0x40], set[0x40], ctx[0x60]; static DWORD arr[1]; static wchar_t path[] = L"C:\\W\\Test World.world";
+  memset(wm, 0, sizeof wm); memset(lot, 0, sizeof lot); memset(pkg, 0, sizeof pkg); memset(set, 0, sizeof set); memset(ctx, 0, sizeof ctx);
+  *(DWORD*)lot = kLotVtable; *(DWORD*)(lot + 0x48) = 0x4F3A21; *(DWORD*)(lot + 0x3A8) = (DWORD)(DWORD_PTR)pkg;
+  *(DWORD*)pkg = kPkgVtable; *(DWORD*)(pkg + 0x24) = (DWORD)(DWORD_PTR)path; *(DWORD*)(pkg + 0x28) = (DWORD)(DWORD_PTR)(path + wcslen(path));
+  *(DWORD*)ctx = kScriptCtxVtable; arr[0] = (DWORD)(DWORD_PTR)ctx; *(DWORD*)(set + 4) = 1; *(DWORD*)(set + 8) = (DWORD)(DWORD_PTR)arr;
+  wcscpy(g_skipFor, path); g_skipN = 1; g_skip[0] = l[0]; g_setN = 0;
+  u64 id = 0; wchar_t s2[MAX_PATH];
+  DWORD W = (DWORD)(DWORD_PTR)wm, L = (DWORD)(DWORD_PTR)lot, S = (DWORD)(DWORD_PTR)set;
+  Chk(BornWhy(W, L, S, &id, s2) == 0 && id == 0x4F3A21 && !wcscmp(s2, path), "born: listed lot of a world-file load is skipped");
+  wm[0x41] = 1; Chk(BornWhy(W, L, S, &id, s2) == 1, "born: never once the world is loaded (P1 and loader A page-ins)"); wm[0x41] = 0;
+  lot[0xC1] = 1; Chk(BornWhy(W, L, S, &id, s2) == 3, "born: active lot never skipped"); lot[0xC1] = 0;
+  ctx[0x42] = 1; Chk(BornWhy(W, L, S, &id, s2) == 4, "born: save load (world-level script state) never skipped"); ctx[0x42] = 0;
+  *(DWORD*)ctx = 0; Chk(BornWhy(W, L, S, &id, s2) == 4, "born: no script context, not skipped"); *(DWORD*)ctx = kScriptCtxVtable;
+  *(DWORD*)pkg = 0x1234; Chk(BornWhy(W, L, S, &id, s2) == 5, "born: source not a DBPF file package, not skipped"); *(DWORD*)pkg = kPkgVtable;
+  *(DWORD*)(lot + 0x48) = 8; Chk(BornWhy(W, L, S, &id, s2) == 6, "born: unlisted lot not skipped"); *(DWORD*)(lot + 0x48) = 0x4F3A21;
+  *(DWORD*)lot = 0x1065269; Chk(BornWhy(W, L, S, &id, s2) == 2, "born: other lot class not skipped"); *(DWORD*)lot = kLotVtable;
+  wcscpy(g_bornSrc, L"C:\\W\\Other.world"); g_setN = 1; g_set[0].id = 1;
+  Chk(BornWhy(W, L, S, &id, s2) == 8, "born: one world file per set"); g_setN = 0; g_bornSrc[0] = 0;
+  g_skipFor[0] = 0; g_skipN = 0; bc.srcVt = 0;
+  char k2[128], nw[MAX_PATH]; BornNarrow(L"C:\\Game\\Worlds\\Sunset Valley.world", nw, sizeof nw); Key(nw, "world", k2, sizeof k2);
+  Chk(!strcmp(k2, "Sunset_Valley.world"), "born: list key from the world file name");
+  int checks = g_checks - c0, fails = g_fails - f0;
+  Log("atlas:born self-check: %s (%d checks, %d failed)", fails ? "FAIL" : "PASS", checks, fails);
+  return !fails;
+}
+#pragma comment(linker, "/EXPORT:AtlasBornSelfCheck=_AtlasBornSelfCheck@16")
+extern "C" void CALLBACK AtlasBornSelfCheck(HWND, HINSTANCE, LPSTR, int) { BornSelfCheck(); }
+
+static bool BornInit(const wchar_t* ini) {
+  g_born = (int)GetPrivateProfileIntW(L"PagedLots", L"BornPaged", 0, ini);
+  g_bornVerbose = (int)GetPrivateProfileIntW(L"PagedLots", L"Verbose", 0, ini) ? 1 : 0;
+  int self = BornSelfCheck();
+  const char* why = g_born != 1 ? "off" : !self ? "SKIP self-check failed" : NULL;
+  if (!why) { why = BornSwap(kBornSlot, aLotLoad, (DWORD)(DWORD_PTR)BornThunk); g_bornLive = !why; }
+  Log("atlas:born start version %d BornPaged=%d Verbose=%d self-check %s: %s%s", kBornVersion, g_born, g_bornVerbose, self ? "PASS" : "FAIL",
+      !g_bornLive && g_born == 1 && self ? "SKIP " : "", g_bornLive ? "on, lot vtable +0x24 slot 0x0106528C 0x00C70320 -> born thunk, read back ok" : why);
+  return g_bornLive;
+}

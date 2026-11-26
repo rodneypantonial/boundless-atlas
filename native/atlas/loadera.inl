@@ -230,7 +230,8 @@ static void LoaderAAfter(DWORD lot) {
 
 static DWORD WINAPI W1(LPVOID) {
   double t = Now();
-  la.w1Why = LastPage(&la.h, la.page);       // read, length, CRC, index, header: the probe's checks
+  la.w1Why = g_bornReq ? (BornPage(&la.h, la.page) ? NULL : "born source not usable") // born: world file size and time
+                      : LastPage(&la.h, la.page); // read, length, CRC, index, header: the probe's checks
   la.w1Ms = Now() - t;
   InterlockedExchange(&la.w1Done, 1);
   return 0;
