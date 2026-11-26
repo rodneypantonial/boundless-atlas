@@ -12,6 +12,11 @@ player or modder report. Claims are numbered V-046-n / I-046-n (§8); gaps are G
 
 ## 0. Verdict
 
+Decisions (Rodney 2026-11-26): **H-2 accepted** (a household Sim's cross-window route holds the window until it
+arrives; selected Sim at the edge = world switch with loading screen; never faked). **G-502:** a save mid-trip
+saves the Sim at its spot, EA re-plans at load, no leg state in `.sims3`.
+
+
 - **Confidence in the design: medium.** The planner side is well mapped (s3 has spent ~20 docs on EA's router) and
   nothing in it needs a world-sized graph: EA's A* is a plain point-to-point search with a Euclidean heuristic, so
   "plan to a seam waypoint" is an ordinary vanilla call. What is weak is the live half: re-keying chunks under a
@@ -21,7 +26,7 @@ player or modder report. Claims are numbered V-046-n / I-046-n (§8); gaps are G
   the tile design accepts by construction. Two items are close to hard and become rules: (1) the A* closed-list
   offset table is built once per process and silently goes stale when a chunk's waypoint count grows (§4.3, H-1);
   (2) a household Sim whose route leaves the window cannot be served by EA's planner, so it must pin the window,
-  never be faked (§3.4, H-2). Neither needs a code path EA lacks.
+  never be faked (§3.4, H-2; accepted by Rodney 2026-11-26). Neither needs a code path EA lacks.
 - **What EA does today with a goal outside the loaded graph** (§1): it cannot happen in vanilla (R is the whole
   world). In an Atlas window it fails cheaply and cleanly: no goal waypoint within the closest-waypoint band
   (about 100-200 m from the goal) gives planner code 5, script `FailedBecauseNoPathToDestination`, then EA's
@@ -122,12 +127,15 @@ Consequences for the design:
    first leg planned instead and the route is marked long (side table keyed by the route object, never a field in
    a saved type); `DoRoute` follows a marked route leg by leg and returns one result to the interaction. The
    interaction sees EA's success or EA's failure, nothing else.
-2. **Saves mid-trip** (G-502): the saved `Route` is the current leg (an in-window point: vanilla data); the long
-   part is in the Atlas sidecar (no mod data in saves). Load with Atlas: the leg re-plans (EA's `ForceRouteReplan`)
-   and the side table is restored from the sidecar. Load without Atlas: the Sim walks to the last leg goal and the
-   interaction ends there as if arrived; acceptable only because a no-Atlas load of a world above 8192 m is refused
-   anyway (Atlas requires Apex + Modernization; dependency gate). Window-origin restore at load is still the open
-   R-1 half of docs/022.
+2. **Saves mid-trip** (G-502, **decided by Rodney 2026-11-26, closed**): a save during a cross-window trip saves
+   the Sim at its current spot, and the route is re-planned at load by EA's own behaviour
+   (`RoutingComponent.PostWorldLoad` -> `ForceRouteReplan`). **No leg state goes into `.sims3`** and none into the
+   sidecar. What that asks of the leg driver: the script `Route` keeps the caller's original (far) destination;
+   only the native path holds the current leg, and the long-route marker lives in a runtime side table that is
+   never saved. At load EA re-plans the saved route from the Sim's spot, that plan goes through the plan funnel,
+   which sees a far goal and starts legs afresh [inferred, checked in LR-6]. Without Atlas the re-plan meets a far
+   goal and fails as EA fails (route fail), which only matters if the dependency gate is bypassed (Atlas requires
+   Apex + Modernization). Window-origin restore at load is still the open R-1 half of docs/022.
 3. **NPC trips already have EA's off-screen exits**: `GoToVirtualHome`, `DriveAwayInNpcCar` (100 m off-screen),
    carpool and service-car timers. For a non-household NPC with a far destination these are where the hand-off to
    the far-sim machine goes (G-500); EA's own arrival alarms (travel time x speed) are the vanilla precedent for
@@ -194,13 +202,14 @@ drive in view use the car legs.
   vanilla are exactly the in-window ones. `[Experimental] HouseholdToo` changes nothing here.
 - **Cross-window routes have no vanilla result.** The rule that applies is "never a teleport, fake, skip or cut":
   each leg is an EA plan followed by EA's follow code, failures are EA's failures.
-- **H-2 (rule, not a stop): a household Sim with a cross-window route pins the window.** The slide code already
+- **H-2 (decided by Rodney 2026-11-26: accepted): a household Sim whose route leaves the window holds the window
+  in place until it arrives; if the selected Sim reaches the edge meanwhile, it falls back to a world switch with
+  a loading screen; never faked.** The slide code already
   refuses to drop a household Sim (docs/022 §8.5, P2 refusal). A household Sim walking or driving out of the
   window while the selected Sim stays makes the window unable to follow either way; the selected Sim reaching the
   edge then takes the switch-mode exit (EA's world switch with a loading screen, docs/022 §8.5, counter
-  `slideVetoed`). That is honest and loses nothing; how often it happens is the open gameplay question (G-499).
-  Faking the far Sim's trip is not allowed by the household rule; freezing it with its region is the left-behind
-  Sim of docs/022 §6 and needs Rodney's call per case.
+  `slideVetoed`). How often it happens is measured, not a blocker (G-499). The trip is not frozen with its region
+  and not faked.
 - Unknown scope counts as household: a Sim the scope test cannot place gets legs (never the far-sim hand-off).
 
 ## 4. Seam stitching: chunk ids and who holds them
@@ -375,7 +384,7 @@ LR-3 depends on the rebase P3 code (seam stash) running in game first.
 G-493 band width of the closest-waypoint gather per try (LR-0); G-494 straight goal leg past the window edge
 (T-L1); G-495 closed-list table re-init contract and cost (LR-1, T-L2); G-496 `W+0xC0` clear without a full W
 reset (LR-1); G-497 `[RouteSnap]` / routehost discard on re-key (LR-3); G-498 world-lot tree keys (LR-1, was
-`kUnmapped`); G-499 how often a household Sim's cross-window route pins the window (H-2, gameplay census);
+`kUnmapped`); G-499 how often a household Sim's cross-window route pins the window (H-2, measurement only, not a blocker);
 G-504 region seams walled by a re-map-only join (LR-9); G-505 seam bands from CAW pair builds: builder locality
-and band width (LR-9); G-500 NPC hand-off at EA's off-screen exits (LR-7); G-501 native walk / car choice (LR-1); G-502 save during a
+and band width (LR-9); G-500 NPC hand-off at EA's off-screen exits (LR-7); G-501 native walk / car choice (LR-1); G-502 (closed by decision) save during a
 cross-window trip (LR-6); G-503 bike and horse choice (LR-7).
