@@ -563,108 +563,108 @@ Severity: **GAME** = blocks a game run, **SHIP** = blocks a ship, **NICE** = nic
 
 | id | value or claim | place A says | place B says |
 | --- | --- | --- | --- |
-| C-001 | owner of 14-bit chunk field `+0x4C` | 006 row 5, 008 §0 / V-008-1: planner search node | 010 §1 / V-010-1: lot portal record, class `0xFED048`, 0x80 bytes, saved through stream `0x64F590` |
-| C-002 | pack / unpack site count | 008 §0, §1 B3: 7 (1 writer, 6 readers) | 010 §1.1: 10 (writers W1-W3 incl. `0x82CE61`, `0x832DE0`; readers R1-R7 incl. `0x82A1D4`) |
-| C-003 | 32 m chunk constant references | 008 §0, V-008-3: 31 (25 + 6) | 010 §2.2, V-010-7: 45 in 26 functions, both constants shared |
-| C-004 | road resource 0x9063660E caps | 006 row 6, 008 B4: seven u16 list counts, per-list check < 65,536 | 004 §3.7: six u16 counts in file; link id u16 1-based over lists 1-4 combined, so combined total binds first |
-| C-005 | paint saver index site | 008 §1 B2: mirror in game saver `0xC22A70` | 010 §6, V-010-9: index written in `0xC22770` (`0xC2289C..0xC228BC`), shared by `0xC22A70` and `0xC22C30` |
-| C-006 | paint reader sites | 008 §1 B2: one reader `0xC23BD4`; 010 §6: second reader `0xC23CB0` body unread | 026: two reader sites `0xC23BD4`, `0xC23F4A` (in `0xC23CB0`); 015 P8: `0xC23CB0` is the mask loader |
-| C-007 | camera clamp | 006 row 12, §5.2, 008 §5: not found; `0x972D40`, `0x97C410` call point-in-world `0xC61400` | 021 §8, C-021-11: clamp in `0x976FC0`, bounds inset 50 m; those sites are height queries |
-| C-008 | heights resident | 011 row 15, 012 §3.1 rows 14-16: +200 MB resident floor | 012 §8 (s3 docs/360): heights + optimizer copy on demand, freed on unload; 015 §0: optimizer copy 67 / 268 MB in no budget |
-| C-009 | paint layer count | 011 row 17: 4-8 layers assumed; 009 runs: 4 layers | 018: stitched 4096 map has 46 layers (at most 9 per 16 m tile, 12 per 256 m cell) |
-| C-010 | paint reads after load | 012 O9: one check site `0xC21AE0` [cited verified 008 §2.2]; O10 easy if render-only | 015 §0: chunk builder re-reads CPU layers on every rebuild via nine functions; O10 dead, O9 only as tile pager |
-| C-011 | imposter memory | 012 §4: imposters hold no memory at the blamed site, P7 stays dropped | 021: 0.33-0.41 MB per imposter, 30.6-38.4 MB per town, never freed; D0 needs imposter pager IP-1 |
-| C-012 | imposter cap S1 | 011 §0 / §3: 150-300 MB (4096), 750-1,500 (16 towns) | 011 M1 note, 012 §0 / O1: 0 MB, `0x5C32E2` is main-heap `Malloc` helper |
-| C-013 | docs/007 status at 4096 m | 007 §0: go behind P0-P2 | 011 §0, §5: reserve R1, parked; 012 §3.3: whole-lot part C likely needed at 4096 too |
-| C-014 | token kinds | 007 §3: four (object, description, household, null) | 011 §5: two (object, null); 012 §4: four again; 013 §0: five (adds static), null unused |
-| C-015 | page content vs group record | 013 §7: page = object list + group record (with `Lot+SavedData`) + inventory objects | 016 (index line): no group record in a page, `Lot+SavedData` stays resident |
-| C-016 | `Lot` reference in page walk | 007 §1 finding 6, §3: writer follows `Lot` in full, needs `object` token | 013 §7: `Lot` is already a cut (EA formatter writes lot id) |
-| C-017 | objects per lot / page content | 007 §9: ~70 objects per lot, lot object list only | 013 §0: inventory contents (532-1,130 objects per world) live outside lot lists, page must carry them |
-| C-018 | per-lot routing data on page-out | 012 C-012-2, O4, §3.1 row 13: leaves with a non-resident far lot | 015 §0: freed only by bulldoze path `0x829D50` / `0xAB1EB0`, not by lot removal / unload |
-| C-019 | 8192 m memory target | 008 §3: filled needs paged lots + far Sims; empty +0.3-0.5 GB | 011 §3.2: content budget 2-3 towns, terrain resident 213 MB; 012 §3: 16 towns, K = 1 resident, +248-949 MB |
-| C-020 | born-paged 8192 m | 007 §0, §11 B5: offline page writer, blocked | 012 §4: in-game bake per bake set replaces B5 |
-| C-021 | 4096 m test load needs no patch | 006 §0, I-006-1: go for thin 4096 load, no code patch | 014: thin 4096 / 8192 crash at `0xC2C1B5` (generator paint maps at 2048), empty world never leaves loading screen; 017 traces it to cell table, not EA cap |
-| C-022 | CAW size gate method | 005 §6: route A for first proof, B for harness | 009 §5, §7: harness skips dialog (A/B untried); players get proxy `winmm.dll`, not file edit |
-| C-023 | Static records at page-in | 013 §4: copy would be wrong for definition singletons; token must resolve to live static | 016 §2: copy = what vanilla does at every load; definitions built with args are copy-safe; no class fails both |
-| C-024 | Lot alarm manager in page | 013 §5, V-013-4 consequence: page carries the lot's alarm manager | 016 §6.4: no group record in a page; `Lot+SavedData` stays resident (016 overrides) |
-| C-025 | Optimizer copy / height map lifetime | 015 §2.3, I-015-3, §4: allocated at world init, 67/268 MB resident | 015 §7 head (s3 docs/360): not allocated at world load; edit modes, Edit Town, bulldoze, dirty saves; freed by `0xC638E0`. 015 §2/§4 tables not yet re-read |
-| C-026 | 8192 m terrain floor | 019 §T.1, §H.1: +233-607 MB (from docs/012) | 019 §1.2, §5: heights loaded on demand (s3 docs/360), "re-check owed"; floor not recomputed |
-| C-027 | One viewer cluster MB | 019 §0, §T.1 (after 023 §5): 137-308 MB | 019 I-019-8 claim row: 220-499 MB, +28-67 MB over a town (not updated) |
-| C-028 | D1 ring imposter MB | 019 §T.1 (original): ~34 MB paint + imposters for 56 squares | 021 §0, §9: 141-241 MB (34 + 107-207 imposters) |
-| C-029 | D1 ring outer reach | 019 §T.1: squares 0-4, 2,048-2,560 m | 021 §8: D1 ring ends at 2,304 m |
-| C-030 | Map view and imposter mode | 019 §T.3 (from s3 docs/44 §6): map view turns on imposter mode `world+0xD8`, ~2,400 imposters at 8192 m | 021 §6: map view sets only `WM+0xDA`; `WM+0xD8` only from fly-through camera and two script calls; 350 m zoom stop |
-| C-031 | `AllowImpostorUnload` | 019 §3 (s3 docs/344 §9.4): no reader, inferred dead | 021 §5: reader `imposter+0x26` in `0xAD9F80`/`0xADA2B0` (load-mode switch) |
-| C-032 | "Imposters hold no memory" | docs/012 §4 P7 note (cited in 021 §4) | 021 §4: 30.6-38.4 MB per town held all session |
-| C-033 | `0xC6A080` name | s3 docs/38, docs/65: "ActivateAllLots" | 021 §1: deactivates every lot |
-| C-034 | Imposter rebuild on save | s3 docs/44 line 9: rebuilt every save, no unchanged check | 021 §3: gate `0xAD9730` in `0xADAB00`; unchanged lot copied |
-| C-035 | Paint tile index join | 019 §2.2, V-019-1: 16-bit only in `0xC23BD4..0xC23BE2`, one loader | 026 §3.2: two functions (`0xC238E0` at `0xC23BD4` and `0xC23CB0` at `0xC23F4A`); second reader branches on version (also corrects docs/010 §6) |
-| C-036 | Cause of thin 4096/8192 crash | 014 §3.2, I-014-2: paint maps left at 2048 | 017 §2.2: WTXT has only 64 cell records; paint maps not involved |
-| C-037 | Empty-world stall | 014 §3.1, I-014-1: message never sent | 017 §3, V-017-5: waiters self-post; cause open (I-017-3) |
-| C-038 | 0x06DC847E world header | 017 §2.4 step 5: four u32, two fields "not decoded" | 017 §2.5 and 018 §4: decoded (1, size x, size z, byte count of blocks) |
-| C-039 | WTXT growth past 2048 m | s3 ledger I-575-5, s3 docs/320 §1.2: growing size fields gives cells past 2048 m | 017 §2.1, §7: true for WTXT version 7 only; v8+ needs cell records |
-| C-040 | Script context slot `+8` args | 023 §6: `0x950240` one stack arg | 020 §10: two stack args, `ret 8` [capstone] |
-| C-041 | Generator cell-record change location | 017 §2.4: in s3 `tools/world-gen.ts`, v11 header refused | 017 §2.4 note + 026 §9.1: built in this repo `world-stitch.ts` `growWtxt`; v11 decoded (026 gap 10 closed) |
-| C-042 | Map-view "fly into neighbour" | 019 §1.2 row camera bounds: clamp not found, camera cannot fly into neighbour | 021 §8: clamp found in `0x976FC0`, bounds inset 50 m, read at use |
-| C-043 | Sim routing refusal | 020 §3: any Sim routing at all refuses the lot | 020 §9: routing Sim blocks only lots its routing component/queue names + `FarM` (§9 holds) |
-| C-044 | Page format | docs/007 §6.2: header + two blocks in one file | 020 §4: EA package + separate 64-byte `.hdr` file |
-| C-045 | kill criteria count | docs/index.md 022 line: "11 kill criteria" | §10 lists 12 (RB-M #12) |
-| C-046 | claim ranges | index: V-022-1..12 / I-022-1..11 | §13: V-022-1..53, I-022-1..34 (main); [FZ] adds I-022-35/36 |
-| C-047 | slide stall | index + §8.4 first total: 0.15-0.6 s; §8.7.4 + index RB-0 part: 0.15-0.65 s | §0 table + §8.7.7: 0.05-0.25 s; §8.7.8 + I-022-7 + §8.8.1: 0.05-0.24 s |
-| C-048 | fade length | §8.4: fade 0.5-1 s | §8.7.7: 0.25-0.5 s covers it; §8.8.1: 0.55-0.75 s black single stall, 0.7-1.5 s sliced; §8.8.7: dip 0.7-1.5 s |
-| C-049 | managed pass | §8.4, §8.7.4: 100-400 ms (one mark) | §8.7.7 item 7: 10-40 ms, no mark |
-| C-050 | script vector fields | fact 10, V-022-6: about 394 fields | fact 10a, §8.7.7 item 7: 326 (32 static) in 4 assemblies, 576 in all 7 |
-| C-051 | resident objects | §8.4: 20-60 thousand | §8.7.4: 20-125 thousand (all lots resident) |
-| C-052 | main world file name | main §3.1 tree: `<set>_r00_00.world` | same §3.1 note + docs/027 §2.2 + [RF] §3.1: `<Set>.world`, no `_`; docs/027 line 40 still says main world included in `_` naming |
-| C-053 | blocks location | §3.1: `blocks/` beside worlds or under mod folder | docs/027 §2 (line 156): block files EA must load stay at `InstalledWorlds` top level; subfolder reads [unknown] |
-| C-054 | camera pointer | §8.2 earlier form + V-022-36: camera at `[0x11E9400]+0x8C` | §8.7.8 item 6 / §8.2 updated row: controller glue `+0x14`, active controller at glue `+0x8C` |
-| C-055 | scene quadtree | §8.2 row, §8.7.2, index RB-0, s3 docs/48: static, rebuild `0x6E4770` after shift | §8.7.8 item 5, V-022-45: writer `0x6FCF50` -> `0x705B70` re-hangs each model; rebuild 0 when root covers window |
-| C-056 | render copy | §8.7.4, index: EA message per root object (15-150 ms) | §8.7.7 item 4: in place through writer (8-60 ms) |
-| C-057 | slide thread | §8.7.3, I-022-24, index: one thread inside EA's synchronous main-thread call `0x7D98C0`, sim blocked | §8.8.1, I-022-27: post async, wait on own event (sync wait runs lot adds) |
-| C-058 | routing lock `+0x918` | §8.2 plans row + §8.7.3: slide holds it before hand-over | §8.8.1: taken inside each routing pass by the thread running it |
-| C-059 | footprint caches | §8.7.7 item 2: invalidate every cache, safe | §8.7.8 item 4, V-022-39: invalidate empties 5 of 9 classes for good; world-lot polygons S |
-| C-060 | motion matrix `+0xD0..+0xFF` | §8.7.7 item 1, §8.2 steering row: in animated Sim body 0x260 | §8.7.8 item 3: belongs to motion object 0x160 |
-| C-061 | cross-ref | §8.8.1: per-object epoch "§8.8.6" | it is §8.8.7 (§8.8.6 is pre-compute) |
-| C-062 | H2 size | §11.2 row 9, M-022-1, I-022-23: 160 sites / 76 files | §11.3 H2, M-022-2: 170 sites / 80 files |
-| C-063 | H3 size | §11.2 verdict, I-022-23: about 75 fields | §11.3 H3: 141 (99 S, 14 pair, 28 none) |
-| C-064 | H1 size | §11.2 verdict: about 25 sites | §11.3 H1: 297 calls read, 13 per-Sim timers in 6 classes |
-| C-065 | FZ-1 meaning | §9: FZ-1 = F0b hold census, static, 1-2 h, 0 runs | §11.3 "Hold table (FZ-1 build list)", [FZ] §11.4: FZ-1 = the hold build |
-| C-066 | park | §6.3 hold table: frozen park, object hidden, tasks stopped | §11.2 row 1: pump guard only; [FZ] §11.4: object not hidden, autonomy + queue run |
-| C-067 | B's queue | §11.3 H3: queue empty after home copy reset (V-631-8), 60 fields out of scope | [FZ] §11.4: no park, queue still runs (test turns autonomy off) |
-| C-068 | NRaas StoryProgression | §11.3: stand down only while active-target scenarios are on | [FZ] §11.4: any `NRaasStoryProgression*` loaded -> every hold refused |
-| C-069 | update-task stamp | §11.3 H3: `SimUpdate.cs` 56 stamp is S (+H at release) | [FZ] §11.4, I-022-36: update task keeps running; stamp moved only if unchanged, else "written while held" |
-| C-070 | stored times count | §11.3: 99 need +H | [FZ] §11.4: 96 by list (7 whole days) + 3 not moved (`SkillManager.mLastInfluenceEffectTime`, two household field-trip dates) |
-| C-071 | description-list sites | §11.3 H2: 21 sites need P-d | [FZ] §11.4: 17 swaps cover 18 named; 3 player-action sites unnamed, uncovered |
-| C-072 | region tools state | main §9 MR-1, MR-3: not built | [RF] §5.3 + §9: split/repair/check built 2026-11-26; CAW open, blocks, proxies left |
-| C-073 | split blocker | main §3.4 step 2: split blocked on paint header block and object transforms | [RF] §5.3: paint header cell block carried whole (valid); layer objects left in main region |
-| C-074 | rebase feasibility | docs/index.md 019 line: "(c) floating origin dropped" | docs/019 §1.1 correction + 022 §8: live rebase designed |
-| C-075 | What build A slices | 023 §9.7 (main): build A = own loop, sliced bind, sliced post-loads and init; §9.9 (main) + §0 bullet: "build A covers both L0 stalls except one piece" (stream read) | 023 §9.10 (loader-a branch): built A = "L0 plus parked binds, not the own create loop"; gap 2: steps 1-7 still one piece 12-45 / 55-245 ms |
-| C-076 | Own-loader sim cost | 023 §9.5, docs/019 §T (line 143): own loader 15-57 ms in pieces of one object | 023 §9.10: built A keeps the 12-45 ms call whole; only step 8 sliced |
-| C-077 | Loader switch name / guard | 023 §9.4: `[PagedLots] OwnLoader=0` + guard detour on `0xC70320` | 023 §9.10: `[PagedLots] LoaderA=0`, `BudgetMs=3`, no guard detour (gap 6) |
-| C-078 | Build order | 023 §9.7: "go ... after the §6 timers" | loader A built (branch) before any timer run |
-| C-079 | `PostLoad` site | docs/index.md line 27 (main and branch): `ScriptProxy.PostLoad` "in `0xD80BC0`" | 023 §1 step 8, V-023-4 corrected, V-023-14: runs in `0xD7FE80`; `0xD80BC0` only moves state 0->1 |
-| C-080 | Step 8 timing in docs/019 | docs/019 §T row D1->D2 (line 136): vtable `+0x24` does "begin, create, bind, post-load, end" | 023 §1: gameplay init (`PostLoad`) is next simulate pass, not in the call |
-| C-081 | Per-lot stall | docs/019 I-019-9: 20-100 ms per ordinary lot | 023 §4: 20-80 ms (middle 45) |
-| C-082 | `lot+0x75` meaning | 023 §9.10.1 I-023-14: "lot+0x75 means lot has a script group" [inferred] | docs/020 row 4 / V-020-4: writers `0xC6E3E0` / `0xC71A90` [verified] (same writers `0xC6E46D`/`0xC71B58`) |
-| C-083 | Page manager MB | docs/019 §H (lines 109, 220): page manager +10-30 MB in budget B | 025 §5: with store becomes about +3-7; docs/019 line 63 says store takes 1-30 MB out but B formula unchanged |
-| C-084 | Store MB moved | 025 §0: 1-30 MB, up to ~55; §1 row: 2-25, up to ~55 | 025 §5: 1-26 (up to ~52) at 4096 m, 2-30 (up to ~56) at 8192 m; queue 3-27 / 54 |
-| C-085 | Channel cost per page | 025 §0, §4.1, I-025-2: 30-60 us ordinary, 0.3-0.5 ms per 1 MB, 2-3.5 GB/s | 025 §9.1 A0: 17 us, 0.12 ms, 9-10 GB/s (echo); 025 §9.2 (branch) real round trip: 145 KB 251-371 us in 3 calls, 1.1 MB 1.7-1.8 ms in 6 calls (~15x A0) |
-| C-086 | Round trip | 025 V-025-4 / §0: 6-14 us [measured s3] | 025 §9.1: 16.6 us median for 116 KB |
-| C-087 | Patches before gate | 025 §6.1: nothing installs a hook or patch before `Armed` | 025 §9.2 gap 3: `atlas.cpp`, `world8192.cpp` patch in `DllMain` |
-| C-088 | Gate order / timing | 025 §6.1: D1..D7 in order; D6 at script load before world load; D2 10 s | 025 §9.2: order D1,D2,D3,D7,D4,D5,D6; D6 waits up to 600 s |
-| C-089 | Protocol ops | 025 §4.3: ops 0-6 | 025 §9.2: ops 0-8 (`LiveIds` 7, `Drain` 8) |
-| C-090 | Off-thread pre-parse | 023 §2 row 4: script read cannot leave sim thread | 023 §9.1: it can, on s3 `[MonoThread]` second script thread (different design premise, both in main) |
-| C-091 | §9.6 reader row | 023 §9.6 risk row: W2 "field copies only" (shown corrected inline) | 023 §9.8.1: constructors, formatters, delegate lookups, 25 stream calls |
-| C-092 | doc number 028 | Atlas main `docs/028-ea-hide-fog-mechanisms.md` (claims C-028-1..5) | branch `feature/caw-roads-b7-1126:docs/028-caw-roads-b7.md` (claims V-028-1..4, I-028-1..3); rings branch already renumbered its 028 to 029 (commit 794cb01), b7 did not |
-| C-093 | W8192 self-check count | 026 §0, §5 "210 checks"; 029 §5 "W8192 210 / 210" | 026 §7#9 "w8192 163 of 163"; 028b7 §3 "w8192 self-check 212 checks" |
-| C-094 | IP cloud effect for rings | 028 §0, §3: does not scale to rings, needs Island Paradise, keep ours | 029 §1 `[Rings] EdgeClouds=1`: places that effect at up to 48 points along D1/D0 border, SKIP without IP |
-| C-095 | where v4 paint lives | 027 rule 10: "v4 paint only in region / block files written by CAW edit-in-game" | 026 §1, §3.3: v4 only above 65,536 tiles (> 4096 m); docs/022 regions are 2048 m (16,384 tiles) so never v4; 028b7 §3: CAW writes v4 whenever > 65,536 tiles (no edit-in-game needed) |
-| C-096 | s3 361 method | 361 §8 bullet 2: "No address, no decompiled method was read new for this doc" | 361 §6.4, §6.5, §8 bullets 3-4: capstone of `0x996B90`, `0x7CFC00`, `0x76D120` etc. and decompile reads |
-| C-097 | EA SimDescriptionId source | 361 §7 Q2: "EA writes the same field with a random value" | 361 §2.2, §6.4 item 2: clock-and-counter code from `0x7CFC00`, not a random draw |
-| C-098 | S1 condition count | 361 §0: "passed with five conditions" | 361 §6.5 item 5 adds C6 (six) |
-| C-099 | world above 4096 m exists | s3 362 §6: "no world above 4096 m exists to run it on yet" | Atlas 026 §9.3: `AtlasStrip_8192.world` built (161,800,602 bytes), thin 8192 m worlds of docs/014/017 (not loaded) |
-| C-100 | portal pos / origin offsets tag | s3 362 §6: portal `+0x50/+0x54`, origin WM `+0xB4/+0xB8` [inferred, not re-read] | Atlas 026 §2.1: same offsets [verified] |
-| C-101 | claim id prefix vs tag | 026 I-026-3, I-026-4 ids say inferred | 026 §8 tag "verified (rule review)" |
-| C-102 | large-world loads allowed | memory "no large-world tests yet; no 4096 m loads" until purpose-built world | 026 §6 jobs 2-4 (8192 m loads), 028b7 `world-8192-b7` written as ready to run |
+| C-001 | owner of 14-bit chunk field `+0x4C` | 006 row 5, 008 §0 / V-008-1: planner search node | 010 §1 / V-010-1: lot portal record, class `0xFED048`, 0x80 bytes, saved through stream `0x64F590` **Fixed 2026-11-26, 4978c2e** |
+| C-002 | pack / unpack site count | 008 §0, §1 B3: 7 (1 writer, 6 readers) | 010 §1.1: 10 (writers W1-W3 incl. `0x82CE61`, `0x832DE0`; readers R1-R7 incl. `0x82A1D4`) **Fixed 2026-11-26, 4978c2e** |
+| C-003 | 32 m chunk constant references | 008 §0, V-008-3: 31 (25 + 6) | 010 §2.2, V-010-7: 45 in 26 functions, both constants shared **Fixed 2026-11-26, 4978c2e** |
+| C-004 | road resource 0x9063660E caps | 006 row 6, 008 B4: seven u16 list counts, per-list check < 65,536 | 004 §3.7: six u16 counts in file; link id u16 1-based over lists 1-4 combined, so combined total binds first **Fixed 2026-11-26, 4978c2e** |
+| C-005 | paint saver index site | 008 §1 B2: mirror in game saver `0xC22A70` | 010 §6, V-010-9: index written in `0xC22770` (`0xC2289C..0xC228BC`), shared by `0xC22A70` and `0xC22C30` **No change: correction already inline (checked 2026-11-26)** |
+| C-006 | paint reader sites | 008 §1 B2: one reader `0xC23BD4`; 010 §6: second reader `0xC23CB0` body unread | 026: two reader sites `0xC23BD4`, `0xC23F4A` (in `0xC23CB0`); 015 P8: `0xC23CB0` is the mask loader **Fixed 2026-11-26, 4978c2e** |
+| C-007 | camera clamp | 006 row 12, §5.2, 008 §5: not found; `0x972D40`, `0x97C410` call point-in-world `0xC61400` | 021 §8, C-021-11: clamp in `0x976FC0`, bounds inset 50 m; those sites are height queries **Fixed 2026-11-26, 4978c2e** |
+| C-008 | heights resident | 011 row 15, 012 §3.1 rows 14-16: +200 MB resident floor | 012 §8 (s3 docs/360): heights + optimizer copy on demand, freed on unload; 015 §0: optimizer copy 67 / 268 MB in no budget **Fixed 2026-11-26, 4978c2e** |
+| C-009 | paint layer count | 011 row 17: 4-8 layers assumed; 009 runs: 4 layers | 018: stitched 4096 map has 46 layers (at most 9 per 16 m tile, 12 per 256 m cell) **Fixed 2026-11-26, 4978c2e** |
+| C-010 | paint reads after load | 012 O9: one check site `0xC21AE0` [cited verified 008 §2.2]; O10 easy if render-only | 015 §0: chunk builder re-reads CPU layers on every rebuild via nine functions; O10 dead, O9 only as tile pager **Fixed 2026-11-26, 4978c2e** |
+| C-011 | imposter memory | 012 §4: imposters hold no memory at the blamed site, P7 stays dropped | 021: 0.33-0.41 MB per imposter, 30.6-38.4 MB per town, never freed; D0 needs imposter pager IP-1 **Fixed 2026-11-26, 4978c2e** |
+| C-012 | imposter cap S1 | 011 §0 / §3: 150-300 MB (4096), 750-1,500 (16 towns) | 011 M1 note, 012 §0 / O1: 0 MB, `0x5C32E2` is main-heap `Malloc` helper **No change: correction already inline (checked 2026-11-26)** |
+| C-013 | docs/007 status at 4096 m | 007 §0: go behind P0-P2 | 011 §0, §5: reserve R1, parked; 012 §3.3: whole-lot part C likely needed at 4096 too **No change: correction already inline (checked 2026-11-26)** |
+| C-014 | token kinds | 007 §3: four (object, description, household, null) | 011 §5: two (object, null); 012 §4: four again; 013 §0: five (adds static), null unused **Open: older text in docs/022 body not annotated** |
+| C-015 | page content vs group record | 013 §7: page = object list + group record (with `Lot+SavedData`) + inventory objects | 016 (index line): no group record in a page, `Lot+SavedData` stays resident **Fixed 2026-11-26, 4978c2e** |
+| C-016 | `Lot` reference in page walk | 007 §1 finding 6, §3: writer follows `Lot` in full, needs `object` token | 013 §7: `Lot` is already a cut (EA formatter writes lot id) **Fixed 2026-11-26, 4978c2e** |
+| C-017 | objects per lot / page content | 007 §9: ~70 objects per lot, lot object list only | 013 §0: inventory contents (532-1,130 objects per world) live outside lot lists, page must carry them **Fixed 2026-11-26, 4978c2e** |
+| C-018 | per-lot routing data on page-out | 012 C-012-2, O4, §3.1 row 13: leaves with a non-resident far lot | 015 §0: freed only by bulldoze path `0x829D50` / `0xAB1EB0`, not by lot removal / unload **Fixed 2026-11-26, 4978c2e** |
+| C-019 | 8192 m memory target | 008 §3: filled needs paged lots + far Sims; empty +0.3-0.5 GB | 011 §3.2: content budget 2-3 towns, terrain resident 213 MB; 012 §3: 16 towns, K = 1 resident, +248-949 MB **No change: correction already inline (checked 2026-11-26)** |
+| C-020 | born-paged 8192 m | 007 §0, §11 B5: offline page writer, blocked | 012 §4: in-game bake per bake set replaces B5 **Fixed 2026-11-26, 4978c2e** |
+| C-021 | 4096 m test load needs no patch | 006 §0, I-006-1: go for thin 4096 load, no code patch | 014: thin 4096 / 8192 crash at `0xC2C1B5` (generator paint maps at 2048), empty world never leaves loading screen; 017 traces it to cell table, not EA cap **Fixed 2026-11-26, 4978c2e** |
+| C-022 | CAW size gate method | 005 §6: route A for first proof, B for harness | 009 §5, §7: harness skips dialog (A/B untried); players get proxy `winmm.dll`, not file edit **Fixed 2026-11-26, 4978c2e** |
+| C-023 | Static records at page-in | 013 §4: copy would be wrong for definition singletons; token must resolve to live static | 016 §2: copy = what vanilla does at every load; definitions built with args are copy-safe; no class fails both **Fixed 2026-11-26, 4978c2e** |
+| C-024 | Lot alarm manager in page | 013 §5, V-013-4 consequence: page carries the lot's alarm manager | 016 §6.4: no group record in a page; `Lot+SavedData` stays resident (016 overrides) **Fixed 2026-11-26, 4978c2e** |
+| C-025 | Optimizer copy / height map lifetime | 015 §2.3, I-015-3, §4: allocated at world init, 67/268 MB resident | 015 §7 head (s3 docs/360): not allocated at world load; edit modes, Edit Town, bulldoze, dirty saves; freed by `0xC638E0`. 015 §2/§4 tables not yet re-read **Fixed 2026-11-26, 4978c2e** |
+| C-026 | 8192 m terrain floor | 019 §T.1, §H.1: +233-607 MB (from docs/012) | 019 §1.2, §5: heights loaded on demand (s3 docs/360), "re-check owed"; floor not recomputed **No change: correction already inline (checked 2026-11-26)** |
+| C-027 | One viewer cluster MB | 019 §0, §T.1 (after 023 §5): 137-308 MB | 019 I-019-8 claim row: 220-499 MB, +28-67 MB over a town (not updated) **Fixed 2026-11-26, 4978c2e** |
+| C-028 | D1 ring imposter MB | 019 §T.1 (original): ~34 MB paint + imposters for 56 squares | 021 §0, §9: 141-241 MB (34 + 107-207 imposters) **Not an Atlas main doc fix: old text no longer in docs/019** |
+| C-029 | D1 ring outer reach | 019 §T.1: squares 0-4, 2,048-2,560 m | 021 §8: D1 ring ends at 2,304 m **Fixed 2026-11-26, 4978c2e** |
+| C-030 | Map view and imposter mode | 019 §T.3 (from s3 docs/44 §6): map view turns on imposter mode `world+0xD8`, ~2,400 imposters at 8192 m | 021 §6: map view sets only `WM+0xDA`; `WM+0xD8` only from fly-through camera and two script calls; 350 m zoom stop **Fixed 2026-11-26, 4978c2e** |
+| C-031 | `AllowImpostorUnload` | 019 §3 (s3 docs/344 §9.4): no reader, inferred dead | 021 §5: reader `imposter+0x26` in `0xAD9F80`/`0xADA2B0` (load-mode switch) **Fixed 2026-11-26, 4978c2e** |
+| C-032 | "Imposters hold no memory" | docs/012 §4 P7 note (cited in 021 §4) | 021 §4: 30.6-38.4 MB per town held all session **Fixed 2026-11-26, 4978c2e** |
+| C-033 | `0xC6A080` name | s3 docs/38, docs/65: "ActivateAllLots" | 021 §1: deactivates every lot **Not an Atlas main doc fix: s3 doc** |
+| C-034 | Imposter rebuild on save | s3 docs/44 line 9: rebuilt every save, no unchanged check | 021 §3: gate `0xAD9730` in `0xADAB00`; unchanged lot copied **Not an Atlas main doc fix: s3 doc** |
+| C-035 | Paint tile index join | 019 §2.2, V-019-1: 16-bit only in `0xC23BD4..0xC23BE2`, one loader | 026 §3.2: two functions (`0xC238E0` at `0xC23BD4` and `0xC23CB0` at `0xC23F4A`); second reader branches on version (also corrects docs/010 §6) **Fixed 2026-11-26, 4978c2e** |
+| C-036 | Cause of thin 4096/8192 crash | 014 §3.2, I-014-2: paint maps left at 2048 | 017 §2.2: WTXT has only 64 cell records; paint maps not involved **No change: correction already inline (checked 2026-11-26)** |
+| C-037 | Empty-world stall | 014 §3.1, I-014-1: message never sent | 017 §3, V-017-5: waiters self-post; cause open (I-017-3) **No change: correction already inline (checked 2026-11-26)** |
+| C-038 | 0x06DC847E world header | 017 §2.4 step 5: four u32, two fields "not decoded" | 017 §2.5 and 018 §4: decoded (1, size x, size z, byte count of blocks) **Fixed 2026-11-26, 4978c2e** |
+| C-039 | WTXT growth past 2048 m | s3 ledger I-575-5, s3 docs/320 §1.2: growing size fields gives cells past 2048 m | 017 §2.1, §7: true for WTXT version 7 only; v8+ needs cell records **Not an Atlas main doc fix: s3 doc** |
+| C-040 | Script context slot `+8` args | 023 §6: `0x950240` one stack arg | 020 §10: two stack args, `ret 8` [capstone] **Fixed 2026-11-26, 4978c2e** |
+| C-041 | Generator cell-record change location | 017 §2.4: in s3 `tools/world-gen.ts`, v11 header refused | 017 §2.4 note + 026 §9.1: built in this repo `world-stitch.ts` `growWtxt`; v11 decoded (026 gap 10 closed) **No change: correction already inline (checked 2026-11-26)** |
+| C-042 | Map-view "fly into neighbour" | 019 §1.2 row camera bounds: clamp not found, camera cannot fly into neighbour | 021 §8: clamp found in `0x976FC0`, bounds inset 50 m, read at use **Fixed 2026-11-26, 4978c2e** |
+| C-043 | Sim routing refusal | 020 §3: any Sim routing at all refuses the lot | 020 §9: routing Sim blocks only lots its routing component/queue names + `FarM` (§9 holds) **No change: correction already inline (checked 2026-11-26)** |
+| C-044 | Page format | docs/007 §6.2: header + two blocks in one file | 020 §4: EA package + separate 64-byte `.hdr` file **Fixed 2026-11-26, 4978c2e** |
+| C-045 | kill criteria count | docs/index.md 022 line: "11 kill criteria" | §10 lists 12 (RB-M #12) **Fix at merge: index line 26 (region-files, frozen-sim)** |
+| C-046 | claim ranges | index: V-022-1..12 / I-022-1..11 | §13: V-022-1..53, I-022-1..34 (main); [FZ] adds I-022-35/36 **Fix at merge: index line 26** |
+| C-047 | slide stall | index + §8.4 first total: 0.15-0.6 s; §8.7.4 + index RB-0 part: 0.15-0.65 s | §0 table + §8.7.7: 0.05-0.25 s; §8.7.8 + I-022-7 + §8.8.1: 0.05-0.24 s **Fix at merge: index line 26** |
+| C-048 | fade length | §8.4: fade 0.5-1 s | §8.7.7: 0.25-0.5 s covers it; §8.8.1: 0.55-0.75 s black single stall, 0.7-1.5 s sliced; §8.8.7: dip 0.7-1.5 s **Open: older text in docs/022 body not annotated** |
+| C-049 | managed pass | §8.4, §8.7.4: 100-400 ms (one mark) | §8.7.7 item 7: 10-40 ms, no mark **Open: older text in docs/022 body not annotated** |
+| C-050 | script vector fields | fact 10, V-022-6: about 394 fields | fact 10a, §8.7.7 item 7: 326 (32 static) in 4 assemblies, 576 in all 7 **No change: correction already inline (checked 2026-11-26)** |
+| C-051 | resident objects | §8.4: 20-60 thousand | §8.7.4: 20-125 thousand (all lots resident) **Open: older text in docs/022 body not annotated** |
+| C-052 | main world file name | main §3.1 tree: `<set>_r00_00.world` | same §3.1 note + docs/027 §2.2 + [RF] §3.1: `<Set>.world`, no `_`; docs/027 line 40 still says main world included in `_` naming **Fix at merge: docs/022 §3.1 (region-files)** |
+| C-053 | blocks location | §3.1: `blocks/` beside worlds or under mod folder | docs/027 §2 (line 156): block files EA must load stay at `InstalledWorlds` top level; subfolder reads [unknown] **Fix at merge: docs/022 §3.1 (region-files)** |
+| C-054 | camera pointer | §8.2 earlier form + V-022-36: camera at `[0x11E9400]+0x8C` | §8.7.8 item 6 / §8.2 updated row: controller glue `+0x14`, active controller at glue `+0x8C` **Open: older text in docs/022 body not annotated** |
+| C-055 | scene quadtree | §8.2 row, §8.7.2, index RB-0, s3 docs/48: static, rebuild `0x6E4770` after shift | §8.7.8 item 5, V-022-45: writer `0x6FCF50` -> `0x705B70` re-hangs each model; rebuild 0 when root covers window **Open: older text in docs/022 body not annotated** |
+| C-056 | render copy | §8.7.4, index: EA message per root object (15-150 ms) | §8.7.7 item 4: in place through writer (8-60 ms) **Open: older text in docs/022 body not annotated** |
+| C-057 | slide thread | §8.7.3, I-022-24, index: one thread inside EA's synchronous main-thread call `0x7D98C0`, sim blocked | §8.8.1, I-022-27: post async, wait on own event (sync wait runs lot adds) **Open: older text in docs/022 body not annotated** |
+| C-058 | routing lock `+0x918` | §8.2 plans row + §8.7.3: slide holds it before hand-over | §8.8.1: taken inside each routing pass by the thread running it **Open: older text in docs/022 body not annotated** |
+| C-059 | footprint caches | §8.7.7 item 2: invalidate every cache, safe | §8.7.8 item 4, V-022-39: invalidate empties 5 of 9 classes for good; world-lot polygons S **Open: older text in docs/022 body not annotated** |
+| C-060 | motion matrix `+0xD0..+0xFF` | §8.7.7 item 1, §8.2 steering row: in animated Sim body 0x260 | §8.7.8 item 3: belongs to motion object 0x160 **Open: older text in docs/022 body not annotated** |
+| C-061 | cross-ref | §8.8.1: per-object epoch "§8.8.6" | it is §8.8.7 (§8.8.6 is pre-compute) **Open: older text in docs/022 body not annotated** |
+| C-062 | H2 size | §11.2 row 9, M-022-1, I-022-23: 160 sites / 76 files | §11.3 H2, M-022-2: 170 sites / 80 files **No change: correction already inline (checked 2026-11-26)** |
+| C-063 | H3 size | §11.2 verdict, I-022-23: about 75 fields | §11.3 H3: 141 (99 S, 14 pair, 28 none) **No change: correction already inline (checked 2026-11-26)** |
+| C-064 | H1 size | §11.2 verdict: about 25 sites | §11.3 H1: 297 calls read, 13 per-Sim timers in 6 classes **No change: correction already inline (checked 2026-11-26)** |
+| C-065 | FZ-1 meaning | §9: FZ-1 = F0b hold census, static, 1-2 h, 0 runs | §11.3 "Hold table (FZ-1 build list)", [FZ] §11.4: FZ-1 = the hold build **Fix at merge: frozen-sim** |
+| C-066 | park | §6.3 hold table: frozen park, object hidden, tasks stopped | §11.2 row 1: pump guard only; [FZ] §11.4: object not hidden, autonomy + queue run **Fix at merge: frozen-sim** |
+| C-067 | B's queue | §11.3 H3: queue empty after home copy reset (V-631-8), 60 fields out of scope | [FZ] §11.4: no park, queue still runs (test turns autonomy off) **Fix at merge: frozen-sim** |
+| C-068 | NRaas StoryProgression | §11.3: stand down only while active-target scenarios are on | [FZ] §11.4: any `NRaasStoryProgression*` loaded -> every hold refused **Fix at merge: frozen-sim** |
+| C-069 | update-task stamp | §11.3 H3: `SimUpdate.cs` 56 stamp is S (+H at release) | [FZ] §11.4, I-022-36: update task keeps running; stamp moved only if unchanged, else "written while held" **Fix at merge: frozen-sim** |
+| C-070 | stored times count | §11.3: 99 need +H | [FZ] §11.4: 96 by list (7 whole days) + 3 not moved (`SkillManager.mLastInfluenceEffectTime`, two household field-trip dates) **Fix at merge: frozen-sim** |
+| C-071 | description-list sites | §11.3 H2: 21 sites need P-d | [FZ] §11.4: 17 swaps cover 18 named; 3 player-action sites unnamed, uncovered **Fix at merge: frozen-sim** |
+| C-072 | region tools state | main §9 MR-1, MR-3: not built | [RF] §5.3 + §9: split/repair/check built 2026-11-26; CAW open, blocks, proxies left **Fix at merge: region-files** |
+| C-073 | split blocker | main §3.4 step 2: split blocked on paint header block and object transforms | [RF] §5.3: paint header cell block carried whole (valid); layer objects left in main region **Fix at merge: region-files** |
+| C-074 | rebase feasibility | docs/index.md 019 line: "(c) floating origin dropped" | docs/019 §1.1 correction + 022 §8: live rebase designed **Fixed 2026-11-26, 4978c2e** |
+| C-075 | What build A slices | 023 §9.7 (main): build A = own loop, sliced bind, sliced post-loads and init; §9.9 (main) + §0 bullet: "build A covers both L0 stalls except one piece" (stream read) | 023 §9.10 (loader-a branch): built A = "L0 plus parked binds, not the own create loop"; gap 2: steps 1-7 still one piece 12-45 / 55-245 ms **Fix at merge: loader-a** |
+| C-076 | Own-loader sim cost | 023 §9.5, docs/019 §T (line 143): own loader 15-57 ms in pieces of one object | 023 §9.10: built A keeps the 12-45 ms call whole; only step 8 sliced **Fix at merge: loader-a** |
+| C-077 | Loader switch name / guard | 023 §9.4: `[PagedLots] OwnLoader=0` + guard detour on `0xC70320` | 023 §9.10: `[PagedLots] LoaderA=0`, `BudgetMs=3`, no guard detour (gap 6) **Fix at merge: loader-a** |
+| C-078 | Build order | 023 §9.7: "go ... after the §6 timers" | loader A built (branch) before any timer run **Fix at merge: loader-a** |
+| C-079 | `PostLoad` site | docs/index.md line 27 (main and branch): `ScriptProxy.PostLoad` "in `0xD80BC0`" | 023 §1 step 8, V-023-4 corrected, V-023-14: runs in `0xD7FE80`; `0xD80BC0` only moves state 0->1 **Fix at merge: index line 27 (loader-a)** |
+| C-080 | Step 8 timing in docs/019 | docs/019 §T row D1->D2 (line 136): vtable `+0x24` does "begin, create, bind, post-load, end" | 023 §1: gameplay init (`PostLoad`) is next simulate pass, not in the call **Fixed 2026-11-26, 4978c2e** |
+| C-081 | Per-lot stall | docs/019 I-019-9: 20-100 ms per ordinary lot | 023 §4: 20-80 ms (middle 45) **Fixed 2026-11-26, 4978c2e** |
+| C-082 | `lot+0x75` meaning | 023 §9.10.1 I-023-14: "lot+0x75 means lot has a script group" [inferred] | docs/020 row 4 / V-020-4: writers `0xC6E3E0` / `0xC71A90` [verified] (same writers `0xC6E46D`/`0xC71B58`) **Fix at merge: loader-a** |
+| C-083 | Page manager MB | docs/019 §H (lines 109, 220): page manager +10-30 MB in budget B | 025 §5: with store becomes about +3-7; docs/019 line 63 says store takes 1-30 MB out but B formula unchanged **Fixed 2026-11-26, 4978c2e** |
+| C-084 | Store MB moved | 025 §0: 1-30 MB, up to ~55; §1 row: 2-25, up to ~55 | 025 §5: 1-26 (up to ~52) at 4096 m, 2-30 (up to ~56) at 8192 m; queue 3-27 / 54 **Fixed 2026-11-26, 4978c2e** |
+| C-085 | Channel cost per page | 025 §0, §4.1, I-025-2: 30-60 us ordinary, 0.3-0.5 ms per 1 MB, 2-3.5 GB/s | 025 §9.1 A0: 17 us, 0.12 ms, 9-10 GB/s (echo); 025 §9.2 (branch) real round trip: 145 KB 251-371 us in 3 calls, 1.1 MB 1.7-1.8 ms in 6 calls (~15x A0) **Fixed 2026-11-26, 4978c2e** |
+| C-086 | Round trip | 025 V-025-4 / §0: 6-14 us [measured s3] | 025 §9.1: 16.6 us median for 116 KB **Fixed 2026-11-26, 4978c2e** |
+| C-087 | Patches before gate | 025 §6.1: nothing installs a hook or patch before `Armed` | 025 §9.2 gap 3: `atlas.cpp`, `world8192.cpp` patch in `DllMain` **Fix at merge: oop-plugin** |
+| C-088 | Gate order / timing | 025 §6.1: D1..D7 in order; D6 at script load before world load; D2 10 s | 025 §9.2: order D1,D2,D3,D7,D4,D5,D6; D6 waits up to 600 s **Fix at merge: oop-plugin** |
+| C-089 | Protocol ops | 025 §4.3: ops 0-6 | 025 §9.2: ops 0-8 (`LiveIds` 7, `Drain` 8) **Fix at merge: oop-plugin** |
+| C-090 | Off-thread pre-parse | 023 §2 row 4: script read cannot leave sim thread | 023 §9.1: it can, on s3 `[MonoThread]` second script thread (different design premise, both in main) **Fixed 2026-11-26, 4978c2e** |
+| C-091 | §9.6 reader row | 023 §9.6 risk row: W2 "field copies only" (shown corrected inline) | 023 §9.8.1: constructors, formatters, delegate lookups, 25 stream calls **No change: correction already inline (checked 2026-11-26)** |
+| C-092 | doc number 028 | Atlas main `docs/028-ea-hide-fog-mechanisms.md` (claims C-028-1..5) | branch `feature/caw-roads-b7-1126:docs/028-caw-roads-b7.md` (claims V-028-1..4, I-028-1..3); rings branch already renumbered its 028 to 029 (commit 794cb01), b7 did not **Fix at merge: caw-roads-b7** |
+| C-093 | W8192 self-check count | 026 §0, §5 "210 checks"; 029 §5 "W8192 210 / 210" | 026 §7#9 "w8192 163 of 163"; 028b7 §3 "w8192 self-check 212 checks" **Fixed 2026-11-26, 4978c2e** |
+| C-094 | IP cloud effect for rings | 028 §0, §3: does not scale to rings, needs Island Paradise, keep ours | 029 §1 `[Rings] EdgeClouds=1`: places that effect at up to 48 points along D1/D0 border, SKIP without IP **Fix at merge: rings-fog** |
+| C-095 | where v4 paint lives | 027 rule 10: "v4 paint only in region / block files written by CAW edit-in-game" | 026 §1, §3.3: v4 only above 65,536 tiles (> 4096 m); docs/022 regions are 2048 m (16,384 tiles) so never v4; 028b7 §3: CAW writes v4 whenever > 65,536 tiles (no edit-in-game needed) **Fixed 2026-11-26, 4978c2e** |
+| C-096 | s3 361 method | 361 §8 bullet 2: "No address, no decompiled method was read new for this doc" | 361 §6.4, §6.5, §8 bullets 3-4: capstone of `0x996B90`, `0x7CFC00`, `0x76D120` etc. and decompile reads **Not an Atlas main doc fix: s3 doc** |
+| C-097 | EA SimDescriptionId source | 361 §7 Q2: "EA writes the same field with a random value" | 361 §2.2, §6.4 item 2: clock-and-counter code from `0x7CFC00`, not a random draw **Not an Atlas main doc fix: s3 doc** |
+| C-098 | S1 condition count | 361 §0: "passed with five conditions" | 361 §6.5 item 5 adds C6 (six) **Not an Atlas main doc fix: s3 doc** |
+| C-099 | world above 4096 m exists | s3 362 §6: "no world above 4096 m exists to run it on yet" | Atlas 026 §9.3: `AtlasStrip_8192.world` built (161,800,602 bytes), thin 8192 m worlds of docs/014/017 (not loaded) **Not an Atlas main doc fix: s3 doc** |
+| C-100 | portal pos / origin offsets tag | s3 362 §6: portal `+0x50/+0x54`, origin WM `+0xB4/+0xB8` [inferred, not re-read] | Atlas 026 §2.1: same offsets [verified] **Not an Atlas main doc fix: s3 doc** |
+| C-101 | claim id prefix vs tag | 026 I-026-3, I-026-4 ids say inferred | 026 §8 tag "verified (rule review)" **Not an Atlas main doc fix: naming only, no doc wrong** |
+| C-102 | large-world loads allowed | memory "no large-world tests yet; no 4096 m loads" until purpose-built world | 026 §6 jobs 2-4 (8192 m loads), 028b7 `world-8192-b7` written as ready to run **Not an Atlas main doc fix: policy, not a doc** |
 
 ## 7. Stale statements (superseded by later findings)
 
@@ -674,8 +674,8 @@ Severity: **GAME** = blocks a game run, **SHIP** = blocks a ship, **NICE** = nic
 | S-002 | whether a copied CAW folder runs | 005 §6, §8.6 | 009 V-009-1, 005 §11 |
 | S-003 | 4096 m create / save / reopen, I-002-2 | 005 §8.1 | 009 V-009-2, V-009-3 (paint part still open, see gaps) |
 | S-004 | height rescale rule for sources with different max heights inferred | 005 §7.2 | 004 §3.7 / index line: height = sample x scale verified; max height at WTXT `+18` (rescale rule applied in stitcher) |
-| S-005 | 14-bit chunk in planner node; 8192 blocker 3; I-006-2 first limit | 006 row 5, §4, I-006-2; 008 §0 | 010 §1 (portal record) |
-| S-006 | camera clamp routine not found | 006 row 12, §5.2; 008 §5 | 021 §8, C-021-11 |
+| S-005 | 14-bit chunk in planner node; 8192 blocker 3; I-006-2 first limit | 006 row 5, §4, I-006-2; 008 §0 | 010 §1 (portal record) **Fixed 2026-11-26, 4978c2e** |
+| S-006 | camera clamp routine not found | 006 row 12, §5.2; 008 §5 | 021 §8, C-021-11 **Fixed 2026-11-26, 4978c2e** |
 | S-007 | which list of 0x9063660E is which | 006 §5.7 | 004 §3.7 (five lists + road types; seventh loop inferred) |
 | S-008 | physics root: hook at `0x682337` vs data write | 006 row 2, §5.9 | 008 §2.1 data write; built and read back 0x46000000 in game (014) |
 | S-009 | null terrain-cell callers unknown | 006 §5.4 | 008 §5 (14 of 18 no null test) and 017 §2 (cell table filled only by its records); caller safety still open |
@@ -685,10 +685,10 @@ Severity: **GAME** = blocks a game run, **SHIP** = blocks a ship, **NICE** = nic
 | S-013 | paged lot looks unchanged far away (imposter) inferred | 007 §4 | 021 S1 holds (`0xAD9F80`, choice per frame `0xAEB2E0`) |
 | S-014 | P0 census: clean cut share, page size, inbound holders, shared owned records | 007 §3, §11 B3, §14.5, kill 1; 011 M3; 012 C0, kill 3 | 013 (go with static token; 64-92% fresh, Bridgeport played 43%, 76% without Sim objects) |
 | S-015 | pinned lots 10-15 per town | 012 §4 | 013 §6 (16 / 19 / 29 candidates; add role venues, drop `WorldBuilderDataObject`) |
-| S-016 | docs/007 verdict table, P7 later, B5 offline writer | 007 §0, §11 | 011 §5 (P7, B5 dropped), 012 §4 (bake replaces B5) |
+| S-016 | docs/007 verdict table, P7 later, B5 offline writer | 007 §0, §11 | 011 §5 (P7, B5 dropped), 012 §4 (bake replaces B5) **Fixed 2026-11-26, 4978c2e** |
 | S-017 | B3 option choice (a)/(b)/(c) | 008 §1 B3, §2.3 | 010 §0 (seven reader hooks); built 026 |
 | S-018 | vanilla refuses unknown paint version (I-008-2) | 008 §2.2 | 010 §6, V-010-8 (version byte must be >= 4) |
-| S-019 | second paint reader `0xC23CB0` unread | 008 §7, 010 §6 | 026 (site `0xC23F4A`, version branch); 015 P8 |
+| S-019 | second paint reader `0xC23CB0` unread | 008 §7, 010 §6 | 026 (site `0xC23F4A`, version branch); 015 P8 **Fixed 2026-11-26, 4978c2e** |
 | S-020 | generator version-4 paint writer open | 008 §8 | 026 §9.3 strip world `AtlasStrip_8192.world` carries a v4 map (dry-run only) |
 | S-021 | B6 memory table / P5-P6 notes | 008 §3, §4 | 011 §3.2, then 012 §3 |
 | S-022 | EA road counts far below 65,535 inferred | 008 §2.4 | 004 §3.7 measured: largest list 720 |
@@ -700,35 +700,35 @@ Severity: **GAME** = blocks a game run, **SHIP** = blocks a ship, **NICE** = nic
 | S-028 | R1 allow-list as 4096 reserve, C-011-6, open 4 | 011 §0, §5, §7.4 | 012 §3.3 (R1 drops out; only R-d) |
 | S-029 | paint layer count of real worlds | 011 §7.2 | 018 (46 layers stitched; Riverview not checked) |
 | S-030 | C0, C1s, T0 open | 012 §5 phase 0 | 013, 016, 015 |
-| S-031 | O10 render-only paint, O9 window, C-012-6 | 012 §2, §7 | 015 §0 (O10 dead; O9 becomes tile pager) |
+| S-031 | O10 render-only paint, O9 window, C-012-6 | 012 §2, §7 | 015 §0 (O10 dead; O9 becomes tile pager) **Fixed 2026-11-26, 4978c2e** |
 | S-032 | heights window O12 / R-b reader count unknown | 012 §2 O12 | 015 §0 (8 raw-pointer sites, ~12 hook sites, reserve) |
 | S-033 | I-014-1 "world with no lots never gets the message" | 014 §3.1, §4 | 017 §3, V-017-5 (cause open as I-017-3) |
 | S-034 | I-014-2 null cell from paint maps at 2048 | 014 §3.2, §4 | 017 §2.2, V-017-1/2 |
 | S-035 | 014 §5 items 1-2 (who sizes cell table; senders of the two messages) | 014 §5 | 017 §2, §3 |
 | S-036 | "Sizing code `0xC2DA80` fills every entry" | 014 §3.2 | 017 §2.1: version 7 only |
-| S-037 | I-015-3 optimizer copy stays from world init | 015 §6 | 015 §7 / s3 docs/360 §2-3 |
+| S-037 | I-015-3 optimizer copy stays from world init | 015 §6 | 015 §7 / s3 docs/360 §2-3 **Fixed 2026-11-26, 4978c2e** |
 | S-038 | 015 §4 optimizer gate `0xC84C04` and readers unread | 015 §4, §5.3 | 015 §7.1 (s3 docs/360 §2) |
 | S-039 | P8: whether save posts reload every time unread | 015 §1.2 | 015 §7.2 (s3 docs/360 §2) |
 | S-040 | 016 §8 items 1-7 (stream context, `a3`, script ctx position, `lot+0x75`, host `+0x128`, id generator, lock) | 016 §8 | 020 §2 (static answers; I-020-3/4 remain) |
 | S-041 | 016 §3 host `+0x128` "not identified" | 016 §3 | 020 §2.5 |
-| S-042 | I-013-1 static list resolvable (one class verified) | 013 §9 | 016 §2, V-016-9 (fishing read-only still inferred) |
-| S-043 | docs/007 finding 6 (`Lot` path out of page) | 013 §3 | 013 V-013-3 |
+| S-042 | I-013-1 static list resolvable (one class verified) | 013 §9 | 016 §2, V-016-9 (fishing read-only still inferred) **Fixed 2026-11-26, 4978c2e** |
+| S-043 | docs/007 finding 6 (`Lot` path out of page) | 013 §3 | 013 V-013-3 **Fixed 2026-11-26, 4978c2e** |
 | S-044 | 017 §2.4 "version 11 header refused" (026 gap 10) | 017 §2.4 note | 026 §9.1 table 262: v11 decoded, gaps 10-11 closed |
-| S-045 | V-019-1 one function joins paint index | 019 §2.2, §9 | 026 §3.2 |
-| S-046 | I-019-3 live floating origin not feasible; (c) dropped | 019 §1.1, §0, §T.4, §6 | 022 §8 (sliding-window live rebase) |
+| S-045 | V-019-1 one function joins paint index | 019 §2.2, §9 | 026 §3.2 **Fixed 2026-11-26, 4978c2e** |
+| S-046 | I-019-3 live floating origin not feasible; (c) dropped | 019 §1.1, §0, §T.4, §6 | 022 §8 (sliding-window live rebase) **Fixed 2026-11-26, 4978c2e** |
 | S-047 | I-019-4 lot shell shows stored imposter without objects | 019 §9 | 021 §2, §9 (verified statically; look stays C-021-1) |
 | S-048 | 019 §8.2 S1 open | 019 §7, §8 | 021 (S1 holds) |
-| S-049 | 019 §8.4 camera clamp not found | 019 §1.2, §8.4 | 021 §8 |
-| S-050 | 019 §T.3 map view imposter mode, 2,400 imposters | 019 §T.3 | 021 §6, §9 |
+| S-049 | 019 §8.4 camera clamp not found | 019 §1.2, §8.4 | 021 §8 **Fixed 2026-11-26, 4978c2e** |
+| S-050 | 019 §T.3 map view imposter mode, 2,400 imposters | 019 §T.3 | 021 §6, §9 **Fixed 2026-11-26, 4978c2e** |
 | S-051 | 019 §T.3 fog readers not traced; "one write" inferred | 019 §T.3 | 021 §7 (16 floats, verified statically) |
-| S-052 | 019 §3 `AllowImpostorUnload` dead | 019 §3 | 021 §5 |
-| S-053 | I-019-8 220-499 MB per cluster; whole-square near rings | 019 §9, §T.1 note | 023 §5 (128 m cells, 137-308 MB) |
-| S-054 | I-019-9 20-100 ms per lot | 019 §9, §T.2 | 023 §4 estimate 20-80 / 95-455 ms (still inferred) |
+| S-052 | 019 §3 `AllowImpostorUnload` dead | 019 §3 | 021 §5 **Fixed 2026-11-26, 4978c2e** |
+| S-053 | I-019-8 220-499 MB per cluster; whole-square near rings | 019 §9, §T.1 note | 023 §5 (128 m cells, 137-308 MB) **Fixed 2026-11-26, 4978c2e** |
+| S-054 | I-019-9 20-100 ms per lot | 019 §9, §T.2 | 023 §4 estimate 20-80 / 95-455 ms (still inferred) **Fixed 2026-11-26, 4978c2e** |
 | S-055 | 019 §8 Q1, Q7 open | 019 §8.1, §8.7 | 019 §4.3, §H; 022 §6 (Q7 freeze) |
 | S-056 | 019 §4.3 "no-mod load moves Sim back to main world / EA return run" | 019 §4.3 para | 019 §4.3 last para + 022 §6 (Sim stays live in region `.nhd`, home copy held) |
 | S-057 | 019 §8.11 Q6, Q7 for Rodney | 019 §8.11 | 022 (Q6 storage/run modes, Q7 freeze) |
 | S-058 | 020 §3 routing refuses every lot | 020 §3 | 020 §9 |
-| S-059 | 023 §6 slot `+8` one arg | 023 §6 | 020 §10 |
+| S-059 | 023 §6 slot `+8` one arg | 023 §6 | 020 §10 **Fixed 2026-11-26, 4978c2e** |
 | S-060 | 018 §6 "one generator item ~30 min + one load job" (uniform type map) | 018 §4, §6 | 017 §2.5 built `--uniform-grid` (job not run) |
 | S-061 | 017 §4.2 "4096/8192 jobs crash until §2.4 in generator" | 017 §4.2 | 026 §9 `--grow-paint`/`--strip` built (not loaded) |
 | S-062 | stall 0.15-0.6 s / 0.15-0.65 s | §8.4 total, §8.7.4, index 022 line | §8.7.7 (0.05-0.25), §8.7.8 (0.05-0.24) |
@@ -763,7 +763,7 @@ Severity: **GAME** = blocks a game run, **SHIP** = blocks a ship, **NICE** = nic
 | S-091 | "[layout to settle with the installer]", Q-E | §3.1, §12 | docs/027 §2.2 (Apex side); blocks location still open |
 | S-092 | main world `<set>_r00_00.world` | main §3.1 tree | docs/027 rule 8; [RF] §3.1 `<Set>.world` |
 | S-093 | MR-1 / MR-3 not built; split blocked on paint header | main §9, §3.4 | [RF] §5.3 |
-| S-094 | docs/019 "(c) floating origin dropped", §1.1 not feasible | docs/index.md 019 line | docs/019 §1.1 correction, 022 §8 |
+| S-094 | docs/019 "(c) floating origin dropped", §1.1 not feasible | docs/index.md 019 line | docs/019 §1.1 correction, 022 §8 **Fixed 2026-11-26, 4978c2e** |
 | S-095 | s3 docs/48 "static scene tree" | s3 docs/48 | 022 §8.7.8 item 5 |
 | S-096 | H3 update-task stamp S; NRaas stand-down scope | §11.3 | [FZ] §11.4 |
 | S-097 | `PostLoad` runs in `0xD80BC0` | docs/index.md line 27; original 023 step 8 | 023 §9.8.2, V-023-14 |
@@ -786,7 +786,7 @@ Severity: **GAME** = blocks a game run, **SHIP** = blocks a ship, **NICE** = nic
 | S-114 | A3/A2 (PR-A, PR-B) as future packages | 025 §9 table | PR #157 / #158 open; A4 built against #158 (branch) |
 | S-115 | mod's R7 stub keeps 14 bits, needs same rebuild (30 min, not built) | Atlas 026 §4, §7#5; 027 rule 14 "atlas stands down" | s3 362 §6 (branch, unmerged, not run): PfFullChunk rebuild in PortalFlagRefs |
 | S-116 | CAW side (paint v4, `0x10ABF334`, size list) not built, 3-5 h | 026 §7#6 | 028b7 §3 (branch): B7 DLL built, offline PASS, not run |
-| S-117 | self-check "w8192 163 of 163" | 026 §7#9 | 026 §0/§5 (210), 028b7 (212) |
+| S-117 | self-check "w8192 163 of 163" | 026 §7#9 | 026 §0/§5 (210), 028b7 (212) **Fixed 2026-11-26, 4978c2e** |
 | S-118 | no world with waypoint above chunk 16,383; nothing writes v4; v11 header undecoded; mergeBlend refuses >65,536 | 026 §7#2, #3, #10, #11 | 026 §9 (struck in doc) |
 | S-119 | 0.2.0: stubs save only integer regs; short read gives index `0xFFFFFFFF` | 026 §10 | 0.2.1 RouteSafe, read-fail exits (§2.1, §2.2) |
 | S-120 | hooks installed only when graph > 16,384 chunks | Atlas docs/010 §3 | 026 §2.1 (installed at start) |
