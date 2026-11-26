@@ -1,6 +1,8 @@
-// Step 1 of the stitched-world route (docs/004 §3.2): join the heightmaps of four equal-size worlds into one 2 x 2
-// heightmap PNG for Create a World, and list the source lots at their new positions. Reads world packages or
-// Sims3Packs from an ignored folder; the outputs hold creator / EA terrain and stay outside git.
+// Stitched-world route (docs/004). Step 1 (§3.2): join the heightmaps of four equal-size worlds into one 2 x 2
+// heightmap PNG for Create a World, and list the source lots at their new positions. Step 2 (§3.7): carry terrain
+// paint, roads, cell keys, bounds, lot ids and layer object lists across as merged resource bodies and tables.
+// Reads world packages or Sims3Packs from an ignored folder as data only; the outputs hold creator / EA content and
+// stay outside git. Routing is never merged: Create a World rebuilds it.
 //
 // File facts used [verified on 5 worlds, docs/004 §3.1]:
 //   Sims3Pack: "TS3Pack" within the first 8 bytes, u16, u32 XML length, XML part list, then the parts
@@ -9,25 +11,34 @@
 //     height in metres = sample x scale
 //   0xD063545B (one per lot, versions 45 and 69): u16 version, 24 bytes, three strings (u32 count + UTF-16; the first
 //     is the lot name), f32 x, y, z, f32 rotation (radians), u32 size x, u32 size z
+//   the lot position is the corner the rectangle grows from: x = lot.x + u cos r + v sin r, z = lot.z - u sin r + v cos r
+//     for u in 0..size x, v in 0..size z; the lot id is the resource instance
+//   Step 2 formats (0x3D8632D0, 0x05DA8AF6, 0x9063660D, 0x9063660E, 0x03D86EA4, 0x04A4D951): at their parsers below
 // Not known: where the sea level is stored (docs/004 Q4), so --sea is given per world.
 //
 // Usage: node tools/world-stitch.ts info <world>...
 //        node tools/world-stitch.ts layout --sea a,b,c,d <w1> <w2> <w3> <w4>
 //        node tools/world-stitch.ts stitch --out <dir> --sea a,b,c,d [--layout i,j,k,l] [--seam 96] [--max-height 300]
-//          <w1> <w2> <w3> <w4>
-//        node tools/world-stitch.ts --self-check        synthetic heightmaps, no game data
+//          [--slope 0.5] [--smooth 16] [--no-carry] <w1> <w2> <w3> <w4>
+//        node tools/world-stitch.ts --self-check        synthetic fixtures, no game data
+// --slope caps the slope the seam blend adds (m per m; the band widens where the mismatch is large), --smooth is the
+// radius in metres of the mean taken along the seam line. stitch also runs step 2 unless --no-carry is given.
 // --layout lists the world index (0..3) for the quadrants (0,0), (1,0), (0,1), (1,1) as (column x, row z).
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, renameSync } from 'node:fs';
 import { join, basename } from 'node:path';
 import { parseArgs } from 'node:util';
 import { deflateSync, inflateSync, crc32 } from 'node:zlib';
 
 const T_LAYER = 0x90624c1b, T_HEIGHT = 0x2ad195f2, T_LOT = 0xd063545b;
+const T_BOUNDS2 = 0x06ce4804, T_BLEND = 0x3d8632d0, T_MASK = 0x05da8af6, T_WTXT = 0x9063660d, T_ROAD = 0x9063660e;
+const T_CELL = 0x033b2b66, T_CELL2 = 0xae39399f, T_LAYERHDR = 0x03d86ea4, T_LAYEROBJ = 0x04a4d951;
+const STEP2_TYPES = [T_BOUNDS2, T_BLEND, T_MASK, T_WTXT, T_ROAD, T_CELL, T_CELL2, T_LAYERHDR, T_LAYEROBJ];
+const hex = (n: number | bigint, w = 8) => '0x' + n.toString(16).toUpperCase().padStart(w, '0');
 const PART_RE = /<PackagedFile>[\s\S]*?<Length>(\d+)<\/Length>\s*<Offset>(\d+)<\/Offset>[\s\S]*?<\/PackagedFile>/g;
 
 // RefPack (EA QFS) decompression as used by DBPF 2.0 resources.
-function refpack(src: Buffer): Buffer {
+export function refpack(src: Buffer): Buffer {
   let p = 0;
   const flags = src[p++];
   if (src[p++] !== 0xfb) throw new Error('not RefPack');
@@ -52,8 +63,9 @@ function refpack(src: Buffer): Buffer {
   return out;
 }
 
-// Bodies of every resource of the wanted types in a DBPF 2.0 package.
-function readResources(pkg: Buffer, types: number[]): { type: number; instance: bigint; body: Buffer }[] {
+// Every resource of the wanted types in a DBPF 2.0 package; a body is unpacked when first read.
+export type Res = { type: number; group: number; instance: bigint; readonly body: Buffer };
+export function readResources(pkg: Buffer, types: number[]): Res[] {
   if (pkg.toString('latin1', 0, 4) !== 'DBPF') throw new Error('not a DBPF package');
   const count = pkg.readUInt32LE(36);
   let p = pkg.readUInt32LE(64);
@@ -61,17 +73,18 @@ function readResources(pkg: Buffer, types: number[]): { type: number; instance: 
   const cType = flags & 1 ? pkg.readUInt32LE((p += 4) - 4) : 0;
   const cGroup = flags & 2 ? pkg.readUInt32LE((p += 4) - 4) : 0;
   const cHi = flags & 4 ? pkg.readUInt32LE((p += 4) - 4) : 0;
-  const out = [];
+  const out: Res[] = [];
   for (let i = 0; i < count; i++) {
     const type = flags & 1 ? cType : pkg.readUInt32LE((p += 4) - 4);
-    if (!(flags & 2)) p += 4; void cGroup;
+    const group = flags & 2 ? cGroup : pkg.readUInt32LE((p += 4) - 4);
     const hi = flags & 4 ? cHi : pkg.readUInt32LE((p += 4) - 4);
     const lo = pkg.readUInt32LE(p), offset = pkg.readUInt32LE(p + 4), fileSize = pkg.readUInt32LE(p + 8) & 0x7fffffff, compressed = pkg.readUInt16LE(p + 16);
     p += 20;
     if (!types.includes(type)) continue;
     const data = pkg.subarray(offset, offset + fileSize);
     if (compressed !== 0 && compressed !== 0xffff) throw new Error(`entry 0x${type.toString(16)} has compression 0x${compressed.toString(16)}`);
-    out.push({ type, instance: (BigInt(hi) << 32n) | BigInt(lo), body: compressed === 0xffff ? refpack(data) : data });
+    let body: Buffer | undefined;
+    out.push({ type, group, instance: (BigInt(hi) << 32n) | BigInt(lo), get body() { return body ??= compressed === 0xffff ? refpack(data) : data; } });
   }
   return out;
 }
@@ -87,7 +100,7 @@ export function unpackSims3Pack(buf: Buffer): Buffer {
   return buf.subarray(base + big.off, base + big.off + big.len);
 }
 
-export type Lot = { name: string; x: number; y: number; z: number; rot: number; sx: number; sz: number };
+export type Lot = { name: string; x: number; y: number; z: number; rot: number; sx: number; sz: number; id?: bigint };
 export function parseLot(b: Buffer): Lot {
   let o = 26, name = '';
   for (let i = 0; i < 3; i++) {
@@ -101,11 +114,11 @@ export function parseLot(b: Buffer): Lot {
   return lot;
 }
 
-export type World = { name: string; size: number; h: Float32Array; lots: Lot[]; badLots: number }; // h: (size + 1)^2 metres, row = z
+export type World = { name: string; size: number; h: Float32Array; lots: Lot[]; badLots: number; res: Res[] }; // h: (size + 1)^2 metres, row = z
 export function loadWorld(file: string): World {
   let buf = readFileSync(file);
   if (buf.toString('latin1', 0, 4) !== 'DBPF') buf = unpackSims3Pack(buf);
-  const res = readResources(buf, [T_LAYER, T_HEIGHT, T_LOT]);
+  const res = readResources(buf, [T_LAYER, T_HEIGHT, T_LOT, ...STEP2_TYPES]);
   const layer = res.find(r => r.type === T_LAYER)?.body, hm = res.find(r => r.type === T_HEIGHT)?.body;
   if (!layer || !hm) throw new Error(`${file}: no bounds or heightmap resource`);
   const size = layer.readUInt32LE(10), w = hm.readUInt32LE(0), scale = hm.readFloatLE(8);
@@ -113,8 +126,8 @@ export function loadWorld(file: string): World {
   const h = new Float32Array(w * w);
   for (let i = 0; i < h.length; i++) h[i] = hm.readUInt16LE(20 + i * 2) * scale;
   const lots: Lot[] = []; let badLots = 0;
-  for (const r of res) if (r.type === T_LOT) { try { const l = parseLot(r.body); if (l.x < 0 || l.x > size || l.z < 0 || l.z > size) throw new Error('outside'); lots.push(l); } catch { badLots++; } }
-  return { name: basename(file).replace(/\.(sims3pack|world|package)$/i, ''), size, h, lots, badLots };
+  for (const r of res) if (r.type === T_LOT) { try { const l = { ...parseLot(r.body), id: r.instance }; if (l.x < 0 || l.x > size || l.z < 0 || l.z > size) throw new Error('outside'); lots.push(l); } catch { badLots++; } }
+  return { name: basename(file).replace(/\.(sims3pack|world|package)$/i, ''), size, h, lots, badLots, res };
 }
 
 const QUADS = [[0, 0], [1, 0], [0, 1], [1, 1]]; // (column x, row z) per layout slot
@@ -145,27 +158,62 @@ export const seaShifts = (sea: number[]) => sea.map(s => Math.max(...sea) - s);
 
 // Stitched heights, (2 x size + 1)^2 metres. Each quadrant keeps its own seam samples while blending ("wide" grid of
 // 2 x (size + 1) per side); both copies of a seam sample end on their mean, then the copies collapse into one.
-export function stitchHeights(worlds: World[], shifts: number[], layout: number[], band: number): { h: Float32Array; n: number; steepest: number } {
+// Seam rules beyond the plain mean (all off by default):
+//   sea: where the lower edge is under this level the seam takes the lower edge instead of the mean (full weight from
+//     2 m under), so a sea floor is not pulled up into a shelf next to a hill; the hill side runs down to it instead
+//   smooth: the seam height is a running mean over this many metres each way along the seam line, so one side's
+//     small relief is not printed onto the other side as stripes
+//   slope: the band of a line widens until the slope the blend adds stays under this (smoothstep peak = 1.5 x
+//     difference / band), up to half a quadrant
+export type SeamOpts = { sea?: number; smooth?: number; slope?: number };
+export function stitchHeights(worlds: World[], shifts: number[], layout: number[], band: number, opts: SeamOpts = {}): { h: Float32Array; n: number; steepest: number; reach: number } {
   const S = worlds[0].size, q = S + 1, W = 2 * q, wide = new Float32Array(W * W);
+  const { sea = -Infinity, smooth = 0, slope = Infinity } = opts;
   band = Math.min(band, S);
   QUADS.forEach(([c, r], slot) => {
     const w = worlds[layout[slot]], sh = shifts[layout[slot]];
     for (let z = 0; z < q; z++) for (let x = 0; x < q; x++) wide[(r * q + z) * W + c * q + x] = w.h[z * q + x] + sh;
   });
-  const fall = (d: number) => { const t = d / band; return 1 - t * t * (3 - 2 * t); }; // 1 at the seam, 0 at the band edge
+  const fall = (t: number) => 1 - t * t * (3 - 2 * t); // 1 at the seam, 0 at the band edge
+  let reach = band;
   const blend = (at: (line: number, pos: number) => number) => {
+    const tgt = new Float64Array(W), sum = new Float64Array(W + 1);
     for (let line = 0; line < W; line++) {
-      const a = wide[at(line, q - 1)], b = wide[at(line, q)], m = (a + b) / 2;
-      for (let d = 0; d < band; d++) { wide[at(line, q - 1 - d)] += (m - a) * fall(d); wide[at(line, q + d)] += (m - b) * fall(d); }
+      const a = wide[at(line, q - 1)], b = wide[at(line, q)], lo = Math.min(a, b), t = Math.min(1, Math.max(0, (sea - lo) / 2));
+      tgt[line] = (a + b) / 2 * (1 - t) + lo * t; sum[line + 1] = sum[line] + tgt[line];
+    }
+    for (let line = 0; line < W; line++) {
+      const i0 = Math.max(0, line - smooth), i1 = Math.min(W, line + smooth + 1), m = (sum[i1] - sum[i0]) / (i1 - i0);
+      for (const [edge, dir] of [[q - 1, -1], [q, 1]]) {
+        const diff = m - wide[at(line, edge)], B = Math.min(S >> 1, Math.max(band, Math.ceil(1.5 * Math.abs(diff) / slope)));
+        if (B > reach) reach = B;
+        for (let d = 0; d < B; d++) wide[at(line, edge + dir * d)] += diff * fall(d / B);
+      }
     }
   };
   blend((z, x) => z * W + x); // x seam: the two middle columns, every row
   blend((x, z) => z * W + x); // z seam: the two middle rows, every column
   const n = 2 * S + 1, h = new Float32Array(n * n), src = (i: number) => (i <= S ? i : i + 1);
+  // with smooth > 0 the two copies of an x-seam sample can differ a little after the z pass; the first copy is kept
   for (let z = 0; z < n; z++) for (let x = 0; x < n; x++) h[z * n + x] = wide[src(z) * W + src(x)];
   let steepest = 0; // largest height step between neighbours inside the bands, metres per metre
-  for (let z = 0; z < n; z++) for (let x = Math.max(1, S - band); x <= Math.min(n - 1, S + band); x++) steepest = Math.max(steepest, Math.abs(h[z * n + x] - h[z * n + x - 1]), Math.abs(h[x * n + z] - h[(x - 1) * n + z]));
-  return { h, n, steepest };
+  for (let z = 0; z < n; z++) for (let x = Math.max(1, S - reach); x <= Math.min(n - 1, S + reach); x++) steepest = Math.max(steepest, Math.abs(h[z * n + x] - h[z * n + x - 1]), Math.abs(h[x * n + z] - h[(x - 1) * n + z]));
+  return { h, n, steepest, reach };
+}
+
+// Height step across each half of the two seam lines, measured d metres either side (the CAW harness `seam` step
+// measures the same way, docs/009 §5).
+export function seamSteps(h: Float32Array, n: number, d: number): { seam: string; max: number; at: number; mean: number }[] {
+  const S = (n - 1) / 2, out = [];
+  for (const axis of ['z', 'x'] as const) for (const half of [0, 1]) {
+    let max = 0, at = 0, sum = 0;
+    for (let i = half * S; i < half * S + S; i++) {
+      const v = Math.abs(axis === 'z' ? h[(S + d) * n + i] - h[(S - d) * n + i] : h[i * n + S + d] - h[i * n + S - d]);
+      sum += v; if (v > max) { max = v; at = i; }
+    }
+    out.push({ seam: `${axis} = ${S}, ${axis === 'z' ? 'x' : 'z'} ${half * S}..${half * S + S}`, max, at, mean: sum / S });
+  }
+  return out;
 }
 
 // 16-bit grey PNG (filter 0 on every row).
@@ -177,54 +225,357 @@ export function png16(px: Uint16Array, w: number, h: number): Buffer {
   return Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), chunk('IHDR', ihdr), chunk('IDAT', deflateSync(raw, { level: 6 })), chunk('IEND', Buffer.alloc(0))]);
 }
 
-// Smallest distance from a lot's rectangle to the lines x = S or z = S. The record does not say whether the position
-// is a corner or the centre, so both readings are tried and the nearer one counts.
-export function lotSeamDistance(l: Lot, S: number): number {
-  const c = Math.cos(l.rot), s = Math.sin(l.rot); let best = Infinity;
-  for (const [ox, oz] of [[0, 0], [-l.sx / 2, -l.sz / 2]]) for (const [u, v] of [[0, 0], [l.sx, 0], [0, l.sz], [l.sx, l.sz]]) {
-    const dx = ox + u, dz = oz + v, x = l.x + dx * c + dz * s, z = l.z - dx * s + dz * c;
-    best = Math.min(best, Math.abs(x - S), Math.abs(z - S));
-  }
-  return best;
+// Points of a lot's rectangle every `step` metres, corners included, in the lot's own world. The position is the
+// corner the rectangle grows from and the rotation turns x towards -z [verified: under this reading 367 of 463 lots
+// of four worlds lie on terrain that is flat at the lot height to 95% or more; the next best reading reaches 239].
+export function lotPoints(l: Lot, step = 2): [number, number][] {
+  const c = Math.cos(l.rot), s = Math.sin(l.rot), out: [number, number][] = [];
+  for (let u = 0; u <= l.sx; u = u < l.sx ? Math.min(l.sx, u + step) : u + 1) for (let v = 0; v <= l.sz; v = v < l.sz ? Math.min(l.sz, v + step) : v + 1) out.push([l.x + u * c + v * s, l.z - u * s + v * c]);
+  return out;
+}
+// Share of a lot's points whose terrain is within 0.15 m of the lot height.
+export function lotFlat(w: World, l: Lot): number {
+  const n = w.size + 1, pts = lotPoints(l);
+  return pts.filter(([x, z]) => x >= 0 && z >= 0 && x <= w.size && z <= w.size && Math.abs(w.h[Math.round(z) * n + Math.round(x)] - l.y) < 0.15).length / pts.length;
 }
 
-export function stitch(worlds: World[], sea: number[], layout: number[] | undefined, band: number, maxHeight: number) {
+export function stitch(worlds: World[], sea: number[], layout: number[] | undefined, band: number, maxHeight: number, opts: SeamOpts = {}) {
   if (worlds.length !== 4 || sea.length !== 4) throw new Error('need four worlds and four sea levels');
   const S = worlds[0].size;
   if (worlds.some(w => w.size !== S)) throw new Error(`world sizes differ: ${worlds.map(w => w.size).join(', ')}`);
   const shifts = seaShifts(sea), ranked = rankLayouts(worlds, shifts);
   layout ??= ranked[0].layout;
   if ([...layout].sort().join() !== '0,1,2,3') throw new Error('--layout needs each of 0,1,2,3 once');
-  const { h, n, steepest } = stitchHeights(worlds, shifts, layout, band);
+  const { h, n, steepest, reach } = stitchHeights(worlds, shifts, layout, band, { sea: Math.max(...sea), ...opts });
   const side = 2 * S, px = new Uint16Array(side * side); let clamped = 0, top = 0; // the PNG drops the last row and column
   for (let z = 0; z < side; z++) for (let x = 0; x < side; x++) {
     const v = h[z * n + x]; if (v > top) top = v; if (v > maxHeight) clamped++;
     px[z * side + x] = Math.round(Math.min(Math.max(v, 0), maxHeight) / maxHeight * 65535);
   }
-  const rows = ['world,quadrant,name,x,y,z,rotation,size_x,size_z,status'];
-  const counts = { keep: 0, seam: 0, high: 0 };
+  // x / z are the lot's corner (lotPoints); a lot is dropped when the blend moved the terrain under it
+  const rows = ['world,quadrant,name,x,y,z,rotation,size_x,size_z,status,id'];
+  const counts = { keep: 0, seam: 0, high: 0 }, q = S + 1;
   QUADS.forEach(([c, r], slot) => {
     const w = worlds[layout![slot]], sh = shifts[layout![slot]];
     for (const l of w.lots) {
       const moved = { ...l, x: l.x + c * S, z: l.z + r * S, y: l.y + sh };
-      const status = lotSeamDistance(moved, S) < band || Math.min(Math.abs(moved.x - S), Math.abs(moved.z - S)) < band ? 'drop-seam' : moved.y > maxHeight ? 'drop-high' : 'keep';
+      const changed = lotPoints(l).some(([x, z]) => {
+        const lx = Math.min(S, Math.max(0, Math.round(x))), lz = Math.min(S, Math.max(0, Math.round(z)));
+        return Math.abs(h[(lz + r * S) * n + lx + c * S] - (w.h[lz * q + lx] + sh)) > 0.05;
+      });
+      const status = changed ? 'drop-seam' : moved.y > maxHeight ? 'drop-high' : 'keep';
       counts[status === 'keep' ? 'keep' : status === 'drop-seam' ? 'seam' : 'high']++;
-      rows.push([w.name, `${c}-${r}`, l.name, moved.x.toFixed(2), moved.y.toFixed(2), moved.z.toFixed(2), l.rot.toFixed(4), l.sx, l.sz, status].map(v => `"${String(v).replace(/"/g, '""')}"`).join(','));
+      rows.push([w.name, `${c}-${r}`, l.name, moved.x.toFixed(2), moved.y.toFixed(2), moved.z.toFixed(2), l.rot.toFixed(4), l.sx, l.sz, status, l.id === undefined ? '' : hex(l.id, 16)].map(v => `"${String(v).replace(/"/g, '""')}"`).join(','));
     }
   });
   const stats = seamStats(worlds, shifts, layout);
   const report = [
-    `size ${side} m (four ${S} m worlds), seam band ${band} m each side, max height ${maxHeight} m, sea level ${Math.max(...sea)} m`,
+    `size ${side} m (four ${S} m worlds), seam band ${band} m each side (widest used ${reach} m), max height ${maxHeight} m, sea level ${Math.max(...sea)} m`,
+    `seam rules: sea floor kept under ${Math.max(...sea)} m, mean along the seam +-${opts.smooth ?? 0} m, added slope capped at ${opts.slope ?? Infinity} m per m`,
     `layout (0,0) ${worlds[layout[0]].name} | (1,0) ${worlds[layout[1]].name} | (0,1) ${worlds[layout[2]].name} | (1,1) ${worlds[layout[3]].name}`,
     ...worlds.map((w, i) => `  ${w.name}: sea ${sea[i]} m, shift +${shifts[i].toFixed(2)} m, lots ${w.lots.length}${w.badLots ? ` (${w.badLots} records not read)` : ''}`),
     `seam mismatch before blending, mean ${stats.score.toFixed(2)} m:`,
     ...stats.seams.map(s => `  ${s.seam}: mean ${s.mean.toFixed(2)} p95 ${s.p95.toFixed(2)} max ${s.max.toFixed(2)} m`),
     `steepest step inside the bands after blending: ${steepest.toFixed(2)} m per m`,
+    `height step 16 m either side of the seam lines after blending:`,
+    ...seamSteps(h, n, Math.min(16, S >> 2)).map(s => `  ${s.seam}: max ${s.max.toFixed(1)} m at ${s.at}, mean ${s.mean.toFixed(1)} m`),
     `highest point ${top.toFixed(1)} m; samples clamped at ${maxHeight} m: ${clamped} (${(100 * clamped / px.length).toFixed(2)}%)`,
-    `lots: keep ${counts.keep}, dropped near a seam ${counts.seam}, dropped above max height ${counts.high}`,
+    `lots: keep ${counts.keep}, dropped because the blend moved their terrain ${counts.seam}, dropped above max height ${counts.high}`,
     `layouts ranked (mean seam mismatch, m): ${ranked.slice(0, 5).map(r => `${r.layout.join('')}=${r.score.toFixed(2)}`).join(' ')} ... worst ${ranked[23].score.toFixed(2)}`,
   ];
-  return { png: png16(px, side, side), px, side, lotsCsv: rows.join('\n') + '\n', report, layout, counts };
+  return { png: png16(px, side, side), px, side, lotsCsv: rows.join('\n') + '\n', report, layout, counts, h, n };
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Step 2 (docs/004 §3.7): decode and carry across. Every reader checks counts and lengths: the inputs are downloads.
+
+class Rd {
+  o = 0; b: Buffer;
+  constructor(b: Buffer) { this.b = b; }
+  u8() { return this.b.readUInt8(this.o++); }
+  u16() { return this.b.readUInt16LE((this.o += 2) - 2); }
+  u32() { return this.b.readUInt32LE((this.o += 4) - 4); }
+  u64() { return this.b.readBigUInt64LE((this.o += 8) - 8); }
+  f32() { return this.b.readFloatLE((this.o += 4) - 4); }
+  bytes(n: number) { if (n < 0 || this.o + n > this.b.length) throw new RangeError(`${n} bytes wanted at ${this.o} of ${this.b.length}`); return this.b.subarray(this.o, this.o += n); }
+  str() { const n = this.u32(); if (n > 4096) throw new RangeError(`string of ${n} characters at ${this.o - 4}`); return this.bytes(n * 2).toString('utf16le'); }
+  end() { if (this.o !== this.b.length) throw new Error(`${this.b.length - this.o} bytes left over at ${this.o}`); }
+}
+const u16b = (...v: number[]) => { const b = Buffer.alloc(v.length * 2); v.forEach((x, i) => b.writeUInt16LE(x, i * 2)); return b; };
+const u32b = (...v: number[]) => { const b = Buffer.alloc(v.length * 4); v.forEach((x, i) => b.writeUInt32LE(x >>> 0, i * 4)); return b; };
+const f32b = (...v: number[]) => { const b = Buffer.alloc(v.length * 4); v.forEach((x, i) => b.writeFloatLE(x, i * 4)); return b; };
+const u64b = (v: bigint) => { const b = Buffer.alloc(8); b.writeBigUInt64LE(v); return b; };
+const strb = (s: string) => Buffer.concat([u32b(s.length), Buffer.from(s, 'utf16le')]);
+
+// Paint (blend) map 0x3D8632D0, one record per paint layer, and the mask 0x05DA8AF6, one record with the values
+// 0 / 128 / 255 [verified: 4 worlds and 1 CAW save parse to the last byte and write back byte for byte]:
+//   u32 0xA5FF0300, u32 w, u32 h, u32 16, u32 16, u32 records (0x3D8632D0: the same count once more), then per record
+//   u32 size of the rest of the record, u32 tiles, u8 record number, per tile: index high byte, index low byte,
+//   flag, then one value for the whole tile (flag 1) or 256 values (flag 0; one per metre, row = z, column = x);
+//   zero bytes up to a multiple of 4. Tile index = (z / 16) x tiles per row + (x / 16); a missing tile is empty.
+export type Tile = number | Buffer;
+export type BlendMap = { w: number; h: number; layers: Map<number, Tile>[] };
+export function parseBlend(b: Buffer, type: number): BlendMap {
+  const r = new Rd(b);
+  if (r.u32() !== 0xa5ff0300) throw new Error('blend map tag');
+  const w = r.u32(), h = r.u32(), tiles = Math.ceil(w / 16) * Math.ceil(h / 16);
+  if (r.u32() !== 16 || r.u32() !== 16) throw new Error('blend map tile size is not 16');
+  const n = r.u32();
+  if (n > 256 || tiles > 65536 || (type === T_BLEND && r.u32() !== n)) throw new Error(`blend map header: ${n} records, ${tiles} tiles`);
+  const layers: Map<number, Tile>[] = [];
+  for (let i = 0; i < n; i++) {
+    const size = r.u32(), start = r.o, count = r.u32(), m = new Map<number, Tile>();
+    if (r.u8() !== i || count > tiles) throw new Error(`blend record ${i}: number or tile count`);
+    for (let k = 0; k < count; k++) {
+      const idx = r.u8() * 256 + r.u8(), flag = r.u8();
+      if (idx >= tiles || flag > 1 || m.has(idx)) throw new Error(`blend record ${i}: tile ${idx} flag ${flag}`);
+      m.set(idx, flag ? r.u8() : r.bytes(256));
+    }
+    if (r.o - start !== size) throw new Error(`blend record ${i}: size field`);
+    r.o = Math.min(b.length, (r.o + 3) & ~3);
+    layers.push(m);
+  }
+  r.end();
+  return { w, h, layers };
+}
+export function writeBlend(m: BlendMap, type: number): Buffer {
+  const parts = [u32b(0xa5ff0300, m.w, m.h, 16, 16, m.layers.length, ...(type === T_BLEND ? [m.layers.length] : []))];
+  m.layers.forEach((layer, i) => {
+    const tiles = [...layer].sort((a, b) => a[0] - b[0]);
+    const size = 5 + tiles.reduce((s, [, t]) => s + (typeof t === 'number' ? 4 : 259), 0), rec = Buffer.alloc((4 + size + 3) & ~3);
+    rec.writeUInt32LE(size, 0); rec.writeUInt32LE(tiles.length, 4); rec[8] = i;
+    let o = 9;
+    for (const [idx, t] of tiles) { rec[o] = idx >> 8; rec[o + 1] = idx & 255; if (typeof t === 'number') { rec[o + 2] = 1; rec[o + 3] = t; o += 4; } else { t.copy(rec, o + 3); o += 259; } }
+    parts.push(rec);
+  });
+  return Buffer.concat(parts);
+}
+// Tile index in the joined map: row-major with the joined row length (docs/005 §7 item 3).
+export const moveTile = (idx: number, T: number, c: number, r: number) => (Math.floor(idx / T) + r * T) * 2 * T + idx % T + c * T;
+// Joined map of four maps; layerMaps[i][l] = joined record of world i's record l; quads[i] = (column, row) of world i.
+export function mergeBlend(maps: BlendMap[], layerMaps: number[][], quads: number[][], records: number): BlendMap {
+  const S = maps[0].w, T = S / 16;
+  if (maps.some(m => m.w !== S || m.h !== S) || S % 16) throw new Error('blend maps differ in size or are not a multiple of 16 m');
+  if (4 * T * T > 65536) throw new Error(`joined paint map has ${4 * T * T} tiles; the index holds 65,536 (4096 m)`);
+  if (records > 256) throw new Error(`${records} paint layers; the layer number is one byte`);
+  const layers = Array.from({ length: records }, () => new Map<number, Tile>());
+  maps.forEach((m, i) => m.layers.forEach((layer, l) => { for (const [idx, t] of layer) layers[layerMaps[i][l]].set(moveTile(idx, T, quads[i][0], quads[i][1]), t); }));
+  return { w: 2 * S, h: 2 * S, layers };
+}
+
+// Paint header (WTXT) 0x9063660D [verified: 4 worlds and 1 CAW save parse to the last byte]: u32 12, u16 0, u32 w, u32 h,
+//   u32 1, u32 max height in metres, u32 layers, per layer: u32 type, u32 group, u64 instance of its texture and a
+//   string (source path or name); u32 names, per name: u32, string; u32 cells, per 256 m cell: u32 size, u32 x, u32 z,
+//   u32 256, u32 256, f32 centre x, f32 centre z, u32 n, n layer numbers (u8), u32 flag and, when the flag is set, a
+//   block that is not decoded (it holds layer numbers again, so it blocks a joined header).
+export type Wtxt = { w: number; h: number; maxHeight: number; layers: { key: string; name: string }[]; names: string[]; cells: { x: number; z: number; ids: number[]; extra: number }[] };
+export function parseWtxt(b: Buffer): Wtxt {
+  const r = new Rd(b);
+  if (r.u32() !== 12 || r.u16() !== 0) throw new Error('paint header version is not 12');
+  const w = r.u32(), h = r.u32(), one = r.u32(), maxHeight = r.u32(), n = r.u32();
+  if (one !== 1 || n > 256) throw new Error(`paint header: field ${one}, ${n} layers`);
+  const layers = Array.from({ length: n }, () => ({ key: `${hex(r.u32())}:${hex(r.u32())}:${hex(r.u64(), 16)}`, name: r.str() }));
+  const n2 = r.u32(); if (n2 > 256) throw new Error(`paint header: ${n2} names`);
+  const names = Array.from({ length: n2 }, () => (r.u32(), r.str()));
+  const nc = r.u32(); if (nc > 65536) throw new Error(`paint header: ${nc} cells`);
+  const cells = Array.from({ length: nc }, () => {
+    const size = r.u32(), end = r.o + size, x = r.u32(), z = r.u32(); r.bytes(16);
+    const ids = [...r.bytes(r.u32())], flag = r.u32();
+    if (end > b.length || r.o > end || (flag === 0 && r.o !== end) || ids.some(i => i >= n)) throw new Error(`paint header: cell at ${x}, ${z}`);
+    const extra = end - r.o; r.o = end;
+    return { x, z, ids, extra };
+  });
+  r.end();
+  return { w, h, maxHeight, layers, names, cells };
+}
+// Joined layer list: a texture two worlds share becomes one layer when that keeps each world's own layer order
+// (later layers are assumed to lie over earlier ones [inferred]); otherwise it is listed again.
+export function mergeLayers(keys: string[][]): { merged: string[]; maps: number[][] } {
+  const merged: string[] = [];
+  const maps = keys.map(world => { let last = -1; return world.map(k => { const j = merged.indexOf(k, last + 1); return last = j >= 0 ? j : merged.push(k) - 1; }); });
+  if (merged.length > 256) throw new Error(`${merged.length} paint layers after the merge; the limit is 256`);
+  return { merged, maps };
+}
+
+// Road resource 0x9063660E [verified: 4 worlds parse to the last byte and write back byte for byte; every one of their
+// 2,644 links is answered by the record it names; an empty CAW save is the 16 header bytes]:
+//   u32 13, five u16 counts, then the five lists, then a u16 count and the road types.
+//   lists 1 and 2 (road and sidewalk junctions): f32 x, f32 z, f32, u32 kind, u8 n, n links
+//   lists 3 and 4 (road and sidewalk pieces): four points as f32 x, z (a curve from the first to the last), u32 kind,
+//     u8, u8 n (0..2), n links
+//   link: u8 slot, u16 id, u8 flag; an id is the 1-based position of a record in lists 1, 2, 3, 4 taken as one row
+//   list 5: u32 id of a piece, u64 object id, u8 (bridges [inferred])
+//   road type: string name and seven textures, each two resource keys (32 bytes), f32, f32 and two strings
+//   kind: low 16 bits = 1-based road type, 0 = none [inferred: never above the type count]; the top byte is a flag
+// The game loader 0xB80E40 loops all of these counts as 16-bit values (docs/006 row 6).
+export type Link = { slot: number; id: number; flag: number };
+export type RoadNode = { x: number; z: number; a: number; kind: number; links: Link[] };
+export type RoadPiece = { pts: number[]; kind: number; b: number; links: Link[] };
+export type Roads = { nodes: RoadNode[][]; pieces: RoadPiece[][]; refs: { id: number; obj: bigint; f: number }[]; types: Buffer[] };
+export function parseRoads(b: Buffer): Roads {
+  const r = new Rd(b);
+  if (r.u32() !== 13) throw new Error('road resource version is not 13');
+  const c = [r.u16(), r.u16(), r.u16(), r.u16(), r.u16()];
+  const links = (max: number) => { const n = r.u8(); if (n > max) throw new Error(`road record with ${n} links at ${r.o}`); return Array.from({ length: n }, () => ({ slot: r.u8(), id: r.u16(), flag: r.u8() })); };
+  const node = (): RoadNode => ({ x: r.f32(), z: r.f32(), a: r.f32(), kind: r.u32(), links: links(8) });
+  const piece = (): RoadPiece => ({ pts: Array.from({ length: 8 }, () => r.f32()), kind: r.u32(), b: r.u8(), links: links(2) });
+  const nodes = [Array.from({ length: c[0] }, node), Array.from({ length: c[1] }, node)];
+  const pieces = [Array.from({ length: c[2] }, piece), Array.from({ length: c[3] }, piece)];
+  const refs = Array.from({ length: c[4] }, () => ({ id: r.u32(), obj: r.u64(), f: r.u8() }));
+  const types = Array.from({ length: r.u16() }, () => { const start = r.o; r.str(); for (let i = 0; i < 7; i++) { r.bytes(40); r.str(); r.str(); } return b.subarray(start, r.o); });
+  r.end();
+  const total = c[0] + c[1] + c[2] + c[3];
+  for (const rec of [...nodes.flat(), ...pieces.flat()]) {
+    if ((rec.kind & 0xffff) > types.length) throw new Error(`road kind ${rec.kind} with ${types.length} road types`);
+    for (const l of rec.links) if (l.id < 1 || l.id > total) throw new Error(`road link to ${l.id} of ${total}`);
+  }
+  return { nodes, pieces, refs, types };
+}
+export function writeRoads(r: Roads): Buffer {
+  const counts = [r.nodes[0].length, r.nodes[1].length, r.pieces[0].length, r.pieces[1].length, r.refs.length, r.types.length];
+  const names = ['road junctions', 'sidewalk junctions', 'road pieces', 'sidewalk pieces', 'bridge references', 'road types'];
+  counts.forEach((n, i) => { if (n > 65535) throw new Error(`road resource: ${n} ${names[i]}; the game reads the count as 16 bits (limit 65,535)`); });
+  if (counts[0] + counts[1] + counts[2] + counts[3] > 65535) throw new Error('road resource: more than 65,535 records; a link id is 16 bits');
+  const links = (l: Link[]) => Buffer.concat([Buffer.from([l.length]), ...l.map(k => Buffer.from([k.slot, k.id & 255, k.id >> 8, k.flag]))]);
+  return Buffer.concat([u32b(13), u16b(...counts.slice(0, 5)),
+    ...r.nodes.flat().map(n => Buffer.concat([f32b(n.x, n.z, n.a), u32b(n.kind), links(n.links)])),
+    ...r.pieces.flat().map(p => Buffer.concat([f32b(...p.pts), u32b(p.kind), Buffer.from([p.b]), links(p.links)])),
+    ...r.refs.map(x => Buffer.concat([u32b(x.id), u64b(x.obj), Buffer.from([x.f])])), u16b(counts[5]), ...r.types]);
+}
+// One network from several: positions move by (dx, dz), ids and road types are renumbered. Networks stay unconnected.
+export function mergeRoads(parts: { roads: Roads; dx: number; dz: number }[]): Roads {
+  const lists = (r: Roads) => [r.nodes[0], r.nodes[1], r.pieces[0], r.pieces[1]];
+  const out: Roads = { nodes: [[], []], pieces: [[], []], refs: [], types: [] };
+  const listBase = [0, 1, 2, 3].map(k => parts.reduce((s, p) => s + [0, 1, 2, 3].slice(0, k).reduce((t, j) => t + lists(p.roads)[j].length, 0), 0)); // records of all worlds in the lists before k
+  const before = [0, 0, 0, 0]; let typeBase = 0;
+  for (const { roads, dx, dz } of parts) {
+    const own = lists(roads).map(l => l.length), tb = typeBase;
+    // new 1-based id of a record: lists before its list (all worlds) + its list's records of earlier worlds + its place
+    const base = [0, 1, 2, 3].map(k => listBase[k] + before[k]);
+    const id = (old: number) => { let k = 0, j = old - 1; while (k < 3 && j >= own[k]) j -= own[k++]; return base[k] + j + 1; };
+    const kind = (v: number) => (v & 0xffff ? v + tb : v) >>> 0;
+    const links = (l: Link[]) => l.map(x => ({ ...x, id: id(x.id) }));
+    roads.nodes.forEach((list, i) => out.nodes[i].push(...list.map(n => ({ ...n, x: n.x + dx, z: n.z + dz, kind: kind(n.kind), links: links(n.links) }))));
+    roads.pieces.forEach((list, i) => out.pieces[i].push(...list.map(p => ({ ...p, pts: p.pts.map((v, q) => v + (q % 2 ? dz : dx)), kind: kind(p.kind), links: links(p.links) }))));
+    out.refs.push(...roads.refs.map(x => ({ ...x, id: id(x.id) })));
+    out.types.push(...roads.types);
+    own.forEach((n, k) => before[k] += n); typeBase += roads.types.length;
+  }
+  return out;
+}
+
+// Per-256 m terrain resources 0x033B2B66 and 0xAE39399F: the low 32 bits of the instance are z << 16 | x in metres
+// (0x033B2B66 repeats them at body +20) [verified on 4 worlds]. The bodies hold heights quantised per world and are
+// rebuilt by Create a World; only the key moves.
+export const moveCellKey = (instance: bigint, dx: number, dz: number): bigint => {
+  const lo = Number(instance & 0xffffffffn), x = (lo & 0xffff) + dx, z = (lo >>> 16) + dz;
+  if (x > 0xffff || z > 0xffff) throw new Error(`terrain cell key past 65,535 m: ${x}, ${z}`);
+  return (instance >> 32n << 32n) | BigInt(((z << 16) | x) >>> 0);
+};
+
+// Bounds 0x90624C1B (39 bytes): u16 version, f32 min x, f32 min z, u32 size x, u32 size z, 21 bytes not decoded.
+// Second size copy 0x06CE4804 (36 bytes): size x / z at +28 / +32, the rest not decoded. [verified sizes; docs/006 row 1]
+export function mergeBounds(bodies: Buffer[], second: (Buffer | undefined)[]): { bounds: Buffer; second?: Buffer; size: number } {
+  const size = bodies[0].readUInt32LE(10);
+  for (const b of bodies) {
+    if (b.length < 18 || b.readUInt16LE(0) !== bodies[0].readUInt16LE(0) || b.readUInt32LE(10) !== size || b.readUInt32LE(14) !== size) throw new Error('bounds resources differ in version or size');
+    if (b.readFloatLE(2) !== 0 || b.readFloatLE(6) !== 0) throw new Error(`world origin is ${b.readFloatLE(2)}, ${b.readFloatLE(6)}, not 0, 0 (docs/006 row 2)`);
+  }
+  for (const s of second) if (s && (s.length < 36 || s.readUInt32LE(28) !== size || s.readUInt32LE(32) !== size)) throw new Error('0x06CE4804 does not carry the size of 0x90624C1B');
+  const bounds = Buffer.from(bodies[0]); bounds.writeUInt32LE(2 * size, 10); bounds.writeUInt32LE(2 * size, 14);
+  const s0 = second[0] && Buffer.from(second[0]); s0?.writeUInt32LE(2 * size, 28); s0?.writeUInt32LE(2 * size, 32);
+  return { bounds, second: s0, size: 2 * size };
+}
+
+// World layers [verified on 4 worlds]: 0x03D86EA4 = u16 4, string name, u32 n, n x (u64 lot id, u32); 0x04A4D951 under
+// the same instance = u32 n, n x (u64 object id, string name). The object data itself (0x4D1A5589, with the
+// transforms) is not decoded.
+export function parseLayerHeader(b: Buffer): { name: string; lots: bigint[] } {
+  const r = new Rd(b); if (r.u16() !== 4) throw new Error('layer header version is not 4');
+  const name = r.str(), n = r.u32(); if (n > 65536) throw new Error(`layer with ${n} lots`);
+  const lots = Array.from({ length: n }, () => { const id = r.u64(); r.u32(); return id; });
+  r.end(); return { name, lots };
+}
+export function parseLayerObjects(b: Buffer): { id: bigint; name: string }[] {
+  const r = new Rd(b), n = r.u32(); if (n > 1 << 20) throw new Error(`layer with ${n} objects`);
+  const out = Array.from({ length: n }, () => ({ id: r.u64(), name: r.str() }));
+  r.end(); return out;
+}
+
+const csv = (rows: (string | number)[][]) => rows.map(r => r.map(v => `"${String(v).replace(/"/g, '""')}"`).join(',')).join('\n') + '\n';
+// Step 2 on four loaded worlds in a given layout. Each item is tried on its own; a failure is reported as blocked.
+export function carry(worlds: World[], layout: number[]): { files: Record<string, Buffer | string>; report: string[] } {
+  const S = worlds[0].size, files: Record<string, Buffer | string> = {}, report: string[] = [];
+  const order = layout.map((wi, slot) => ({ w: worlds[wi], c: QUADS[slot][0], r: QUADS[slot][1] })); // worlds in slot order
+  const one = (w: World, type: number) => { const r = w.res.filter(x => x.type === type); if (r.length !== 1) throw new Error(`${w.name}: ${r.length} resources of type ${hex(type)}`); return r[0].body; };
+  const step = (name: string, f: () => void) => { try { f(); } catch (e) { report.push(`${name}: BLOCKED: ${(e as Error).message}`); } };
+
+  step('1 paint', () => {
+    const wt = order.map(o => parseWtxt(one(o.w, T_WTXT))), maps = order.map(o => parseBlend(one(o.w, T_BLEND), T_BLEND));
+    order.forEach((o, i) => { if (maps[i].layers.length !== wt[i].layers.length || maps[i].w !== S) throw new Error(`${o.w.name}: paint map and header disagree`); });
+    const exact = order.every((o, i) => writeBlend(maps[i], T_BLEND).equals(one(o.w, T_BLEND)));
+    const { merged, maps: lm } = mergeLayers(wt.map(w => w.layers.map(l => l.key)));
+    const quads = order.map(o => [o.c, o.r]), joined = mergeBlend(maps, lm, quads, merged.length);
+    files['res/3D8632D0.bin'] = writeBlend(joined, T_BLEND);
+    const rows: (string | number)[][] = [['layer', 'texture_key', 'world', 'source_layer', 'source_name', 'tiles']];
+    order.forEach((o, i) => wt[i].layers.forEach((l, k) => rows.push([lm[i][k], l.key, o.w.name, k, wt[i].names[k] ?? l.name, maps[i].layers[k].size])));
+    files['paint-layers.csv'] = csv([rows[0], ...rows.slice(1).sort((a, b) => +a[0] - +b[0])]);
+    const masks = order.map(o => parseBlend(one(o.w, T_MASK), T_MASK));
+    files['res/05DA8AF6.bin'] = writeBlend(mergeBlend(masks, masks.map(() => [0]), quads, 1), T_MASK);
+    const opaque = wt.map(w => w.cells.filter(c => c.extra).length);
+    report.push(`1 paint: ${wt.map(w => w.layers.length).join(' + ')} layers -> ${merged.length} (limit 256); ${joined.layers.reduce((s, l) => s + l.size, 0)} tiles in ${joined.w / 16} x ${joined.h / 16} (index limit 65,536); source maps write back byte for byte: ${exact ? 'yes' : 'NO'}`,
+      `  max height in the paint headers: ${wt.map(w => w.maxHeight).join(', ')} m; mask 0x05DA8AF6 joined (${masks.map(m => m.layers[0].size).join(' + ')} tiles)`,
+      `  joined paint header 0x9063660D: BLOCKED, ${opaque.join(' + ')} of ${wt.map(w => w.cells.length).join(' + ')} cell records carry a block that is not decoded`);
+  });
+  step('2 lots', () => {
+    const seen = new Map<bigint, string>(), dup: string[] = [];
+    for (const { w } of order) for (const l of w.lots) { if (l.id === undefined) continue; if (seen.has(l.id)) dup.push(`${hex(l.id, 16)} (${seen.get(l.id)}, ${w.name})`); seen.set(l.id, w.name); }
+    report.push(`2 lots: ${seen.size} ids, duplicates ${dup.length}${dup.length ? ': ' + dup.slice(0, 5).join('; ') : ''}; position = corner, flat to 95% or more under that reading: ${order.map(o => `${o.w.lots.filter(l => lotFlat(o.w, l) >= 0.95).length}/${o.w.lots.length}`).join(', ')}`);
+  });
+  step('3 roads', () => {
+    const src = order.map(o => parseRoads(one(o.w, T_ROAD)));
+    const exact = order.every((o, i) => writeRoads(src[i]).equals(one(o.w, T_ROAD)));
+    const m = mergeRoads(src.map((roads, i) => ({ roads, dx: order[i].c * S, dz: order[i].r * S })));
+    files['res/9063660E.bin'] = writeRoads(m);
+    parseRoads(files['res/9063660E.bin'] as Buffer);
+    report.push(`3 roads: junctions ${m.nodes[0].length} road + ${m.nodes[1].length} sidewalk, pieces ${m.pieces[0].length} road + ${m.pieces[1].length} sidewalk, bridge references ${m.refs.length}, road types ${m.types.length}; every count under 65,536; source resources write back byte for byte: ${exact ? 'yes' : 'NO'}`);
+  });
+  step('4 terrain cells', () => {
+    const rows: (string | number)[][] = [['world', 'type', 'group', 'instance', 'new_instance']], keys = new Set<string>();
+    let bodyOk = 0, cells = 0;
+    for (const o of order) for (const type of [T_CELL, T_CELL2]) {
+      const rs = o.w.res.filter(x => x.type === type);
+      if (rs.length % ((S / 256) ** 2) || !rs.length) throw new Error(`${o.w.name}: ${rs.length} resources of type ${hex(type)} for ${(S / 256) ** 2} cells`);
+      for (const x of rs) {
+        const lo = Number(x.instance & 0xffffffffn);
+        if ((lo & 0xff) || ((lo >>> 16) & 0xff) || (lo & 0xffff) >= S || (lo >>> 16) >= S) throw new Error(`${o.w.name}: ${hex(type)} key ${hex(x.instance, 16)} is not a 256 m cell origin`);
+        const moved = moveCellKey(x.instance, o.c * S, o.r * S), k = `${type}:${x.group}:${moved}`;
+        if (keys.has(k)) throw new Error(`terrain cell key ${hex(moved, 16)} twice`);
+        keys.add(k); rows.push([o.w.name, hex(type), hex(x.group), hex(x.instance, 16), hex(moved, 16)]);
+        if (type === T_CELL) { cells++; if (x.body.length >= 24 && x.body.readUInt32LE(20) === lo) bodyOk++; }
+      }
+    }
+    files['cells.csv'] = csv(rows);
+    report.push(`4 terrain cells: ${rows.length - 1} keys moved (${cells} cells), none twice; 0x033B2B66 repeats its key at body +20 in ${bodyOk} of ${cells}; bodies are not carried (Create a World rebuilds them)`);
+  });
+  step('5 bounds', () => {
+    const m = mergeBounds(order.map(o => one(o.w, T_LAYER)), order.map(o => o.w.res.find(x => x.type === T_BOUNDS2)?.body));
+    files['res/90624C1B.bin'] = m.bounds; if (m.second) files['res/06CE4804.bin'] = m.second;
+    report.push(`5 bounds: origin 0, 0 in all four; joined size ${m.size} m written to 0x90624C1B${m.second ? ' and 0x06CE4804' : ' (no 0x06CE4804 in the first world)'}; the fields that are not decoded are copied from ${order[0].w.name}`);
+  });
+  step('6 layer objects', () => {
+    const rows: (string | number)[][] = [['world', 'layer', 'object_id', 'name']], seen = new Map<bigint, string>();
+    let dup = 0, layers = 0, lots = 0;
+    for (const { w } of order) for (const hdr of w.res.filter(x => x.type === T_LAYERHDR)) {
+      const h = parseLayerHeader(hdr.body), objs = w.res.find(x => x.type === T_LAYEROBJ && x.instance === hdr.instance);
+      layers++; lots += h.lots.length;
+      for (const ob of objs ? parseLayerObjects(objs.body) : []) { if (seen.has(ob.id) && seen.get(ob.id) !== w.name) dup++; seen.set(ob.id, w.name); rows.push([w.name, h.name, hex(ob.id, 16), ob.name]); }
+    }
+    files['objects.csv'] = csv(rows);
+    report.push(`6 layer objects: ${layers} layers, ${rows.length - 1} objects listed, ${lots} lot entries; object ids shared by two worlds: ${dup}; transforms BLOCKED (object data 0x4D1A5589 is not decoded)`);
+  });
+  report.push('routing: not merged; Create a World rebuilds it');
+  return { files, report };
 }
 
 function info(w: World): string {
@@ -235,7 +586,7 @@ function info(w: World): string {
 function synth(size: number, f: (x: number, z: number) => number, lots: Lot[] = []): World {
   const n = size + 1, h = new Float32Array(n * n);
   for (let z = 0; z < n; z++) for (let x = 0; x < n; x++) h[z * n + x] = f(x, z);
-  return { name: 'w', size, h, lots, badLots: 0 };
+  return { name: 'w', size, h, lots, badLots: 0, res: [] };
 }
 function selfCheck() {
   // regex: Sims3Pack part list
@@ -294,18 +645,128 @@ function selfCheck() {
   assert.equal(crc32(p.subarray(12, 29)), p.readUInt32BE(29));
   assert.deepEqual(out.counts, { keep: 1, seam: 6, high: 1 }); // only (2, 2) in quadrant 0-0 and (30, 30) in 1-1 are 4 m clear of both seams
   const rows = out.lotsCsv.trim().split('\n'); assert.equal(rows.length, 9);
-  assert.ok(rows.includes('"w","1-1","near","30.00","30.00","30.00","0.0000","2","2","drop-high"'), rows.join('|'));
-  assert.ok(rows.includes('"w","0-0","L0","2.00","0.00","2.00","0.0000","2","2","keep"'));
-  assert.equal(lotSeamDistance({ name: '', x: 10, y: 0, z: 3, rot: 0, sx: 4, sz: 2 }, S), 2);
+  assert.ok(rows.includes('"w","1-1","near","30.00","30.00","30.00","0.0000","2","2","drop-high",""'), rows.join('|'));
+  assert.ok(rows.includes('"w","0-0","L0","2.00","0.00","2.00","0.0000","2","2","keep",""'));
   assert.throws(() => stitch([...flat.slice(0, 3), synth(8, () => 0)], [0, 0, 0, 0], undefined, 4, 25), /sizes differ/);
   assert.throws(() => stitch(flat, [0, 0, 0, 0], [0, 0, 1, 2], 4, 25), /each of 0,1,2,3/);
+
+  // lot rectangle: the position is a corner, a quarter turn sends the x side towards -z
+  const pts = lotPoints({ name: '', x: 10, y: 0, z: 10, rot: Math.PI / 2, sx: 4, sz: 2 }).map(p => p.map(v => Math.round(v * 1e6) / 1e6));
+  assert.deepEqual(pts, [[10, 10], [12, 10], [10, 8], [12, 8], [10, 6], [12, 6]]);
+  assert.equal(lotFlat(synth(S, () => 5), { name: '', x: 2, y: 5, z: 2, rot: 0, sx: 4, sz: 4 }), 1);
+  assert.equal(lotFlat(synth(S, () => 5), { name: '', x: 2, y: 6, z: 2, rot: 0, sx: 4, sz: 4 }), 0);
+
+  // seam rules: slope cap, sea floor, mean along the seam
+  const B = 64, big = [0, 10, 0, 10].map(v => synth(B, () => v)), id4 = [0, 1, 2, 3], zero = [0, 0, 0, 0];
+  const capped = stitchHeights(big, zero, id4, 4, { slope: 0.5 });
+  assert.equal(capped.reach, 15);                                                  // 1.5 x 5 m / 0.5
+  assert.ok(capped.steepest <= 0.5 + 1e-3 && stitchHeights(big, zero, id4, 4).steepest > 1, `capped ${capped.steepest}`);
+  assert.deepEqual(seamSteps(capped.h, capped.n, 16).map(s => Math.round(s.max)), [0, 0, 10, 10]);
+  const floor = stitchHeights(big, zero, id4, 4, { sea: 5 }), fa = (x: number, z: number) => floor.h[z * floor.n + x];
+  assert.equal(fa(B, 3), 0); assert.equal(fa(B - 2, 3), 0); assert.equal(fa(B + 4, 3), 10); // the sea floor side is untouched
+  assert.ok(fa(B + 1, 3) > 0 && fa(B + 1, 3) < 10);
+  const rough = [synth(B, (x, z) => (x === B ? (z % 2 ? 1 : -1) : 0)), synth(B, () => 0), synth(B, () => 0), synth(B, () => 0)];
+  const stripes = (o: SeamOpts) => { const r = stitchHeights(rough, zero, id4, 8, o); return Math.abs(r.h[10 * r.n + B + 1] - r.h[11 * r.n + B + 1]); };
+  assert.ok(stripes({}) > 0.5 && stripes({ smooth: 8 }) < 0.1, `stripes ${stripes({})} ${stripes({ smooth: 8 })}`);
+
+  // paint map: write, read back, tile index in the joined map
+  const rawT = Buffer.alloc(256, 7);
+  const bm: BlendMap = { w: 32, h: 32, layers: [new Map<number, Tile>([[0, 255], [1, 255], [2, rawT], [3, 255]]), new Map<number, Tile>([[1, rawT]])] };
+  const bb = writeBlend(bm, T_BLEND);
+  assert.equal(bb.length % 4, 0); assert.equal(bb.readUInt32LE(0), 0xa5ff0300); assert.equal(bb.readUInt32LE(24), 2);
+  assert.deepEqual(parseBlend(bb, T_BLEND), bm);
+  assert.equal(bb.readUInt32LE(28), 5 + 3 * 4 + 259);                              // size field of the first record
+  assert.equal(moveTile(1, 2, 1, 1), 11); assert.equal(moveTile(1, 2, 0, 0), 1); assert.equal(moveTile(128 * 128 - 1, 128, 1, 1), 65535);
+  const joined = mergeBlend([bm, bm, bm, bm], [[0, 1], [0, 2], [3, 1], [0, 1]], QUADS, 4);
+  assert.deepEqual([joined.w, ...joined.layers.map(l => l.size)], [64, 12, 3, 1, 4]);
+  assert.equal(joined.layers[1].get(11), rawT); assert.equal(joined.layers[1].get(1), rawT); assert.equal(joined.layers[2].get(moveTile(1, 2, 1, 0)), rawT);
+  assert.deepEqual(parseBlend(writeBlend(joined, T_BLEND), T_BLEND), joined);
+  const badFlag = Buffer.from(bb); badFlag[28 + 9 + 2] = 2; assert.throws(() => parseBlend(badFlag, T_BLEND), /flag 2/);
+  assert.throws(() => parseBlend(bb.subarray(0, bb.length - 8), T_BLEND), RangeError);
+  assert.throws(() => mergeBlend([0, 1, 2, 3].map(() => ({ w: 2064, h: 2064, layers: [] })), [[], [], [], []], QUADS, 1), /65,536/);
+  const maskFix = writeBlend({ w: 256, h: 256, layers: [new Map<number, Tile>([[0, 128]])] }, T_MASK);
+  assert.equal(maskFix.length, 40); assert.equal(parseBlend(maskFix, T_MASK).layers[0].get(0), 128);
+  assert.deepEqual(mergeLayers([['a', 'b'], ['b', 'a'], ['c'], ['a', 'c']]), { merged: ['a', 'b', 'a', 'c'], maps: [[0, 1], [1, 2], [3], [0, 3]] });
+  assert.throws(() => mergeLayers([0, 1, 2, 3].map(w => Array.from({ length: 65 }, (_, i) => `${w}-${i}`))), /limit is 256/);
+
+  // paint header
+  const wtxt = (keys: [number, bigint][], extra = false) => {
+    const cell = Buffer.concat([u32b(0, 0, 256, 256), f32b(128, 128), u32b(1), Buffer.from([0]), u32b(extra ? 1 : 0), Buffer.alloc(extra ? 5 : 0)]);
+    return Buffer.concat([u32b(12), u16b(0), u32b(256, 256, 1, 300, keys.length), ...keys.map(([g, i]) => Buffer.concat([u32b(0x00b2d882, g), u64b(i), strb('t' + i)])),
+      u32b(keys.length), ...keys.map((_, i) => Buffer.concat([u32b(0), strb('Layer' + i)])), u32b(1), u32b(cell.length), cell]);
+  };
+  const wt = parseWtxt(wtxt([[0, 5n], [8, 6n]], true));
+  assert.deepEqual([wt.w, wt.maxHeight, wt.layers[1].key, wt.layers[1].name, wt.names[1]], [256, 300, '0x00B2D882:0x00000008:0x0000000000000006', 't6', 'Layer1']);
+  assert.deepEqual(wt.cells, [{ x: 0, z: 0, ids: [0], extra: 5 }]);
+  assert.throws(() => parseWtxt(wtxt([[0, 5n]]).subarray(0, 40)), RangeError);
+
+  // roads: write, read back, join with new ids, the 16-bit limits
+  const rtype = (name: string) => Buffer.concat([strb(name), ...Array.from({ length: 7 }, () => Buffer.concat([Buffer.alloc(40, 1), strb('a.dds'), strb('')]))]);
+  const net: Roads = { nodes: [[{ x: 10, z: 20, a: 0.5, kind: 1, links: [{ slot: 0, id: 3, flag: 1 }] }], [{ x: 11, z: 21, a: 0, kind: 0, links: [{ slot: 2, id: 4, flag: 0 }] }]],
+    pieces: [[{ pts: [10, 20, 12, 22, 14, 24, 16, 26], kind: 0x01000001, b: 0, links: [{ slot: 0, id: 1, flag: 0 }] }], [{ pts: [1, 2, 3, 4, 5, 6, 7, 8], kind: 0, b: 1, links: [{ slot: 1, id: 2, flag: 3 }] }]],
+    refs: [{ id: 3, obj: 0x1122334455667788n, f: 0 }], types: [rtype('dirt')] };
+  const rb = writeRoads(net);
+  assert.deepEqual(parseRoads(rb), net);
+  assert.equal(writeRoads({ nodes: [[], []], pieces: [[], []], refs: [], types: [] }).length, 16);
+  const two = mergeRoads([{ roads: net, dx: 0, dz: 0 }, { roads: net, dx: 100, dz: 200 }]);
+  assert.deepEqual([two.nodes[0][0].links[0].id, two.nodes[0][1].links[0].id, two.nodes[1][1].links[0].id, two.pieces[0][1].links[0].id, two.pieces[1][0].links[0].id], [5, 6, 8, 2, 3]);
+  assert.deepEqual([two.nodes[0][1].x, two.nodes[0][1].z, two.pieces[0][1].pts[0], two.pieces[0][1].pts[7], two.pieces[0][1].kind, two.nodes[0][1].kind, two.nodes[1][1].kind], [110, 220, 110, 226, 0x01000002, 2, 0]);
+  assert.deepEqual([two.refs.map(x => x.id), two.types.length], [[5, 6], 2]);
+  assert.deepEqual(parseRoads(writeRoads(two)), two);
+  const badLink = Buffer.from(rb); badLink.writeUInt16LE(9, 32); assert.throws(() => parseRoads(badLink), /road link to 9 of 4/);
+  const many: Roads = { nodes: [Array.from({ length: 16384 }, () => ({ x: 0, z: 0, a: 0, kind: 0, links: [] })), []], pieces: [[], []], refs: [], types: [] };
+  assert.throws(() => writeRoads(mergeRoads(id4.map(() => ({ roads: many, dx: 0, dz: 0 })))), /65536 road junctions.*16 bits/);
+  assert.equal(writeRoads(mergeRoads([0, 1, 2].map(() => ({ roads: many, dx: 0, dz: 0 })))).length, 16 + 3 * 16384 * 17);
+
+  // cell keys, bounds, layers
+  assert.equal(moveCellKey(0x0001000004000600n, 2048, 2048), 0x000100000c000e00n);
+  assert.throws(() => moveCellKey(0n, 65536, 0), /65,535 m/);
+  const bnd = (size: number, minX = 0) => { const b = Buffer.alloc(39); b.writeUInt16LE(14, 0); b.writeFloatLE(minX, 2); b.writeUInt32LE(size, 10); b.writeUInt32LE(size, 14); b[30] = 9; return b; };
+  const snd = (size: number) => { const b = Buffer.alloc(36); b.writeUInt32LE(size, 28); b.writeUInt32LE(size, 32); return b; };
+  const mb = mergeBounds(id4.map(() => bnd(256)), id4.map(() => snd(256)));
+  assert.deepEqual([mb.size, mb.bounds.readUInt32LE(10), mb.bounds.readUInt32LE(14), mb.bounds[30], mb.second!.readUInt32LE(28)], [512, 512, 512, 9, 512]);
+  assert.throws(() => mergeBounds([bnd(256, 5), bnd(256), bnd(256), bnd(256)], []), /origin is 5, 0/);
+  assert.throws(() => mergeBounds([bnd(256), bnd(512), bnd(256), bnd(256)], []), /differ in version or size/);
+  const lh = Buffer.concat([u16b(4), strb('Trees'), u32b(1), u64b(7n), u32b(1)]), lo = Buffer.concat([u32b(2), u64b(1n), strb('treeAsh'), u64b(2n), strb('')]);
+  assert.deepEqual(parseLayerHeader(lh), { name: 'Trees', lots: [7n] });
+  assert.deepEqual(parseLayerObjects(lo), [{ id: 1n, name: 'treeAsh' }, { id: 2n, name: '' }]);
+  assert.throws(() => parseLayerObjects(Buffer.concat([lo, Buffer.alloc(1)])), /1 bytes left over/);
+
+  // step 2 end to end on four synthetic 256 m worlds; worlds 0 and 3 share a lot id, world 2 has no road resource
+  const res = (type: number, body: Buffer, instance = 1n): Res => ({ type, group: 0, instance, body });
+  const cellBody = Buffer.alloc(24);
+  const cw = (i: number): World => ({ ...synth(256, () => 5, [{ name: 'L', x: 20, y: 5, z: 20, rot: 0, sx: 10, sz: 10, id: BigInt(100 + (i === 3 ? 0 : i)) }]), name: 'w' + i, res: [
+    res(T_LAYER, bnd(256)), res(T_BOUNDS2, snd(256)), res(T_WTXT, wtxt(i % 2 ? [[0, 5n], [0, 9n]] : [[0, 5n]])),
+    res(T_BLEND, writeBlend({ w: 256, h: 256, layers: [new Map<number, Tile>([[0, 255], [255, rawT]]), ...(i % 2 ? [new Map<number, Tile>([[3, 9]])] : [])] }, T_BLEND)), res(T_MASK, maskFix),
+    ...(i === 2 ? [] : [res(T_ROAD, rb)]), res(T_CELL, cellBody, 0n), res(T_CELL2, Buffer.alloc(4), 0n), res(T_CELL2, Buffer.alloc(4), 0x0001000000000000n),
+    res(T_LAYERHDR, lh, 50n), res(T_LAYEROBJ, lo, 50n)] });
+  const cws = id4.map(cw), cr = carry(cws, id4), rep = cr.report.join('\n');
+  const jb = parseBlend(cr.files['res/3D8632D0.bin'] as Buffer, T_BLEND);
+  assert.deepEqual([jb.w, jb.layers.length, jb.layers[0].size, jb.layers[1].size], [512, 2, 8, 2]);
+  assert.ok(Buffer.isBuffer(jb.layers[0].get(1023)) && jb.layers[1].get(3 + 16) === 9 && jb.layers[1].get(16 * 32 + 3 + 16) === 9);
+  assert.equal(parseBlend(cr.files['res/05DA8AF6.bin'] as Buffer, T_MASK).layers[0].get(16 * 32 + 16), 128);
+  assert.equal((cr.files['paint-layers.csv'] as string).trim().split('\n').length, 7);
+  assert.ok(rep.includes('3 roads: BLOCKED: w2: 0 resources of type 0x9063660E') && !cr.files['res/9063660E.bin'], rep);
+  assert.equal(cr.report.filter(l => l.includes('BLOCKED:')).length, 1);
+  assert.ok(rep.includes('duplicates 1: 0x0000000000000064 (w0, w3)') && rep.includes('1/1, 1/1, 1/1, 1/1'), rep);
+  const cellRows = (cr.files['cells.csv'] as string).trim().split('\n');
+  assert.equal(cellRows.length, 13); assert.ok(cellRows.includes('"w3","0x033B2B66","0x00000000","0x0000000000000000","0x0000000001000100"'), cellRows.join('|'));
+  assert.ok(cellRows.includes('"w1","0xAE39399F","0x00000000","0x0001000000000000","0x0001000000000100"'));
+  assert.ok(rep.includes('repeats its key at body +20 in 4 of 4'));
+  assert.equal((cr.files['res/90624C1B.bin'] as Buffer).readUInt32LE(10), 512); assert.equal((cr.files['res/06CE4804.bin'] as Buffer).readUInt32LE(32), 512);
+  assert.ok(rep.includes('4 layers, 8 objects listed, 4 lot entries; object ids shared by two worlds: 6'), rep);
+  cws[2] = cw(0);
+  const cr2 = carry(cws, [3, 2, 1, 0]), jr = parseRoads(cr2.files['res/9063660E.bin'] as Buffer);
+  assert.equal(cr2.report.filter(l => l.includes('BLOCKED:')).length, 0, cr2.report.join('\n'));
+  assert.deepEqual([jr.nodes[0].length, jr.nodes[0][0].x, jr.nodes[0][1].x, jr.nodes[0][2].z, jr.nodes[0][3].x, jr.nodes[0][3].z], [4, 10, 266, 276, 266, 276]);
   console.log('world-stitch self-check OK');
 }
 
 function main() {
   const { values: o, positionals: [cmd, ...files] } = parseArgs({ allowPositionals: true, options: {
     'self-check': { type: 'boolean' }, out: { type: 'string' }, sea: { type: 'string' }, layout: { type: 'string' },
-    seam: { type: 'string', default: '96' }, 'max-height': { type: 'string', default: '300' } } });
+    seam: { type: 'string', default: '96' }, 'max-height': { type: 'string', default: '300' },
+    slope: { type: 'string', default: '0.5' }, smooth: { type: 'string', default: '16' }, 'no-carry': { type: 'boolean' } } });
   if (o['self-check']) return selfCheck();
   const nums = (s: string | undefined, what: string) => { const a = (s ?? '').split(',').map(Number); if (a.length !== 4 || a.some(v => !Number.isFinite(v))) throw new Error(`${what} needs four numbers`); return a; };
   if (cmd === 'info') return files.forEach(f => console.log(info(loadWorld(f))));
@@ -317,11 +778,20 @@ function main() {
     return;
   }
   if (!o.out) throw new Error('stitch needs --out <dir>');
-  const r = stitch(worlds, sea, o.layout ? nums(o.layout, '--layout') : undefined, +o.seam!, +o['max-height']!);
-  mkdirSync(o.out, { recursive: true });
-  writeFileSync(join(o.out, `stitched-${r.side}.png`), r.png);
-  writeFileSync(join(o.out, 'lots.csv'), r.lotsCsv);
-  writeFileSync(join(o.out, 'report.txt'), r.report.join('\n') + '\n');
+  const slope = +o.slope!, smooth = +o.smooth!;
+  if (!(slope > 0) || !(smooth >= 0) || !Number.isInteger(smooth)) throw new Error('--slope needs a number above 0, --smooth a whole number of metres');
+  const r = stitch(worlds, sea, o.layout ? nums(o.layout, '--layout') : undefined, +o.seam!, +o['max-height']!, { slope, smooth });
+  mkdirSync(join(o.out, 'res'), { recursive: true });
+  // other tools read these files while we run: write beside, then rename
+  const put = (name: string, data: Buffer | string) => { const f = join(o.out!, name); writeFileSync(f + '.tmp', data); renameSync(f + '.tmp', f); };
+  put(`stitched-${r.side}.png`, r.png);
+  put('lots.csv', r.lotsCsv);
+  put('report.txt', r.report.join('\n') + '\n');
   console.log(r.report.join('\n'));
+  if (o['no-carry']) return;
+  const c = carry(worlds, r.layout);
+  for (const [name, data] of Object.entries(c.files)) put(name, data);
+  put('carry-report.txt', c.report.join('\n') + '\n');
+  console.log(c.report.join('\n'));
 }
-main();
+if (import.meta.main) main();
