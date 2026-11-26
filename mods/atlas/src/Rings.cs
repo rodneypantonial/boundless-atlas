@@ -113,7 +113,7 @@ namespace Atlas
 
     public static class Rings
     {
-        public const string kBuild = "rings-1"; // read back by the queue
+        public const string kBuild = "rings-2"; // read back by the queue
         const int kOk = 0, kNotLive = 1, kMapView = 2, kNoHousehold = 3, kSave = 4, kTravel = 7;
         static int sFaults;
         static bool sPagerOff;

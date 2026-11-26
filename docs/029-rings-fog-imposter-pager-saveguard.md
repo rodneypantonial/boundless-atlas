@@ -2,7 +2,7 @@
 
 Build of docs/021 §10 packages RG-F (fog), IP-1 (imposter pager) and IP-2 (keep-imposter rule) plus the save gate
 for P1 and loader A. Code: `native/atlas/rings.cpp` (in `atlas.asi`, version `0.2.2-rings`), the two P1 hooks in
-`native/atlas/pagedlots.cpp`, script half `mods/atlas/src/Rings.cs` (build tag `rings-1`) and three lines in
+`native/atlas/pagedlots.cpp`, script half `mods/atlas/src/Rings.cs` (build tag `rings-2`) and three lines in
 `PagedLots.cs`. Every switch off by default, Steam 1.67 only. Built, self-checked offline; **no game run**.
 
 Tags: **[verified]** read in this pass with capstone on the Steam 1.67 `TS3W.exe` copy; **[verified 021]** from
@@ -68,7 +68,7 @@ A fault turns a feature off for the session: a later `atlas.ini` re-read never t
 |---|---|
 | `atlas:rings start version 1 Fog=.. ImposterPager=.. SaveGuard=.. Verbose=.. SquareM=.. D1Rings=.. fog S-E m shape N/M self-check PASS: fog on, pager on, saveguard on` | start (or `: off`, `: SKIP <why>`) |
 | `atlas:rings self-check PASS (39 checks, 0 failed)` | start, and `rundll32 atlas.asi,AtlasSelfCheckRings` |
-| `atlas:rings icalls 19 registered`, `atlas:rings script ready (rings-1) live=N` | script host up, world loaded |
+| `atlas:rings icalls 19 registered`, `atlas:rings script ready (rings-2) live=N` | script host up, world loaded |
 | `atlas:fog apex=present|absent ...` | start with Fog on |
 | `atlas:fog apply why=first|config-reread sky=.. near a-b far c-d -> S-E` | each write |
 | `atlas:fog readback sky=.. FogParams start=.. end=.. want=S-E match|differs (...)` | 30 ticks after a write, on every `Atlas.Rings.Status`; verbose every 3600 ticks |
