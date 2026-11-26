@@ -1,4 +1,4 @@
-// Boundless Atlas script half of the rings build (docs/028): drives the fog tick, feeds the imposter pager its viewer
+// Boundless Atlas script half of the rings build (docs/029): drives the fog tick, feeds the imposter pager its viewer
 // points and lots, and owns the script side of the paged-lot save guard. Native half: native/atlas/rings.cpp. Idle
 // unless atlas.asi runs with [Rings] Fog=1, [Rings] ImposterPager=1 or [PagedLots] SaveGuard=1 (the internal calls are
 // registered only then; the first call throws and the task never starts).
@@ -41,6 +41,10 @@ namespace Atlas
         // counters: 0 fog applies, 1 reapplies, 2 restores, 3 vetoes, 4 drops, 5 shown, 6 refused, 7 allowed, 8 regen
         // blocked, 9 dirty held, 10 faults, 11 quiet lines; 100 lots in D0 now
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int Count(int what);
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int MaxClouds();
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int D1Rings();
+        // world bounds in whole metres (WorldManager+0xB4..+0xC0, docs/021 §8): 0 min x, 1 min z, 2 max x, 3 max z
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int Bound(int what);
     }
 
     public class RingsTask : Task
@@ -69,7 +73,7 @@ namespace Atlas
         {
             bool was = sInstance != null;
             Halt();
-            if (was) try { RingsNative.Quit(); } catch (Exception) { }
+            if (was) { Rings.CloudsClear("world-quit"); try { RingsNative.Quit(); } catch (Exception) { } }
         }
 
         public override void Simulate()
@@ -80,7 +84,11 @@ namespace Atlas
                 int live = 0;
                 try { live = RingsNative.Tick(); }
                 catch (Exception e) { Rings.Fault("tick", e); }
-                if ((live & 2) != 0 && ++n % kPagerEvery == 0) Rings.PagerUpdate();
+                if (++n % kPagerEvery == 0)
+                {
+                    if ((live & 2) != 0) Rings.PagerUpdate();
+                    Rings.CloudsUpdate((live & 8) != 0);
+                }
                 Simulator.Sleep(1);
             }
             Simulator.DestroyObject(ObjectId);
@@ -149,6 +157,74 @@ namespace Atlas
                 RingsNative.Commit(why);
             }
             catch (Exception e) { Fault("pager", e); }
+        }
+
+        // ---- EdgeClouds: Island Paradise's hidden-island cloud effect along the D1 / D0 border around the camera ----
+        static readonly List<VisualEffect> sClouds = new List<VisualEffect>();
+        static int sCloudX = int.MinValue, sCloudZ;
+        static string sCloudName;
+        static bool sCloudNameRead;
+
+        static string CloudName()
+        {
+            Type t = null;
+            foreach (System.Reflection.Assembly a in AppDomain.CurrentDomain.GetAssemblies())
+                if ((t = a.GetType("Sims3.Gameplay.Objects.Island.UnchartedIslandMarker")) != null) break;
+            System.Reflection.FieldInfo f = t == null ? null : t.GetField("kEffectNames", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public);
+            string[] names = f == null ? null : f.GetValue(null) as string[];
+            return names != null && names.Length > 0 && !string.IsNullOrEmpty(names[0]) ? names[0] : null;
+        }
+
+        public static void CloudsClear(string why)
+        {
+            int n = sClouds.Count;
+            foreach (VisualEffect e in sClouds)
+                try { e.Stop(VisualEffect.TransitionType.HardTransition); e.Dispose(); } catch (Exception) { }
+            sClouds.Clear();
+            sCloudX = int.MinValue;
+            if (n > 0 && why != null) Say("atlas:clouds cleared n=" + n + " why=" + why);
+        }
+
+        public static void CloudsUpdate(bool on)
+        {
+            if (!on) { CloudsClear("switch-off"); return; }
+            try
+            {
+                int why = LiftWhy(Household.ActiveHousehold);
+                if (why != kOk && why != kNoHousehold) { CloudsClear("lifted-" + why); return; }
+                if (!sCloudNameRead)
+                {
+                    sCloudNameRead = true; sCloudName = CloudName();
+                    Say(sCloudName == null ? "atlas:clouds SKIP no effect name (UnchartedIslandMarker.kEffectNames empty: Island Paradise tuning absent)" : "atlas:clouds effect=" + sCloudName);
+                }
+                if (sCloudName == null) return;
+                int sq = RingsNative.SquareM(), d1 = RingsNative.D1Rings(), max = RingsNative.MaxClouds();
+                Vector3 c = CameraController.GetTarget();
+                int sx = (int)Math.Floor(c.x / sq), sz = (int)Math.Floor(c.z / sq);
+                if (sx == sCloudX && sz == sCloudZ) return;
+                CloudsClear(null);
+                // the border of the D1 box (squares sx - d1 .. sx + d1), MaxClouds points spaced evenly along it, inside the world
+                float x0 = (sx - d1) * sq, x1 = (sx + d1 + 1) * sq, z0 = (sz - d1) * sq, z1 = (sz + d1 + 1) * sq;
+                float w = x1 - x0, h = z1 - z0, step = 2 * (w + h) / max;
+                int bx0 = RingsNative.Bound(0), bz0 = RingsNative.Bound(1), bx1 = RingsNative.Bound(2), bz1 = RingsNative.Bound(3);
+                for (int i = 0; i < max; i++)
+                {
+                    float d = i * step, x, z;
+                    if (d < w) { x = x0 + d; z = z0; }
+                    else if (d < w + h) { x = x1; z = z0 + d - w; }
+                    else if (d < 2 * w + h) { x = x1 - (d - w - h); z = z1; }
+                    else { x = x0; z = z1 - (d - 2 * w - h); }
+                    if (x < bx0 || z < bz0 || x > bx1 || z > bz1) continue; // the world ends before the border there
+                    VisualEffect e = VisualEffect.Create(sCloudName);
+                    if (e == null) continue;
+                    e.SetPosAndOrient(new Vector3(x, World.GetTerrainHeight(x, z), z), Vector3.UnitX, Vector3.UnitY);
+                    e.Start();
+                    sClouds.Add(e);
+                }
+                sCloudX = sx; sCloudZ = sz;
+                Say("atlas:clouds placed n=" + sClouds.Count + " square=" + sx + "," + sz + " cap=" + max);
+            }
+            catch (Exception e) { Fault("clouds", e); CloudsClear("fault"); }
         }
 
         // PagedLots: the session is damaged (source 0); harness: TestBlock (source 3)

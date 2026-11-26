@@ -1,4 +1,4 @@
-# 028. Rings build: fog from the ring sizes, imposter pager, paged-lot save guard (2026-11-26)
+# 029. Rings build: fog from the ring sizes, imposter pager, paged-lot save guard (2026-11-26)
 
 Build of docs/021 §10 packages RG-F (fog), IP-1 (imposter pager) and IP-2 (keep-imposter rule) plus the save gate
 for P1 and loader A. Code: `native/atlas/rings.cpp` (in `atlas.asi`, version `0.2.2-rings`), the two P1 hooks in
@@ -15,6 +15,7 @@ docs/021, not re-read; **[inferred]**.
 | `[Rings] Fog=1` | writes EA's fog distance inputs on the sky object each time they differ from ours: start `(D1Rings - 1) x SquareM`, end `D1Rings x SquareM` (1536 / 2048 m at the defaults); restores EA's values at world quit and when the switch is set back to 0 in `atlas.ini` during play (re-read every 200 sim ticks) | none (data writes from the sim-thread tick) |
 | `[Rings] ImposterPager=1` | veto at the entry of the imposter show path for lots whose 512 m square is D0; a shown imposter is freed with EA's `0xAD9C00`; the veto lifts when the square comes back within `D1Rings` and EA shows it again | entry jump at `0xAD9F80` (6 bytes) |
 | `[PagedLots] SaveGuard=1` | (a) `World.RegenImposter` of a paged lot is blocked and owed, the script half runs it after page-in; (b) a normal save is refused while a block is set (P1 damaged, P1 page-out cycle open, loader A, harness test), code `4281420`; a travel save cannot be refused, it runs and is logged; (c) during any save a paged lot's `lot+0xBA` is held at 0 and put back after | entry jumps at `0xAC3680` (10 bytes) and `0x742A50` (6 bytes) |
+| `[Rings] EdgeClouds=1`, `MaxClouds=48` | script half only: Island Paradise's hidden-island cloud effect (first name of `UnchartedIslandMarker.kEffectNames`, about 100 m; docs/028) at up to `MaxClouds` points along the D1 / D0 border around the camera's square, inside the world bounds (`WM+0xB4..+0xC0`); rebuilt when the camera changes square; cleared outside live mode, in map view, during saves and travel, at world quit and on switch-off. No `World_SetUnchartedLot` (radius never shrinks, discovery hands the lot over). Without Island Paradise: one SKIP line, nothing placed | none |
 | `[Rings] SquareM=512`, `D1Rings=4`, `Verbose=0` | ring geometry (docs/019 §T.1); verbose = a set line per pager update and a fog read-back per minute | - |
 
 Pager viewer points (script half, every 30 sim ticks): camera target, every Sim of the active household, the
@@ -63,7 +64,7 @@ set, EA shows everything) outside live mode, in map view, during a save, during 
 |---|---|
 | `atlas:rings start version 1 Fog=.. ImposterPager=.. SaveGuard=.. Verbose=.. SquareM=.. D1Rings=.. fog S-E m shape N/M self-check PASS: fog on, pager on, saveguard on` | start (or `: off`, `: SKIP <why>`) |
 | `atlas:rings self-check PASS (34 checks, 0 failed)` | start, and `rundll32 atlas.asi,AtlasSelfCheckRings` |
-| `atlas:rings icalls 12 registered`, `atlas:rings script ready (rings-1) live=N` | script host up, world loaded |
+| `atlas:rings icalls 15 registered`, `atlas:rings script ready (rings-1) live=N` | script host up, world loaded |
 | `atlas:fog apex=present|absent ...` | start with Fog on |
 | `atlas:fog apply why=first|config-reread sky=.. near a-b far c-d -> S-E` | each write |
 | `atlas:fog readback sky=.. FogParams start=.. end=.. want=S-E match|differs (...)` | 30 ticks after a write; verbose every minute |
@@ -73,6 +74,7 @@ set, EA shows everything) outside live mode, in map view, during a save, during 
 | `atlas:imp set why=ok|not-live|map-view|no-household|save|world-quit|switch-off|travel d0=N [+a -r] viewers=V` | lift reason change, or a set change |
 | `atlas:saveguard block src=.. set why=..|cleared`, `paged lot=0x.. on|off` | block / paged changes |
 | `atlas:saveguard refuse src=.. why=.. code=4281420 ...`, `allow travel=.. paged=.. dirty-held=.. result=..`, `travel-unrefusable ...`, `dirty-held lot=0x..`, `regen-blocked lot=0x..`, `regen-owed lot=0x..` | per save / regen |
+| `atlas:clouds effect=<name>` or `atlas:clouds SKIP no effect name ...`, `atlas:clouds placed n=.. square=x,z cap=..`, `atlas:clouds cleared n=.. why=..`, `atlas:clouds switch EdgeClouds=..` | first update, each placement, each clear |
 | `atlas:rings summary tag=periodic|world-quit|status ...` | every 5 min, world quit, `Atlas.Rings.Status` |
 | `atlas:<area> FAULT step=..`, `atlas:rings shape-mismatch switch=.. site=..` | errors (always logged) |
 
@@ -88,19 +90,19 @@ save runs, paged dirty lot held at 0 during the save and put back, RegenImposter
 page-in, not paged runs); hook write on a buffer (jmp rel32, no-ops, no second match); rate limit (20 then counted).
 Result: PASS 34 / 34; P1 29 / 29 and W8192 210 / 210 unchanged.
 
-Not covered offline: the Mono internal-call ABI (positions passed as whole metres to avoid float args), the three
+Not covered offline: the EdgeClouds border placement (C#, no self-check; the `placed n=` line and screenshots check it), the Mono internal-call ABI (positions passed as whole metres to avoid float args), the three
 jumps in the real image, EA's dialog after a refused save, what Apex draws.
 
 ## 6. Claims
 
 | Id | Claim | Tag | Check |
 |---|---|---|---|
-| C-028-1 | Writing `sky+0x840..+0x85F` changes `FogParams` on the next frame | verified statically | queue: `atlas:fog readback ... match` at the far camera |
-| C-028-2 | Returning at the entry of `0xAD9F80` for a lot leaves it without an imposter and EA's next call shows it again | inferred | queue: veto, drop and shown lines, screenshots |
-| C-028-3 | `0xAD9C00` from the show-path context is safe (same thread, same state EA calls it in from `0xADA1C8`) | inferred | queue: no FAULT, no crash over the pan |
-| C-028-4 | A refused save shows EA's error dialog and leaves the save file alone | inferred (s3 docs/353 rule 3) | queue: refuse line, file time unchanged, reload of the earlier save |
-| C-028-5 | `lot+0xBA` held at 0 makes a save copy the stored imposter of a paged lot | verified 021 (`0xAD9730`) | queue: dirty-held line when it applies |
-| C-028-6 | Bridge draws EA's fog | unknown | screenshots, Apex's call |
+| C-029-1 | Writing `sky+0x840..+0x85F` changes `FogParams` on the next frame | verified statically | queue: `atlas:fog readback ... match` at the far camera |
+| C-029-2 | Returning at the entry of `0xAD9F80` for a lot leaves it without an imposter and EA's next call shows it again | inferred | queue: veto, drop and shown lines, screenshots |
+| C-029-3 | `0xAD9C00` from the show-path context is safe (same thread, same state EA calls it in from `0xADA1C8`) | inferred | queue: no FAULT, no crash over the pan |
+| C-029-4 | A refused save shows EA's error dialog and leaves the save file alone | inferred (s3 docs/353 rule 3) | queue: refuse line, file time unchanged, reload of the earlier save |
+| C-029-5 | `lot+0xBA` held at 0 makes a save copy the stored imposter of a paged lot | verified 021 (`0xAD9730`) | queue: dirty-held line when it applies |
+| C-029-6 | Bridge draws EA's fog | unknown | screenshots, Apex's call |
 
 ## 7. Test
 

@@ -1,4 +1,4 @@
-// Rings: EA distance fog set from the ring sizes, the imposter pager (D0 veto) and the paged-lot save guard (docs/028,
+// Rings: EA distance fog set from the ring sizes, the imposter pager (D0 veto) and the paged-lot save guard (docs/029,
 // designs docs/021 §7 and §9, docs/019 §T). Compiled into atlas.asi beside atlas.cpp; starts itself from a static
 // initializer like pagedlots.cpp. Steam 1.67 only (link stamp and image size); every switch off by default.
 //
@@ -33,6 +33,11 @@
 //                         and logged. While a lot is paged, its imposter dirty byte lot+0xBA is held at 0 for the save
 //                         (the rebuild gate 0xAD9730 then copies the stored imposter instead of baking an empty lot) and
 //                         put back after it.
+// [Rings] EdgeClouds=1    script half only: Island Paradise's hidden-island cloud effect (the first name of
+//                         UnchartedIslandMarker.kEffectNames, about 100 m) placed along the D1 / D0 border around the
+//                         camera's square, at most MaxClouds (48) effects, rebuilt when the camera changes square,
+//                         removed at world quit, outside live mode, in map view and on switch-off. A visual only; no
+//                         World_SetUnchartedLot (its radius never shrinks and discovery hands the lot over).
 // [Rings] Verbose=1       one set line per pager update and a fog read-back per minute. Default 0: lines only on change.
 //
 // Log (atlas.log, tags atlas:rings / atlas:fog / atlas:imp / atlas:saveguard): start line with the switches read back,
@@ -75,11 +80,12 @@ static bool Allow(int kind) {
 }
 
 // ---- config ----
-static int g_fogOn, g_impOn, g_guardOn, g_verbose, g_squareM = 512, g_d1Rings = 4;
+static int g_fogOn, g_impOn, g_guardOn, g_verbose, g_squareM = 512, g_d1Rings = 4, g_cloudsOn, g_maxClouds = 48;
 static float g_fogStart, g_fogEnd;
 static char g_ini[MAX_PATH];
 static bool g_fogLive, g_impLive, g_guardLive;  // switch on, shape matched, hooks in
 static bool g_fogOk, g_impHooked;               // what Reread may turn back on
+static bool g_cloudsLive;                       // EdgeClouds: script only (effects), native keeps the switch
 
 static const DWORD kHostStamp = 0x52DEC247, kHostSize = 0x00E5A000;
 static const DWORD kWorldMgrPP = 0x011ECBC4, kLotVtable = 0x01065268;
@@ -578,6 +584,8 @@ static void Str(const void* ms, char* out, size_t cap) {  // EA's MonoString {vt
 static int g_ticks;
 static void Reread() {  // runtime switch-off (and back on) of Fog and ImposterPager
   int fog = (int)GetPrivateProfileIntA("Rings", "Fog", 0, g_ini), imp = (int)GetPrivateProfileIntA("Rings", "ImposterPager", 0, g_ini);
+  int clouds = (int)GetPrivateProfileIntA("Rings", "EdgeClouds", 0, g_ini);
+  if (g_cloudsOn == 1 && (clouds == 1) != g_cloudsLive) { g_cloudsLive = clouds == 1; Log("atlas:clouds switch EdgeClouds=%d", clouds); }
   if (g_fogOk && (fog == 1) != g_fogLive) { g_fogLive = fog == 1; Log("atlas:fog switch Fog=%d", fog); if (!g_fogLive) FogRestore("switch-off"); }
   if (g_impHooked && (imp == 1) != g_impLive) { g_impLive = imp == 1; Log("atlas:imp switch ImposterPager=%d", imp); if (!g_impLive) Commit(6); }
 }
@@ -589,8 +597,16 @@ static int __cdecl IcTick() {
     if (now - g_lastSummary > 300000) { g_lastSummary = now; Summary("periodic"); }
     if (g_verbose && g_fogLive && g_ticks % 3600 == 0 && g_fog.have) FogReadback(g_fog.sky);
   } __except (Fault("fog", "tick", GetExceptionInformation())) { g_fogLive = false; Log("atlas:fog FAULT fog writes off for the session"); }
-  return (g_fogLive ? 1 : 0) | (g_impLive ? 2 : 0) | (g_guardLive ? 4 : 0);
+  return (g_fogLive ? 1 : 0) | (g_impLive ? 2 : 0) | (g_guardLive ? 4 : 0) | (g_cloudsLive ? 8 : 0);
 }
+static int __cdecl IcMaxClouds() { return g_maxClouds; }
+static int __cdecl IcBound(int what) {  // world bounds WM+0xB4 min x, +0xB8 min z, +0xBC max x, +0xC0 max z [verified 021 §8]
+  if (what < 0 || what > 3 || !Readable(kWorldMgrPP, 4)) return 0;
+  DWORD wm = RD(kWorldMgrPP);
+  if (!Readable(wm + 0xB4, 16)) return 0;
+  return (int)floorf(*(const float*)(DWORD_PTR)(wm + 0xB4 + 4 * what));
+}
+static int __cdecl IcD1Rings() { return g_d1Rings; }
 static int __cdecl IcSquareM() { return g_squareM; }
 static void __cdecl IcBegin() { SetClear(&g_build); g_viewers = 0; g_viewerOverflow = false; }
 // metres as int: the Mono internal-call ABI for int is certain, for float it is not checked here
@@ -643,15 +659,18 @@ static DWORD WINAPI Boot(LPVOID) {
   g_impOn = (int)GetPrivateProfileIntA("Rings", "ImposterPager", 0, g_ini);
   g_guardOn = (int)GetPrivateProfileIntA("PagedLots", "SaveGuard", 0, g_ini);
   g_verbose = (int)GetPrivateProfileIntA("Rings", "Verbose", 0, g_ini);
+  g_cloudsOn = (int)GetPrivateProfileIntA("Rings", "EdgeClouds", 0, g_ini);
+  g_maxClouds = (int)GetPrivateProfileIntA("Rings", "MaxClouds", 48, g_ini);
+  if (g_maxClouds < 1 || g_maxClouds > 256) g_maxClouds = 48;
   g_squareM = (int)GetPrivateProfileIntA("Rings", "SquareM", 512, g_ini);
   g_d1Rings = (int)GetPrivateProfileIntA("Rings", "D1Rings", 4, g_ini);
   if (g_squareM < 64 || g_squareM > 4096) g_squareM = 512;
   if (g_d1Rings < 1 || g_d1Rings > 64) g_d1Rings = 4;
   g_fogStart = (float)((g_d1Rings - 1) * g_squareM); g_fogEnd = (float)(g_d1Rings * g_squareM);
   char head[200];
-  _snprintf(head, sizeof head, "atlas:rings start version %d Fog=%d ImposterPager=%d SaveGuard=%d Verbose=%d SquareM=%d D1Rings=%d fog %.0f-%.0f m",
-            RINGS_VERSION, g_fogOn, g_impOn, g_guardOn, g_verbose, g_squareM, g_d1Rings, g_fogStart, g_fogEnd);
-  if (g_fogOn != 1 && g_impOn != 1 && g_guardOn != 1) { Log("%s: off", head); return 0; }
+  _snprintf(head, sizeof head, "atlas:rings start version %d Fog=%d ImposterPager=%d SaveGuard=%d EdgeClouds=%d MaxClouds=%d Verbose=%d SquareM=%d D1Rings=%d fog %.0f-%.0f m",
+            RINGS_VERSION, g_fogOn, g_impOn, g_guardOn, g_cloudsOn, g_maxClouds, g_verbose, g_squareM, g_d1Rings, g_fogStart, g_fogEnd);
+  if (g_fogOn != 1 && g_impOn != 1 && g_guardOn != 1 && g_cloudsOn != 1) { Log("%s: off", head); return 0; }
   const BYTE* img = (const BYTE*)GetModuleHandleA(NULL);
   const BYTE* nt = img + *(const LONG*)(img + 0x3C);
   DWORD stamp = *(const DWORD*)(nt + 8), size = *(const DWORD*)(nt + 0x50);
@@ -671,10 +690,12 @@ static DWORD WINAPI Boot(LPVOID) {
   }
   g_fogLive = g_fogOk = fogShape;
   g_impHooked = g_impLive;
-  Log("%s shape %d/%d self-check PASS: fog %s, pager %s, saveguard %s", head, g_shapeOk, g_shapeAll,
-      g_fogLive ? "on" : g_fogOn == 1 ? "SKIP" : "off", g_impLive ? "on" : g_impOn == 1 ? "SKIP" : "off", g_guardLive ? "on" : g_guardOn == 1 ? "SKIP" : "off");
+  g_cloudsLive = g_cloudsOn == 1;
+  Log("%s shape %d/%d self-check PASS: fog %s, pager %s, saveguard %s, clouds %s", head, g_shapeOk, g_shapeAll,
+      g_fogLive ? "on" : g_fogOn == 1 ? "SKIP" : "off", g_impLive ? "on" : g_impOn == 1 ? "SKIP" : "off", g_guardLive ? "on" : g_guardOn == 1 ? "SKIP" : "off",
+      g_cloudsLive ? "on" : "off");
   if (g_fogLive) Log("atlas:fog apex=%s: we set EA's fog inputs only; what the bridge draws is Apex's (look job screenshots)", GetModuleHandleA("ApexRadiance.asi") ? "present" : "absent");
-  if (!g_fogLive && !g_impLive && !g_guardLive) return 0;
+  if (!g_fogLive && !g_impLive && !g_guardLive && !g_cloudsLive) return 0;
   // the script host's domain exists once Mono is up (host = [0x11EE514], domain at +0xAC4); same wait as pagedlots.cpp
   for (int i = 0; i < 1200; i++, Sleep(500)) {
     DWORD host = Readable(0x011EE514, 4) ? RD(0x011EE514) : 0;
@@ -687,7 +708,9 @@ static DWORD WINAPI Boot(LPVOID) {
     { "Atlas.RingsNative::Lot", (const void*)IcLot }, { "Atlas.RingsNative::Commit", (const void*)IcCommit },
     { "Atlas.RingsNative::Quit", (const void*)IcQuit }, { "Atlas.RingsNative::Summary", (const void*)IcSummary },
     { "Atlas.RingsNative::Say", (const void*)IcSay }, { "Atlas.RingsNative::SaveBlock", (const void*)IcSaveBlock },
-    { "Atlas.RingsNative::RegenOwed", (const void*)IcRegenOwed }, { "Atlas.RingsNative::Count", (const void*)IcCount } };
+    { "Atlas.RingsNative::RegenOwed", (const void*)IcRegenOwed }, { "Atlas.RingsNative::Count", (const void*)IcCount },
+    { "Atlas.RingsNative::MaxClouds", (const void*)IcMaxClouds }, { "Atlas.RingsNative::D1Rings", (const void*)IcD1Rings },
+    { "Atlas.RingsNative::Bound", (const void*)IcBound } };
   for (int i = 0; i < (int)(sizeof kIcs / sizeof kIcs[0]); i++) ((void(__cdecl*)(const char*, const void*))(DWORD_PTR)0x00E82550)(kIcs[i].name, kIcs[i].fn);
   Log("atlas:rings icalls %d registered", (int)(sizeof kIcs / sizeof kIcs[0]));
   return 0;
