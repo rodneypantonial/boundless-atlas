@@ -84,9 +84,9 @@ namespace Atlas
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern uint BornExpect(ulong lotId, int what);
         // page-in from the world file through loader A's dispatch: 1 = in flight (LoadAStep each tick), else the final code
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int BornBegin(ulong lotId, ulong gameGuid, string world, int tickBaseUs, int maxPerTick);
-        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int BornDone(ulong lotId, int rc);
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int BornDone(ulong lotId, int rc, int censusOk);
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int BornGate();
-        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int BornSave(string saveId, string world, ulong gameGuid, long clockTicks);
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int BornSave(int op, string saveId, string world, ulong gameGuid, long clockTicks);
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int BornOpen(string saveId, string world, ulong gameGuid, long clockTicks);
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int BornMark(int op, ulong lotId, uint objects, uint census, uint worth);
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int BornQuit();
@@ -141,7 +141,7 @@ namespace Atlas
                 {
                     PagedLots.RunQueued();
                     if (n % 300 == 0) Oop.NoticeIfNeeded(); // a host loss in play
-                    if (n % 100 == 0) Born.Tick();
+                    Born.Tick();                               // paced on Native.Micros inside; Edit Town and build mode at once
                     if (++n % 3 == 0)
                     {
                         int cmd = Native.Poll();

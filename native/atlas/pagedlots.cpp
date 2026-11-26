@@ -603,7 +603,7 @@ static int In(u64 guid, const char* world, int mode) {
   Log("p1 time in: file %.2f open %.2f table %.2f load %.2f (begin %.2f create %.2f end %.2f, ea %.2f) names %.2f scene %.2f ms; %d objects, list %lu B, script %lu B",
       tFile, tOpen, tTable, tLoad, g_tBegin, tLoad - g_tBegin - g_tEnd, g_tEnd, tEa, tNames, tScene, (int)h.objectCount, g_lastList, g_lastScript);
   if (!(r & 1) || !ctxOk) return -20;
-  if (g_bornReq) return after > 0 ? 0 : -21;   // born: the script half compares the census with the vanilla one
+  if (g_bornReq) return after == (int)h.objectCount ? 0 : -21;   // born: the lot was empty (-7 above), so all or nothing
   return after - before == (int)h.objectCount ? 0 : -21;
 }
 
@@ -674,7 +674,7 @@ static int Inspect() {
     DWORD lot = RD(p);
     if (!lot || RD(lot) != kLotVtable) continue;
     lots++; groups += RB(lot + 0x75); layers += RD(lot + 0x2D0) != 0;
-    if (VT(lot, 0x24) != aLotLoad || VT(lot, 0x28) != aLotSave) hooked++;
+    if ((VT(lot, 0x24) != aLotLoad && VT(lot, 0x24) != (DWORD)(DWORD_PTR)BornThunk) || VT(lot, 0x28) != aLotSave) hooked++;
   }
   Log("p1 inspect: %d nodes in the world list, %d plain lots, %d with a script object group (lot+0x75), %d with an object layer, %d with a foreign load/save slot", nodes, lots, groups, layers, hooked);
   g_step = "inspect io set";
