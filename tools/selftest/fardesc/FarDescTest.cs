@@ -5,14 +5,14 @@ using Atlas;
 // Offline self-check of mods/atlas/src/FarDescCore.cs (docs/045 MH-0..MH-9): facet rows, the superset filter (never
 // rejects a row the site's own test accepts), the rejection draw (exact odds on every small pool, frequency on a large
 // one: C-045-6), the related set and far groups, the record frame, the move gate, the closed forms, reason texts.
-static class FarDescTest
+static partial class FarDescTest
 {
     static int sChecks, sFails;
     static void Check(bool ok, string what) { sChecks++; if (!ok) { sFails++; if (sFails < 40) Console.WriteLine("FAIL " + what); } }
 
     static int Main()
     {
-        Facets(); Filter(); PickExact(); PickFrequency(); PickCounts(); Related(); RecordFrame(); Gate(); Closed(); Texts(); Species();
+        Facets(); Filter(); PickExact(); PickFrequency(); PickCounts(); Related(); RecordFrame(); Gate(); Closed(); Texts(); Species(); Townie(); Career(); Demo();
         Console.WriteLine("fardesc selftest: " + (sFails == 0 ? "PASS" : "FAIL") + " (" + sChecks + " checks, " + sFails + " failed)");
         return sFails == 0 ? 0 : 1;
     }

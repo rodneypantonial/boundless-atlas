@@ -295,6 +295,7 @@ namespace Atlas
                 mEdgeA.Add(ia); mEdgeB.Add(ib); mEdgeKind.Add(kind);
             }
 
+            // pin-rules begin (Graph.Compute; FarDescSites.kPinRulesHash)
             // Fills reason[i] (kOk = far) and group[i] (far group number, -1 resident). maxGroupSims: a larger far group
             // stays resident (kRGroupTooBig). Returns the number of far groups.
             public int Compute(int maxGroupSims, int[] reason, int[] group)
@@ -348,6 +349,7 @@ namespace Atlas
                 }
                 return groups;
             }
+            // pin-rules end
         }
 
         // ---- store record frame (docs/045 §3.8) ----

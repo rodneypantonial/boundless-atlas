@@ -408,6 +408,7 @@ namespace Atlas
 
         // ---- MH-2: related set R, far groups, pin reasons ----
 
+        // pin-rules begin (Special, HasInventory; FarDescSites.kPinRulesHash, tools/selftest/fardesc/run.ts)
         static bool Special(Household h)
         {
             return h.IsSpecialHousehold || h.IsServiceNpcHousehold || h.IsTouristHousehold || h.IsPreviousTravelerHousehold || h.IsPetHousehold
@@ -426,6 +427,7 @@ namespace Atlas
             catch (Exception) { return true; }  // unknown: keep resident
             return false;
         }
+        // pin-rules end
 
         static SimDescription GenSim(Genealogy g)
         {
@@ -442,6 +444,7 @@ namespace Atlas
             public Dictionary<ulong, SimDescription> Desc = new Dictionary<ulong, SimDescription>();
         }
 
+        // pin-rules begin (Compute; FarDescSites.kPinRulesHash, tools/selftest/fardesc/run.ts)
         // One R pass over EA's roots (sim thread, no yield). null when the active household is unknown (all resident).
         static Pass Compute()
         {
@@ -502,6 +505,7 @@ namespace Atlas
             p.Groups = p.G.Compute(sMaxGroup, p.Reason, p.Group);
             return p;
         }
+        // pin-rules end
 
         // Shadow pass (all modes but off): sizes of R by rule, far Sims and groups; one line per sim hour.
         public static string Shadow()
@@ -774,6 +778,7 @@ namespace Atlas
             if (act == null) return FarDescCore.kRUnknown;
             foreach (Household h in gc.Hh)
             {
+                // pin-rules begin (Evict re-check)
                 // re-checked now, never trusted from the pass (it may be older than earlier moves)
                 if (h == act) return FarDescCore.kRHousehold;
                 if (Special(h)) return FarDescCore.kRSpecial;
@@ -788,6 +793,7 @@ namespace Atlas
                     ulong[] row = new ulong[8]; FarDescCore.Pack(FacetsOf(d, h), row, 0); facets.AddRange(row);
                 }
             }
+            // pin-rules end
             bool wasInMove = sInMove;
             RelGuard guard = RelGuard.Take();  // EA walks over the relationship dictionaries do not throw after our changes
             sInMove = true;
@@ -1137,6 +1143,22 @@ namespace Atlas
             }
             return far;
         }
+
+        // site helpers (FarDescSites*.cs): the stored Sims' ids and household keys in store order, one facet row by id
+        internal static List<ulong> FarSimIds() { return new List<ulong>(sFacetRow.Keys); }
+        internal static List<ulong> FarHouseholdKeys() { return new List<ulong>(sHhGroup.Keys); }
+        internal static bool FacetOf(ulong id, out FarDescCore.Facets f)
+        {
+            int row; f = new FarDescCore.Facets();
+            if (!sFacetRow.TryGetValue(id, out row)) return false;
+            ulong[] w = new ulong[8];
+            for (int i = 0; i < 8; i++) w[i] = sFacetWords[row * 8 + i];
+            f = FarDescCore.Unpack(w, 0);
+            return true;
+        }
+        internal static int SiteIndex(string key) { return Array.IndexOf(kPickSites, key); }
+        internal static void Count(string counter) { Inc(counter); }
+        internal static void Count(string counter, long n) { Inc(counter, n); }
 
         // Loads the stored Sim's group if needed; the Sim, or null when it cannot come back now
         internal static SimDescription LoadFar(ulong id)

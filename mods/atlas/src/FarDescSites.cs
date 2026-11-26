@@ -26,6 +26,12 @@ namespace Atlas
         // no Sim object, no role, no property, is in no special household, and its group has no relationship,
         // genealogy, coworker or boss edge to a resident Sim (FarDesc.Compute pins all of those). EA's rule read in the
         // decompile [inferred per site; docs/045 §8 table]. Changing any of those pin rules reopens these sites.
+        // Fingerprint of the pin rules every covered site relies on (regions marked "pin-rules" in FarDesc.cs and
+        // FarDescCore.cs: Special, HasInventory, Compute, the Evict re-check, Graph.Compute). The offline self-test
+        // (tools/selftest/fardesc/run.ts) fails when they change: re-review kProven and the swapped sites (townie pools:
+        // a stored Sim's household has no home lot and is not special, so it is a townie household), then update this.
+        internal const string kPinRulesHash = "0a9341d3b973fa1c:4";
+
         internal static readonly string[][] kProven = {
             new string[] { "Athletic.FindSoccerOpponentAndSetSkill", "TournamentManagement.GetWeightedOpponents: Sim objects only" },
             new string[] { "LogicSkill.FindSuitableChessRankOpponent", "TournamentManagement.GetWeightedOpponents: Sim objects only" },
@@ -67,6 +73,7 @@ namespace Atlas
         internal static void Apply()
         {
             foreach (string[] pr in kProven) FarDesc.Proven(pr[0]);
+            FarDescSitesTownie.Apply(); FarDescSitesCareer.Apply(); FarDescSitesDemo.Apply();
             Type sa = typeof(StoryAction), cp = typeof(StoryProgressionService.StoryActionCreationParams);
             Type sdPred = sa.GetNestedType("SimDescriptionPredicate", BindingFlags.NonPublic | BindingFlags.Public);
             Type hhPred = sa.GetNestedType("HouseholdPredicate", BindingFlags.NonPublic | BindingFlags.Public);
