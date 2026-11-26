@@ -491,3 +491,11 @@ Groups: 1 log, 2 p1, 3 oop, 4 freeze, 5 rebase, 6 rings, 7 seed. Self-checks unc
 W8192 212, rings 41, rebase 195, physics 14; script self-tests freeze 202, savebracket 17, seedsims 53333). Not proven in
 the game yet: one smoke-on run (s3 queue `atlas-main-smoke-1126`, which now waits for `paged lots: probe on` before its
 first `reflect_call`). Staged: s3 `game-copy/atlas-main5/` and `game-copy/mod-sets/atlas-main5/`.
+
+**Harness flags (same day, still 0.3.10).** `AtlasNative.Groups()` answers `probe` (Registered exists) and one flag per
+group (`log`, `p1`, `oop`, `freeze`, `rebase`, `rings`, `seed`); `PagedLots.State()` carries `native` (= p1). Every s3
+Atlas job polls its feature's flag before its first `reflect_call` that reaches native code (s3 queues repinned to
+`game-copy/atlas-main5/`). Asking is safe from the first second: `Has` never calls a group that is not registered.
+
+**Version clash.** `feature/born-paged-1126` also calls itself 0.3.10. Main took 0.3.10 for this fix, so the born-paged
+merge renumbers to 0.3.11 (its start line, queue version regexes and regex cases with it).

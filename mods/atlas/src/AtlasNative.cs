@@ -36,6 +36,18 @@ namespace Atlas
             return sProbe < 0 ? "atlas.asi internal calls absent (no atlas.asi, not Steam 1.67, or registered too late)" : "group " + group + " internal calls not registered (switch off or no script domain)";
         }
 
+        // For the harness (reflect_call): one flag per group; jobs poll their feature's flag before their first call.
+        // Safe from the first second: Has never calls a group that is not registered.
+        public static System.Collections.Generic.Dictionary<string, object> Groups()
+        {
+            System.Collections.Generic.Dictionary<string, object> r = new System.Collections.Generic.Dictionary<string, object>();
+            r["log"] = Has(kLog);
+            r["probe"] = sProbe > 0; // Registered itself answered (atlas.asi on Steam 1.67)
+            r["p1"] = Has(kP1); r["oop"] = Has(kOop); r["freeze"] = Has(kFreeze);
+            r["rebase"] = Has(kRebase); r["rings"] = Has(kRings); r["seed"] = Has(kSeed);
+            return r;
+        }
+
         public static void Say(string line) { if (Has(kLog)) { try { Log(line); } catch (Exception) { } } }
     }
 }
