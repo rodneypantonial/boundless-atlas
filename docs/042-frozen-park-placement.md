@@ -4,7 +4,7 @@ Build of the frozen park (docs/022 §6.3 step 4, docs/030 G-202, row 7 of the de
 region-independent part of RG-3, the placement file with its cold-load re-apply (docs/022 §6.3 step 3, G-203). Code:
 `mods/atlas/src/Park.cs`, `ParkCore.cs`, a few lines in `Freeze.cs` / `FreezeCore.cs`, the native switches and the
 placement call group (group 8, four calls) in `native/atlas/freeze.cpp` (version 3). Freeze script version
-`0.2.1-fz2`, park `0.2.0-pk2` (after the rule review of 2026-11-26: 11 major, 9 minor fixed, §12). Built and
+`0.2.1-fz2`, park `0.3.0-pk3` (after the rule review of 2026-11-26: 11 major, 9 minor fixed, §12; travel-save damage guard, §13). Built and
 self-checked offline; **no game run**. Steam 1.67 only (the FZ-1 gate).
 
 Tags: **[verified]** read in this pass in the local Steam 1.67 script decompile (line numbers of that decompile);
@@ -78,7 +78,8 @@ description, no household, a household that is not the active one, or a Sim obje
 - **SaveBracket gate `park`, order 5** (free; gates in use: 10 rings, 20 rebase, 30 oop, 35 born-paged on its branch).
   Every parked Sim goes through the adopt step, then its live values must equal what the park set; else the save is
   refused with `kRefuseCode` (EA's save failed dialog) and `atlas:park save-refused sim <id>: <what>` says why. A travel
-  save cannot be refused: logged as `save-unrefusable`. The gate also keeps the save-as name (`LoadSaveFileInfo.ID`)
+  save cannot be refused: logged as `save-unrefusable`, then closed by the forced restore of §13. A normal save is
+  also refused while travel-save damage is pending (`damage-pending`, §13). The gate also keeps the save-as name (`LoadSaveFileInfo.ID`)
   for the placement key.
 - **SaveBracket handler `park`, order 15** (free; orders in use: handlers 10 loader A, 20 freeze, 40 seed). Pre runs
   before freeze's Pre, so every Sim is unparked before its hold is released (each value read back); Post runs after
@@ -88,8 +89,8 @@ description, no household, a household that is not the active one, or a Sim obje
   `ReleaseCore("save")` and `Park.AfterRehold`. [offline: handler order in the SaveBracket self-check]
 - **Placement file (RG-3 slice, `Placement=1`).** `<game guid>-<FNV-1a 32 of the save id>.place.jsonl`
   (`ParkCore.PlaceKey`, keyed by both as the born-paged sidecar is, so two saves of one game never share a file).
-  Written in the same Post after a save with result 0: a header (file version 2, world file, save id, game clock) and
-  one line per held Sim (id, region, leave time, park flag); no Sim data, nothing in the `.sims3`. A save with nobody
+  Written in the same Post after a save with result 0: a header (file version 3, world file, save id, game clock) and
+  one line per held Sim (id, region, leave time, park flag; travel-save damage codes and vanilla values, §13); no Sim data, nothing in the `.sims3`. A save with nobody
   held deletes the file. At a load it is used only when world, save id and game clock equal the header
   (`ParkCore.PlaceRead`): a later save without the mod, or an older save of the same game, gives `stale`, another save
   `save`, and the file is ignored. Temp files a crash left are swept at boot. The calls are their own group (8):
@@ -116,11 +117,12 @@ the queue Sims are not near an age-up.
 
 ## 6. Log (atlas.log)
 
-`atlas:park on 0.2.0-pk2 (...)` startup; `RESULT PASS queued`, `RESULT PASS park sim <id> (<name>): hidden flags ...`,
+`atlas:park on 0.3.0-pk3 (...)` startup; `RESULT PASS queued`, `RESULT PASS park sim <id> (<name>): hidden flags ...`,
 `RESULT PASS|FAIL unpark sim <id> (<why>): parked <h> h, ... drift <m> m, guard hits insert N lod N aging N rehide N
 refoot N`; `RESULT REFUSED park sim <id>: <why>`; `ERROR <step> sim <id>`; `save unparked N` / `parked again k/N`;
 `drift`, `restore-miss`, `overlap`, `rehide`, `refoot`, `repie`, `redecay`, `reaut`, `aging-readd`, `selected`, `scope`,
-`gone-dropped`, `save-refused`, `save-unrefusable`, `save-flag reset`, `wish dropped`, `quit`, `off: hooks n/m`;
+`gone-dropped`, `save-refused`, `save-unrefusable`, `travel-damage`, `damage-repaired`, `damage-repair-failed`,
+`damage-wait`, `damage dropped`, `damage list full`, `save-flag reset`, `wish dropped`, `quit`, `off: hooks n/m`;
 `atlas:place write ... rc=`, `atlas:place load key=... status=ok|none|stale|world|save|format|version|refused sims=N`,
 `atlas:place off: <why>`, `atlas:place swept N temp files`; test probes `atlas:park probe select|social ...`.
 `Atlas.Park.Command("status")`: every counter. `Atlas.Park.State()` for the harness. Native: `atlas:freeze native 3 on
@@ -129,10 +131,11 @@ refoot N`; `RESULT REFUSED park sim <id>: <why>`; `ERROR <step> sim <id>`; `save
 
 ## 7. Self-checks
 
-- Offline `node tools/selftest/park/run.ts`: 43 checks (since the review: save-id key and `save` refusal) (refusal order over all 256 flag combinations: selected,
+- Offline `node tools/selftest/park/run.ts`: 64 checks (since the review: save-id key and `save` refusal; since §13:
+  21 travel-damage checks) (refusal order over all 256 flag combinations: selected,
   unknown scope or another household never pass; safe point; hidden-flag defer incl. `FadeIn` while parked; placement
   round trip, stale, world, version, format, count, park flag, name cleaning, the 64-line worst case fits the native
-  buffer, which first failed at 8 KB and was raised to 16 KB). PASS.
+  buffer, which first failed at 8 KB and was raised to 16 KB, then to 32 KB for 64 damage lines). PASS.
 - `node tools/selftest/savebracket/run.ts`: 18 checks incl. park at order 15 between loader A and freeze. PASS.
 - `node tools/selftest/freeze/run.ts`: 444 checks (4 new: the aging-due rule of §5.1). PASS.
 - In game at boot: `HiddenFlags.Model` value, the three reflected fields, the core rules (6 checks).
@@ -172,6 +175,7 @@ call sites.
 | C-042-6 | NPC autonomy does not target a Sim whose pie menu is off | [inferred] | queue: `insert` count and the partner's actions |
 | C-042-7 | A social aimed at a parked Sim ends when its partner insert is refused, and the NPC's queue drains | [inferred] | queue: inserts job, `probeNpcQueue` 0 within 120 sim-minutes |
 | C-042-8 | The Sim does not run between the save's Pre and Post, so the re-park needs no safe point | [inferred] | queue: save job `parked again 1/1` |
+| C-042-9 | After the forced restore of a travel save no park value reaches the `.sims3`, or the damage is named and repaired at the next load | [offline] codes, file fields, repair direction; [inferred] in game | needs a travel job (none yet: the queue has no EA travel step); `travel-damage` is forbidden in every job |
 
 ## 11. Open
 
@@ -191,3 +195,34 @@ decision (§5.1); queue jobs for refused inserts (NPC social), the selected-Sim 
 tick or load; the wish dropped with its hold; the wish keeps its save's clock; no empty placement file, temp files
 swept at boot; overlap count at unpark; reload and no-mod run only after a passing save job; the check armed at the
 cold re-hold; PLAN and s3 docs/TESTING.md lines.
+
+## 13. Travel saves: forced restore and the damage guard (2026-11-26)
+
+A travel save cannot be refused (`SaveBracket`: the gate gets no `LoadSaveFileInfo`), so a `restore-miss` there
+would put park state into the `.sims3`. Closed in three steps:
+
+1. **Forced restore at the travel Pre.** `SavePreBoxed(kind, travelling)`: after the normal unpark (also when it
+   threw), `TravelRestore` writes every recorded vanilla value again directly: hidden flags (own write, past the
+   hook), pie menu, footprint (enable or disable to the recorded value), the autonomy-disabled count (EA's
+   increment / decrement steps, the field itself only when 32 steps do not reach it), and each motive's decay. Then
+   all are read back (`ParkCore.Damage`). Counter `travel forced`.
+2. **What still differs is damage.** `atlas:park travel-damage sim <id> (<kind>): <codes>` with the reason codes in a
+   fixed order: `hidden`, `pie`, `footprint`, `autonomy`, `decay.<motive>.<vanilla 0|1>` (an unreadable Sim gives
+   the first four). The entry (codes plus the vanilla hidden flags, pie, footprint, autonomy count) becomes a save-guard
+   source: the gate refuses every normal save of that game (`save-refused ... damage-pending`) until the entry is
+   repaired, and the park refuses to park that Sim again (its live values are not vanilla). The entry also goes into
+   the placement line (file version 3: `dmg`, `h0`, `p0`, `f0`, `a0`; a damaged Sim no longer held gets a
+   repair-only line, region `damage`, never held again at the load). Kept across quit (it names a `.sims3` already
+   written), at most 64, dropped when repaired; `State()` keys `damage`, `travelForced`, `travelDamage`,
+   `damageRepaired`.
+3. **Repair at the load (clean-up-our-damage-on-load).** At the next world load (never in the session that wrote the
+   damage, whose `.sims3` is on disk already), and on later minute ticks for a Sim not instantiated yet
+   (`damage-wait`), the codes are undone in the park's own direction only (`ParkCore.RepairLeft`): the hidden bits
+   the park added are cleared, pie menu back on when vanilla was on, footprint back on when vanilla was on, the
+   autonomy steps above the vanilla count, decay back on for `decay.<m>.1`; never a value EA could have set itself.
+   Read back; all gone gives `damage-repaired` and lifts the guard, else `damage-repair-failed` and the guard stays.
+   A cold load gets the entry from the placement file (when the file belongs to that load, §5).
+
+Limits [inferred]: a damaged Sim that stays home while the household travels has no Sim object in the destination
+world, so normal saves there stay refused until a world with that Sim loads (the safe side: no save can carry the
+damage further without a repair). No game run yet; the queue has no EA travel step (C-042-9).

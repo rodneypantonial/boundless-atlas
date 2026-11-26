@@ -23,7 +23,7 @@
 extern const int g_verFz = FZ_VERSION;  // atlas.cpp start line
 
 static const DWORD kFzHostStamp = 0x52DEC247, kFzHostSize = 0x00E5A000;  // TS3W.exe Steam 1.67 (same as pagedlots.cpp)
-static const int kFzPlaceMax = 16384;  // ParkCore.kPlaceMaxBytes
+static const int kFzPlaceMax = 32768;  // ParkCore.kPlaceMaxBytes
 
 static wchar_t g_fzDir[MAX_PATH], g_fzRoot[MAX_PATH];
 static int g_fzOn, g_fzVerbose, g_fzPark, g_fzWait, g_fzPlace, g_fzLen;

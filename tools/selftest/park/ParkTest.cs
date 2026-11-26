@@ -4,7 +4,7 @@ using Atlas;
 
 // Offline self-check of mods/atlas/src/ParkCore.cs (docs/042): the refusal order (selected and unknown scope never
 // parked), the safe point, the hidden-flag defer rule, and the RG-3 placement file (round trip, stale, world, version,
-// format, limits).
+// format, limits) and the travel-save damage (codes, the place-line fields, the load repair direction).
 static class ParkTest
 {
     static int sChecks, sFails;
@@ -16,6 +16,7 @@ static class ParkTest
         SafePoint();
         HiddenRule();
         PlaceFile();
+        TravelDamage();
         Console.WriteLine("park selftest: " + (sFails == 0 ? "PASS" : "FAIL") + " (" + sChecks + " checks, " + sFails + " failed)");
         return sFails == 0 ? 0 : 1;
     }
@@ -82,7 +83,7 @@ static class ParkTest
         Check(r.Count == 2 && r[1].Sim == 42 && r[1].Region == "debug" && r[1].Left == 99 && !r[1].Parked, "line 2 back");
         Check(ParkCore.PlaceRead(text, "SunsetValley.world", "Slot 3", 7000001, out r) == "stale" && r.Count == 0, "another game clock: stale, nothing used");
         Check(ParkCore.PlaceRead(text, "Bridgeport.world", "Slot 3", 7000000, out r) == "world" && r.Count == 0, "another world: ignored");
-        Check(ParkCore.PlaceRead(text.Replace("{\"v\":2,", "{\"v\":3,"), "SunsetValley.world", "Slot 3", 7000000, out r) == "version", "newer file version");
+        Check(ParkCore.PlaceRead(text.Replace("{\"v\":3,", "{\"v\":4,"), "SunsetValley.world", "Slot 3", 7000000, out r) == "version", "newer file version");
         Check(ParkCore.PlaceRead(text.Replace(",\"n\":2}", ",\"n\":3}"), "SunsetValley.world", "Slot 3", 7000000, out r) == "format" && r.Count == 0, "count mismatch (cut file)");
         Check(ParkCore.PlaceRead(text.Replace("\"park\":1", "\"park\":7"), "SunsetValley.world", "Slot 3", 7000000, out r) == "format", "bad park flag");
         Check(ParkCore.PlaceRead(text.Replace("\"sim\":\"42\"", "\"sim\":\"0\""), "SunsetValley.world", "Slot 3", 7000000, out r) == "format", "sim id 0");
@@ -106,5 +107,60 @@ static class ParkTest
         for (int i = 0; i < ParkCore.kPlaceMaxLines; i++) { ParkCore.Place p = new ParkCore.Place(); p.Sim = ulong.MaxValue; p.Region = new string('r', 200); p.Left = long.MaxValue; p.Parked = true; big.Add(p); }
         string bt = ParkCore.PlaceText(new string('w', 200), new string('s', 200), long.MaxValue, big);
         Check(bt.Length <= ParkCore.kPlaceMaxBytes, "64 lines with the longest names fit the native buffer (" + bt.Length + ")");
+    }
+
+    // docs/042 §13: a travel save cannot be refused; what the forced restore leaves is named, carried in the place line
+    // and repaired at the next load in the park's own direction only
+    static void TravelDamage()
+    {
+        Dictionary<int, bool> d0 = new Dictionary<int, bool>(), same = new Dictionary<int, bool>(), off = new Dictionary<int, bool>();
+        d0[7] = true; d0[-3] = false; d0[12] = true;
+        same[7] = true; same[-3] = false; same[12] = true;
+        off[7] = false; off[-3] = false; off[12] = true;
+        Check(ParkCore.Damage(4, 4, false, false, true, true, true, 2, 2, d0, same) == "", "all restored: no damage");
+        string all = ParkCore.Damage(4, 5, false, true, true, true, false, 2, 3, d0, off);
+        Check(all == "hidden pie footprint autonomy decay.7.1", "every field left: codes in the fixed order (" + all + ")");
+        Check(ParkCore.Damage(0, 0, false, false, false, true, false, 0, 0, d0, same) == "", "no routing component: footprint not judged");
+        Dictionary<int, bool> neg = new Dictionary<int, bool>(same); neg[-3] = true;
+        Check(ParkCore.Damage(0, 0, false, false, false, false, false, 0, 0, d0, neg) == "decay.-3.0", "negative motive key and vanilla off");
+        Check(ParkCore.HasCode("hidden pie", "pie") && !ParkCore.HasCode("hidden pie", "pi") && !ParkCore.HasCode("", "pie") && !ParkCore.HasCode(null, "pie"), "code match is whole-word");
+        Dictionary<int, bool> dc = ParkCore.DecayCodes("hidden decay.7.1 decay.-3.0 decay.x.1 decay.9.2 decay.5");
+        Check(dc.Count == 2 && dc[7] && !dc[-3], "decay codes parsed, malformed ones ignored");
+
+        // load repair: only the park's direction
+        Check(ParkCore.HiddenRepair(1, 0) == 0 && ParkCore.HiddenRepair(3, 0) == 2, "hidden: the Model bit the park added is cleared, other bits kept");
+        Check(ParkCore.HiddenRepair(1, 1) == 1, "hidden: Model kept when it was vanilla");
+        Check(ParkCore.AutRepairSteps(3, 1) == 2 && ParkCore.AutRepairSteps(1, 1) == 0 && ParkCore.AutRepairSteps(0, 1) == 0 && ParkCore.AutRepairSteps(5, -1) == 0, "autonomy: only steps above the vanilla count");
+        Dictionary<int, bool> live = new Dictionary<int, bool>(); live[7] = false; live[-3] = true;
+        Check(ParkCore.RepairLeft("hidden pie footprint autonomy decay.7.1 decay.-3.0", 1, 0, true, false, true, false, true, 2, 1, live) == "hidden pie footprint autonomy decay.7.1",
+            "before the repair every park-direction code is left");
+        live[7] = true;
+        Check(ParkCore.RepairLeft("hidden pie footprint autonomy decay.7.1 decay.-3.0", 0, 0, false, false, true, true, true, 1, 1, live) == "", "after the repair nothing is left (decay.-3.0 is never ours to fix)");
+        Check(ParkCore.RepairLeft("pie", 1, 0, true, true, true, false, true, 5, 0, live) == "", "a code is judged alone: pie vanilla on stays, other fields not judged");
+        Check(ParkCore.RepairLeft("autonomy", 0, 0, false, false, true, true, true, 0, 2, live) == "", "autonomy below vanilla is not the park's direction");
+
+        // the place line carries it; a line without damage stays as in version 2
+        ParkCore.Place a = new ParkCore.Place(); a.Sim = 99; a.Region = "travel"; a.Left = 5; a.Parked = true;
+        a.Dmg = "hidden autonomy decay.-3.0"; a.H0 = 4294967294; a.P0 = true; a.F0 = true; a.A0 = 2;
+        ParkCore.Place b = new ParkCore.Place(); b.Sim = 100; b.Region = "R1"; b.Left = 6; b.Parked = true;
+        string t = ParkCore.PlaceText("w.world", "Slot", 11, new List<ParkCore.Place>(new ParkCore.Place[] { a, b }));
+        List<ParkCore.Place> r;
+        Check(ParkCore.PlaceRead(t, "w.world", "Slot", 11, out r) == null && r.Count == 2, "damage line round trip reads");
+        Check(r.Count == 2 && r[0].Dmg == a.Dmg && r[0].H0 == a.H0 && r[0].P0 && r[0].F0 && r[0].A0 == 2 && r[1].Dmg == "" && !r[1].P0 && r[1].A0 == 0, "damage fields round trip, the clean line has none");
+        Check(t.IndexOf("\"dmg\"", StringComparison.Ordinal) == t.LastIndexOf("\"dmg\"", StringComparison.Ordinal), "only the damaged Sim's line has the fields");
+        Check(ParkCore.PlaceRead(t.Replace("\"a0\":2", "\"a0\":-1"), "w.world", "Slot", 11, out r) == "format" && r.Count == 0, "negative vanilla autonomy count refused");
+        Check(ParkCore.PlaceRead(t.Replace(",\"p0\":1", ""), "w.world", "Slot", 11, out r) == "format", "a damage line missing a vanilla value refused");
+        Check(ParkCore.PlaceRead(t.Replace("{\"v\":3,", "{\"v\":2,"), "w.world", "Slot", 11, out r) == "version", "a version 2 file is ignored");
+
+        // the native buffer holds 64 damage lines of the longest fields
+        List<ParkCore.Place> big = new List<ParkCore.Place>();
+        for (int i = 0; i < ParkCore.kPlaceMaxLines; i++)
+        {
+            ParkCore.Place p = new ParkCore.Place(); p.Sim = ulong.MaxValue; p.Region = new string('r', 200); p.Left = long.MinValue; p.Parked = true;
+            p.Dmg = new string('d', 1000); p.H0 = uint.MaxValue; p.P0 = true; p.F0 = true; p.A0 = int.MaxValue; big.Add(p);
+        }
+        string bt = ParkCore.PlaceText(new string('w', 200), new string('s', 200), long.MinValue, big);
+        Check(bt.Length <= ParkCore.kPlaceMaxBytes, "64 damage lines with the longest fields fit the native buffer (" + bt.Length + ")");
+        Check(ParkCore.PlaceRead(bt, new string('w', 200), new string('s', 200), long.MinValue, out r) == null && r.Count == 64 && r[0].Dmg.Length == ParkCore.kDmgMax, "the cut codes read back at kDmgMax");
     }
 }

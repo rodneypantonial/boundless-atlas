@@ -75,7 +75,7 @@ namespace Atlas
 
     public static class Park
     {
-        public const string kVersion = "0.2.0-pk2";
+        public const string kVersion = "0.3.0-pk3";
         const BindingFlags kInst = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
 
         static bool sOn, sVerbose;
@@ -103,10 +103,17 @@ namespace Atlas
         static readonly Dictionary<ulong, ParkCore.Place> sWant = new Dictionary<ulong, ParkCore.Place>();  // id -> placement: park again after a save or reload
         static readonly Dictionary<ulong, long> sWantSaved = new Dictionary<ulong, long>();  // id -> game clock of the last save that held it parked
         static string sSaveId;  // the save-as name of the save in progress (the gate's LoadSaveFileInfo.ID), for the placement key
+        // travel-save damage (docs/042 §13): id -> codes and vanilla values; a save guard for the game sDamageGuid until a
+        // load repairs it. Kept across quit (it names a .sims3 already written); at most kPlaceMaxLines, dropped on repair.
+        static readonly Dictionary<ulong, ParkCore.Place> sDamage = new Dictionary<ulong, ParkCore.Place>();
+        static readonly Dictionary<ulong, int> sDamageSeq = new Dictionary<ulong, int>();  // id -> load count when recorded
+        static ulong sDamageGuid;
+        static int sLoadSeq;
 
         internal static int cParks, cUnparks, cRefused, cErrors, cInsert, cLod, cAging, cRehide, cRefoot, cDeferred, cDrift, cWaitTimeout,
             cSelected, cScope, cSaveUnpark, cSaveRepark, cHookErrors, cQuitDropped, cAgingTick, cGone, cRepie, cRedecay, cReaut,
-            cOverlap, cRestoreMiss, cSaveRefused, cTravelUnchecked, cSaveFlagReset, cWishStale;
+            cOverlap, cRestoreMiss, cSaveRefused, cTravelUnchecked, cSaveFlagReset, cWishStale,
+            cTravelForce, cTravelDamage, cDamageRepaired, cDamageWait, cDamageFull;
 
         static FieldInfo fAutCount, fQueueActor, fMotives;
 
@@ -143,7 +150,7 @@ namespace Atlas
             // one handler for both: the park's undo / redo and the placement write after the save (Placement=1 works
             // without the park: it then re-holds only)
             string gate = SaveBracket.RegisterGate("park", 5, delegate(string kind, LoadSaveFileInfo info, bool travelling) { return Park.SaveGate(kind, info, travelling); });
-            string handler = SaveBracket.Register("park", 15, delegate(string kind, bool travelling) { return Park.SavePreBoxed(kind); },
+            string handler = SaveBracket.Register("park", 15, delegate(string kind, bool travelling) { return Park.SavePreBoxed(kind, travelling); },
                 delegate(object t, string kind, uint r) { Park.SavePostBoxed(t, kind, r); });
             sBracket = gate ?? handler ?? "ok";
             // without both a park would reach a .sims3
@@ -184,6 +191,9 @@ namespace Atlas
                 n++;
                 if (ParkCore.Refuse(true, true, true, true, false, false, true, false) != "selected" || ParkCore.Refuse(true, false, true, false, false, false, true, false) != "unknown-scope")
                     throw new InvalidOperationException("ParkCore refusal order");
+                n++;
+                if (ParkCore.HiddenRepair(3, 0) != 2 || ParkCore.HiddenRepair(3, 1) != 3 || ParkCore.RepairLeft("pie", 0, 0, true, false, false, false, false, 0, 0, new Dictionary<int, bool>()) != "pie")
+                    throw new InvalidOperationException("ParkCore travel-damage repair");
                 n++;
                 return n;
             }
@@ -285,6 +295,9 @@ namespace Atlas
         static string Apply(SimDescription d)
         {
             Sim s = d.CreatedSim;
+            ParkCore.Place dmg;
+            if (sDamage.TryGetValue(d.SimDescriptionId, out dmg))  // the live values are not the vanilla ones the park would record
+                return "atlas:park RESULT FAIL park sim " + d.SimDescriptionId + ": damage-pending " + dmg.Dmg + " (a travel save left it; the next load repairs it)";
             Parked p = new Parked(); p.Id = d.SimDescriptionId; p.Sim = s; p.At = SimClock.CurrentTicks;
             int fails = 0, motives = 0;
             try
@@ -494,6 +507,8 @@ namespace Atlas
             ParkCore.Place w, p = new ParkCore.Place(); p.Sim = id;
             if (sWant.TryGetValue(id, out w)) { p.Region = w.Region; p.Left = w.Left; p.Parked = true; }
             else { p.Region = "debug"; p.Left = Freeze.HeldSince(id); }
+            ParkCore.Place d;
+            if (sDamage.TryGetValue(id, out d)) { p.Dmg = d.Dmg; p.H0 = d.H0; p.P0 = d.P0; p.F0 = d.F0; p.A0 = d.A0; }
             return p;
         }
 
@@ -504,6 +519,13 @@ namespace Atlas
         internal static uint SaveGate(string kind, LoadSaveFileInfo info, bool travelling)
         {
             sSaveId = info != null ? info.ID : null;
+            if (info != null && DamagePending())
+            {
+                cSaveRefused++;
+                foreach (ParkCore.Place d in sDamage.Values)
+                    Say("atlas:park save-refused sim " + d.Sim + " (" + kind + "): damage-pending " + d.Dmg + " from a travel save; the next load repairs it");
+                return SaveBracket.kRefuseCode;
+            }
             foreach (Parked p in new List<Parked>(sParked.Values))
             {
                 string miss;
@@ -517,7 +539,7 @@ namespace Atlas
             return 0;
         }
 
-        internal static object SavePreBoxed(string kind)
+        internal static object SavePreBoxed(string kind, bool travelling)
         {
             sInSave = true; sInSaveTicks = SimClock.CurrentTicks;
             List<ulong> held = Freeze.HeldIds();
@@ -525,9 +547,130 @@ namespace Atlas
             foreach (Parked p in new List<Parked>(sParked.Values))
             {
                 try { Unpark(p, "save"); n++; cSaveUnpark++; } catch (Exception e) { Error("save-unpark", p.Id, e); }
+                if (travelling) TravelRestore(p, kind);  // also when the unpark threw: p keeps the recorded values
             }
             if (n > 0) Say("atlas:park " + kind + " unparked " + n + " before the native save");
             return held;
+        }
+
+        // A travel save cannot be refused (SaveBracket), so the vanilla values are written again directly, whatever the
+        // unpark did, and read back. What still differs is damage in this .sims3: logged with its codes, kept as a save
+        // guard (normal saves of this game refused) and in the placement file, repaired at the next load.
+        static void TravelRestore(Parked p, string kind)
+        {
+            Sim s = p.Sim;
+            cTravelForce++;
+            try { sOwnWrite = true; s.SetHiddenFlags((HiddenFlags)p.Hidden0); } catch (Exception e) { Error("travel hide", p.Id, e); } finally { sOwnWrite = false; }
+            try { s.DisablePieMenuOnSim = p.Pie0; } catch (Exception e) { Error("travel pie", p.Id, e); }
+            try { if (s.SimRoutingComponent != null) { if (p.Foot0) s.SimRoutingComponent.EnableDynamicFootprint(); else s.SimRoutingComponent.DisableDynamicFootprint(); } }
+            catch (Exception e) { Error("travel footprint", p.Id, e); }
+            try { AutTo(s, p.Aut0); p.AutDone = false; } catch (Exception e) { Error("travel autonomy", p.Id, e); }
+            try
+            {
+                foreach (DictionaryEntry e in (IDictionary)fMotives.GetValue(s.Motives))
+                { Motive m = e.Value as Motive; bool was; if (m != null && p.Decay0.TryGetValue((int)e.Key, out was)) m.SetDecay(was); }
+            }
+            catch (Exception e) { Error("travel motives", p.Id, e); }
+            string dmg;
+            try
+            {
+                dmg = ParkCore.Damage(p.Hidden0, (uint)s.GetHiddenFlags(), p.Pie0, s.DisablePieMenuOnSim, s.SimRoutingComponent != null, p.Foot0,
+                    s.SimRoutingComponent != null && s.SimRoutingComponent.IsDynamicFootprintEnabled(), p.Aut0, (int)fAutCount.GetValue(s.Autonomy), p.Decay0, LiveDecay(s));
+            }
+            catch (Exception e) { dmg = "hidden pie footprint autonomy"; Error("travel read-back", p.Id, e); }  // unread = all suspect
+            if (dmg.Length == 0) return;
+            ParkCore.Place d = new ParkCore.Place(); d.Sim = p.Id; d.Region = "travel"; d.Left = SimClock.CurrentTicks; d.Parked = false;
+            d.Dmg = dmg; d.H0 = p.Hidden0; d.P0 = p.Pie0; d.F0 = p.Foot0; d.A0 = p.Aut0;
+            cTravelDamage++;
+            Say("atlas:park travel-damage sim " + p.Id + " (" + kind + "): " + dmg + "; in this .sims3, normal saves refused until the next load repairs it");
+            AddDamage(d);
+        }
+
+        // the autonomy-disabled count to a value: EA's own steps first, the field itself only when they do not get there
+        static void AutTo(Sim s, int want)
+        {
+            if (want < 0) return;
+            for (int i = 0; i < 32; i++)
+            {
+                int a = (int)fAutCount.GetValue(s.Autonomy);
+                if (a == want) return;
+                if (a > want) s.Autonomy.DecrementAutonomyDisabled(); else s.Autonomy.IncrementAutonomyDisabled();
+            }
+            if ((int)fAutCount.GetValue(s.Autonomy) != want) fAutCount.SetValue(s.Autonomy, want);
+        }
+
+        static Dictionary<int, bool> LiveDecay(Sim s)
+        {
+            Dictionary<int, bool> r = new Dictionary<int, bool>();
+            foreach (DictionaryEntry e in (IDictionary)fMotives.GetValue(s.Motives)) { Motive m = e.Value as Motive; if (m != null) r[(int)e.Key] = m.HasDecay; }
+            return r;
+        }
+
+        static void AddDamage(ParkCore.Place d)
+        {
+            ulong guid = 0;
+            try { guid = LoadSaveManager.GetCurrentGameGuid(); } catch (Exception) { }
+            if (sDamage.Count > 0 && guid != sDamageGuid) { Say("atlas:park damage dropped " + sDamage.Count + ": another game (its placement file still names them)"); sDamage.Clear(); sDamageSeq.Clear(); }
+            sDamageGuid = guid;
+            ParkCore.Place old;
+            if (sDamage.TryGetValue(d.Sim, out old))
+            {
+                foreach (string c in old.Dmg.Split(' ')) if (c.Length > 0 && !ParkCore.HasCode(d.Dmg, c)) d.Dmg += " " + c;
+                d.H0 = old.H0; d.P0 = old.P0; d.F0 = old.F0; d.A0 = old.A0;  // the vanilla values stay the first recorded
+            }
+            else if (sDamage.Count >= ParkCore.kPlaceMaxLines) { cDamageFull++; Say("atlas:park damage list full (" + sDamage.Count + "), sim " + d.Sim + " not kept"); return; }
+            sDamage[d.Sim] = d; sDamageSeq[d.Sim] = sLoadSeq;
+        }
+
+        // from the placement file at a cold load (Placement.OnLoad, before this load's repair): the damage that save holds
+        internal static void DamageFromFile(ParkCore.Place p)
+        {
+            if (string.IsNullOrEmpty(p.Dmg)) return;
+            AddDamage(p); sDamageSeq[p.Sim] = sLoadSeq;  // OnLoadFinished counts this load next: repaired by it
+        }
+
+        static bool DamagePending()
+        {
+            if (sDamage.Count == 0) return false;
+            try { return LoadSaveManager.GetCurrentGameGuid() == sDamageGuid; } catch (Exception) { return true; }
+        }
+
+        internal static List<ParkCore.Place> DamageList() { return new List<ParkCore.Place>(sDamage.Values); }
+
+        // after a load (never in the session that wrote the damage: that .sims3 is already on disk): only the park's own
+        // direction is undone (ParkCore.RepairLeft), then read back; a Sim not in this world waits for a later load or tick
+        static void RepairDamage(string when)
+        {
+            if (sDamage.Count == 0 || !DamagePending()) return;
+            foreach (ParkCore.Place d in new List<ParkCore.Place>(sDamage.Values))
+            {
+                int seq;
+                if (sDamageSeq.TryGetValue(d.Sim, out seq) && seq >= sLoadSeq) continue;
+                try
+                {
+                    SimDescription desc = Freeze.FindDescPub(d.Sim);
+                    Sim s = desc != null ? desc.CreatedSim : null;
+                    if (s == null) { cDamageWait++; if (sLines.Allow("damage-wait")) Say("atlas:park damage-wait sim " + d.Sim + " (" + when + "): " + d.Dmg + ", no Sim object in this world yet"); continue; }
+                    if (ParkCore.HasCode(d.Dmg, "hidden"))
+                    {
+                        uint h = (uint)s.GetHiddenFlags(), w = ParkCore.HiddenRepair(h, d.H0);
+                        if (w != h) { sOwnWrite = true; try { s.SetHiddenFlags((HiddenFlags)w); } finally { sOwnWrite = false; } }
+                    }
+                    if (ParkCore.HasCode(d.Dmg, "pie") && s.DisablePieMenuOnSim && !d.P0) s.DisablePieMenuOnSim = false;
+                    if (ParkCore.HasCode(d.Dmg, "footprint") && d.F0 && s.SimRoutingComponent != null && !s.SimRoutingComponent.IsDynamicFootprintEnabled()) s.SimRoutingComponent.EnableDynamicFootprint();
+                    if (ParkCore.HasCode(d.Dmg, "autonomy"))
+                        for (int i = ParkCore.AutRepairSteps((int)fAutCount.GetValue(s.Autonomy), d.A0); i > 0; i--) s.Autonomy.DecrementAutonomyDisabled();
+                    Dictionary<int, bool> want = ParkCore.DecayCodes(d.Dmg);
+                    foreach (DictionaryEntry e in (IDictionary)fMotives.GetValue(s.Motives))
+                    { Motive m = e.Value as Motive; bool v; if (m != null && want.TryGetValue((int)e.Key, out v) && v && !m.HasDecay) m.SetDecay(true); }
+                    string left = ParkCore.RepairLeft(d.Dmg, (uint)s.GetHiddenFlags(), d.H0, s.DisablePieMenuOnSim, d.P0, s.SimRoutingComponent != null,
+                        s.SimRoutingComponent != null && s.SimRoutingComponent.IsDynamicFootprintEnabled(), d.F0, (int)fAutCount.GetValue(s.Autonomy), d.A0, LiveDecay(s));
+                    if (left.Length > 0) { if (sLines.Allow("damage-left")) Say("atlas:park damage-repair-failed sim " + d.Sim + " (" + when + "): " + left + " still differs, saves stay refused"); continue; }
+                    sDamage.Remove(d.Sim); sDamageSeq.Remove(d.Sim); cDamageRepaired++;
+                    Say("atlas:park damage-repaired sim " + d.Sim + " (" + when + "): " + d.Dmg);
+                }
+                catch (Exception e) { Error("damage-repair", d.Sim, e); }
+            }
         }
 
         internal static void SavePostBoxed(object token, string kind, uint result)
@@ -559,7 +702,8 @@ namespace Atlas
 
         static void OnLoadFinished()
         {
-            sLines.Reset(); sInSave = false;
+            sLines.Reset(); sInSave = false; sLoadSeq++;
+            RepairDamage("load");  // after Placement.OnLoad (Freeze's handler runs first) added the file's damage
             // a wish kept from this session stands only for the save that held it: same game clock as that save
             foreach (KeyValuePair<ulong, long> w in new List<KeyValuePair<ulong, long>>(sWantSaved))
             {
@@ -574,6 +718,7 @@ namespace Atlas
         {
             // the save's Post always runs (SaveBracket); a flag still set here means an EA body that never returned to us
             if (sInSave) { sInSave = false; cSaveFlagReset++; Say("atlas:park save-flag reset: save of tick " + sInSaveTicks + " never reached its Post"); }
+            if (sDamage.Count > 0) RepairDamage("tick");  // a Sim instantiated after the load
             if (sParkedCount == 0 && sPending.Count == 0) return;
             foreach (Parked p in new List<Parked>(sParked.Values))
             {
@@ -606,8 +751,8 @@ namespace Atlas
             sParked.Clear(); sParkedCount = 0; sPending.Clear(); sInSave = false; sProbeNpc = null;
             // a wish no save ever held is dropped: an in-session reload loads a save without that park
             foreach (ulong id in new List<ulong>(sWant.Keys)) if (!sWantSaved.ContainsKey(id)) sWant.Remove(id);
-            if (parked + pending + sWant.Count > 0)
-                Say("atlas:park quit: parked " + parked + " dropped, pending " + pending + " dropped, park wish kept for " + sWant.Count + " (next load of the same save)");
+            if (parked + pending + sWant.Count + sDamage.Count > 0)
+                Say("atlas:park quit: parked " + parked + " dropped, pending " + pending + " dropped, park wish kept for " + sWant.Count + " (next load of the same save), damage kept " + sDamage.Count + " (repaired at the next load)");
         }
 
         // FZ-1 cleared its re-hold list (another save or world): the wishes go with it
@@ -711,6 +856,7 @@ namespace Atlas
             r["parks"] = cParks; r["unparks"] = cUnparks; r["insertBlocked"] = cInsert; r["drift"] = cDrift; r["errors"] = cErrors; r["hookErrors"] = cHookErrors;
             r["placeLoaded"] = Placement.cLoaded; r["placeWritten"] = Placement.cWritten; r["selected"] = cSelected; r["restoreMiss"] = cRestoreMiss;
             r["adopted"] = cRehide + cRefoot + cRepie + cRedecay + cReaut; r["saveRefused"] = cSaveRefused;
+            r["damage"] = sDamage.Count; r["travelForced"] = cTravelForce; r["travelDamage"] = cTravelDamage; r["damageRepaired"] = cDamageRepaired;
             Sim n = sProbeNpc;
             bool live = n != null && n.InWorld && n.InteractionQueue != null;
             r["probeNpc"] = live; r["probeNpcQueue"] = live ? n.InteractionQueue.Count : -1; r["probeNpcRouting"] = live && n.IsRouting;
@@ -723,7 +869,7 @@ namespace Atlas
                 + ", parks " + cParks + ", unparks " + cUnparks + ", refused " + cRefused + " (wait-timeout " + cWaitTimeout + "), errors " + cErrors + ", hook errors " + cHookErrors
                 + ", guard hits insert " + cInsert + " lod " + cLod + " aging " + cAging + ", hidden writes deferred " + cDeferred + ", rehide " + cRehide + ", refoot " + cRefoot + ", aging re-adds " + cAgingTick
                 + ", repie " + cRepie + ", redecay " + cRedecay + ", reaut " + cReaut + ", drift " + cDrift + ", restore misses " + cRestoreMiss + ", overlap " + cOverlap + ", selected " + cSelected + ", scope " + cScope + ", gone " + cGone
-                + ", save refused " + cSaveRefused + " unrefusable " + cTravelUnchecked + ", save flag reset " + cSaveFlagReset + ", stale wishes " + cWishStale + ", save unpark " + cSaveUnpark + " re-park " + cSaveRepark + ", quit dropped " + cQuitDropped
+                + ", save refused " + cSaveRefused + " unrefusable " + cTravelUnchecked + ", travel forced " + cTravelForce + " damage " + cTravelDamage + " pending " + sDamage.Count + " repaired " + cDamageRepaired + " waits " + cDamageWait + " full " + cDamageFull + ", save flag reset " + cSaveFlagReset + ", stale wishes " + cWishStale + ", save unpark " + cSaveUnpark + " re-park " + cSaveRepark + ", quit dropped " + cQuitDropped
                 + ", " + Placement.Status() + ", suppressed lines: " + sLines.Summary();
             Say(s);
             return s;
@@ -777,6 +923,13 @@ namespace Atlas
                 if (lines.Count == ParkCore.kPlaceMaxLines) break;
                 lines.Add(Park.PlaceOf(id));
             }
+            // damage of a Sim no longer held: a line that only repairs (region "damage", never held again at the load)
+            foreach (ParkCore.Place d in Park.DamageList())
+            {
+                if (lines.Count == ParkCore.kPlaceMaxLines || held.Contains(d.Sim)) continue;
+                ParkCore.Place q = new ParkCore.Place(); q.Sim = d.Sim; q.Region = "damage"; q.Left = d.Left; q.Parked = false;
+                q.Dmg = d.Dmg; q.H0 = d.H0; q.P0 = d.P0; q.F0 = d.F0; q.A0 = d.A0; lines.Add(q);
+            }
             string save = saveId ?? LoadedSaveId();
             string key = Key(save), text = ParkCore.PlaceText(WorldName(), save, SimClock.CurrentTicks, lines);
             // nobody held: no file (an old one of this save would name Sims that are free now)
@@ -799,7 +952,12 @@ namespace Atlas
             List<ParkCore.Place> lines;
             string why = ParkCore.PlaceRead(b.ToString(), WorldName(), save, SimClock.CurrentTicks, out lines);
             if (why != null) { if (why == "stale") cStale++; else cBad++; sLast = why; Park.Say("atlas:place load key=" + key + " status=" + why + " sims=0 (file ignored)"); return ids; }
-            foreach (ParkCore.Place p in lines) { ids.Add(p.Sim); Park.WantAfterLoad(p); }
+            foreach (ParkCore.Place p in lines)
+            {
+                Park.DamageFromFile(p);
+                if (p.Region == "damage") continue;  // a repair line, not a hold
+                ids.Add(p.Sim); Park.WantAfterLoad(p);
+            }
             cLoaded++; sLast = "ok";
             Park.Say("atlas:place load key=" + key + " status=ok sims=" + ids.Count);
             return ids;

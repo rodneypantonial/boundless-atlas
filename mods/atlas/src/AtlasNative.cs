@@ -44,7 +44,7 @@ namespace Atlas
             r["log"] = Has(kLog);
             r["probe"] = sProbe > 0; // Registered itself answered (atlas.asi on Steam 1.67)
             r["p1"] = Has(kP1); r["oop"] = Has(kOop); r["freeze"] = Has(kFreeze);
-            r["rebase"] = Has(kRebase); r["rings"] = Has(kRings); r["seed"] = Has(kSeed);
+            r["rebase"] = Has(kRebase); r["rings"] = Has(kRings); r["seed"] = Has(kSeed); r["place"] = Has(kPlace);
             return r;
         }
 
