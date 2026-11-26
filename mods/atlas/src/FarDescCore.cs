@@ -217,6 +217,14 @@ namespace Atlas
             }
         }
 
+        // store order of two stored Sims (FarDesc.FarSimIds): eviction stamp, then group id, then place in the group
+        public static int CompareStoreOrder(long stampA, ulong groupA, int placeA, long stampB, ulong groupB, int placeB)
+        {
+            if (stampA != stampB) return stampA < stampB ? -1 : 1;
+            if (groupA != groupB) return groupA < groupB ? -1 : 1;
+            return placeA.CompareTo(placeB);
+        }
+
         // ---- rejection draw over the full pool (docs/045 §3.4 items 2-3) ----
 
         public interface IPickSource
@@ -523,6 +531,6 @@ namespace Atlas
             "mhFindGated", "mhMiniFind", "mhMiniMade", "mhPick", "mhPickFar", "mhPickFarRejected", "mhPickFallback", "mhUnhookedPick",
             "mhUpkeepDays", "mhUpkeepPairs", "mhUpkeepCareer", "mhSaveWrites", "mhSaveFail", "mhMinis", "mhErrors", "mhFidelityFail", "mhHookRefused", "mhLeakDropped",
             "mhDemoShared", "mhDemoUnshared", "mhDemoNoShare", "mhDemoPromLoads",
-            "mhQuitReset", "mhTowniePick", "mhTownieFacetSkip", "mhSiteCareer", "mhCareerCreate", "mhLegacyLoad", "mhLoadFailSkip", "mhSiteError" };
+            "mhQuitReset", "mhTowniePick", "mhTownieFacetSkip", "mhSiteCareer", "mhCareerCreate", "mhLegacyLoad", "mhLoadFailSkip", "mhSiteError", "mhNarrowRefused", "mhNarrowUnused", "mhNarrowCarried" };
     }
 }

@@ -16,8 +16,11 @@
 //                           stored humans; elder density counts resident and stored elders. From the facet rows: exact.
 //   PromSituation           the push one-shot yields, so the swap is on the non-yielding method that starts it: stored
 //                           teens load back first and EA's own one-shot then walks them (order: loaded groups last).
-//   Secrets                 the five age-bucket draws over residents plus stored Sims (facet rows), EA's draw rule;
-//                           only drawn Sims load back. Exact odds.
+//   Secrets                 spec rewrite (see Secrets below): the five age-bucket draws over residents plus stored
+//                           Sims (facet rows); only drawn Sims load back; EA's LocalizeString makes the text. Exact odds.
+// Wrappers: Collect (EA's body, then the shares and EA's own Complete), Prom (loads, then EA's body). The seven
+// getters are spec rewrites of a one-line ratio (count over population, FarDescDemo): EA's getter reads the live
+// list itself, with no input to widen.
 // Shares drop when a group loads back (IndexRemove) and at quit (IndexReset). The stored Sims' ages are those at evict;
 // aging while stored applies at load-back (MH-7), so a Sim that would have aged meanwhile counts at its old age.
 using System;
@@ -255,27 +258,22 @@ namespace Atlas
             if (teens.Count > 0) FarDesc.Say("atlas:fd prom: " + loaded + " of " + teens.Count + " stored teen(s) loaded back");
         }
 
-        // ---- Secrets: five age-bucket draws over residents and stored Sims. A stored Sim's bucket is its age at evict:
-        // aging while stored applies only after the load-back (MH-7), so a Sim that would have aged counts in its old
-        // bucket. ----
+        // ---- Secrets, spec rewrite: five Sims other than the two talking, drawn by FarDescDemo.SecretsPick (one child,
+        // one teen, one other child-or-older, one of all, one of all without those four; null when a list is empty) over
+        // residents plus stored humans (facet rows); only drawn Sims load back; the text is EA's own LocalizeString of the
+        // five and a random rabbit hole. EA's body runs whenever no stored human can be drawn. It cannot run for a
+        // draw that happened to give five residents: its pool takes no input to narrow, and redrawing over the residents
+        // would change the fifth draw's odds (its pool size depends on how many of the first four coincide). A stored Sim's bucket is its age at evict: aging while stored applies only
+        // after the load-back (MH-7), so a Sim that would have aged counts in its old bucket. ----
 
+        internal const int kSecretsEa = 0, kSecretsNull = 1, kSecretsStored = 2;
         static MethodInfo mLocalize;
-        internal static string Secrets(Sim sim1, Sim sim2, string key)
+        internal static int SecretsDraw(Sim sim1, Sim sim2, SimDescription[] p)
         {
-            List<RabbitHole> holes = new List<RabbitHole>(Queries.GetObjects<RabbitHole>());
-            if (holes.Count == 0) return null;
-            RabbitHole hole = RandomUtil.GetRandomObjectFromList(holes);
             SimDescription a = sim1.SimDescription, b = sim2.SimDescription;
             List<ulong>[] bucket = { new List<ulong>(), new List<ulong>(), new List<ulong>() };
             List<ulong> all = new List<ulong>();
             Dictionary<ulong, SimDescription> res = new Dictionary<ulong, SimDescription>();
-            foreach (SimDescription d in Household.EveryHumanSimDescription())
-            {
-                if (d == a || d == b) continue;
-                int k = FarDescDemo.SecretsBucket((uint)d.Age);
-                if (k < 0) continue;
-                bucket[k].Add(d.SimDescriptionId); all.Add(d.SimDescriptionId); res[d.SimDescriptionId] = d;
-            }
             FarDescCore.Facets f;
             foreach (ulong id in FarDesc.FarSimIds())
             {
@@ -283,13 +281,20 @@ namespace Atlas
                 int k = FarDescDemo.SecretsBucket(f.AgeGenderSpecies);
                 if (k >= 0) { bucket[k].Add(id); all.Add(id); }
             }
+            if (all.Count == 0) return kSecretsEa;  // nothing stored can be drawn: EA's body, same draws
+            foreach (SimDescription d in Household.EveryHumanSimDescription())
+            {
+                if (d == a || d == b) continue;
+                int k = FarDescDemo.SecretsBucket((uint)d.Age);
+                if (k < 0) continue;
+                bucket[k].Add(d.SimDescriptionId); all.Add(d.SimDescriptionId); res[d.SimDescriptionId] = d;
+            }
             ulong[] picks = new ulong[5];
-            SimDescription[] p = new SimDescription[5];
             // a drawn stored Sim that cannot come back now (counted mhPickFallback) leaves the pool and the draws are made
             // again over the rest: EA's rule over the pool without it, never a null EA would not give for a full pool
             for (bool done = false; !done;)
             {
-                if (!FarDescDemo.SecretsPick(bucket[0], bucket[1], bucket[2], all, delegate(int lo, int hi) { return RandomUtil.GetInt(lo, hi); }, picks)) return null;
+                if (!FarDescDemo.SecretsPick(bucket[0], bucket[1], bucket[2], all, delegate(int lo, int hi) { return RandomUtil.GetInt(lo, hi); }, picks)) return kSecretsNull;
                 done = true;
                 for (int i = 0; i < 5 && done; i++)
                 {
@@ -301,7 +306,15 @@ namespace Atlas
                     done = false;
                 }
             }
-            bool[] fem = { p[0].IsFemale, p[1].IsFemale, p[2].IsFemale, p[3].IsFemale, p[4].IsFemale, false, a.IsFemale, b.IsFemale };
+            return kSecretsStored;
+        }
+
+        internal static string SecretsText(Sim sim1, Sim sim2, string key, SimDescription[] p)
+        {
+            List<RabbitHole> holes = new List<RabbitHole>(Queries.GetObjects<RabbitHole>());
+            if (holes.Count == 0) return null;
+            RabbitHole hole = RandomUtil.GetRandomObjectFromList(holes);
+            bool[] fem = { p[0].IsFemale, p[1].IsFemale, p[2].IsFemale, p[3].IsFemale, p[4].IsFemale, false, sim1.SimDescription.IsFemale, sim2.SimDescription.IsFemale };
             FarDesc.Count("mhDemoShared");
             return mLocalize.Invoke(null, new object[] { fem, key, new object[] { p[0], p[1], p[2], p[3], p[4], hole.CatalogName } }) as string;
         }
@@ -349,8 +362,14 @@ namespace Atlas
         public static string SecretsHook(Sim sim1, Sim sim2, string key)
         {
             if (!FarDesc.FarActive) return SecretsOrig(sim1, sim2, key);
-            try { return FarDescSitesDemo.Secrets(sim1, sim2, key); }
+            SimDescription[] p = new SimDescription[5];
+            int r;
+            try { r = FarDescSitesDemo.SecretsDraw(sim1, sim2, p); }
             catch (Exception e) { FarDescSitesDemo.SiteError("Secrets.GetFormatedString", e); return SecretsOrig(sim1, sim2, key); }  // only loads and draws happened
+            if (r == FarDescSitesDemo.kSecretsEa) return SecretsOrig(sim1, sim2, key);
+            if (r == FarDescSitesDemo.kSecretsNull) return null;
+            try { return FarDescSitesDemo.SecretsText(sim1, sim2, key, p); }
+            catch (Exception e) { FarDescSitesDemo.SiteError("Secrets.GetFormatedString", e); return SecretsOrig(sim1, sim2, key); }
         }
         public static string SecretsOrig(Sim sim1, Sim sim2, string key) { return null; }  // stub: receives EA's body
     }

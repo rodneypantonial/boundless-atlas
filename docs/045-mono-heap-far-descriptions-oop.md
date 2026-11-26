@@ -287,7 +287,7 @@ exemptions and leak counters (memory rule "no leaks in new builds").
 | MH-3 | File store in `atlas.asi` (`ts3native\atlas\fd\<guid>\work\`, `save\`); the store now lives in the docs/025 64-bit host by default (`Host=1`, protocol 5, §3.8); the file store is the fallback | native self-test 27 checks; host store `native/atlas-oop/test/fd.ps1` |
 | MH-4 | Evict (EA export, fidelity census stored in the record and compared after the real import, put + read back, EA emigration removal with EA's `AddMiniSim`) and materialise (travel-import id rule, household ids restored) | compiles; never run |
 | MH-5 | `SimDescription.Find`, `Household.Find` and `MiniSimDescription.Find` swapped; a miss loads the group, inline also while paused, in CAS, build or a save | gate self-test; never run |
-| MH-6 | Pick engine (superset filter + rejection draw, exact odds self-tested, C-045-6); all 64 sites covered (35 proven, 29 swapped, §8.2) | offline self-test 125 checks; never run |
+| MH-6 | Pick engine (superset filter + rejection draw, exact odds self-tested, C-045-6); all 64 sites covered (35 proven, 29 swapped, §8.2) | offline self-test 127 checks; never run |
 | MH-7 | Aging day adds, daily pair decay, career catch-up (no pay, no bills, `DemotionChecker` once) at materialise | offline closed-form tests |
 | MH-8 | Store commit before EA writes the `.sims3` (gate, order 40; failure refuses the save); with the host the commit flushes `host\` and the game side promotes it to `save\` (a commit past `HostWaitMs` refuses the save); Save As moves the store; resident wins at load | native self-test; never run |
 | MH-9 | NRaas StoryProgression at boot, load or later = stand down, every group loads back | never run |
@@ -356,9 +356,20 @@ Swapped (3): `StoryAction.SelectRandomSimDescription`, `SelectRandomHousehold`, 
 stored: EA's body. Stored Sims: a uniform draw over EA's resident pool plus every stored Sim / household the facet
 filter lets through; StoryAction's own rules decide each drawn candidate, a stored one after it is loaded back.
 
-Swapped (26 more, 2026-11-27; 29 in all, hooks 32 with the three by-id finds). Every swap runs EA's body while nothing
-is stored; none yields [verified in the decompile for the swapped bodies, inferred for deeper callees]. Pure parts in
-`FarDescRules{Townie,Career,Demo}.cs`, offline checks per group. Behaviour written from the decompile, nothing copied.
+Swapped (26 more, 2026-11-27; 29 sites in all, hooks 36 with the three by-id finds and the inner swaps the wrappers
+need). Every swap runs EA's body while nothing is stored; none yields [verified in the decompile for the swapped
+bodies, inferred for deeper callees]. Pure parts in `FarDescRules{Townie,Career,Demo}.cs`, offline checks per group.
+
+**Wrappers, not copies (public repo rule).** A swapped site runs EA's own body (its `*Orig` stub, or an EA method through
+reflection) and changes only its input: a narrowed pool or candidate list, a set of one Sim, or a window computed over
+resident plus stored households. Where a body cannot be wrapped, it is written from a short spec of the behaviour (what it
+picks, from which pool, with which odds, which side effects) kept in the code comment, in our own structure, not EA's
+statement order. **Spec rewrites:** AcademicCareer.RefreshProfessors (six degrees whose pools EA builds inline, each pick
+changing the next pools: no input to narrow), Secrets.GetFormatedString (the fifth draw's pool size depends on the
+first four, so EA's body cannot be reused when a stored Sim may be drawn; EA's body runs when none can), the seven ratio
+getters (one ratio each: count over population), the role scan of `FillInWorldRole` (EA's pass list is shared across a
+yielding pass and holds Sims not loaded) and the zombie draw (up to 101 uniform draws with replacement, first accepted
+wins). Everything else is a wrapper.
 
 Townie pools (9, `FarDescSitesTownie.cs`). A stored Sim's household has no home lot and is not special, so every stored
 Sim is a townie.
@@ -367,37 +378,53 @@ Sim is a townie.
   one Sim `FarDesc.Pick` draws over the full pool, or empty. EA draws nothing from a one-item list [verified], so its
   odds and its empty-pool path stay.
 - NPCShowManager.GetRandomNPC, LunarCycleManager.PossiblySpawnZombie: a flag hook narrows the site's one call of the
-  no-argument form: a uniform pick, or EA's 101-try draw with replacement simulated over the joined list (the zombie or
-  an empty list, EA's give-up path).
-- ResortManager.TryHaveWedding (rewritten): uniform couple picks; guests drawn without replacement from the
-  blood-relative multiset, stored candidates gated by blood-relation root bits in facet w1 (blood relatives share a
-  topmost ancestor [inferred]), then the young-adult-or-older townie fallback.
-- IndustrialOven.HireNewChef, WishingWell.WishForLove.CreateRomanticInterest (rewritten): the chef pick runs over the
-  full pool; a new Sim joins a uniformly drawn townie household, stored ones included (only the drawn one loads).
-- Household.FindSuitableVirtualHome: the funds rank counts stored households (funds in facet w1); EA's lot weights
-  and `GetWeightedIndex` follow.
-- RoleManagerTask.Simulate: swapped at `FillInWorldRole` (`Simulate` and `FillRoles` yield [verified]). EA's
-  random-start scan runs over the townie list plus a stored part held for the pass; a Sim not valid for any role
-  (`kFRoleValid`, facet flag 15) drops and a wrong age or species skips, both without a load; a Sim stored since the
-  pass began loads back when the scan reaches it.
+  no-argument form: a uniform pick, or the zombie spec draw over the joined list (the zombie or an empty list, EA's
+  give-up path).
+- ResortManager.TryHaveWedding: EA's body runs; its four townie reads (by predicate) are narrowed to the pre-drawn first
+  partner, second partner, relative guests and fallback guests. The couple and guests are drawn over the full pool
+  first (spec in the code); a shuffle of a uniform sample is a uniform ordered sample, so the guest order keeps EA's
+  odds. Stored relative candidates are gated by blood-relation root bits in facet w1 (blood relatives share a topmost
+  ancestor [inferred]).
+- IndustrialOven.HireNewChef, WishingWell.WishForLove.CreateRomanticInterest: EA's bodies run; the townie read returns
+  the chef drawn over the full pool (or none), and a one-use `GetTownieHouseholds` swap returns the household drawn over
+  resident plus stored townie households, so EA makes the new Sim and its NPC-household fallback itself. A narrowed
+  read EA never asked for is counted at the end of the body (`mhNarrowUnused`).
+- Household.FindSuitableVirtualHome: the funds window is ranked over resident plus stored households (funds in facet
+  w1), then EA's explicit-lots overload computes its own weights and draw; the one effect EA's no-list path adds (the
+  NPC door of the chosen lot) is EA's `PlaceInNPCDoor` on the lot whose slot count grew.
+- RoleManagerTask.Simulate: swapped at `FillInWorldRole` (`Simulate` and `FillRoles` yield [verified]). EA's own body
+  first runs on empty lists for its preferred-Sim try; otherwise the spec scan runs: one uniform start over the combined
+  count, first good Sim from there, EA's removals. A stored Sim has no place in EA's list, so vanilla defines no odds
+  for it; the scan equals [inferred] EA's scan over the list it would walk if every stored group were loaded back now
+  in store order (eviction tick, then group id for groups evicted in one tick, then place in the group): Materialise appends a group's households at the end of
+  the household list, so that list is EA's townie list followed by the stored Sims in store order (`FarDesc.FarSimIds`:
+  eviction stamp, group id, place in the group). A Sim not valid for any role (`kFRoleValid`, facet flag 15) drops and a
+  wrong age or species skips without a load (the row gives EA's answer); a Sim stored since the pass began loads back
+  when the scan reaches it; a stored Sim that cannot come back now counts as a skip (`mhPickFallback`).
 - Facet change: w1 (home lot, always 0 for a stored Sim) holds household funds (low 32) and root bits (high 32).
 
 Careers and StoryAction constructors (7, `FarDescSitesCareer.cs`). A pool is empty only when every resident candidate
 and every stored Sim the filter lets through was drawn and refused, so the create-a-household fallbacks never run
-while a stored Sim would qualify.
-- AcademicCareer.RefreshProfessors: per degree, professors of that degree, then adults or elders without a job, then
-  EA's created household; each pool a rejection draw over residents plus stored Sims.
-- Daycare.UpdateDaycareChildren: the townie pass (`AddValidDaycareChildrenFromHouseholds`) places stored households
-  with a toddler or child at uniform points of EA's shuffled walk (same order distribution as shuffling the full list
-  [inferred]); one loads when the walk reaches it.
-- PrivateEye.FindAndAddFirstCoworker: draws without replacement until the count is met, then EA's created household.
-- Career.ChooseBoss (rewritten): former boss, location workers, other locations, promotion as EA; the household stage
-  draws over residents plus stored Sims, then the created-household fallback.
-- Occupation.AddCoworker (base, virtual slot kept): rejection draw, then EA's `ChooseCoworkerFromSet` fallback. EA's
-  coworker loops redraw a refused candidate forever when only such are left; ours removes it and ends.
-- AddSim.AddSim, AddServoBot.AddServoBot: swapped at their `Factory.CreateAction` (constructors are not swapped). EA's
-  constructor picks first; one draw over that pool plus every stored household then decides whether a stored one wins
-  (loaded, the constructor's choices redone for it). The constructor's random draws are spent either way.
+while a stored Sim would qualify; when a drawn stored Sim fails to load, the fallback is skipped (`mhLoadFailSkip`).
+- AcademicCareer.RefreshProfessors (spec rewrite): per degree, uniform over the first non-empty pool (professors of
+  that degree, then free adults and elders, then a created household's young adults made adults); the pick goes through
+  EA's `EnrollSimInAcademicCareer`.
+- Daycare.UpdateDaycareChildren: stored households with a toddler or child take uniform places in EA's shuffled walk
+  (same order distribution as shuffling the full list [inferred]); each household goes to EA's own pass as a list of
+  one; the walk stops when EA's pass wants nothing more.
+- Career.ChooseBoss: EA's body runs; its second `ChooseBossFromSet` call (free adults and elders) draws over EA's set
+  plus the stored Sims and hands each drawn one to EA's method as a set of one.
+- Occupation.AddCoworker (base): wrapper on its first `ChooseCoworkerFromSet` call; each drawn Sim the career considers
+  goes to EA's method as a set of one (EA redraws a refused candidate without removing it; ours removes it).
+- PrivateEye.FindAndAddFirstCoworker: wrapper on its first `AddNCoworkersToLocation` call; draws without replacement
+  over EA's list plus the stored Sims, each drawn Sim to EA's method as a list of one.
+- AddSim.AddSim, AddServoBot.AddServoBot (at their `Factory.CreateAction`): the household is drawn first over the
+  constructor's resident pool plus every stored household. A resident win runs EA's factory as is (its constructor
+  draws uniformly over the same pool); a stored win runs EA's factory with `Household.sHouseholdList` replaced by the
+  loaded winner alone for the constructor's duration, so EA makes all its own choices for it. No group loads meanwhile
+  (`FarDesc.NarrowDepth`, `mhNarrowRefused`), and a household added to the stand-in is carried back to the real list
+  (`mhNarrowCarried`); the constructors read the list only for that pick [verified in the
+  decompile, callees included as far as read].
 
 Demographics (10, `FarDescSitesDemo.cs`): precomputed shares (Rodney's choice, 2026-11-27).
 - Demographics.Collect: at eviction each live demographic is cloned and EA's own `Add` runs on the clone with Collect's
@@ -412,14 +439,37 @@ Demographics (10, `FarDescSitesDemo.cs`): precomputed shares (Rodney's choice, 2
 - Elder density and the six occult population ratios: resident plus stored counts (exact, integer).
 - PromSituation.PushAllNpcTeensToLocationOneShot: the one-shot yields, so the swap is on `PushAllNpcTeensToLocation`:
   every stored human teen loads back before EA's walk (`mhDemoPromLoads`); loaded groups come last in the walk.
-- Secrets.GetFormatedString: EA's bucket draws (child, teen, other, all, the fifth after removing four) over residents
-  plus stored Sims from facet rows; only drawn Sims load (exact odds).
+- Secrets.GetFormatedString (spec rewrite): EA's body runs when no stored human can be drawn; otherwise EA's list-draw
+  rule over residents plus stored Sims picks the five (child, teen, other, all, the fifth after removing four; only
+  drawn Sims load, a failed load is removed and redrawn) and EA's `LocalizeString` makes the text (exact odds).
 
 Open limits [inferred]: facets are taken at eviction; ages and jobs do not change while stored, and aging that fell due
 applies only after the load-back (MH-7), so an age filter can miss a Sim that would have aged into it by now. The role
-pass and Prom hold EA lists across sleeps; the role scan reloads a Sim stored mid-pass, Prom does not re-check.
+pass and Prom hold EA lists across sleeps; the role scan reloads a Sim stored mid-pass, and a group loaded back within
+the last sim hour is not evicted again (Prom's teens).
 
-**Tests.** `node tools/selftest/fardesc/run.ts` (125 checks, plus the pin-rule fingerprint: `FarDescSites.kPinRulesHash`
+### 8.3 Claims of the class (b) sites (ids for docs/51 §633)
+
+| Id | Claim | Tag |
+|---|---|---|
+| I-045-1 | Blood relatives share a topmost ancestor, so root bits in facet w1 never refuse a relative (wedding guests); breaks only if EA's cached ancestor lists are stale | inferred (`IsBloodRelated`, paired child / parent edits) |
+| I-045-2 | A loaded-back group is appended to `Household.sHouseholdList` with its households in record order and members in export order (the role-scan and first-match reference) | inferred (import path read, not run) |
+| I-045-3 | Nothing `TryHaveWedding` calls reads townies with the wedding's three predicates before EA's own reads | inferred (callees read one level) |
+| I-045-4 | `Genetics.MakeSim`, trait and name helpers and `CanBeActiveChef` do not call `GetTownieHouseholds` (the one-use household narrowing) | inferred (Genetics.cs grep; deeper callees unread) |
+| I-045-5 | `LotManager.AllHabitableShellLots` holds no world lot (the NPC-door effect is found by the slot count that grew) | inferred |
+| I-045-6 | `ChooseBossFromSet` is called only by `ChooseBoss` (other locations, free adults and elders, created household); `AddNCoworkersToLocation` twice, residents first; base `AddCoworker` calls `ChooseCoworkerFromSet` residents then created household | verified (decompile) |
+| I-045-7 | The AddSim and AddServoBot constructors read `Household.sHouseholdList` only for their household pick (constructors, `FindPartner` via relationships, `CanParticipateInPregnancy`, `ChooseParents`, `Normalize`) | verified (decompile), not run |
+| I-045-8 | Handing EA's draw method a set of one gives the distribution of EA's loop over the full set (EA redraws refused candidates without removing them: more draws, same odds) | inferred |
+| I-045-9 | EA's per-household daycare add returns true only when nothing more is wanted | verified (decompile) |
+| I-045-10 | Interleaving stored households at uniform places of EA's shuffled walk gives the order distribution of a shuffle of the full list | inferred (standard; interleave odds self-tested) |
+| I-045-11 | No swapped body yields, callees included | verified for the bodies, inferred for deeper callees |
+| I-045-12 | None of the 36 swaps is compiled or inlined before boot (static constructor) | open: the boot line's `hooks n/m` shows it |
+| I-045-13 | Facets taken at eviction stay right while stored (age, job, role validity, funds): aging applies only after the load-back | inferred (MH-7) |
+| I-045-14 | `Demographics.Collect` near-exact: float fields can differ from vanilla in the last bits, integer counts exact | inferred, accepted (Rodney 2026-11-27) |
+| I-045-15 | `Lot.VirtualMoveIn` always adds one slot entry and `SetVirtualLot` moves nothing out, so the lot whose count grew is the chosen virtual home | verified (decompile) |
+| I-045-16 | Store order (eviction tick, group id, place) is the order a load-back of every stored group now would append them in | inferred |
+
+**Tests.** `node tools/selftest/fardesc/run.ts` (127 checks, plus the pin-rule fingerprint: `FarDescSites.kPinRulesHash`
 over the "pin-rules" regions of FarDesc.cs and FarDescCore.cs; a changed pin rule fails until kProven and the swaps are
 re-reviewed), `tools/selftest/fardesc/store.cmd` (27 checks), `native/atlas-oop/test/fd.ps1` (host store, 153 + 42 checks). Game queue: s3
 `tools/harness/queues/atlas-far-desc-1126.json` on branch `feature/atlas-fardesc-queues-1126` (`56f8a046f`, pinned to aa9095d; OFF, shadow, test moves,

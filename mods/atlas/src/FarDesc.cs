@@ -880,7 +880,7 @@ namespace Atlas
         {
             for (int i = 0; i < sims.Count; i++)
             {
-                sSimGroup[sims[i]] = gid;
+                sSimGroup[sims[i]] = gid; sPlace[sims[i]] = i;
                 int row;
                 if (!sFacetRow.TryGetValue(sims[i], out row))
                 {
@@ -903,7 +903,7 @@ namespace Atlas
         {
             List<ulong> gone = new List<ulong>();
             foreach (KeyValuePair<ulong, ulong> kv in sSimGroup) if (kv.Value == gid) gone.Add(kv.Key);
-            foreach (ulong s in gone) { sSimGroup.Remove(s); int row; if (sFacetRow.TryGetValue(s, out row)) { sFacetRow.Remove(s); sFreeRows.Add(row); } }
+            foreach (ulong s in gone) { sSimGroup.Remove(s); sPlace.Remove(s); int row; if (sFacetRow.TryGetValue(s, out row)) { sFacetRow.Remove(s); sFreeRows.Add(row); } }
             gone.Clear();
             foreach (KeyValuePair<ulong, ulong> kv in sHhGroup) if (kv.Value == gid) gone.Add(kv.Key);
             foreach (ulong h in gone) sHhGroup.Remove(h);
@@ -916,8 +916,13 @@ namespace Atlas
         // Loads one group back. kOk or why not; on a failure nothing stays half-imported and the record is kept.
         // Gate(true): loading back is allowed while stood down or in shadow mode (the way out); a lookup or pick loads
         // inline also while paused, in CAS, build or mid-save (LookupGate), the evictor's own load-back does not.
+        // > 0 while a site runs EA's code over a narrowed Household.sHouseholdList (AddSim / AddServoBot factories): no
+        // group loads then, so nothing is appended to the stand-in list and lost when the real one comes back
+        internal static int NarrowDepth;
+
         static int Materialise(ulong gid, string why)
         {
+            if (NarrowDepth > 0) { Inc("mhNarrowRefused"); return FarDescCore.kGNotLive; }
             int gate = Gate(true, why == "find" || why == "household-find" || why == "pick");
             if (gate != FarDescCore.kOk) return gate;
             bool wasInMove = sInMove;
@@ -1155,17 +1160,32 @@ namespace Atlas
         internal static List<ulong> FarMatching(FarDescCore.FacetFilter filter)
         {
             List<ulong> far = new List<ulong>();
-            ulong[] row = new ulong[8];
-            foreach (KeyValuePair<ulong, int> kv in sFacetRow)
-            {
-                for (int w = 0; w < 8; w++) row[w] = sFacetWords[kv.Value * 8 + w];
-                if (filter.Accepts(FarDescCore.Unpack(row, 0))) far.Add(kv.Key);
-            }
+            FarDescCore.Facets f;
+            foreach (ulong id in FarSimIds()) if (FacetOf(id, out f) && filter.Accepts(f)) far.Add(id);
             return far;
         }
 
+        // Store order = the order Materialise would append the Sims if every stored group were loaded back now in
+        // eviction order: groups by eviction stamp (facet w7), then group id, then the Sim's place in its group (household
+        // order, then EA's member order, as the export wrote them). Order-sensitive sites (the role scan, first-match
+        // sites) walk stored Sims in this order after the residents, which is the list EA would walk after those loads.
+        static readonly Dictionary<ulong, int> sPlace = new Dictionary<ulong, int>();
+        static int StoreOrder(ulong a, ulong b)
+        {
+            FarDescCore.Facets fa, fb; FacetOf(a, out fa); FacetOf(b, out fb);
+            int pa, pb; sPlace.TryGetValue(a, out pa); sPlace.TryGetValue(b, out pb);
+            ulong ga, gb; sSimGroup.TryGetValue(a, out ga); sSimGroup.TryGetValue(b, out gb);
+            return FarDescCore.CompareStoreOrder(fa.Stamp, ga, pa, fb.Stamp, gb, pb);
+        }
+
         // site helpers (FarDescSites*.cs): the stored Sims' ids and household keys in store order, one facet row by id
-        internal static List<ulong> FarSimIds() { return new List<ulong>(sFacetRow.Keys); }
+        // (sorted once per index change; callers get their own copy)
+        static List<ulong> sOrder; static int sOrderVer = -1;
+        internal static List<ulong> FarSimIds()
+        {
+            if (sOrder == null || sOrderVer != IndexVersion) { sOrder = new List<ulong>(sFacetRow.Keys); sOrder.Sort(StoreOrder); sOrderVer = IndexVersion; }
+            return new List<ulong>(sOrder);
+        }
         internal static List<ulong> FarHouseholdKeys() { return new List<ulong>(sHhGroup.Keys); }
         internal static bool FacetOf(ulong id, out FarDescCore.Facets f)
         {
@@ -1343,7 +1363,7 @@ namespace Atlas
 
         static void IndexReset()
         {
-            sSimGroup.Clear(); sHhGroup.Clear(); sFacetRow.Clear(); sFacetWords.Clear(); sFreeRows.Clear(); sEvicted.Clear(); sKept.Clear(); sRestoreFailed.Clear();
+            sSimGroup.Clear(); sHhGroup.Clear(); sFacetRow.Clear(); sFacetWords.Clear(); sFreeRows.Clear(); sEvicted.Clear(); sKept.Clear(); sRestoreFailed.Clear(); sPlace.Clear();
             sLegacy.Clear(); sLoadedAt.Clear(); FarDescSitesTownie.Reset();
             FarDescSitesDemo.ShareReset(); IndexVersion++;
             sC["mhStoreRecords"] = 0;

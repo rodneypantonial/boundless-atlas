@@ -63,7 +63,7 @@ namespace Atlas
         }
         public static bool MayBeBloodRelated(uint a, uint b) { return (a & b) != 0; }
 
-        // ---- virtual home (Household.FindSuitableVirtualHome): the funds-order window and the lot weights ----
+        // ---- virtual home (Household.FindSuitableVirtualHome): the funds-order window ----
 
         // the window of lot indices around rank among count townie households (EA's integer arithmetic)
         public static void OptimalWindow(int rank, int count, int lots, out int min, out int max)
@@ -72,42 +72,23 @@ namespace Atlas
             max = rank < count - 1 ? (rank + 1) * lots / count : lots - 1;
         }
 
-        // weight per lot: penalties for filled slots and for distance outside the window, turned into max - p + 1
-        public static float[] VirtualWeights(int[] slotsFilled, int min, int max, float perSlot, float perOrder)
-        {
-            float[] w = new float[slotsFilled.Length];
-            float top = 0f;
-            for (int i = 0; i < w.Length; i++)
-            {
-                float p = perSlot * (float)slotsFilled[i];
-                if (min != max)
-                {
-                    if (i < min) p += perOrder * (float)(1 + (min - i) / (max - min));
-                    else if (i > max) p += perOrder * (float)(1 + (i - max) / (max - min));
-                }
-                if (p > top) top = p;
-                w[i] = p;
-            }
-            for (int i = 0; i < w.Length; i++) w[i] = top - w[i] + 1f;
-            return w;
-        }
-
         // ---- full-moon zombie (LunarCycleManager.PossiblySpawnZombie): draws with replacement, 101 tests at most ----
 
         public const int kZombieTries = 101;
         public interface IDrawSource { int Rand(int n); bool Accept(int index); }
 
-        // EA's loop: draw (a one-item list takes no draw), give up past the try limit, else test the drawn one.
-        // The index accepted, or -1. Over the joined list (resident townies, then stored Sims) this is EA's process.
+        // Spec: up to tries uniform draws with replacement over n (a one-item list takes no draw), the first accepted
+        // index wins; -1 when every try is refused. Over the joined list (resident townies, then stored Sims) this gives
+        // EA's odds.
         public static int DrawWithReplacement(int n, IDrawSource src, int tries)
         {
             if (n < 1) return -1;
-            for (int num = 0; ; num++)
+            for (int i = 0; i < tries; i++)
             {
                 int k = n == 1 ? 0 : src.Rand(n);
-                if (num > tries - 1) return -1;
                 if (src.Accept(k)) return k;
             }
+            return -1;
         }
 
         // ---- role scan (RoleManagerTask.FillInWorldRole): from a random start, the first good candidate ----

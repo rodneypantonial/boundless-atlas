@@ -3,15 +3,23 @@
 // story action). Here a pool is empty only when every resident candidate and every stored Sim the facet filter lets
 // through was drawn and refused (rejection draw, FarDescCore.Pick / FarDescRulesCareer.DrawN), so a fallback never
 // creates a household while a stored Sim would qualify; only drawn stored Sims load back. Each swap takes EA's body
-// while nothing is stored (same answer, same draws). Rules written from the behaviour (Steam 1.67 decompile, read
-// only); private members bound once through reflection. No swapped body yields [inferred: no Sleep or task wait in
-// them or in the EA calls they make that EA's bodies do not make too].
-// StoryAction constructors (AddSim, AddServoBot): the household pick runs inside the constructor, so the swap is on
-// each action's factory (Factory.CreateAction, an ordinary method; FreezeSwap swaps MethodInfo only). The factory runs
-// EA's constructor (a uniform pick over the resident pool R), then draws once over R plus every stored household
-// (rejection over the stored ones): a resident win keeps the constructor's own pick (uniform over R, independent of
-// the draw), a stored win loads that household and redoes the constructor's choices for it. Exact odds; the
-// constructor's draws are spent either way.
+// while nothing is stored (same answer, same draws). No swapped body yields [inferred: no Sleep or task wait in them or
+// in the EA calls they make].
+// Wrappers, not copies (the repo is public): where EA's site builds its pool and hands it to one of its own draw
+// methods, the site's swap only marks the call and the draw method's swap does the stored part. That swap draws over
+// EA's pool plus the stored Sims and hands each drawn candidate to EA's own draw method as a pool of one, so EA's own
+// code runs every test, job change and boss/coworker assignment:
+//   Career.ChooseBoss         -> Career.ChooseBossFromSet, its second call (the free adults and elders)
+//   Occupation.AddCoworker()  -> Occupation.ChooseCoworkerFromSet, its first call (the free young adults and up)
+//   PrivateEye.FindAndAdd...  -> PrivateEye.AddNCoworkersToLocation, its first call (the same pool, n of them)
+//   Daycare household pass    -> EA's pass itself, called on one household at a time in the joined walk order
+//   AddSim / AddServoBot      -> the household is drawn first (resident pool plus stored), then EA's constructor runs
+//                                with Household.sHouseholdList narrowed to the stored winner when one won
+// The create-a-household fallback after a draw that lost a stored candidate to a failed load is stopped by the draw
+// method reporting success and the site hook reporting the slot unfilled (LostLoad).
+// AcademicCareer.RefreshProfessors is the one spec rewrite (docs/045 §8.2): EA builds its pools inline from the
+// household list for six degrees in a row, with no draw method or input to narrow, and a degree's pick changes the
+// next degree's pools, so drawing ahead of EA's body cannot keep the odds exact.
 using System;
 using System.Collections.Generic;
 using System.Reflection;
@@ -37,55 +45,42 @@ namespace Atlas
         {
             if (!Bind()) return;  // a member missing: no swap goes in, the sites stay open (Enable=1 stands down)
             Assembly gs = typeof(StoryAction).Assembly;
-            Type cp = typeof(StoryProgressionService.StoryActionCreationParams);
-            FarDesc.Site("AcademicCareer.RefreshProfessors", typeof(AcademicCareer), "RefreshProfessors", Type.EmptyTypes, typeof(FdCareerHook), "RefreshProfessorsHook", "RefreshProfessorsOrig");
+            Type cp = typeof(StoryProgressionService.StoryActionCreationParams), hk = typeof(FdCareerHook);
+            Type[] set = { typeof(Dictionary<SimDescription, bool>) };
+            FarDesc.Site("AcademicCareer.RefreshProfessors", typeof(AcademicCareer), "RefreshProfessors", Type.EmptyTypes, hk, "RefreshProfessorsHook", "RefreshProfessorsOrig");
             FarDesc.Site("Daycare.UpdateDaycareChildren", typeof(Daycare), "AddValidDaycareChildrenFromHouseholds",
-                new Type[] { typeof(List<Household>), typeof(uint).MakeByRefType(), typeof(uint).MakeByRefType(), typeof(bool) }, typeof(FdCareerHook), "DaycareHook", "DaycareOrig");
-            FarDesc.Site("PrivateEye.FindAndAddFirstCoworker", typeof(PrivateEye), "FindAndAddFirstCoworker", new Type[] { typeof(CareerLocation), typeof(int) }, typeof(FdCareerHook), "PrivateEyeHook", "PrivateEyeOrig");
-            FarDesc.Site("Career.ChooseBoss", typeof(Career), "ChooseBoss", Type.EmptyTypes, typeof(FdCareerHook), "ChooseBossHook", "ChooseBossOrig");
-            FarDesc.Site("Occupation.AddCoworker", typeof(Occupation), "AddCoworker", Type.EmptyTypes, typeof(FdCareerHook), "AddCoworkerHook", "AddCoworkerOrig");
-            FarDesc.Site("AddSim.AddSim", gs.GetType("Sims3.Gameplay.StoryProgression.AddSim+Factory"), "CreateAction", new Type[] { cp, typeof(ActionTuning) }, typeof(FdCareerHook), "AddSimFactoryHook", "AddSimFactoryOrig");
-            FarDesc.Site("AddServoBot.AddServoBot", gs.GetType("Sims3.Gameplay.StoryProgression.AddServoBot+Factory"), "CreateAction", new Type[] { cp, typeof(ActionTuning) }, typeof(FdCareerHook), "AddServoBotFactoryHook", "AddServoBotFactoryOrig");
+                new Type[] { typeof(List<Household>), typeof(uint).MakeByRefType(), typeof(uint).MakeByRefType(), typeof(bool) }, hk, "DaycareHook", "DaycareOrig");
+            // the draw method's swap first: the site counts as hooked only when both went in
+            if (FarDesc.Swap(typeof(PrivateEye), "AddNCoworkersToLocation", new Type[] { typeof(List<SimDescription>), typeof(CareerLocation), typeof(int) }, hk, "AddNHook", "AddNOrig"))
+                FarDesc.Site("PrivateEye.FindAndAddFirstCoworker", typeof(PrivateEye), "FindAndAddFirstCoworker", new Type[] { typeof(CareerLocation), typeof(int) }, hk, "PrivateEyeHook", "PrivateEyeOrig");
+            if (FarDesc.Swap(typeof(Career), "ChooseBossFromSet", set, hk, "BossSetHook", "BossSetOrig"))
+                FarDesc.Site("Career.ChooseBoss", typeof(Career), "ChooseBoss", Type.EmptyTypes, hk, "ChooseBossHook", "ChooseBossOrig");
+            if (FarDesc.Swap(typeof(Occupation), "ChooseCoworkerFromSet", set, hk, "CoworkerSetHook", "CoworkerSetOrig"))
+                FarDesc.Site("Occupation.AddCoworker", typeof(Occupation), "AddCoworker", Type.EmptyTypes, hk, "AddCoworkerHook", "AddCoworkerOrig");
+            FarDesc.Site("AddSim.AddSim", gs.GetType("Sims3.Gameplay.StoryProgression.AddSim+Factory"), "CreateAction", new Type[] { cp, typeof(ActionTuning) }, hk, "AddSimFactoryHook", "AddSimFactoryOrig");
+            FarDesc.Site("AddServoBot.AddServoBot", gs.GetType("Sims3.Gameplay.StoryProgression.AddServoBot+Factory"), "CreateAction", new Type[] { cp, typeof(ActionTuning) }, hk, "AddServoBotFactoryHook", "AddServoBotFactoryOrig");
         }
 
-        static bool sBound;
-        static MethodInfo mRemoveInvalid, mChooseBossFromSet, mChooseCoworkerFromSet, mAddCoworker0, mConsider, mParams, mAddN, mDaycareOne,
-            mCanParticipate, mFindPartner;
-        static FieldInfo fProfessors, fCourseTimes, fCreateNew, fCreateId, fSimHh, fSimSpec, fSimMom, fSimDad, fBotHh, fBotSpec;
-        static Type tCreate, tAddSim, tAddBot;
+        static bool sBound, sBindOk;
+        static MethodInfo mConsider;
+        static FieldInfo fProfessors, fCourseTimes, fCreateNew, fCreateId;
+        static Type tCreate;
 
         // every member the bodies use; false (and the site takes EA's body) when one is missing
         internal static bool Bind()
         {
-            if (sBound) return mDaycareOne != null;
+            if (sBound) return sBindOk;
             sBound = true;
             try
             {
-                Assembly gs = typeof(StoryAction).Assembly;
-                tCreate = gs.GetType("Sims3.Gameplay.StoryProgression.CreateHousehold");
-                tAddSim = gs.GetType("Sims3.Gameplay.StoryProgression.AddSim");
-                tAddBot = gs.GetType("Sims3.Gameplay.StoryProgression.AddServoBot");
-                mRemoveInvalid = typeof(Occupation).GetMethod("RemoveInvalidCoworkers", kInst, null, Type.EmptyTypes, null);
-                mAddCoworker0 = typeof(Occupation).GetMethod("AddCoworker", kInst, null, Type.EmptyTypes, null);
-                mChooseCoworkerFromSet = typeof(Occupation).GetMethod("ChooseCoworkerFromSet", kInst);
+                tCreate = typeof(StoryAction).Assembly.GetType("Sims3.Gameplay.StoryProgression.CreateHousehold");
                 mConsider = typeof(Occupation).GetMethod("ShouldConsiderAsCoworker", kInst);
-                mParams = typeof(Occupation).GetMethod("OccupationParametersForCoworker", kInst);
-                mChooseBossFromSet = typeof(Career).GetMethod("ChooseBossFromSet", kInst);
-                mAddN = typeof(PrivateEye).GetMethod("AddNCoworkersToLocation", kInst);
                 fProfessors = typeof(AcademicCareer).GetField("sProfessors", kStat);
                 fCourseTimes = typeof(AcademicCareer).GetField("kCourseStartTimes", kStat);
-                fCreateNew = tCreate.GetField("NewHousehold", kInst); fCreateId = tCreate.GetField("HouseholdId", kInst);
-                mCanParticipate = tAddSim.GetMethod("CanParticipateInPregnancy", kStat);
-                mFindPartner = tAddSim.GetMethod("FindPartner", kInst);
-                fSimHh = tAddSim.GetField("mHouseholdId", kInst); fSimSpec = tAddSim.GetField("mSim", kInst);
-                fSimMom = tAddSim.GetField("mMom", kInst); fSimDad = tAddSim.GetField("mDad", kInst);
-                fBotHh = tAddBot.GetField("mHouseholdId", kInst); fBotSpec = tAddBot.GetField("mSim", kInst);
-                MethodInfo one = typeof(Daycare).GetMethod("AddValidDaycareChildrenFromHousehold", kInst);
-                if (mRemoveInvalid == null || mAddCoworker0 == null || mChooseCoworkerFromSet == null || mConsider == null || mParams == null || mChooseBossFromSet == null
-                    || mAddN == null || fProfessors == null || fCourseTimes == null || fCreateNew == null || fCreateId == null || mCanParticipate == null || mFindPartner == null
-                    || fSimHh == null || fSimSpec == null || fSimMom == null || fSimDad == null || fBotHh == null || fBotSpec == null || one == null)
+                if (tCreate != null) { fCreateNew = tCreate.GetField("NewHousehold", kInst); fCreateId = tCreate.GetField("HouseholdId", kInst); }
+                if (mConsider == null || fProfessors == null || fCourseTimes == null || fCreateNew == null || fCreateId == null)
                 { FarDesc.Say("atlas:fd ERROR step site: career members not found (no career swap, the sites stay open)"); return false; }
-                mDaycareOne = one;
+                sBindOk = true;
                 return true;
             }
             catch (Exception e) { FarDesc.Say("atlas:fd ERROR step site: career bind " + e.GetType().Name + ": " + e.Message); return false; }
@@ -93,13 +88,19 @@ namespace Atlas
 
         internal static bool Active() { return FarDesc.FarActive && Bind(); }
 
+        // end of a factory run over the one-item stand-in list: the real list comes back, and any household EA added
+        // to the stand-in meanwhile (none in the constructors read [verified], a mod could) is carried over and counted
+        internal static void Restore(List<Household> all)
+        {
+            List<Household> stand = Household.sHouseholdList;
+            Household.sHouseholdList = all;
+            FarDesc.NarrowDepth--;
+            if (stand == null || stand == all) return;
+            foreach (Household h in stand)
+                if (h != null && !all.Contains(h)) { all.Add(h); FarDesc.Count("mhNarrowCarried"); }
+        }
+
         internal static bool Consider(Occupation o, SimDescription d) { return (bool)mConsider.Invoke(o, new object[] { d }); }
-        internal static AcquireOccupationParameters CoworkerParams(Occupation o) { return (AcquireOccupationParameters)mParams.Invoke(o, null); }
-        internal static void RemoveInvalidCoworkers(Occupation o) { mRemoveInvalid.Invoke(o, null); }
-        internal static bool AddCoworkerVirtual(Occupation o) { return (bool)mAddCoworker0.Invoke(o, null); }  // Invoke dispatches virtually
-        internal static bool ChooseBossFromSet(Career c, Dictionary<SimDescription, bool> set) { return (bool)mChooseBossFromSet.Invoke(c, new object[] { set }); }
-        internal static bool ChooseCoworkerFromSet(Occupation o, Dictionary<SimDescription, bool> set) { return (bool)mChooseCoworkerFromSet.Invoke(o, new object[] { set }); }
-        internal static int AddN(PrivateEye pe, List<SimDescription> list, CareerLocation loc, int n) { return (int)mAddN.Invoke(pe, new object[] { list, loc, n }); }
         internal static int CourseCount() { Array a = fCourseTimes.GetValue(null) as Array; return a != null ? a.Length : 0; }
         internal static Dictionary<AcademicDegreeNames, ulong> Professors()
         {
@@ -107,17 +108,9 @@ namespace Atlas
             if (p == null) { p = new Dictionary<AcademicDegreeNames, ulong>(); fProfessors.SetValue(null, p); }
             return p;
         }
-        internal static bool DaycareOne(Daycare dc, Household h, ref uint t, ref uint c)
-        {
-            object[] a = { h, t, c };
-            bool r = (bool)mDaycareOne.Invoke(dc, a);
-            t = (uint)a[1]; c = (uint)a[2];
-            return r;
-        }
-        internal static bool CanParticipate(SimDescription d, bool checkPartner, bool forcePartner) { return (bool)mCanParticipate.Invoke(null, new object[] { d, checkPartner, forcePartner }); }
 
         // EA's fallback: a "Create Household" story action, executed; its new household or null. youngToAdult: the
-        // young adults of the household spec become adults first (the boss and professor fallbacks do that).
+        // young adults of the household spec become adults first (the professor fallback does that).
         internal static Household CreateFallbackHousehold(bool youngToAdult)
         {
             StoryAction a = StoryProgressionService.CreateAction(new StoryProgressionService.StoryActionCreationParams("Create Household"));
@@ -140,48 +133,17 @@ namespace Atlas
             return l;
         }
 
-        internal static Dictionary<SimDescription, bool> Set(List<SimDescription> l)
-        {
-            Dictionary<SimDescription, bool> s = new Dictionary<SimDescription, bool>();
-            foreach (SimDescription d in l) s.Add(d, true);
-            return s;
-        }
+        internal static Dictionary<SimDescription, bool> One(SimDescription d) { Dictionary<SimDescription, bool> s = new Dictionary<SimDescription, bool>(); s.Add(d, true); return s; }
 
         // a human member (Household.SimDescriptions holds the humans) of a household that is not special
         internal static bool HumanOf(SimDescription d) { return d != null && d.Household != null && !d.Household.IsSpecialHousehold && d.Household.SimDescriptions.Contains(d); }
 
-        // add the stored households' new action fields after a stored win (AddSim and AddServoBot factories)
-        internal static void AddSimFor(StoryAction a, Household h, bool forceBaby)
+        // a loaded stored Sim is in EA's pool: human, no occupation, of the age the pool takes, from a household the
+        // pool's walk lets through (`other`: not this one; `noActive`: not the active one)
+        internal static bool FreeOf(SimDescription d, bool youngAdult, Household other, bool noActive)
         {
-            SimUtils.SimCreationSpec spec = new SimUtils.SimCreationSpec();
-            fSimHh.SetValue(a, h.HouseholdId); fSimSpec.SetValue(a, spec); fSimMom.SetValue(a, 0UL); fSimDad.SetValue(a, 0UL);
-            List<SimDescription> parents = new List<SimDescription>();
-            foreach (SimDescription d in h.SimDescriptions) if (CanParticipate(d, true, true)) parents.Add(d);
-            if (parents.Count < 1) foreach (SimDescription d in h.SimDescriptions) if (CanParticipate(d, true, false)) parents.Add(d);
-            SimDescription dad, mom;
-            SimUtils.SimCreationSpec.ChooseParents(parents, out dad, out mom);
-            if (mom == null && dad != null && dad.Partner == null) mom = mFindPartner.Invoke(a, new object[] { dad }) as SimDescription;
-            if (dad == null && mom != null && mom.Partner == null) dad = mFindPartner.Invoke(a, new object[] { mom }) as SimDescription;
-            if (forceBaby) spec.Age = CASAgeGenderFlags.Baby;
-            if (GameUtils.IsOnVacation())
-            {
-                spec.Age &= ~(CASAgeGenderFlags.Baby | CASAgeGenderFlags.Toddler);
-                if ((spec.Age & CASAgeGenderFlags.AgeMask) == 0) spec.Age |= CASAgeGenderFlags.Child;
-            }
-            else if (GameUtils.IsUniversityWorld()) spec.Age = CASAgeGenderFlags.YoungAdult;
-            spec.Normalize();
-            if (mom != null) fSimMom.SetValue(a, mom.SimDescriptionId);
-            if (dad != null) fSimDad.SetValue(a, dad.SimDescriptionId);
-        }
-
-        internal static void AddServoBotFor(StoryAction a, Household h)
-        {
-            SimUtils.SimCreationSpec spec = new SimUtils.SimCreationSpec();
-            fBotHh.SetValue(a, h.HouseholdId); fBotSpec.SetValue(a, spec);
-            spec.Age = CASAgeGenderFlags.Adult;
-            spec.IsEP11Bot = true;
-            spec.Gender = RandomUtil.CoinFlip() ? CASAgeGenderFlags.Female : CASAgeGenderFlags.Male;
-            spec.Normalize();
+            if (!HumanOf(d) || d.Household == other || (noActive && d.Household.IsActive) || d.CareerManager == null || d.CareerManager.Occupation != null) return false;
+            return youngAdult ? d.YoungAdultOrAbove : (d.Adult || d.Elder);
         }
 
         // StoryAction household rule of both constructors (resident or a loaded stored household)
@@ -229,8 +191,11 @@ namespace Atlas
     // Swapped bodies. Instance hooks: `this` is the game object (AcademicCareer is static); stubs receive EA's bodies.
     public class FdCareerHook
     {
-        // ---- AcademicCareer.RefreshProfessors (static): per degree, a professor of it, else an adult or elder with no
-        // occupation, else a created household's young adults; the pick is uniform over the first non-empty pool ----
+        // ---- AcademicCareer.RefreshProfessors (static), spec rewrite: for each degree without a valid living
+        // professor, the pick is uniform over the first non-empty pool of (1) professors of that degree, (2) adults and
+        // elders with no occupation, (3) the young adults and up of a created household whose young adults were made
+        // adults; pools come from households that are not special, active or travelling. The pick leaves its job and is
+        // enrolled as that degree's professor (EA's own EnrollSimInAcademicCareer), promoted when enrolled. ----
         public static void RefreshProfessorsHook()
         {
             if (!FarDescSitesCareer.Active()) { RefreshProfessorsOrig(); return; }
@@ -276,12 +241,12 @@ namespace Atlas
         }
         public static void RefreshProfessorsOrig() { }
 
-        // ---- Daycare.UpdateDaycareChildren: the swap is on its household pass (AddValidDaycareChildrenFromHouseholds).
-        // EA shuffles the whole household list, takes children from households with a home lot, then from every
-        // other one. Stored households have no home lot, so the first pass never sees them; in the second pass they
-        // sit at uniform random places of EA's shuffled list (NextFrom: a uniform interleave, decided as the walk goes).
-        // Only stored households with a toddler or child (facets) take part: the others add nothing, and a stored
-        // household is loaded only when the walk reaches it. ----
+        // ---- Daycare household pass (AddValidDaycareChildrenFromHouseholds; the caller shuffled the list, EA walks it
+        // from its end). Wrapper: stored households take uniform random places in that walk (NextFrom, decided as the
+        // walk goes) and every household, resident or loaded, goes to EA's own pass as a list of one, so EA runs every
+        // test and add. A stored household has no home lot: it takes part only in the pass that allows townies, and only
+        // with a toddler or child member (facets); it loads when the walk reaches it. EA's pass stops once nothing is
+        // wanted (its add returns true only then), and so does the walk. ----
         public void DaycareHook(List<Household> households, ref uint nToddlers, ref uint nChildren, bool allowTownies)
         {
             if (!allowTownies || !FarDescSitesCareer.Active()) { DaycareOrig(households, ref nToddlers, ref nChildren, allowTownies); return; }
@@ -294,8 +259,6 @@ namespace Atlas
         void DaycareStored(List<Household> households, ref uint nToddlers, ref uint nChildren, ref bool side)
         {
             FarDesc.Count("mhSiteCareer");
-            Daycare self = (Daycare)(object)this;
-            Sim owner = self.OwnerSim;
             // one Sim id per stored household with a toddler or child member, in store order
             List<ulong> stored = new List<ulong>(); Dictionary<uint, bool> seen = new Dictionary<uint, bool>();
             FarDescCore.FacetFilter kids = FarDescRulesCareer.Kids();
@@ -304,209 +267,224 @@ namespace Atlas
                 FarDescCore.Facets f;
                 if (FarDesc.FacetOf(id, out f) && kids.Accepts(f) && !seen.ContainsKey(f.HouseholdKey)) { seen[f.HouseholdKey] = true; stored.Add(id); }
             }
+            if (stored.Count == 0) { DaycareOrig(households, ref nToddlers, ref nChildren, true); return; }
+            List<Household> one = new List<Household>(1);
             int num = households.Count - 1;
-            while (num >= 0 || stored.Count > 0)
+            while ((num >= 0 || stored.Count > 0) && nToddlers + nChildren > 0)
             {
+                Household h;
                 int k = FarDescRulesCareer.NextFrom(num + 1, stored.Count, delegate(int n) { return RandomUtil.GetInt(0, n - 1); });
                 if (k >= 0)
                 {
-                    ulong id = stored[k]; stored.RemoveAt(k);
-                    SimDescription d = FarDesc.LoadFar(id);
+                    SimDescription d = FarDesc.LoadFar(stored[k]); stored.RemoveAt(k);
                     FarDesc.Count("mhPickFar");
-                    Household sh = d != null ? d.Household : null;
-                    if (sh == null || sh == owner.Household || sh.IsSpecialHousehold) continue;
-                    side = true;
-                    if (FarDescSitesCareer.DaycareOne(self, sh, ref nToddlers, ref nChildren)) break;
-                    continue;
+                    h = d != null ? d.Household : null;
+                    if (h == null) continue;
                 }
-                Household h = households[num];
-                side = true;  // the caller's list shrinks from here
-                households.RemoveAt(num);
-                num--;
-                if (h == owner.Household || h.IsSpecialHousehold) continue;
-                if (FarDescSitesCareer.DaycareOne(self, h, ref nToddlers, ref nChildren)) break;
+                else { h = households[num]; households.RemoveAt(num); num--; }  // EA takes each walked household off the caller's list
+                side = true;
+                one.Clear(); one.Add(h);
+                DaycareOrig(one, ref nToddlers, ref nChildren, true);
             }
         }
         public void DaycareOrig(List<Household> households, ref uint nToddlers, ref uint nChildren, bool allowTownies) { }
 
-        // ---- PrivateEye.FindAndAddFirstCoworker: numToAdd young adults or older with no occupation from every
-        // household but special and active ones, drawn without replacement (DrawN), each one the career considers and
-        // that takes the job counts; then a created household's young adults ----
+        // ---- PrivateEye.FindAndAddFirstCoworker: wrapper. EA's first AddNCoworkersToLocation call gets its pool (young
+        // adults and up with no occupation from households not special or active); the swap draws without replacement
+        // over that pool plus the stored Sims (DrawN) and hands each drawn one the career considers to EA's own method as
+        // a pool of one. ----
+        static FarDescRulesCareer.Call sPe;
         public bool PrivateEyeHook(CareerLocation location, int numToAdd)
         {
             if (!FarDescSitesCareer.Active()) return PrivateEyeOrig(location, numToAdd);
-            bool side = false;
-            try { return PrivateEyeStored(location, numToAdd, ref side); }
-            catch (Exception e) { FarDescSitesCareer.SiteError("PrivateEye.FindAndAddFirstCoworker", e); return side ? false : PrivateEyeOrig(location, numToAdd); }
-        }
-
-        bool PrivateEyeStored(CareerLocation location, int numToAdd, ref bool side)
-        {
-            FarDesc.Count("mhSiteCareer");
-            PrivateEye self = (PrivateEye)(object)this;
-            Predicate<Household> walk = delegate(Household h) { return !h.IsSpecialHousehold && !h.IsActive; };
-            Predicate<SimDescription> free = delegate(SimDescription d) { return d.YoungAdultOrAbove && d.CareerManager.Occupation == null; };
-            List<SimDescription> res = FarDescSitesCareer.Walk(walk, free);
-            List<ulong> far = FarDesc.FarMatching(FarDescRulesCareer.YoungAdultUpFree());
-            bool sideFlag = false;
-            FarDescSitesCareer.DrawSource src = new FarDescSitesCareer.DrawSource { Residents = res, Test = delegate(SimDescription d) {
-                if (!FarDescSitesCareer.HumanOf(d) || !walk(d.Household) || !free(d) || !FarDescSitesCareer.Consider(location.Career, d)) return false;
-                sideFlag = true;
-                return d.AcquireOccupation(new AcquireOccupationParameters(location, false, true));
-            } };
-            int lf = FarDesc.LoadFailures;
-            try { numToAdd = FarDescRulesCareer.DrawN(res.Count, far, src, numToAdd, new int[res.Count + far.Count]); }
-            finally { side |= sideFlag; }
-            if (numToAdd == 0) return true;
-            if (FarDescSitesCareer.LostLoad(lf)) return false;  // not all filled this time
-            side = true;
-            Household made = FarDescSitesCareer.CreateFallbackHousehold(false);
-            if (made == null) return false;
-            return FarDescSitesCareer.AddN(self, FarDescSitesCareer.YoungAdultUp(made), location, numToAdd) == 0;
+            FarDescRulesCareer.Call c = new FarDescRulesCareer.Call { Self = this, Prev = sPe };
+            sPe = c;
+            try { bool r = PrivateEyeOrig(location, numToAdd); return r && !c.Lost; }
+            finally { sPe = c.Prev; }
         }
         public bool PrivateEyeOrig(CareerLocation location, int numToAdd) { return false; }
 
-        // ---- Career.ChooseBoss: the former boss when still at this location; else a worker of the location; else one
-        // of another location (EA's set draw); else a coworker becomes boss; else an adult or elder with no
-        // occupation from every household but special ones and the owner's (rejection draw over resident and
-        // stored); else a created household's young adults ----
+        public int AddNHook(List<SimDescription> pool, CareerLocation location, int numToAdd)
+        {
+            FarDescRulesCareer.Call c = FarDescRulesCareer.Stage(sPe, this, 0);
+            List<ulong> far = c != null ? FarDesc.FarMatching(FarDescRulesCareer.YoungAdultUpFree()) : null;
+            if (far == null || far.Count == 0 || numToAdd <= 0) return AddNOrig(pool, location, numToAdd);
+            bool side = false;
+            try
+            {
+                FarDesc.Count("mhSiteCareer");
+                Dictionary<SimDescription, bool> inPool = new Dictionary<SimDescription, bool>();
+                foreach (SimDescription d in pool) inPool[d] = true;
+                List<SimDescription> res = new List<SimDescription>(pool);
+                List<SimDescription> single = new List<SimDescription>(1);
+                FarDescSitesCareer.DrawSource src = new FarDescSitesCareer.DrawSource { Residents = res, Test = delegate(SimDescription d) {
+                    if (!inPool.ContainsKey(d) && !FarDescSitesCareer.FreeOf(d, true, null, true)) return false;
+                    if (!FarDescSitesCareer.Consider(location.Career, d)) return false;  // EA's method would draw it forever when alone
+                    side = true;
+                    single.Clear(); single.Add(d);
+                    return AddNOrig(single, location, 1) == 0;
+                } };
+                int lf = FarDesc.LoadFailures;
+                int left = FarDescRulesCareer.DrawN(res.Count, far, src, numToAdd, new int[res.Count + far.Count]);
+                if (left > 0 && FarDescSitesCareer.LostLoad(lf)) { c.Lost = true; return 0; }  // no created household this time
+                return left;
+            }
+            catch (Exception e)
+            {
+                FarDescSitesCareer.SiteError("PrivateEye.FindAndAddFirstCoworker", e);
+                if (!side) return AddNOrig(pool, location, numToAdd);
+                c.Lost = true; return 0;
+            }
+        }
+        public int AddNOrig(List<SimDescription> pool, CareerLocation location, int numToAdd) { return numToAdd; }
+
+        // ---- Career.ChooseBoss: wrapper. EA's second ChooseBossFromSet call gets the free adults and elders of
+        // households not special or the owner's; the swap draws over that set plus the stored Sims (rejection, Pick)
+        // and hands each drawn one to EA's own method as a set of one (EA's job change and SetBoss). ----
+        static FarDescRulesCareer.Call sBoss;
         public void ChooseBossHook()
         {
             if (!FarDescSitesCareer.Active()) { ChooseBossOrig(); return; }
-            bool side = false;
-            try { ChooseBossStored(ref side); }
-            catch (Exception e) { FarDescSitesCareer.SiteError("Career.ChooseBoss", e); if (!side) ChooseBossOrig(); }
-        }
-
-        void ChooseBossStored(ref bool side)
-        {
-            FarDesc.Count("mhSiteCareer");
-            Career c = (Career)(object)this;
-            SimDescription former = c.FormerBoss;
-            if (former != null && former.IsValidDescription && (!former.IsGhost || former.IsPlayableGhost) && former.CareerManager != null && former.CareerManager.Occupation != null)
-            {
-                Career fc = former.CareerManager.OccupationAsCareer;
-                if (fc != null && fc.CareerLoc == c.CareerLoc) { side = true; c.SetBoss(former); return; }
-            }
-            Household own = c.OwnerDescription.Household;
-            Dictionary<SimDescription, bool> set = new Dictionary<SimDescription, bool>();
-            side = true;  // EA's own clean-up of the coworker and worker lists changes state from here
-            FarDescSitesCareer.RemoveInvalidCoworkers(c);
-            c.CareerLoc.CheckWorkers();
-            foreach (SimDescription w in c.CareerLoc.Workers) if (w.IsValidDescription && w.Household != own) set.Add(w, true);
-            foreach (SimDescription w in c.Coworkers) set.Remove(w);
-            if (set.Count > 0) { c.SetBoss(RandomUtil.GetRandomObjectFromList(new List<SimDescription>(set.Keys))); return; }
-            set.Clear();
-            foreach (CareerLocation loc in c.Locations)
-            {
-                if (loc == c.CareerLoc) continue;
-                loc.CheckWorkers();
-                foreach (SimDescription w in loc.Workers) if (!w.CareerManager.IsBoss && !w.CareerManager.IsCoworker && w.Household != own) set.Add(w, true);
-            }
-            if (FarDescSitesCareer.ChooseBossFromSet(c, set)) return;
-            if (c.Coworkers.Count > 0)
-            {
-                SimDescription cw = RandomUtil.GetRandomObjectFromList(c.Coworkers);
-                c.RemoveCoworker(cw);
-                c.SetBoss(cw);
-                FarDescSitesCareer.AddCoworkerVirtual(c);
-                return;
-            }
-            Predicate<Household> walk = delegate(Household h) { return !h.IsSpecialHousehold && h != own; };
-            Predicate<SimDescription> free = delegate(SimDescription d) { return (d.Adult || d.Elder) && d.CareerManager.Occupation == null; };
-            int lf = FarDesc.LoadFailures;
-            SimDescription pick = FarDesc.Pick(FarDescSitesCareer.Key("Career.ChooseBoss"), FarDescSitesCareer.Walk(walk, free), FarDescRulesCareer.AdultElderFree(), delegate(SimDescription d) {
-                if (!FarDescSitesCareer.HumanOf(d) || !walk(d.Household) || !free(d)) return false;
-                return d.AcquireOccupation(new AcquireOccupationParameters(c.CareerLoc, false, true));
-            });
-            if (pick != null) { c.SetBoss(pick); return; }
-            if (FarDescSitesCareer.LostLoad(lf)) return;  // no boss this time; EA asks again later
-            Household made = FarDescSitesCareer.CreateFallbackHousehold(true);
-            if (made != null) FarDescSitesCareer.ChooseBossFromSet(c, FarDescSitesCareer.Set(FarDescSitesCareer.YoungAdultUp(made)));
+            FarDescRulesCareer.Call c = new FarDescRulesCareer.Call { Self = this, Prev = sBoss };
+            sBoss = c;
+            try { ChooseBossOrig(); }
+            finally { sBoss = c.Prev; }
         }
         public void ChooseBossOrig() { }
 
-        // ---- Occupation.AddCoworker() (base; Career and LawEnforcement call it last): a young adult or older with no
-        // occupation from every household but special ones and the owner's, drawn until one the career considers takes
-        // the job; else a created household's young adults ----
+        public bool BossSetHook(Dictionary<SimDescription, bool> candidates)
+        {
+            FarDescRulesCareer.Call c = FarDescRulesCareer.Stage(sBoss, this, 1);
+            if (c == null || FarDesc.FarMatching(FarDescRulesCareer.AdultElderFree()).Count == 0) return BossSetOrig(candidates);
+            Household own = ((Career)(object)this).OwnerDescription.Household;
+            bool side = false;
+            try
+            {
+                FarDesc.Count("mhSiteCareer");
+                int lf = FarDesc.LoadFailures;
+                SimDescription pick = FarDesc.Pick(FarDescSitesCareer.Key("Career.ChooseBoss"), new List<SimDescription>(candidates.Keys), FarDescRulesCareer.AdultElderFree(), delegate(SimDescription d) {
+                    if (!candidates.ContainsKey(d) && !FarDescSitesCareer.FreeOf(d, false, own, false)) return false;
+                    side = true;
+                    return BossSetOrig(FarDescSitesCareer.One(d));
+                });
+                if (pick != null) return true;
+                if (FarDescSitesCareer.LostLoad(lf)) { c.Lost = true; return true; }  // no boss this time, no created household; EA asks again later
+                return false;
+            }
+            catch (Exception e)
+            {
+                FarDescSitesCareer.SiteError("Career.ChooseBoss", e);
+                if (!side) return BossSetOrig(candidates);
+                c.Lost = true; return true;
+            }
+        }
+        public bool BossSetOrig(Dictionary<SimDescription, bool> candidates) { return false; }
+
+        // ---- Occupation.AddCoworker() (base; Career and LawEnforcement call it last): wrapper. EA's first
+        // ChooseCoworkerFromSet call gets the free young adults and up of households not special or the owner's; the
+        // swap draws over that set plus the stored Sims and hands each drawn one the career considers to EA's own method
+        // as a set of one. ----
+        static FarDescRulesCareer.Call sCo;
         public bool AddCoworkerHook()
         {
             if (!FarDescSitesCareer.Active()) return AddCoworkerOrig();
-            bool side = false;
-            try { return AddCoworkerStored(ref side); }
-            catch (Exception e) { FarDescSitesCareer.SiteError("Occupation.AddCoworker", e); return side ? false : AddCoworkerOrig(); }
-        }
-
-        bool AddCoworkerStored(ref bool side)
-        {
-            FarDesc.Count("mhSiteCareer");
-            Occupation o = (Occupation)(object)this;
-            Household own = o.OwnerDescription.Household;
-            Predicate<Household> walk = delegate(Household h) { return !h.IsSpecialHousehold && h != own; };
-            Predicate<SimDescription> free = delegate(SimDescription d) { return d.YoungAdultOrAbove && d.CareerManager.Occupation == null; };
-            int lf = FarDesc.LoadFailures; bool sideFlag = false;
-            SimDescription pick = null;
-            try { pick = FarDesc.Pick(FarDescSitesCareer.Key("Occupation.AddCoworker"), FarDescSitesCareer.Walk(walk, free), FarDescRulesCareer.YoungAdultUpFree(), delegate(SimDescription d) {
-                if (!FarDescSitesCareer.HumanOf(d) || !walk(d.Household) || !free(d) || !FarDescSitesCareer.Consider(o, d)) return false;
-                sideFlag = true;
-                return d.AcquireOccupation(FarDescSitesCareer.CoworkerParams(o));
-            }); }
-            finally { side |= sideFlag; }
-            if (pick != null) { o.AddCoworker(pick); return true; }
-            if (FarDescSitesCareer.LostLoad(lf)) return false;  // none added this time
-            side = true;
-            Household made = FarDescSitesCareer.CreateFallbackHousehold(false);
-            return made != null && FarDescSitesCareer.ChooseCoworkerFromSet(o, FarDescSitesCareer.Set(FarDescSitesCareer.YoungAdultUp(made)));
+            FarDescRulesCareer.Call c = new FarDescRulesCareer.Call { Self = this, Prev = sCo };
+            sCo = c;
+            try { bool r = AddCoworkerOrig(); return r && !c.Lost; }
+            finally { sCo = c.Prev; }
         }
         public bool AddCoworkerOrig() { return false; }
 
-        // ---- AddSim / AddServoBot factories (`this` is the private Factory) ----
+        public bool CoworkerSetHook(Dictionary<SimDescription, bool> candidates)
+        {
+            FarDescRulesCareer.Call c = FarDescRulesCareer.Stage(sCo, this, 0);
+            if (c == null || FarDesc.FarMatching(FarDescRulesCareer.YoungAdultUpFree()).Count == 0) return CoworkerSetOrig(candidates);
+            Occupation o = (Occupation)(object)this;
+            Household own = o.OwnerDescription.Household;
+            bool side = false;
+            try
+            {
+                FarDesc.Count("mhSiteCareer");
+                int lf = FarDesc.LoadFailures;
+                SimDescription pick = FarDesc.Pick(FarDescSitesCareer.Key("Occupation.AddCoworker"), new List<SimDescription>(candidates.Keys), FarDescRulesCareer.YoungAdultUpFree(), delegate(SimDescription d) {
+                    if (!candidates.ContainsKey(d) && !FarDescSitesCareer.FreeOf(d, true, own, false)) return false;
+                    if (!FarDescSitesCareer.Consider(o, d)) return false;  // EA's method would draw it forever when alone
+                    side = true;
+                    return CoworkerSetOrig(FarDescSitesCareer.One(d));
+                });
+                if (pick != null) return true;
+                if (FarDescSitesCareer.LostLoad(lf)) { c.Lost = true; return true; }  // none added this time, no created household
+                return false;
+            }
+            catch (Exception e)
+            {
+                FarDescSitesCareer.SiteError("Occupation.AddCoworker", e);
+                if (!side) return CoworkerSetOrig(candidates);
+                c.Lost = true; return true;
+            }
+        }
+        public bool CoworkerSetOrig(Dictionary<SimDescription, bool> candidates) { return false; }
+
+        // ---- AddSim / AddServoBot factories (`this` is the private Factory): wrapper. The household is drawn first,
+        // uniform over the constructor's resident pool plus every stored household (rejection over the stored ones).
+        // A resident win (or nothing) runs EA's factory as is: its constructor draws uniformly over the same resident
+        // pool, so the odds stay exact. A stored win runs EA's factory with Household.sHouseholdList narrowed to the
+        // loaded winner for the constructor's duration, so EA's constructor makes all its own choices for it (the
+        // constructors read the list only for that pick [verified, decompile: the constructors, FindPartner,
+        // CanParticipateInPregnancy, ChooseParents, Normalize]). ----
         public StoryAction AddSimFactoryHook(StoryProgressionService.StoryActionCreationParams p, ActionTuning tuning)
         {
             if (!FarDescSitesCareer.Active()) return AddSimFactoryOrig(p, tuning);
-            List<Household> res = new List<Household>();
-            foreach (Household h in Household.sHouseholdList) if (FarDescSitesCareer.ActionHousehold(h)) res.Add(h);
-            StoryAction a = AddSimFactoryOrig(p, tuning);  // EA's constructor: its own uniform pick over res
-            if (a == null) return null;
+            Household win = null;
             try
             {
-                Household win = StoredWin("AddSim.AddSim", res, delegate(Household h) { return FarDescSitesCareer.ActionHousehold(h); });
-                if (win != null) FarDescSitesCareer.AddSimFor(a, win, p.ActionKey == "Have Baby");
+                List<Household> res = new List<Household>();
+                foreach (Household h in Household.sHouseholdList) if (FarDescSitesCareer.ActionHousehold(h)) res.Add(h);
+                win = StoredWin("AddSim.AddSim", res, delegate(Household h) { return FarDescSitesCareer.ActionHousehold(h); });
             }
-            catch (Exception e) { FarDescSitesCareer.SiteError("AddSim.AddSim", e); }  // EA's constructed action stands
-            return a;
+            catch (Exception e) { FarDescSitesCareer.SiteError("AddSim.AddSim", e); win = null; }  // EA's own pick
+            if (win == null) return AddSimFactoryOrig(p, tuning);
+            List<Household> all = Household.sHouseholdList;
+            Household.sHouseholdList = new List<Household>(new Household[] { win });
+            FarDesc.NarrowDepth++;
+            try { return AddSimFactoryOrig(p, tuning); }
+            finally { FarDescSitesCareer.Restore(all); }
         }
         public StoryAction AddSimFactoryOrig(StoryProgressionService.StoryActionCreationParams p, ActionTuning tuning) { return null; }
 
         public StoryAction AddServoBotFactoryHook(StoryProgressionService.StoryActionCreationParams p, ActionTuning tuning)
         {
             if (!FarDescSitesCareer.Active()) return AddServoBotFactoryOrig(p, tuning);
-            List<Household> res = new List<Household>();
-            foreach (Household h in Household.sHouseholdList)
-            {
-                if (!FarDescSitesCareer.ActionHousehold(h)) continue;
-                if (h.LotHome == null) { res.Add(h); continue; }
-                Lot.LotMetrics m = new Lot.LotMetrics();
-                h.LotHome.GetLotMetrics(ref m);
-                if (m.HasBotBed) res.Add(h);
-            }
-            StoryAction a = AddServoBotFactoryOrig(p, tuning);
-            if (a == null) return null;
-            // a stored household has no home lot: EA takes it without the bot-bed test
+            Household win = null;
             try
             {
-                Household win = StoredWin("AddServoBot.AddServoBot", res, delegate(Household h) { return FarDescSitesCareer.ActionHousehold(h) && h.LotHome == null; });
-                if (win != null) FarDescSitesCareer.AddServoBotFor(a, win);
+                List<Household> res = new List<Household>();
+                foreach (Household h in Household.sHouseholdList)
+                {
+                    if (!FarDescSitesCareer.ActionHousehold(h)) continue;
+                    if (h.LotHome == null) { res.Add(h); continue; }
+                    Lot.LotMetrics m = new Lot.LotMetrics();
+                    h.LotHome.GetLotMetrics(ref m);
+                    if (m.HasBotBed) res.Add(h);
+                }
+                // a stored household has no home lot: the constructor takes it without the bot-bed test
+                win = StoredWin("AddServoBot.AddServoBot", res, delegate(Household h) { return FarDescSitesCareer.ActionHousehold(h) && h.LotHome == null; });
             }
-            catch (Exception e) { FarDescSitesCareer.SiteError("AddServoBot.AddServoBot", e); }  // EA's constructed action stands
-            return a;
+            catch (Exception e) { FarDescSitesCareer.SiteError("AddServoBot.AddServoBot", e); win = null; }
+            if (win == null) return AddServoBotFactoryOrig(p, tuning);
+            List<Household> all = Household.sHouseholdList;
+            Household.sHouseholdList = new List<Household>(new Household[] { win });
+            FarDesc.NarrowDepth++;
+            try { return AddServoBotFactoryOrig(p, tuning); }
+            finally { FarDescSitesCareer.Restore(all); }
         }
         public StoryAction AddServoBotFactoryOrig(StoryProgressionService.StoryActionCreationParams p, ActionTuning tuning) { return null; }
 
-        // One draw over the constructor's resident pool plus every stored household: null when a resident wins (the
-        // constructor's own pick stands) or nothing qualifies, else the loaded stored household that won.
+        // One draw over the constructor's resident pool plus every stored household: null when a resident wins (EA's
+        // constructor then draws over the same pool) or nothing qualifies, else the loaded stored household that won.
         static Household StoredWin(string site, List<Household> res, Predicate<Household> storedRule)
         {
+            if (FarDesc.FarHouseholdKeys().Count == 0) return null;
             FarDesc.Count("mhSiteCareer");
             Household w = FarDesc.PickHousehold(site, res, delegate(Household h) { return res.Contains(h) || storedRule(h); });
             return w != null && !res.Contains(w) ? w : null;

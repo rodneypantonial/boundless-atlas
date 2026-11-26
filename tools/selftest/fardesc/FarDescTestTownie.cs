@@ -7,6 +7,9 @@ static partial class FarDescTest
 {
     static void Townie()
     {
+        Check(FarDescCore.CompareStoreOrder(5, 9, 3, 6, 1, 0) < 0 && FarDescCore.CompareStoreOrder(5, 2, 9, 5, 3, 0) < 0
+            && FarDescCore.CompareStoreOrder(5, 2, 1, 5, 2, 4) < 0 && FarDescCore.CompareStoreOrder(5, 2, 4, 5, 2, 4) == 0
+            && FarDescCore.CompareStoreOrder(7, 1, 0, 5, 9, 9) > 0, "store order: eviction stamp, then group, then place in the group");
         TownieFilters(); TownieWord(); TownieWindow(); TownieZombie(); TownieScan();
     }
 
@@ -68,11 +71,6 @@ static partial class FarDescTest
         FarDescRulesTownie.OptimalWindow(9, 10, 20, out min, out max); Check(min == 16 && max == 19, "window of the richest: 16..19");
         FarDescRulesTownie.OptimalWindow(4, 10, 20, out min, out max); Check(min == 6 && max == 10, "window in the middle: 6..10");
         FarDescRulesTownie.OptimalWindow(0, 1, 5, out min, out max); Check(min == 0 && max == 4, "one household: every lot");
-        float[] w = FarDescRulesTownie.VirtualWeights(new int[] { 0, 2, 0, 0, 1 }, 1, 2, 1f, 1f);
-        // penalties: 1+1/1=... lot0: 0 + 1*(1+(1-0)/1)=2; lot1: 2; lot2: 0; lot3: 1+(3-2)/1 = 2; lot4: 1 + (1+(4-2)/1)=4; top 4
-        Check(w.Length == 5 && w[0] == 3f && w[1] == 3f && w[2] == 5f && w[3] == 3f && w[4] == 1f, "lot weights: top - penalty + 1");
-        float[] v = FarDescRulesTownie.VirtualWeights(new int[] { 3, 1 }, 0, 0, 1f, 1f);
-        Check(v[0] == 1f && v[1] == 3f, "an empty window adds no order penalty");
     }
 
     sealed class ZSource : FarDescRulesTownie.IDrawSource
@@ -87,7 +85,7 @@ static partial class FarDescTest
         ZSource s = new ZSource(); s.Seq = new int[] { 0, 1, 2 }; s.Ok = new bool[] { false, false, true };
         Check(FarDescRulesTownie.DrawWithReplacement(3, s, 101) == 2 && s.Draws == 3 && s.Tests == 3, "draws until the first accepted");
         s = new ZSource(); s.Seq = new int[] { 0 }; s.Ok = new bool[] { false, false };
-        Check(FarDescRulesTownie.DrawWithReplacement(2, s, 101) == -1 && s.Tests == 101 && s.Draws == 102, "EA's limit: 101 tests, the 102nd draw gives up");
+        Check(FarDescRulesTownie.DrawWithReplacement(2, s, 101) == -1 && s.Tests == 101 && s.Draws == 101, "101 tries at most, then give up");
         s = new ZSource(); s.Seq = new int[] { 0 }; s.Ok = new bool[] { true };
         Check(FarDescRulesTownie.DrawWithReplacement(1, s, 101) == 0 && s.Draws == 0, "a one-item list takes no draw");
         Check(FarDescRulesTownie.DrawWithReplacement(0, s, 101) == -1, "an empty list gives up");

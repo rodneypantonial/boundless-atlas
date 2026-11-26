@@ -74,5 +74,17 @@ namespace Atlas
             int k = rand(residentLeft + storedLeft);
             return k < storedLeft ? k : -1;
         }
+
+        // One call of a site's EA body (FarDescSitesCareer wrappers): which object, how many draw-method calls it made so
+        // far, whether the stored draw lost a candidate to a failed load (the site then reports the slot unfilled). Nested
+        // site calls (a job change inside a draw can start another career's) stack through Prev.
+        public sealed class Call { public object Self; public int N; public bool Lost; public Call Prev; }
+        // the draw-method call `stage` (0-based) of the site call on top when it is on `self`, else null (then the draw
+        // method runs as EA's); every call on `self` counts
+        public static Call Stage(Call top, object self, int stage)
+        {
+            if (top == null || top.Self != self) return null;
+            return top.N++ == stage ? top : null;
+        }
     }
 }

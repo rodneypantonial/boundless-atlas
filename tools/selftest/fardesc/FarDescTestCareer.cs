@@ -13,6 +13,7 @@ static partial class FarDescTest
         CareerFilters();
         CareerDrawN();
         CareerInterleave();
+        CareerStage();
     }
 
     static bool HumanAge(FarDescCore.Facets f, uint ages)
@@ -144,5 +145,17 @@ static partial class FarDescTest
         int draws = 0;
         FarDescRulesCareer.NextFrom(5, 0, delegate(int m) { draws++; return 0; });
         Check(draws == 0, "NextFrom: no draw while nothing is stored");
+    }
+
+    // the wrappers' draw-method stage: only the named call of the site call on top, on the same object; nested calls stack
+    static void CareerStage()
+    {
+        object x = new object(), y = new object();
+        FarDescRulesCareer.Call c = new FarDescRulesCareer.Call { Self = x };
+        bool s0 = FarDescRulesCareer.Stage(c, x, 1) == null, s1 = FarDescRulesCareer.Stage(c, x, 1) == c, s2 = FarDescRulesCareer.Stage(c, x, 1) == null;
+        Check(s0 && s1 && s2, "Stage: only the second draw-method call of a site call takes the stored path");
+        FarDescRulesCareer.Call n = new FarDescRulesCareer.Call { Self = y, Prev = c };
+        Check(FarDescRulesCareer.Stage(n, x, 3) == null && c.N == 3 && FarDescRulesCareer.Stage(n, y, 0) == n, "Stage: a nested site call on another object neither matches nor counts for the outer one");
+        Check(FarDescRulesCareer.Stage(null, x, 0) == null, "Stage: no site call, EA's draw method");
     }
 }
