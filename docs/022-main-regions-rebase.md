@@ -312,12 +312,17 @@ At the switch out of R with B staying (the player takes the others, or nobody):
 | Relationship decay | relationship objects shared by two descriptions | the daily relationship update | pairs with a held member are skipped; contact with a held member is blocked the way EA blocks invites to pupils and early-departure Sims | [inferred]; gate [verified] |
 | Wishes, opportunities, invites aimed at B | the other Sim's managers | - | untouched: for the Sims at home this is what a member away on a trip looks like in vanilla | [inferred] |
 
+   **F0b (§11.2) replaces the Hold column where they differ:** the Sim-object row is one guard on EA's update
+   pump plus its saved time stamp; alarms come off the queue and go back by rule R; stored times move by the
+   held time; every hold is released before a save and applied again after it.
+
    The home copy is a copy. An error in the hold cannot damage the truth in R; it can only show in the no-mod
    record and in what the Sims at home see. That is why the truth is not kept in the main world.
 5. **Fetch.** Choosing the greyed Sim switches to R (a switch that carries no Sim: point (1) of docs/019 §4.3).
    R loads as EA saved it. The main world is now the frozen one, natively.
 6. **Coming home.** B crosses like any traveller: EA exports it from R and merges it into the home copy
-   [verified, fact 3]. The mod releases the hold just before the merge. The placement line is deleted.
+   [verified, fact 3]. The mod releases the hold just before the merge (F0b, §11.2: before the home save of
+   the fetch departure). The placement line is deleted.
 
 Clocks: R's clock stood still, the main world's ran. B is younger than a Sim that stayed, by the held time.
 That is what "frozen until fetched" means and what EA's own travel does (fact 5).
@@ -728,6 +733,7 @@ not done in this pass.
 **F0b (same agent, 1-2 h):** every system that advances a description or a parked Sim object by the world clock
 (aging list, alarms by owner, pregnancy, occupation and school absence, relationship update, bills by member
 count), and for each whether it can be held without a saved change.
+**Done 2026-11-26: §11.2.**
 
 **RB-0 (2-3 h, REA on `TS3W.exe`, separate agent):** (1) the native store and write path of an object's
 transform behind the `World` / `Objects` position calls, and what a write updates (scene node, physics shape,
@@ -735,6 +741,100 @@ footprint); (2) whether scene and physics nodes store absolute boxes; (3) the la
 (points or chunk and waypoint references); (4) native camera, audio emitter and effect position stores;
 (5) script fields that keep a position as two floats or packed.
 **Done 2026-11-26 for items 1, 2 and part of 3 and 4: §8.7.** Item 5 and the list of §8.7.6 remain.
+
+### 11.2 F0b result (2026-11-26, static, Steam 1.67 script decompile; EA 1.69 not read)
+
+Scope: B's **home copy in the running main world**. That is the only place a hold is needed: R does not run
+while B is frozen in it. s3 docs/361 §6.5 item 3 lists what EA itself stops per system; this section adds the
+mechanics and the hold method. Line numbers are of the local decompile. H = the time the home copy was held.
+
+**Reference for "exact".** No clock crosses a world switch: the travel data keeps only a note of the home time
+(`GameStates.cs` 117, 1345), `SimClockUtils.OverrideStartTime` has no caller, and each world's clock goes on from
+its own saved tick count (`SimClockUtils.cs` 70-83) [verified]. A vanilla traveller's home copy therefore wakes
+at the tick it was saved at: every remaining time and every time of day is unchanged. Our main world ran for H,
+so the hold has to give back both: **remaining times** (deadline + H) and **calendar phase** (a 9:00 alarm stays
+a 9:00 alarm).
+
+**Mechanics [verified]**
+
+| # | Fact | Source |
+|---|---|---|
+| M1 | An alarm is an absolute tick deadline in three indexes of its manager: the queue, a map by handle and a map by owner object. Alarms added through a Sim object always go to the global manager; the description-owned sites call the global manager too | `AlarmManager.cs` 232-236, 302-322; `GameObject.cs` 7520-7545 |
+| M2 | The save writes **the queue only** (persisted type, callback not empty). So an alarm taken off the queue is not saved, and an alarm that is only skipped at dispatch is saved with its old deadline | `AlarmManager.cs` 997-1009 |
+| M3 | EA's own clock-jump fix moves overdue alarms forward without running them, repeating ones by whole periods. It runs on the lot managers at load, not on the global one | `AlarmManager.cs` 1012-1044, `SimClockUtils.cs` 78 |
+| M4 | EA's shift call takes a float and converts it to ticks; a shift by H through it is not tick-exact | `AlarmManager.cs` 512-528 |
+| M5 | **One pump** drives the Sim-object state: `Autonomy.Update` runs motives, buff and moodlet timeouts (counters in sim minutes), mood, skills, the career tick, short-term relationship context, opportunity timeouts, thought balloons, map tags, the heartbeat event and the wish refresh. Callers: the Sim's update task and, for Sims at low detail, the autonomy run itself | `Autonomy.cs` 990-1015, 1075; `SimUpdate.cs` 225; `BuffManager.cs` 1563-1600 |
+| M6 | The pump's time step is "now minus a stored float stamp". The stamp in `Autonomy` is a **saved** field; the update task's own stamp is not saved | `Autonomy.cs` 39, 239, 992-998; `SimUpdate.cs` 35, 56, 112-115 |
+| M7 | Aging is a counter on the description, raised once a day for every entry of the manager's list. Four alarm handles hang on the aging state; EA's cancel call clears three (not the graduation message) | `AgingManager.cs` 1682-1700, 2216-2228; `AgingState.cs` 54-60 |
+| M8 | The script assemblies hold 386 `DateAndTime` fields in 220 files (25 static): stored times that are later compared with the clock (last talked, state started, hired, last waxed, opportunity timeout, cooldowns) | grep [measured], declarations on one line only |
+| M9 | 1,360 alarm-creating calls; 541 name the manager and an owner: 159 pass no owner, 138 pass `this` of a helper object. The owner map therefore does not find every alarm of a Sim | grep [measured] |
+
+**Census: what moves the home copy, and the hold**
+
+Hold kinds: **L** = taken off a list that is not saved; **Q** = timers taken off the alarm queue (they stay in
+the handle and owner maps) and put back with a new deadline; **P** = pause (a guard of ours in EA's loop);
+**S** = a stored time moved by H at release.
+
+| # | System | What moves it in the main world | Hold | At release | Saved change | Tag |
+|---|---|---|---|---|---|---|
+| 1 | Motives, buff and moodlet timeouts, mood, skill tick (decay included), career tick, short-term context, opportunity timeout test, wish refresh, heartbeat | the pump (M5) | **P**: the pump does not run for a held Sim. Both callers are covered by one guard at its head; the park's stopped task alone misses the low-detail caller | **S** on the pump stamp (M6), new stamp for the update task | none if the stamp is moved before every save (below) | [verified] mechanics; exact to the resolution of EA's float stamp |
+| 2 | Alarms owned by the Sim object: sickness, trait idles, celebrity, occult, lottery check, wake-up, hourly pregnancy | global alarm manager | **Q** by the owner map | rule R | none if released before the save | [verified] index; per-alarm reading not done (rule R instead) |
+| 3 | Alarms owned by the description: the aging alarms (M7), work-day alarms, go-to-work push, demotion warning, pension, tour return, job spawn of active careers | global alarm manager (`Career.cs` 4206, 4322-4369; `Occupation.cs` 1293, 3364, 3413, 3871; `School.cs` 1361; `CareerManager.cs` 1102; `SimDescription.cs` 5316) | **Q** by the owner map | rule R | same | [verified] sites |
+| 4 | Per-Sim alarms with no owner or a helper-object owner: graduation and field trip (`School.cs` 1397, 2034, 2451), performance and singer careers, gigs, bartending, the mermaid dry-out alarm (`OccultMermaid.cs` 2049), anniversaries | global alarm manager | **Q**, found by the callback's target object and a per-class link from it to the description | rule R | same | **hole H1**: about 25 sites in 11 classes [measured by class name, not read one by one] |
+| 5 | Aging | the daily pass over the list (M7) | **L**: the aging state leaves the list directly. EA's remove call is not used, it cancels three alarms; the four alarms are held by row 3 | back on the list; the three transition alarms are cancelled with EA's call and the next daily pass arms them again at its own hours (EA does the same when the time left is outside 0-24 h, `AgingManager.cs` 1722-1727) | none (F0 row 7) | [verified]; an elder's death hour is drawn again |
+| 6 | Pregnancy | hourly alarm on the Sim object (`Pregnancy.cs` 1776-1840) | none needed on the home copy: a pregnant Sim is refused at boarding (F0 row 9), and a pregnancy begun in R reaches the home copy only through EA's merge at the return | - | - | [verified] gate; a pregnancy in R is R's state |
+| 7 | Job and school attendance | work-day alarms of row 3 (weekly, not persisted), the career tick of row 1 | rows 1 and 3. No alarm runs, so no day is marked as skipped (`Career.cs` 2910-2934). EA's paid days off are not used: they are saved | rule R moves the weekly alarms by whole weeks | none | [verified] sites; [inferred] nothing else counts an absence |
+| 8 | Relationship decay | **not `Relationship.UpdateRelationship` (no such method).** One daily pass, `Relationship.DecayAll` (`Relationship.cs` 1142-1182), from a global alarm with no owner (`SocialComponent.cs` 2381). The same loop draws "learn about each other" for household pairs and decays romance visibility | **P**: the pass skips a pair with a held member, the way it skips a boarding-school pupil in the same loop (1170) | **S** on the pair's stored times (state started, last talked, ...) | none | [verified] loop; the patch [inferred] |
+| 9 | Daily and timed passes over the active household's members | 160 sites in 76 files walk the active household's Sims or descriptions [measured]. Read so far: reputation tracking (`RomanceVisibilityState.cs` 1223), snub (`SnubManager.cs` 128), police curfew (`Police.cs` 215), zombie pick (`LunarCycleManager.cs` 131) | **P** per clock-driven site, or the home copy leaves the member lists while held | - | none with **P** | **hole H2**: 4 of 160 read; which are clock-driven is not sorted |
+| 10 | Stored times (M8) | nothing moves them, but H later looks like elapsed time: hair grows back (`SimUpdate.cs` 209-222), opportunities time out, cooldowns end, "days in this job" grow | - | **S**: every stored time on the description, the Sim object and their managers moves by H; pair objects by the rule of row 8 | none if moved before every save | **hole H3**: about 75 fields on B's own classes [measured]; no closed list, and float "minutes since start" stamps are not in the count |
+| 11 | Bills, family funds | weekly alarm on the mailbox (`Mailbox.cs` 2380, 2570) | **none, as designed.** The bill is a share of the household's object worth plus unpaid bills and vacation homes; **no member count**. Members are walked only for the "no bills" trait, where B counts like any member at home. B's own income (wages, pension, royalties) stops with rows 1 and 3 | - | - | [verified] |
+| 12 | Event listeners | passive: a listener runs only when an event is sent (`EventTracker.cs` 17, 59-100). Keyed by event and actor object; 320 add sites. Listeners keyed on B run only for events with B as actor, and with rows 1-5 held nothing sends one | none | - | - | [verified] dispatch. **Hole H4**: listeners with no actor key that belong to B's wish, opportunity and lifetime-wish objects still hear the other Sims' events (funds reached, a birth, a death). Not clock-driven; counted in FZ-2 (`frozenListenerRan`) |
+| 13 | Story progression | EA: `StoryProgressionService` (`OnTimer`, `DoOneDayOfActions`) works on NPC households only (s3 docs/324 §4). Its after-travel catch-up and the batch aging of other worlds' mini records run only for vacation and university worlds (`InWorldState.cs` 247-254; `MiniSimDescription.cs` 731; `AgingManager.cs` 1670-1706), so neither touches B or a region | none | - | - | [verified] |
+| 14 | NRaas (names only, not read for this) | StoryProgression managers `ManagerSim`, `ManagerCareer`, `ManagerPregnancy`, `ManagerRomance`, `ManagerSkill`, `ManagerMoney`, `ManagerHousehold`, `ManagerSituation`, `ManagerDeath`, `ManagerLot`; Overwatch `StuckCheck`, `ResetCheck`, `RecoverMissingSims`, `CleanupAging` (at load); ErrorTrap's load check | the far-Sim guard rules of s3 docs/324 §4; the aging hold is applied again after every load | - | - | [inferred], compat item of FZ-2 |
+
+**Rule R (release of a held alarm; deadlines are 64-bit ticks, written directly, M4).**
+
+1. Repeating with a period of whole days or weeks: forward by whole periods until it lies in the future, not run
+   (EA's arithmetic of M3). Keeps the hour and the weekday.
+2. Other repeating alarms and one-shot alarms: deadline + H. Keeps the remaining time.
+3. One-shot alarms set to an hour of day: + H rounded up to whole days. They cannot be told from rule 2 by the
+   timer record. **Hole H5**: 20 calls of the non-repeating day alarm [measured] plus the sites that compute an
+   hour themselves (opportunity call `Sim.cs` 58428, the aging messages of row 5) need a list.
+
+**Does the hold survive a save and a load?**
+
+- *Main world (the home copy).* Exact only in this form: **every hold is released before the native save and
+  applied again after it** (the save hub, s3 docs/353), and applied again after a load. Reasons: M2 (a timer off
+  the queue is not written), M6 (a stale pump stamp is written and gives a no-mod load one step of H minutes),
+  and EA's own park calls are saved state (s3 docs/361 §6.5). The save then holds a plain Sim with the remaining
+  times it had when it left home, which is also the right no-mod record. H starts at zero again after each
+  save, so nothing about the hold is stored, in the save or in the placement file. After a load EA puts the
+  member back on the aging list (`Sim.cs` 52186), so the hold starts from the load. [verified] parts; the scheme
+  [inferred], FZ-2.
+- *Region R (F0's open item, the parking household).* On the script side nothing removes or changes B: the load
+  fix-up walks every household, keeps its members and sets the mini record's "instantiated" bit again for all but
+  the previous-traveler household (`SimDescription.cs` 3125-3145), which also repairs F0's first side effect at
+  the load; only loaded descriptions that are in **no** household are disposed (2891-2920), so the parking
+  household must be a real entry of the household list; `Sim.OnLoad` has no destroy path for a Sim of an ordinary
+  household (`Sim.cs` 52000-52200, scanned); the one pass that disposes a household without a teen or older runs
+  from Edit Town only (`Household.cs` 2004, `EditTownState.cs` 52). R's clock and alarms go on from R's saved
+  ticks. So B is what EA's save and load make of any resident Sim, with nothing of ours in the file.
+  [verified] script side; the native save and the game run stay with RG-3.
+
+**Fetch form (RG-3).** Through EA's travel import, with one managed branch. EA's switch runs with B's home copy
+as the traveller (a switch with no traveller fails, F0 row 5). In the arrival loop (`GameStates.cs` 2122-2166),
+for an imported id that has a Sim in R's parking household: the imported twin is dropped with the two calls EA
+uses in its previous-traveler branch, R's B moves from the parking household into the travel household with the
+silent add (no draws, s3 V-631-4) and joins the result list. No merge, no Sim import, no travel buffs. Our own
+path is not needed and not possible: the switch and both saves are EA's. **Correction to §6.3 step 6:** the hold
+on the home copy ends before the home save of the *fetch* departure, not "just before the merge": after that
+save the main world is a file and frozen natively. [inferred], RG-3.
+
+**Verdict.** F0b passes with conditions. Every clock-driven system has a hold with no saved change, and bills
+need none. The design line "alarms shifted at release" is not enough by itself: the pump stamp (M6), stored
+times (H3) and the passes over the household (H2) advance the home copy without any alarm of its own. Open
+lists before FZ-1 is built: H1 (about 25 sites), H2 (160 sites to sort), H3 (about 75 fields), H5 (20 calls and the hand-computed
+sites); each is one static pass of about 1 h. H4 and row 14 are measured in FZ-2. No kill criterion is met.
 
 ## 12. Open
 
@@ -766,7 +866,19 @@ footprint); (2) whether scene and physics nodes store absolute boxes; (3) the la
 | V-022-12 | A user-made world has world type Base: aging is not switched off in a region world (§11.1 row 11) | verified |
 | I-022-10 | U1b: a member kept in the exported household but off the traveller list is merged into its home copy with no buff or opportunity change in the region | inferred, RG-3 |
 | I-022-11 | A Sim of the household can be parked in another household of the region across the travel save and a later load | inferred (EA does it for early-departure Sims inside one trip, §11.1 row 4), RG-3 |
-| I-022-3 | The far-Sim park mechanics freeze a household Sim object with no saved change | inferred, F0b, FZ-2 |
+| I-022-3 | The far-Sim park mechanics freeze a household Sim object with no saved change | **narrowed by F0b (§11.2):** not with EA's park calls (saved) and not by a stopped task alone (the low-detail caller of the pump, the saved pump stamp); with a guard on the pump, queue removal of alarms and release before every save: inferred, FZ-2 |
+| V-022-20 | Alarms are absolute tick deadlines; the save writes the alarm queue only; Sim-owned and description-owned alarms sit in the global manager (§11.2 M1-M2) | verified |
+| V-022-21 | One pump (`Autonomy.Update`, two callers) drives motives, buff timeouts, mood, skills, career tick, opportunities and wishes; its float time stamp is a saved field (§11.2 M5-M6) | verified |
+| V-022-22 | Aging is a per-day counter over a list that is not saved; four alarm handles, EA's cancel clears three (§11.2 M7) | verified |
+| V-022-23 | Relationship decay is the daily pass `Relationship.DecayAll`; a method `Relationship.UpdateRelationship` does not exist (§11.2 row 8) | verified |
+| V-022-24 | The weekly bill has no member count (§11.2 row 11) | verified |
+| V-022-25 | EA's after-travel catch-up and the batch aging of mini records run only for vacation and university worlds (§11.2 row 13) | verified |
+| V-022-26 | At a world load every member of a household other than the previous-traveler one is kept and its mini record marked instantiated; only descriptions in no household are disposed (§11.2) | verified (script side) |
+| M-022-1 | 1,360 alarm-creating calls (159 with no owner, 138 with a helper owner); 386 `DateAndTime` fields in 220 files; 160 walks over the active household's members in 76 files; 320 listener add sites | measured (grep, one-line matches) |
+| I-022-20 | Release rule R (whole periods for day and week alarms, + H for the rest, whole days for one-shot hour-of-day alarms) gives back what a vanilla traveller's home copy has | inferred, FZ-2; lists H1 and H5 open |
+| I-022-21 | Releasing every hold before the native save and applying it again after gives a save with no trace of the hold and needs no stored hold time | inferred, FZ-2 |
+| I-022-22 | The fetch is EA's travel import with one managed branch at the arrival loop (twin dropped, R's Sim moved in with the silent add, no merge) | inferred, RG-3 |
+| I-022-23 | Stored times on the held Sim (about 75 fields on its own classes) and the passes over the active household (160 sites) can each be closed as a list | open: H2, H3 |
 | I-022-4 | In-game edits cannot change a seam (no terrain in saves, lot edges follow the world terrain) | inferred from [verified 018] + community |
 | I-022-5 | A world switch cannot lose its loading screen by threading: teardown, script world and lot loads are sim-thread work | inferred; thread map not traced |
 | I-022-6 | Every position holder is reachable by permute or shift at a 2048 m step | inferred; native object, physics, lot, graph and scene holders located in RB-0 (§8.7); rest RB-2 scan |
@@ -798,3 +910,11 @@ decompiles (s3 `tools/ghidra/run-headless.sh`, read-only project) of `0x959670`,
 `0x6819B0`, `0x6818F0`, `0x6E4770`, `0x6E8360`, `0x7057B0`, `0x9436A0`, `0x940430`, and byte scans for the two
 message ids. Scratch outside the repo. Function names are the s3 repo's own. No hook site is proposed, so no
 hook-conflict check was run. Counts of §8.7.4 are estimates, not measurements.
+
+F0b pass (§11.2): s3 docs/361 §6.5 and docs/324 §5.2 read first. Decompiled reads with `grep` and `sed` of
+`AlarmManager`, `SimClockUtils`, `GameObject` (alarm routing), `AgingManager`, `AgingState`, `SimUpdate`,
+`Autonomy.Update`, `BuffManager.UpdateBuffs`, `Relationship.DecayAll`, `Mailbox` (bill), `EventTracker`,
+`EventListener`, `MiniSimDescription`, `InWorldState`, `SimDescription` load fix-ups, `Sim.OnLoad` (scan) and
+the arrival loop of `GameStates`. Counts are regular-expression matches on single lines (scratch script outside
+the repo). Alarm sites were sorted by file and owner argument, not read one by one. NRaas: file names only.
+Nothing was built or run.
