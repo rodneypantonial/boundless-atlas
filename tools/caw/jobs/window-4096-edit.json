@@ -1,0 +1,21 @@
+{
+  "id": "window-4096-edit",
+  "note": "docs/047 CW-3 (§8.4): a 4096 m seam window (see window-4096-roundtrip) with CAW edits on both sides of a seam: one lot inside the centre region (window 1024..3072 m) and one in the east border band (x 3072..4096), saved. Vars: --var window=<dir> --var name=<name>. Then, offline: window merge <set>.atlas.json ${out}/Edited.world --window <dir>/<name>.world.window.json must write the centre and the east neighbour only, and world-stitch.ts check must report the set ok after its repair. A lot over the seam (x 3072) is the refusal case: not in this job. Needs a quiet machine (no TS3W), about 10 min.",
+  "readyTimeoutS": 300,
+  "timeoutMin": 45,
+  "copyFiles": ["${window}/${name}.world"],
+  "runs": [
+    { "steps": [
+      { "op": "open", "path": "${out}/${name}.world", "timeoutS": 1800 },
+      { "op": "info", "expect": { "sizeX": 4096, "sizeZ": 4096 } },
+      { "op": "lot", "x": 2000, "z": 2000, "w": 30, "h": 30 },
+      { "op": "lot", "x": 3400, "z": 2000, "w": 30, "h": 30 },
+      { "op": "save", "path": "${out}/Edited.world", "timeoutS": 1800 },
+      { "op": "close" }
+    ] }
+  ],
+  "expect": {
+    "files": [ { "path": "${out}/Edited.world", "minBytes": 1000000 } ],
+    "maxPeakVirtMB": 3800
+  }
+}

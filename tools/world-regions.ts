@@ -13,9 +13,11 @@
 // cell keys, the 4 m grid (block-free form only), lots with every resource under their id (lot record position made
 // local), layer lot lists. Routing R is written empty (CAW rebuilds it; every region starts routing "stale").
 // Not cut, carried whole into every region: resources of undecoded types (e.g. 0x00B2D882 textures).
-// Layer object data (0x4D1A5589, 0x04A4D951: transforms not decoded) stays in the main region only.
-// Lot sub-resources other than the lot record are copied as stored: any world position inside them is not moved
-// [not decoded; a CAW open of each region proves the result].
+// Layer object data (0x4D1A5589, 0x04A4D951, 0x05ED1226) stays in the main region only: a layer's records hold indices
+// into its own key table, so they cannot be cut into regions without a key-table remap (tools/world-objects.ts; not built).
+// The split log counts the layer objects that lie outside the main square.
+// Lot object lists (0x4D1A5589 under the lot id) move with their lot (transforms decoded, docs/047 CW-5). Other lot
+// sub-resources are copied as stored: any world position inside them is not moved [not decoded; a CAW open proves it].
 // Region outputs hold the source world's creator / EA data: keep them out of git.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -24,6 +26,7 @@ import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, r
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { parseObjectList, rootsXZ, shiftObjectList } from './world-objects.ts';
 import { lotPoints, parseBlend, parseLayerHeader, parseLayerObjects, parseLot, parseRoads, parseWtxt, unpackSims3Pack, writeBlend, writeRoads as wsWriteRoads, type BlendMap, type Lot, type Roads, type Tile } from './world-stitch.ts';
 
 const S3M = resolve(process.env.S3M_ROOT ?? join(import.meta.dirname, '..', '..', 'sims-3-modernization'));
@@ -67,12 +70,12 @@ const GATE_ON_SEAM = 0.05, GATE_PAIR = 1, LOT_MOVE = 0.05;
 
 const T_LOT = 0xd063545b, T_LAYERHDR = 0x03d86ea4, T_LAYEROBJ = 0x04a4d951, T_OBJDATA = 0x4d1a5589, T_ROAD = 0x9063660e;
 const hex = (n: number | bigint, w = 16) => '0x' + n.toString(16).toUpperCase().padStart(w, '0');
-const sha = (...b: (Buffer | string)[]) => { const h = createHash('sha256'); for (const x of b) h.update(x); return h.digest('hex'); };
+export const sha = (...b: (Buffer | string)[]) => { const h = createHash('sha256'); for (const x of b) h.update(x); return h.digest('hex'); };
 const isUnder = (f: string, dir: string) => { const r = relative(resolve(dir), resolve(f)); return !!r && !r.startsWith('..') && !isAbsolute(r); };
 const isMainAt = (e: { x: number; z: number }) => e.x === 0 && e.z === 0; // the main world is grid (0, 0); the manifest flag is not trusted
 // Write staged in `stage` (the set folder, same volume), then one rename. Never into a save folder or the game's
 // Worlds folder (`forbid`). The rename is retried on EPERM / EBUSY / EACCES: the AV scanner holds new files briefly.
-function put(f: string, data: Buffer | string, stage: string, forbid: (string | undefined)[] = []) {
+export function put(f: string, data: Buffer | string, stage: string, forbid: (string | undefined)[] = []) {
   const abs = resolve(f);
   if (abs.split(/[\\/]/).some(s => /^saves$/i.test(s) || /\.sims3$/i.test(s))) throw new Error(`refusing to write ${abs}: under Saves or a .sims3 folder (docs/027 rule 1)`);
   for (const d of forbid) if (d && isUnder(abs, d)) throw new Error(`refusing to write ${abs}: inside ${d} (the game's Worlds folder; docs/027 rule 7)`);
@@ -127,8 +130,8 @@ type LotRec = Lot & { id: bigint };
 type World = { res: any[]; get: (t: number, i?: bigint, g?: number) => any; body: (r: any) => Buffer };
 export type RegionData = { w: World; S: number; origin: [number, number]; scale: number; hdr: Buffer; hs: Uint16Array; maxH: number; keys: string[];
   blend?: BlendMap; roads?: Roads; lots: LotRec[]; objectIds: bigint[] };
-const need = (w: World, type: number) => { const r = w.get(type); if (!r) throw new Error(`no 0x${type.toString(16).toUpperCase()} instance 1`); return r; };
-const setBody = (r: any, data: Buffer) => { r.data = data; delete r.memSize; delete r.raw; };
+export const need = (w: World, type: number) => { const r = w.get(type); if (!r) throw new Error(`no 0x${type.toString(16).toUpperCase()} instance 1`); return r; };
+export const setBody = (r: any, data: Buffer) => { r.data = data; delete r.memSize; delete r.raw; };
 
 export function readRegion(buf: Buffer): RegionData {
   if (buf.toString('latin1', 0, 4) !== 'DBPF') buf = unpackSims3Pack(buf);
@@ -191,7 +194,7 @@ function setIds(entries: RegionEntry[]) {
   const all = entries.flatMap(e => [...e.lotIds, ...e.objectIds]).sort();
   return { lots: entries.reduce((s, e) => s + e.lotIds.length, 0), objects: entries.reduce((s, e) => s + e.objectIds.length, 0), hash: sha(all.join()).slice(0, 32) };
 }
-const writeManifest = (file: string, m: Manifest) => put(file, JSON.stringify(m, null, 1) + '\n', dirname(file));
+export const writeManifest = (file: string, m: Manifest) => put(file, JSON.stringify(m, null, 1) + '\n', dirname(file));
 export const readManifest = (file: string): Manifest => {
   const m = JSON.parse(readFileSync(file, 'utf8')) as Manifest;
   if (m.formatVersion !== FORMAT_VERSION || !Array.isArray(m.regions) || !m.regions.some(isMainAt)) throw new Error(`${file}: not a format ${FORMAT_VERSION} Atlas manifest with a main region`);
@@ -308,9 +311,9 @@ export const emptyR = (version: number, size: number): Buffer => {
   return Buffer.concat([h, im.offsets, im.raw]);
 };
 const lotPosAt = (b: Buffer) => { let o = 26; for (let i = 0; i < 3; i++) o += 4 + 2 * b.readUInt32LE(o); return o; };
-function moveLot(b: Buffer, dx: number, dz: number): Buffer { const o = lotPosAt(b), c = Buffer.from(b); c.writeFloatLE(b.readFloatLE(o) + dx, o); c.writeFloatLE(b.readFloatLE(o + 8) + dz, o + 8); return c; }
+export function moveLot(b: Buffer, dx: number, dz: number): Buffer { const o = lotPosAt(b), c = Buffer.from(b); c.writeFloatLE(b.readFloatLE(o) + dx, o); c.writeFloatLE(b.readFloatLE(o + 8) + dz, o + 8); return c; }
 // Layer header 0x03D86EA4: u16 4, string, u32 n, n x (u64 lot id, u32). keep / map act on the lot ids.
-function editLayerHeader(b: Buffer, keep: (id: bigint) => boolean, map: (id: bigint) => bigint = i => i): Buffer {
+export function editLayerHeader(b: Buffer, keep: (id: bigint) => boolean, map: (id: bigint) => bigint = i => i): Buffer {
   let o = 2; o += 4 + 2 * b.readUInt32LE(o);
   const n = b.readUInt32LE(o), ents: Buffer[] = [];
   for (let i = 0; i < n; i++) { const e = Buffer.from(b.subarray(o + 4 + i * 12, o + 16 + i * 12)), id = e.readBigUInt64LE(0); if (keep(id)) { e.writeBigUInt64LE(map(id)); ents.push(e); } }
@@ -318,7 +321,7 @@ function editLayerHeader(b: Buffer, keep: (id: bigint) => boolean, map: (id: big
   return Buffer.concat([b.subarray(0, o), cnt, ...ents]);
 }
 // Lot rectangle bounds in its own world.
-const lotBox = (l: Lot) => { const p = lotPoints(l, 64); return [Math.min(...p.map(q => q[0])), Math.max(...p.map(q => q[0])), Math.min(...p.map(q => q[1])), Math.max(...p.map(q => q[1]))]; };
+export const lotBox = (l: Lot) => { const p = lotPoints(l, 64); return [Math.min(...p.map(q => q[0])), Math.max(...p.map(q => q[0])), Math.min(...p.map(q => q[1])), Math.max(...p.map(q => q[1]))]; };
 const E = 1e-3;
 // Region (column, row) of a lot; a lot may touch a seam, never cross one (docs/022 §3.3).
 export function lotRegion(l: Lot, g: number): [number, number] {
@@ -407,7 +410,7 @@ export function split(src: string, set: string, root: string, o: SplitOpts = {})
         res.push(mk(r, b, ni));
       } else if (lotHome.has(r.instance)) {
         const [lc, lr] = lotHome.get(r.instance)!; if (lc !== c || lr !== rr) continue;
-        res.push(t === T_LOT ? mk(r, moveLot(w.body(r), -x0, -z0)) : r);
+        res.push(t === T_LOT ? mk(r, moveLot(w.body(r), -x0, -z0)) : t === T_OBJDATA && (x0 || z0) ? mk(r, shiftObjectList(w.body(r), -x0, 0, -z0).data) : r);
       } else if (layerInst.has(r.instance)) {
         if (t === T_LAYERHDR) res.push(mk(r, editLayerHeader(w.body(r), id => !lotHome.has(id) || lotHome.get(id)!.join() === `${c},${rr}`)));
         else if (main || (t !== T_OBJDATA && t !== T_LAYEROBJ)) res.push(r);
@@ -420,7 +423,9 @@ export function split(src: string, set: string, root: string, o: SplitOpts = {})
     log.push(`${NAMES.region(set, c, rr)}: ${res.length} resources, ${(pkg.length / 1048576).toFixed(1)} MB, lots ${rd.lots.length}, road junctions ${rd.roads?.nodes[0].length ?? 0}`);
   }
   log.push(`carried whole into every region (not cut): ${[...whole].map(([k, v]) => `${k} x${v}`).join(', ') || 'none'}`);
-  log.push('layer object data (0x4D1A5589, 0x04A4D951) kept in the main region only; routing R written empty in every region (stale until the CAW routing job)');
+  let undecoded = 0; const layerOut = w.res.filter(r => r.type === T_OBJDATA && layerInst.has(r.instance))
+    .flatMap(r => { try { return rootsXZ(parseObjectList(w.body(r))); } catch { undecoded++; return []; } }).filter(o => o.x < 0 || o.z < 0 || o.x > g || o.z > g).length;
+  log.push(`layer object data (0x4D1A5589, 0x04A4D951, 0x05ED1226) kept in the main region only (${layerOut} placed objects lie outside its square${undecoded ? `, ${undecoded} lists not decoded` : ''}); lot object lists moved with their lots; routing R written empty in every region (stale until the CAW routing job)`);
   const manifest: Manifest = { set, formatVersion: FORMAT_VERSION, toolVersion: TOOL_VERSION, gridM: g, heightScale: d.scale, maxHeightM: d.maxH, seaLevelM: o.sea ?? 0,
     saveUsesSet: false, regions: entries, seams: seamsOf(entries, data), palette: d.keys.map((key, layer) => ({ key, layer })), blocks: [], ids: setIds(entries) };
   const bad = setRules(manifestFile, manifest); if (bad.length) throw new Error(`split output breaks docs/027: ${bad.join('; ')}`);
@@ -651,13 +656,13 @@ const seamRoad = (S: number, zj: number, crossing = false): Roads => ({
   pieces: [[{ pts: crossing ? [S / 2 - 40, zj, S / 2 - 10, zj, S / 2 + 10, zj, S / 2 + 40, zj] : [S / 2 - 40, zj, S / 2 - 30, zj, S / 2 - 10, zj, S / 2, zj], kind: 1, b: 0, links: [{ slot: 0, id: 1, flag: 0 }] },
     { pts: [S / 2, zj, S / 2 + 30, zj, S / 2 + 60, zj, S / 2 + 100, zj], kind: 1, b: 0, links: [{ slot: 0, id: 1, flag: 0 }, { slot: 1, id: 2, flag: 0 }] }], []],
   refs: [{ id: 4, obj: 5n, f: 0 }], types: [rtype('asphalt')] });
-const mutate = (f: string, fn: (w: World, d: RegionData) => void) => {
+export const mutate = (f: string, fn: (w: World, d: RegionData) => void) => {
   const d = readRegion(readFileSync(f)); fn(d.w, d);
   const n = d.S + 1, hb = Buffer.alloc(20 + n * n * 2); d.hdr.copy(hb); for (let i = 0; i < d.hs.length; i++) hb.writeUInt16LE(d.hs[i], 20 + i * 2);
   setBody(need(d.w, T.height), hb); if (d.roads) setBody(need(d.w, T_ROAD), wsWriteRoads(d.roads));
   put(f, dbpf.writePackage(d.w.res), dirname(f));
 };
-const results = (c: ReturnType<typeof checkSet>) => Object.fromEntries(c.regions.map(r => [`${r.x},${r.z}`, r.result]));
+export const results = (c: ReturnType<typeof checkSet>) => Object.fromEntries(c.regions.map(r => [`${r.x},${r.z}`, r.result]));
 
 export function selfCheckNames() {
   assert.equal(NAMES.region('Atlas1', 1, 0), 'Atlas1_r01_00.world'); assert.equal(NAMES.region('Atlas1', 0, 0), 'Atlas1.world'); assert.equal(NAMES.manifest('Atlas1'), 'Atlas1.atlas.json');

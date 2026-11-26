@@ -1,0 +1,35 @@
+{
+  "id": "window-4096-roundtrip",
+  "note": "docs/047 CW-3 / CW-5 (§8.4): a 4096 m seam window cut by tools/world-window.ts (node tools/world-stitch.ts window cut <set>.atlas.json --centre x,z --out <dir>/<name>.world) opened in CAW, saved with no edit, closed, reopened in a new CAW start (the CW-5 reopen: the centre's layer objects were moved by 1024 m), saved again. Vars: --var window=<dir> --var name=<name>. Then, offline: window merge <set>.atlas.json ${out}/Saved.world --window <dir>/<name>.world.window.json must write nothing (a CAW save that changes no primary data). Needs a quiet machine (no TS3W), about 15 min.",
+  "readyTimeoutS": 300,
+  "timeoutMin": 45,
+  "copyFiles": ["${window}/${name}.world"],
+  "runs": [
+    { "steps": [
+      { "op": "open", "path": "${out}/${name}.world", "timeoutS": 1800 },
+      { "op": "info", "expect": { "sizeX": 4096, "sizeZ": 4096 } },
+      { "op": "camera", "x": 2048, "y": 900, "z": 900, "tx": 2048, "ty": 30, "tz": 2048 },
+      { "op": "wait", "s": 6 },
+      { "op": "screenshot", "path": "${out}/opened.png" },
+      { "op": "save", "path": "${out}/Saved.world", "timeoutS": 1800 },
+      { "op": "close" }
+    ] },
+    { "steps": [
+      { "op": "open", "path": "${out}/Saved.world", "timeoutS": 1800 },
+      { "op": "info", "expect": { "sizeX": 4096, "sizeZ": 4096 } },
+      { "op": "camera", "x": 2048, "y": 900, "z": 900, "tx": 2048, "ty": 30, "tz": 2048 },
+      { "op": "wait", "s": 6 },
+      { "op": "screenshot", "path": "${out}/reopened.png" },
+      { "op": "save", "timeoutS": 1800 },
+      { "op": "close" }
+    ] }
+  ],
+  "expect": {
+    "files": [
+      { "path": "${out}/Saved.world", "minBytes": 1000000 },
+      { "path": "${out}/opened.png", "minBytes": 10000 },
+      { "path": "${out}/reopened.png", "minBytes": 10000 }
+    ],
+    "maxPeakVirtMB": 3800
+  }
+}
