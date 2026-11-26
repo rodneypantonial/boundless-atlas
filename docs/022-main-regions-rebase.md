@@ -153,6 +153,10 @@ manifest). Switch mode ships first; block and window follow on the same files.
 World files go to `InstalledWorlds`; the manifest, blocks and proxies sit beside them or under the mod's own
 folder [layout to settle with the installer]. Every world name is unique.
 
+**2026-11-26, docs/027 §2.2:** Apex side settled: only `.world` files in `InstalledWorlds` top level (installed by
+the Atlas tool, never Apex's Add), main world named without `_`, manifest / proxies / `src` under
+`ts3native\atlas\sets\<set>\`, files resolved by name in both world folders.
+
 ### 3.2 Manifest
 
 One JSON file, written only by our tools. Fields:
