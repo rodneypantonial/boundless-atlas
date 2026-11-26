@@ -360,6 +360,7 @@ Effort for TP-3: 1.5-2 h build plus the self-check; the TP-4 queue 30-45 min aft
   on arm still lacks room at `tp-edittown`; TP-7 may go first.
 - 2026-11-27: **TP-5 built** (§9.7: section + bands, 17 call sites and 2 vtable slots, no host) with
   the EA fix `HeightShapeGuard` (§9.6); TP-7 is covered by it (§9.8). Offline: 96 / 96, oracle 1,000 / 1,000.
+- 2026-11-27: branch rebased onto Atlas main 953ffc8 (0.3.13); the branch build is **0.3.14** (start line `... seed= born= tiles=1 paint=1 heights=1`), script half = main, mod set `atlas-main8`. After the rebase: test-tiles 24 / 24, test-paint 24 / 24, test-heights 96 / 96, `atlas.asi` and `atlas-oop.dll` clean.
 
 ## 6. Claims
 
