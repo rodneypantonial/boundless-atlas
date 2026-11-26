@@ -59,6 +59,9 @@ here; **[measured NNN]**; **[inferred]**.
   squares a vanilla town holds, so the full spread **fits at the minimum** everywhere; 5 x 5 cells each fits on
   4096 m and at the middle of the ranges on 8192 m; a full D3 ring each does not fit. Under the block there is a harder
   floor (the Sim's lot and targets, 10-50 MB for ten Sims) that always fits.
+- **Out-of-process store (docs/025, Rodney 2026-11-26):** the page path runs through an Atlas plugin in Apex's
+  64-bit restart host. It takes 1-30 MB of the page manager and page-in queue out of the game [inferred]; the
+  budgets of §T and §H do not change otherwise. Atlas stands down as a whole when that host is missing.
 
 ## T. Target model: 512 m squares, detail rings, progressive preload
 
