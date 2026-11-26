@@ -85,6 +85,7 @@
 // mismatches: holder, id, old and new value, the first 20 and then a count; per-slice lines only with Verbose=1.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <tlhelp32.h>
 #include <stdio.h>
 #include <stdarg.h>
 #include <stdlib.h>

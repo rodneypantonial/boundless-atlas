@@ -149,6 +149,58 @@ static void R7Unwrite(DWORD at, const BYTE* stub, LONGLONG orig) {
   VirtualProtect((void*)(DWORD_PTR)at, 8, old, &old);
   FlushInstructionCache(GetCurrentProcess(), (void*)(DWORD_PTR)at, 8);
 }
+// Safe point for the writes (docs/022 §8.8.13): every other thread of the process is suspended and none has its EIP
+// inside a site's first 8 bytes past the first byte (there it would resume in the middle of our jmp or skip an EA
+// instruction behind the NOPs); EIP on the first byte runs our jmp, past byte 8 EA's own bytes. Between the snapshot
+// and the resume only syscalls run here (no heap, no log): a held thread may own the heap or the CRT lock.
+// shortcut: a thread created after the snapshot is not held; it starts in ntdll, far from the terrain code.
+static const int kR7HoldCap = 1024;
+static HANDLE g_r7Held[kR7HoldCap];
+static int g_r7HeldN;
+static DWORD g_r7HoldTries, g_r7HoldHits, g_r7HoldThreads, g_r7HitEip;   // last install: for its log line
+static void R7Resume() { for (int i = g_r7HeldN - 1; i >= 0; i--) { ResumeThread(g_r7Held[i]); CloseHandle(g_r7Held[i]); } g_r7HeldN = 0; }
+// 1 every other thread held, none inside a site; 0 a thread was inside (resumed, retry); -1 no snapshot / too many
+// threads / a context unreadable (resumed, refuse)
+static int R7HoldOnce(const DWORD* addr) {
+  g_r7HeldN = 0;
+  HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+  if (snap == INVALID_HANDLE_VALUE) return -1;
+  const DWORD pid = GetCurrentProcessId(), me = GetCurrentThreadId();
+  THREADENTRY32 te; te.dwSize = sizeof te;
+  int rc = 1;
+  for (BOOL more = Thread32First(snap, &te); more && rc == 1; te.dwSize = sizeof te, more = Thread32Next(snap, &te)) {
+    if (te.th32OwnerProcessID != pid || te.th32ThreadID == me) continue;
+    HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, te.th32ThreadID);
+    if (!h) continue;                                             // ended since the snapshot
+    if (SuspendThread(h) == (DWORD)-1) { CloseHandle(h); continue; }
+    if (g_r7HeldN == kR7HoldCap) { ResumeThread(h); CloseHandle(h); rc = -1; break; }
+    g_r7Held[g_r7HeldN++] = h;
+    CONTEXT cx; memset(&cx, 0, sizeof cx); cx.ContextFlags = CONTEXT_CONTROL;   // waits until the suspension took
+    if (!GetThreadContext(h, &cx)) {
+      DWORD code = 0;
+      if (GetExitCodeThread(h, &code) && code != STILL_ACTIVE) continue;   // ended while we looked: nothing to run
+      rc = -1; break;
+    }
+    for (int i = 0; i < kR7N; i++) if (cx.Eip > addr[i] && cx.Eip < addr[i] + 8) { g_r7HitEip = cx.Eip; rc = 0; break; }
+  }
+  CloseHandle(snap);
+  if (rc != 1) R7Resume();
+  return rc;
+}
+// up to `tries` holds, 2 ms apart; 1 held (call R7Resume after the writes), 0 always a thread inside, -1 refused
+static int R7Hold(const DWORD* addr, int tries) {
+  g_r7HoldTries = g_r7HoldHits = g_r7HoldThreads = 0; g_r7HitEip = 0;
+  for (int t = 0; t < tries; t++) {
+    g_r7HoldTries++;
+    const int r = R7HoldOnce(addr);
+    if (r == 1) { g_r7HoldThreads = (DWORD)g_r7HeldN; return 1; }
+    if (r < 0) return -1;
+    g_r7HoldHits++;
+    Sleep(2);
+  }
+  return 0;
+}
+
 // all sites or none; addr[i] = where site i sits (the game's own address, or a fake in the self-check).
 // 1 installed; 0 refused (*why names it, nothing left written)
 static int R7InstallAt(const R7SiteDef* def, const DWORD* addr, BYTE* stubs, const char** why, int* bad, bool log) {
@@ -159,15 +211,24 @@ static int R7InstallAt(const R7SiteDef* def, const DWORD* addr, BYTE* stubs, con
   }
   for (int i = 0; i < kR7N; i++) R7Stub(stubs + 32 * i, i, addr[i] + def[i].len);
   FlushInstructionCache(GetCurrentProcess(), stubs, 32 * kR7N);
+  const int held = R7Hold(addr, 500);
+  if (held != 1) { *why = held == 0 ? "r7-thread-inside" : "r7-hold"; return 0; }
   LONGLONG orig[8];
-  for (int i = 0; i < kR7N; i++) {
+  int done = kR7N;
+  for (int i = 0; i < kR7N && done == kR7N; i++) {
     int w = R7Write(addr[i], def[i].b, def[i].n, def[i].len, stubs + 32 * i, &orig[i]);
-    if (w == 1) { if (log) Log("R-7 site 0x%06X on (%s, %d bytes, resume 0x%06X)", addr[i], def[i].what, def[i].len, addr[i] + def[i].len); continue; }
-    *why = w == 0 ? "r7-write-race" : "r7-protect"; *bad = i;
-    for (int j = i - 1; j >= 0; j--) { R7Unwrite(addr[j], stubs + 32 * j, orig[j]); if (log) Log("R-7 site 0x%06X rolled back", addr[j]); }
-    return 0;
+    if (w == 1) continue;
+    *why = w == 0 ? "r7-write-race" : "r7-protect"; *bad = i; done = i;
+    for (int j = i - 1; j >= 0; j--) R7Unwrite(addr[j], stubs + 32 * j, orig[j]);
   }
-  return 1;
+  R7Resume();
+  if (log) {
+    Log("R-7 safe point: %lu other threads held, none inside a site, after %lu tries (%lu with a thread inside, last EIP 0x%08lX)",
+        g_r7HoldThreads, g_r7HoldTries, g_r7HoldHits, g_r7HitEip);
+    for (int i = 0; i < done; i++) Log(done == kR7N ? "R-7 site 0x%06X on (%s, %d bytes, resume 0x%06X)" : "R-7 site 0x%06X rolled back (%s)",
+                                         addr[i], def[i].what, def[i].len, addr[i] + def[i].len);
+  }
+  return done == kR7N;
 }
 static void R7Install() {
   if (!g_cellKeys) { Log("R-7 off (CellKeys=0): terrain cells not shifted, key sites untouched"); return; }
@@ -177,7 +238,9 @@ static void R7Install() {
   const char* why; int bad;
   if (!R7InstallAt(kR7, addr, stubs, &why, &bad, true)) {
     g_r7Refused++; VirtualFree(stubs, 0, MEM_RELEASE);
-    Log("R-7 REFUSED %s at site %s (0x%06X); nothing left written, terrain cells not shifted", why, bad >= 0 ? kR7[bad].what : "?", bad >= 0 ? kR7[bad].a : 0);
+    if (bad < 0) Log("R-7 REFUSED %s: %lu tries, %lu with a thread inside a site (last EIP 0x%08lX), %lu threads; nothing written, terrain cells not shifted",
+                     why, g_r7HoldTries, g_r7HoldHits, g_r7HitEip, (DWORD)g_r7HeldN);
+    else Log("R-7 REFUSED %s at site %s (0x%06X); nothing left written, terrain cells not shifted", why, kR7[bad].what, kR7[bad].a);
     return;
   }
   g_r7On = 1;
@@ -304,6 +367,20 @@ static void SelfCheckR7() {
         "r7 C-F vanilla: z / x registers");
     // patch the fakes, then run: no entry = vanilla; a shifted cell with its entry = vanilla at the source
     const char* why; int bad;
+    // safe point: a thread parked (never started) with its EIP inside fake site A refuses the install, nothing written;
+    // on the site's first byte or at its byte 8 it does not
+    { HANDLE t = CreateThread(NULL, 0, (LPTHREAD_START_ROUTINE)(void*)Sleep, (LPVOID)(DWORD_PTR)INFINITE, CREATE_SUSPENDED, NULL);
+      CONTEXT cx; memset(&cx, 0, sizeof cx); cx.ContextFlags = CONTEXT_CONTROL;
+      bool got = t && GetThreadContext(t, &cx); const DWORD eip0 = cx.Eip; int rIn = 9, r0 = 9, r8 = 9;
+      if (got) { cx.Eip = addr[0] + 3; if (SetThreadContext(t, &cx)) { rIn = R7Hold(addr, 3); if (rIn == 1) R7Resume(); } }
+      Chk(rIn == 0 && g_r7HoldTries == 3 && g_r7HoldHits == 3 && g_r7HitEip == addr[0] + 3, "r7 safe point: a thread inside a site is never held for the writes");
+      Chk(rIn != 0 || R7InstallAt(fk, addr, stubs, &why, &bad, false) == 0 && !strcmp(why, "r7-thread-inside") && !memcmp(code, fk[0].b, fk[0].n),
+          "r7 safe point: install refused, site bytes untouched");
+      if (got) { cx.Eip = addr[0]; if (SetThreadContext(t, &cx)) { r0 = R7Hold(addr, 3); if (r0 == 1) R7Resume(); } }
+      if (got) { cx.Eip = addr[0] + 8; if (SetThreadContext(t, &cx)) { r8 = R7Hold(addr, 3); if (r8 == 1) R7Resume(); } }
+      Chk(r0 == 1 && r8 == 1 && g_r7HoldThreads >= 1 && g_r7HeldN == 0, "r7 safe point: EIP on the site start or past byte 8 is held, all resumed");
+      if (got) { cx.Eip = eip0; SetThreadContext(t, &cx); }
+      if (t) { TerminateThread(t, 0); WaitForSingleObject(t, 1000); CloseHandle(t); } }
     Chk(R7InstallAt(fk, addr, stubs, &why, &bad, false) == 1, "r7: fake sites patched");
     Chk(*(BYTE*)(DWORD_PTR)addr[0] == 0xE9 && *(BYTE*)(DWORD_PTR)(addr[0] + 5) == 0x90 && *(BYTE*)(DWORD_PTR)(addr[0] + 6) == 0xC3, "r7: jmp, NOP to the site end, the bytes after left");
     Chk(*(BYTE*)(DWORD_PTR)(addr[1] + 8) == 0x03, "r7: site B bytes past the 8-byte write left in place");
