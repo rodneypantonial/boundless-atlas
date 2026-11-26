@@ -86,7 +86,7 @@ construction" rests on (G-175); EA 1.69 has no mapped address for any Atlas hook
 
 | # | what | A | B | rows |
 |---|---|---|---|---|
-| 1 | doc number 028 | main `028-ea-hide-fog-mechanisms.md` | branch `feature/caw-roads-b7-1126` `028-caw-roads-b7.md`; renumber the branch doc before merge (the rings branch already moved to 029) | C-092 |
+| 1 | doc number 028 | main `028-ea-hide-fog-mechanisms.md` | branch `feature/caw-roads-b7-1126` `028-caw-roads-b7.md`; renumber the branch doc before merge (the rings branch already moved to 029) | C-092 **Fixed 2026-11-26 (032)** |
 | 2 | `PostLoad` site | docs/index.md 023 line: in `0xD80BC0` | docs/023 §1 step 8, V-023-14: runs in `0xD7FE80` | C-079 |
 | 3 | docs/022 index line | 11 kill criteria, V-022-1..12 / I-022-1..11 | §10 has 12 (RB-M #12); §13 V-022-1..53, I-022-1..34 (+35/36 on [FZ]) | C-045, C-046 |
 | 4 | rebase slide stall | index + §8.4: 0.15-0.6 s; §8.7.4: 0.15-0.65 s | §8.7.7: 0.05-0.25 s; §8.7.8, I-022-7, §8.8.1: 0.05-0.24 s | C-047 |
@@ -134,7 +134,7 @@ Severity: **GAME** = blocks a game run, **SHIP** = blocks a ship, **NICE** = nic
 | G-021 | 026 I-026-1 | routing world global `0x11D9128` and WM `0x11ECBC4`+0xB4/+0xB8 origin are what all 7 readers use (not traced per reader) | W8192 | GAME | job 2 counters (fallback 0, rebuilt >0), or static per-reader trace | 15 min job / 30-60 min static |
 | G-022 | 026 §7#3, §7#12, I-026-6 | game reads v4 paint (tag `0xA5FF0400`, largest index 262,143) and accepts grown paint data (768 one-layer cell records, base layer every new tile); needs `PaintIndex=1` | W8192 | GAME | job 4 (no read fail, wide tiles >0), then paint query at 4 points | 15 min + 1 job |
 | G-023 | s3 362 §6 (branch) | ts3native PortalFlagRefs full-chunk rebuild (`PfFullChunk`) not run in game; 362 takes portal `+0x50/+0x54`, origin, 32 m chunk as [inferred] (Atlas 026 has them verified) | W8192 | GAME | job on an 8192 world with PortalFlagRefs=1 + simhc asi (counters, no fallback) | 15 min |
-| G-024 | 026 §7#9, §6, §10 | one module carries P1 + W8192 (+ rings 0.2.2 on branch); queue pins sha256 `b23b108c...` (0.2.1); any lane merge needs a rebuild + re-pin | W8192, P1, rings | GAME | rebuild after rings/P1 merges, re-pin queues | 5-15 min |
+| G-024 | 026 §7#9, §6, §10 | one module carries P1 + W8192 (+ rings 0.2.2 on branch); queue pins sha256 `b23b108c...` (0.2.1); any lane merge needs a rebuild + re-pin | W8192, P1, rings | GAME | rebuild after rings/P1 merges, re-pin queues | 5-15 min **Partly closed 2026-11-26: one rebuilt module atlas 0.3.6 on Atlas main, staged in s3 game-copy/atlas-main; s3 queues still pin the branch builds (re-pin open, docs/031 §11)** |
 | G-025 | 028b7 §0, §5 (branch) | no CAW run: `road` / `routing` steps, B7 DLL, jobs `strip-road-4096`, `stitched-4096-gates`, `world-8192-b7`, `mr2-regions` all dry-run only; need quiet machine (no TS3W) | CAW, W8192, regions | GAME | CAW jobs | ~5-6 min each; world-8192-b7 30-60 min; mr2 ~5 min/region |
 | G-026 | 028b7 §3 | CAW engine save writes v4 at 8192 m through the 7 stubs, CAW reader reopens it; memory risk (cap 3,900 MB) | CAW, W8192 | GAME | `world-8192-b7` | 30-60 min |
 | G-027 | 028b7 §2 | strip generator carries a non-empty road resource `0x9063660E` through (inferred: copies template resources) | CAW, W8192 | GAME | `world-empty.ts check --strip` on first road output | 10 min |
@@ -270,7 +270,7 @@ Severity: **GAME** = blocks a game run, **SHIP** = blocks a ship, **NICE** = nic
 | G-157 | 023 §9.7 kill 6 | household-visible difference in compare mode | LoaderA | SHIP | compare-mode job | in loader A jobs |
 | G-158 | 023 I-023-8 | staged order gives same objects as `0xC70320` | LoaderA | SHIP | compare-mode job | in loader A jobs |
 | G-159 | 023 §9.10 gap 2, §9.9 | call (steps 1-7) still one piece 12-45 / 55-245 ms; own create loop A1/A2 not built | LoaderA | SHIP | build A1/A2 own loop (§3.1 L1) | 3-5 h, 4-6 jobs |
-| G-160 | 023 §9.10.1 | `AtlasSaveBlock` is a logging no-op until `feature/rings-fog-1126` (docs/029, not on main) merges; timeout save not refused | LoaderA, rings | SHIP | merge rings-fog branch; force `save-drain-timeout` | 30-60 min + 1 job |
+| G-160 | 023 §9.10.1 | `AtlasSaveBlock` is a logging no-op until `feature/rings-fog-1126` (docs/029, not on main) merges; timeout save not refused | LoaderA, rings | SHIP | merge rings-fog branch; force `save-drain-timeout` | 30-60 min + 1 job **Closed 2026-11-26: rings merged before loader A (docs/031 §11); the /alternatename fallback is gone, the link uses rings' AtlasSaveBlock** |
 | G-161 | 023 §9.10 gap 5 | one lot at a time only; "between lots" never exercised | LoaderA | SHIP | multi-lot job once pager queues >1 | 15 min + build |
 | G-162 | 023 §9.8.1, I-023-9 | build B: stream lock on 25 IC bodies + 2 `Serializer` calls (handle cache `[0x11D6838]/[0x11D683C]`) not built | LoaderA | SHIP (build B only) | build lock in guard thunks (s3 lane) | 6-12 h, 5-8 jobs + night |
 | G-163 | 023 §9.8.1, I-023-11 | ctor allow-list: call index misses reflection/delegate calls and static reads unclassified (121 IC callers, 204 static writers) | LoaderA | SHIP (build B) | static: extend index or per-class review | 1-2 h |
@@ -279,7 +279,7 @@ Severity: **GAME** = blocks a game run, **SHIP** = blocks a ship, **NICE** = nic
 | G-166 | 023 I-023-3 | own loop over `0x939B60` across frames (L1) leaves world consistent | LoaderA | SHIP | probe job after A1 build | in A1 jobs |
 | G-167 | 023 I-023-6 | nothing but page-in reads a lot under §3.3 rules | LoaderA, rings | SHIP | static + compare job | 1 h |
 | G-168 | 025 §9.2 gap 4, A6 | `Prepare`/`Fetch` not wired into staged loader | OOP, LoaderA | SHIP | build A6 | +1-2 h |
-| G-169 | 029 §3 | Loader A (`feature/loader-a-1126`, uncommitted) not wired to `AtlasSaveBlock(2,...)` / `AtlasPagedLot` | LoaderA, rings | SHIP | wire at merge | 30 min |
+| G-169 | 029 §3 | Loader A (`feature/loader-a-1126`, uncommitted) not wired to `AtlasSaveBlock(2,...)` / `AtlasPagedLot` | LoaderA, rings | SHIP | wire at merge | 30 min **Closed 2026-11-26: loader A sets source 2 through AtlasSaveBlock, op 3 calls AtlasPagedLot(lot, 0) (docs/031 C3, §11)** |
 | G-170 | 012 C-012-7, O8, open 5, I-019-7 | EA world switch as region change < 90 s; region size for plan B | regions, freeze | SHIP | game job timing a travel-style switch on stitched worlds | 1-2 jobs |
 | G-171 | 019 §8.1, I-019-12; 022 §6, §11 | EA travel: switch with no Sim; traveller left in a frozen region `.nhd`; whole-world freeze needed for exactness (F0/F0b in 022 §11) | freeze, regions | SHIP | RG-3 game probe (2 region worlds, travel) | 4-6 h + 2 jobs |
 | G-172 | 019 I-019-7, §8.5; RG-3 | World switch < 90 s on Apex; load time of a filled region world | regions | SHIP | RG-3 timing job | rides RG-3 |
@@ -654,7 +654,7 @@ Severity: **GAME** = blocks a game run, **SHIP** = blocks a ship, **NICE** = nic
 | C-089 | Protocol ops | 025 §4.3: ops 0-6 | 025 §9.2: ops 0-8 (`LiveIds` 7, `Drain` 8) **Fix at merge: oop-plugin** |
 | C-090 | Off-thread pre-parse | 023 §2 row 4: script read cannot leave sim thread | 023 §9.1: it can, on s3 `[MonoThread]` second script thread (different design premise, both in main) **Fixed 2026-11-26, 4978c2e** |
 | C-091 | §9.6 reader row | 023 §9.6 risk row: W2 "field copies only" (shown corrected inline) | 023 §9.8.1: constructors, formatters, delegate lookups, 25 stream calls **No change: correction already inline (checked 2026-11-26)** |
-| C-092 | doc number 028 | Atlas main `docs/028-ea-hide-fog-mechanisms.md` (claims C-028-1..5) | branch `feature/caw-roads-b7-1126:docs/028-caw-roads-b7.md` (claims V-028-1..4, I-028-1..3); rings branch already renumbered its 028 to 029 (commit 794cb01), b7 did not **Fix at merge: caw-roads-b7** |
+| C-092 | doc number 028 | Atlas main `docs/028-ea-hide-fog-mechanisms.md` (claims C-028-1..5) | branch `feature/caw-roads-b7-1126:docs/028-caw-roads-b7.md` (claims V-028-1..4, I-028-1..3); rings branch already renumbered its 028 to 029 (commit 794cb01), b7 did not **Fix at merge: caw-roads-b7** **Fixed 2026-11-26: the branch doc is 032 (claims V-032 / I-032), merged as `032-caw-roads-b7.md`** |
 | C-093 | W8192 self-check count | 026 §0, §5 "210 checks"; 029 §5 "W8192 210 / 210" | 026 §7#9 "w8192 163 of 163"; 028b7 §3 "w8192 self-check 212 checks" **Fixed 2026-11-26, 4978c2e** |
 | C-094 | IP cloud effect for rings | 028 §0, §3: does not scale to rings, needs Island Paradise, keep ours | 029 §1 `[Rings] EdgeClouds=1`: places that effect at up to 48 points along D1/D0 border, SKIP without IP **Fix at merge: rings-fog** |
 | C-095 | where v4 paint lives | 027 rule 10: "v4 paint only in region / block files written by CAW edit-in-game" | 026 §1, §3.3: v4 only above 65,536 tiles (> 4096 m); docs/022 regions are 2048 m (16,384 tiles) so never v4; 028b7 §3: CAW writes v4 whenever > 65,536 tiles (no edit-in-game needed) **Fixed 2026-11-26, 4978c2e** |

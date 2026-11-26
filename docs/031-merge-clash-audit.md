@@ -319,3 +319,55 @@ Commit `docs/data/registry-reservations.json` from the main checkout with the fi
 - s3 branches' own swap lists were checked against the 23 freeze targets and the save methods only, not against each
   other (the s3 merger's `swap-stack-audit.csv` check covers that).
 - `DescWriterScan` on the Atlas package (§3.2) not run.
+
+## 11. Merge window result (2026-11-26, Atlas main)
+
+Merged with `git merge --no-ff`, in this order, each built (`atlas.asi`, `atlas.package`) and self-checked before the
+commit: `region-files` (4f30773) 0.3.1, `caw-roads-b7` (92213f7) 0.3.2, `rings-fog` (3ab8815) 0.3.3, `loader-a`
+(bb30a7a) 0.3.4, `frozen-sim` (9110abc) 0.3.5, then SaveBracket v2 and the leak fixes, then `rebase-p1` (70247f2)
+0.3.6. Not merged: `oop-plugin` (C4, OOP cache leak still open). Start line of the merged build:
+`atlas 0.3.6 p1=2 loadA=4 w8192=1 rings=2 fz=1 rebase=2` (§5.2 scheme; W8192 got its site-set integer 1).
+
+| # | State on main | How |
+|---|---|---|
+| C1 | partly | rebase-p1 accepts an `E9` entry jump into ts3native with the bytes after it unchanged (self-check cases); a jump into another module (Apex at `0x939100`) still SKIPs [verified, `rebase.cpp` `SiteOk`] |
+| C2 | fixed | frozen-sim registers `SaveBracket` order 20; one `FreezeSwap.cs` (frozen-sim's, with the 4 header lines), one `SaveBracket.cs` |
+| C3 | fixed | `Imposter` op 3 calls `AtlasPagedLot(lotId, lot, 0)` before it returns; the lot-gone and foreign-lot exits do the same for op 3 |
+| C4 | open | waits for oop-plugin |
+| C5 | fixed | doc 032, claims V-032 / I-032 (on the branch) |
+| C6 | fixed | save-guard source 5 `rebase-damaged` (`kSources` 6, source 4 was already `paged-list-full`); plus the managed gate `rebase` (below) |
+| C7 | fixed | on the branch before merge: blocks cleared at world start and quit, a full paged list blocks saves (source 4) |
+| C8 | fixed | `ATLAS_VERSION 0.3.n` + feature integers on the start line; s3 queues still read back the branch tags (re-pin open) |
+| C9, C10 | s3 side | not part of this merge |
+
+Text conflicts: `atlas.cpp` (version line), `build.cmd` (one `cl` line, sources `atlas pagedlots world8192 rings freeze
+rebase`), `atlas.ini` (union; `[PagedLots] Verbose` is loader A's, `[Rings]`, `[Regions]`, `[Rebase]` keep their own),
+`PagedLots.cs` (union of the load / quit handlers, each in its own try), `pagedlots.cpp` (P1_VERSION 2 + C3),
+`FreezeSwap.cs` (add/add), `docs/index.md` and `PLAN.md` (unions). Both `/alternatename` fallbacks for `AtlasSaveBlock`
+(loader A, rebase) are removed: the module now links only with rings' real symbol. Claim ids: rebase's I-022-35 / 36
+(§8.8.10) clashed with freeze's (§11.4) and are now I-022-37 / 38.
+
+**SaveBracket v2.** `SaveBracket.RegisterGate(name, order, GateHandler)`, `GateHandler(string kind, LoadSaveFileInfo info,
+bool travelling) -> uint` (a delegate type: the game's mscorlib has no 4-argument `Func`). All gates run by order
+before any Pre handler; on `save` the first nonzero code is returned as EA's result (no Pre, no EA body, no Post); on
+`travel-save` a nonzero code logs `atlas:save travel-unrefusable` and the save runs; a throwing gate logs and allows.
+Code: `SaveBracket.kRefuseCode` = 4281420. Static check [verified, decompiled Sims3GameplaySystems]: the only caller of
+`LoadSaveManager.SaveGame` is `OptionsModel.SaveGame`, which shows `SaveGameFailErrorCode` with the number for every code
+but 6, 7, 8 and returns false without setting `GameStates.LoadFileName` or the save metadata; `GameStates` assigns the
+`SaveTravel` result and never reads it. Gates: `rings` (order 10, `[PagedLots] SaveGuard` live, native `Gate` /
+`BlockSource`), `rebase` (order 20, sticky `Damaged()`); each owner shows its notification. `0x742A50` stays as the
+backstop and logs `atlas:saveguard backstop-refused`. `SaveBracket.Status()`: both swaps, gates and handlers in run
+order, refused / travel-unrefusable / gate-error counters. Offline check `node tools/selftest/savebracket/run.ts`
+(17 checks); rings self-check adds 2 gate checks (41).
+
+**Leak table (§7) after the merge.** `PagedLots.sStatics` dropped at world quit (size logged), status line reports
+`statics` and `before`; freeze drops the hold of a disposed description and releases a dead held Sim in the hourly
+check (counters `gone dropped`, `died released`), status reports the `sReholdAfterLoad` size (kept across quit on
+purpose) next to the link cache size it already had; rings' three rows were fixed on the branch (C7); rebase frees its
+buffers at world quit with a leak-check line (branch). Open: OOP `g_cache` / `g_seen` (not merged), P1 `sBefore` /
+`sQueued` have no separate counter beyond the status line.
+
+Self-checks of the merged build: P1 30/30, W8192 212/212, loader A 20/20, rings 41/41, rebase 195/195, freeze 440/440,
+savebracket 17/17, caw-b7 (self-check, build, rundll32 check), world-empty, world-pack, world-stitch (+ split, repair,
+check), lot-census, caw-run, caw-setup. No game run. Staged: s3 `game-copy/atlas-main/atlas.asi` and
+`game-copy/mod-sets/atlas-main/` (package + `set.json` sha256).
