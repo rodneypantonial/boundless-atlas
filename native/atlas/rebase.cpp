@@ -98,7 +98,7 @@
 #include "atlas_icall.h"
 #include <malloc.h>
 
-#define RB_VERSION 7
+#define RB_VERSION 8
 extern const int g_verRb = RB_VERSION;  // atlas.cpp start line
 typedef unsigned __int64 u64;
 typedef void* P;
@@ -584,6 +584,7 @@ static int PassAt(int dir, int step) { return dir == 0 ? step : PS_N - 1 - step;
 #include "rebase-r7.inl"
 #include "rebase-p3.inl"
 #include "rebase-tt.inl"
+#include "rebase-strip.inl"
 
 // 0 = the routing lock world+0x918 was not taken by its deadline: nothing rotated; 2 = one-way: the seam scan found
 // references the flood or A* would decode into an empty chunk (nothing flooded, the rollback restores); 3 = out of memory
@@ -875,7 +876,10 @@ static int Unmapped(int otherBodies, int ponds, int stickers, char* out, size_t 
   // R-8: with the terrain tables moving, entries 0 (terrain) and 6 (G payload) are mapped; the entered strip is not
   if (!g_stubsMapped) for (int i = 0; i < (int)(sizeof kUnmapped / sizeof kUnmapped[0]); i++) if (!g_ttActive || (i != 0 && i != 6)) ADD(kUnmapped[i]);
   if (!g_stubsMapped && g_ttActive) {
-    ADD("terrain entered strip: the cells that leave wrap in with the meshes, kd-trees and resource keys of the place they left; EA has no empty cell and no strip loader (R-8 hard stop)");
+    // R-9 (rebase-strip.inl) builds the strip with EA's own per-cell builders once its gate passes; the entry goes only
+    // when that build is proved against a world loaded at the shifted origin in a live job (g_r9Proven)
+    if (!g_r9Proven || g_r9.n <= 0)
+      ADD("terrain entered strip: the cells that leave wrap in with the meshes, kd-trees and resource keys of the place they left; R-9 strip build not proved (r9 gate: no source for the entered keys, grid half not built)");
     if (!g_inferred) ADD("G footprint polygons +0x7D0 and the road key list +0xC0 [inferred] (InferredSlots=0)");
   }
   char b[96];
@@ -897,6 +901,7 @@ static int ParseRebase(const char* s, int* dx, int* dz) {
 static int g_checks, g_fails;
 static void Chk(bool ok, const char* what) { g_checks++; if (!ok) { g_fails++; Log("self-check: FAIL %s", what); } }
 #include "rebase-tt-check.inl"
+#include "rebase-strip-check.inl"
 static double g_fakeT;
 static double FakeNow() { return g_fakeT += 0.01; }   // 0.01 ms per read
 static int g_fakeReinserts, g_fakeLotMoves, g_fakeLocks;
@@ -1174,6 +1179,7 @@ static bool SelfCheck() {
     SelfCheckP3();
     SelfCheckR7();
     SelfCheckTt();
+    SelfCheckR9();
     g_seamTaken = c0; g_seamRestored = c1; g_seamDropped = c2; g_seamUndone = c3; }
 
   free(objItems); free(shItems); free(lItems); free(g_snap); g_snap = NULL; g_capSnap = 0;
@@ -1717,6 +1723,7 @@ static int DrainImpl(int op) {
     SeamFreeAll("world quit"); g_shift[0] = g_shift[1] = 0; g_epoch = 0; g_fpSet = 0;
     if (g_r7On) { R7Counters("world quit"); R7Reset("world quit"); }
     TtCounters("world quit");
+    R9Counters("world quit");
     TtReset("world quit");
     return live;
   }
@@ -1849,6 +1856,7 @@ static int Session(int dx, int dz, int oneWay) {
       pr.exact, pr.inexact, pr.caught, pr.outside, root, rootOut);
   if (oneWay) {
     int stickers = 0; for (int i = 0; i < r.n[PS_T]; i++) stickers += r.items[PS_T][i].holder == H_ROAD && r.items[PS_T][i].a == 2;
+    R9Gate(r.items[PS_L], r.n[PS_L], dx, dz, oneWay);   // R-9: plan and refusal logged; read-only (the strip stays unmapped unless proved)
     char list[1536]; int un = Unmapped(otherBodies, ponds, stickers, list, sizeof list);
     Log("precheck slide: dropped column items %d, unmapped holders %d%s%s", pr.dropped, un, un ? ": " : "", list);
     if (pr.dropped) {
@@ -1958,10 +1966,12 @@ static int RunImpl(int dx, int dz, int oneWay) {
   } __finally {  // any exception type: unpause, free, not busy
     T1(aPauseClear, kClock, 8);
     FreeRun();
+    R9Free();
     InterlockedExchange(&g_busy, 0);
   }
   if (g_r7On) R7Counters("run end");
   TtCounters("run end");
+  R9Counters("run end");
   return r;
 }
 
@@ -2061,6 +2071,7 @@ static DWORD WINAPI Boot(LPVOID) {
   g_gridKeys = (int)GetPrivateProfileIntW(L"Rebase", L"GridKeys", 0, ini) == 1;
   g_cellKeys = (int)GetPrivateProfileIntW(L"Rebase", L"CellKeys", 0, ini) == 1;
   g_terrainSlide = (int)GetPrivateProfileIntW(L"Rebase", L"TerrainSlide", 0, ini) == 1;
+  g_stripBuild = (int)GetPrivateProfileIntW(L"Rebase", L"StripBuild", 0, ini) == 1;
   if (g_sliceMs < 0) g_sliceMs = 0; if (g_sliceMs > 50) g_sliceMs = 50;
   if (g_fallbackMs < 50) g_fallbackMs = 50;
   if (en != 1) { Log("off (Enable=%d)", en); return 0; }
@@ -2094,6 +2105,7 @@ static DWORD WINAPI Boot(LPVOID) {
     if (g_terrainSlide && (!g_cellKeys || !g_gridKeys || !g_gridShape)) { Log("R-8 off: TerrainSlide=1 needs CellKeys=1 and GridKeys=1 (G shape %s); terrain tables not moved", g_gridShape ? "ok" : "bad"); g_terrainSlide = 0; }
     g_r7Sites = kR7N + (g_terrainSlide ? 1 : 0);   // R-8: site H joins the R-7 install (all eight or none)
     Log("R-8: TerrainSlide=%d (terrain tables move on whole-cell steps; one-way slides stay refused: entered strip)", g_terrainSlide);
+    R9Start();
     R7Install();
   }
   static const AtlasIcall kIcs[] = {

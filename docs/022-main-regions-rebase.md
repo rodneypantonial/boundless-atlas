@@ -1632,6 +1632,100 @@ Claims:
 - I-022-53 No EA path tolerates a null or placeholder terrain cell in the slot grid (the hard stop rests on this plus
   the absence of any strip builder outside the load chain).
 
+#### 8.8.15 R-9 entered-strip builder (branch `feature/rebase-terrain-slide-1127`, 2026-11-27)
+
+Switch `[Rebase] StripBuild=0` (default off, needs `TerrainSlide=1`), rebase=8. Static work with capstone on a
+game-copy copy of TS3W.exe (Steam 1.67), no game run. Result: the cell half of a strip build is EA's own code and is
+built and proved offline; the data for the entered place is not reachable in this build, so the gate refuses before
+any write and `terrain entered strip` stays in the unmapped list.
+
+**What a cell needs** [verified unless marked]. `0xC815E0` is not a geometry builder: it sizes the slot grid from TD
+(+0xCC / +0xD0), allocates the 0x140-byte slot block, and per descriptor i runs the ctor `0xC86170` and copies x, z,
+w, h, centre, rect and the flags +0x50..+0x57 (+0x50 / +0x54 from `[owner+0x14]+0x1B4 == 0`, +0x51..+0x53 = 1, +0x5C
+= 0). `0xC85360` = `0xC7F410` (owner-level init, once, guarded by +0xF2) + `0xC815E0` + `0xC85270` + owner +0xF3 = 1.
+`0xC85270` in live mode (TD+0x1C != 0) runs per cell the stream step `0xC83D00(owner; cell, &flag)` and the physics
+block: remove + release the old +0x70, `0xC2A040(TD; centre x, centre z, &cell+0x70)` (clone of descriptor +0x38
+through its vtable +8), add `0x686ED0(shape, 0)` to `[0x11CF490]`. Geometry is not loaded there: `0xC83D00` is the
+cell's LOD state machine (+0x60 wanted, +0x5C current; resource handles +0x64 / +0x68, buffers +0x7C..+0x88, the road
+calls `0xB7F640` / `0xB79E90` / `0xB78AA0` / `0xB79EF0` on WM+0x5C, the model by `0xC7FA70` at its end), and the frame
+update `0xC845C0` calls it for every cell whose +0x5C differs from +0x60 (`0xC84AE0..0xC84AF2`), loading `0xAE39399F`
+(fallback `0xE1BC019F`) by the key of site B: instance (lod-1 flag << 48) + (z << 16) + x, group 1 (`0xF7EB40` read as
+`_allmul` [inferred]). The descriptor's mesh comes from the TD load `0xC2ECA0` loop (`0xC2EDF2..0xC2EEE6`):
+GetResource (manager slot +0x18) of {(z << 16) + x sign-extended, `0x033B2B66`, group 1}, kd = resource slot +0xC,
+`0xC2A840(TD; x, z, kd, 0, {0, (u32)TD+0x34 * 0.5, 0, 0})` (frees +0x38, swaps the kd-trees +0x30 / +0x34 by their
+refcounts, builds the 0x70-byte mesh shape vt `0xFEFA3C` into +0x38), then resource slot +4. The descriptor's other
+fields come from the paint header `0x9063660D` parsed for the whole world (`0xC2DC70`), and the type map and blend
+layers from whole-world readers (`0xC2C4D0`, `0xC29DB0`, `0xC29CE0`). EA's per-cell teardown is the world unload
+`0xC7E6D0` (from `0xC7F2C0`): renderer `[0x11D1860]` remove `0x6E84C0(+0x6C)`, physics remove `0x686F50(+0x70)`,
+dtor `0xC85F10` (releases every member +0x64..+0x120), then the slot block. `0xC83200` (frame update, `+0x5C = 4`) is
+the edit-mode rebuild from live heights (`0xC24380` on owner +0x68), not a live-play path.
+
+Can the per-cell build run outside the load chain? Yes for the cell half: `0xC83D00` and the physics block run every
+frame from `0xC845C0` on the main thread, and the dtor / ctor touch only the cell; from a main-thread slice under the
+R-7 rules they run in EA's own context [inferred from the callers; not traced at run time]. The blockers are data, not
+code:
+
+| Need | Source in this build | Gate code |
+|---|---|---|
+| `0x033B2B66` and `0xAE39399F` / `0xE1BC019F` of the entered keys (source frame, z << 16 \| x) | none: the loaded world holds only its own cells, region files are re-keyed to region-local instances (`world-regions.ts split`), and no Atlas code registers a database (manager slot +0x34, docs/39 of sims-3-modernization) | `r9-no-source` (FindDatabase, slot +0x44, per key) |
+| source x / z of the entered place | below 0 on a step that enters the low side (a +d slide): no key exists | `r9-source-range` |
+| descriptor paint-header record, type map rows, blend tiles of the strip | none: whole-world parsers only | `r9-grid-source` |
+| no lot in the leaving strip | lot items of pass L, integer bounds +0x154..+0x160 (household, active, near and every other lot) | `r9-lot-in-leaving-strip` |
+| EA's builders as read | 12 byte checks at start (dtor, ctor, stream step, clone, descriptor shape, physics and renderer getters / add / remove, FindDatabase, the frame update's restream test) | `r9-shape` |
+
+**Alternatives.** (A1) direct calls of EA's per-cell build for the entered keys: exact for the cell half, needs the
+keys reachable. (A2) A1 plus a scratch TD: run EA's own `0xC2ECA0` on a fresh TD (ctor `0xC2CCD0`) over the
+region's package, then copy the strip's descriptors, type map rows and blend tiles; exact by construction, but mode 1
+reads the paint header through FindDatabase (highest-priority database with instance 1), so the region package would
+shadow the main world's instance-1 resources for every thread while it is registered: needs a private lookup or a
+re-keyed copy first. (B) the tile pager (docs/044): the paint pager is exact-redirectable for paint, heights are moot
+in live play, but nothing pages the type map, the descriptors or the cell resources. (C) descriptors and scene models
+only, with EA's constructors: leaves paint and the type map of the place that left. **Chosen: A1 for the cells and
+descriptors, data through a strip pack** (the region's `0x033B2B66` / `0xAE39399F` / `0xE1BC019F` re-keyed to global
+instances, body +20 patched, the step world-stitch already does for cells, registered with slot +0x34), with A2 for
+the grid half. Exactness of moved cell bodies needs one height quantisation across the set (WTXT +18, docs/004
+§3.7) [inferred precondition, to be checked by the tool]. Not built: the strip pack, its registration, A2.
+
+**Built (native/atlas/rebase-strip.inl, rebase-strip-check.inl).** Gate `R9Gate` in the one-way precheck after R-8's
+gate, read-only: plan (slots whose source column or row left the grid; window x / z, source x / z = window - terrain
+shift after the step, the cell that wraps in and its source), the refusals above, then the resources held before the
+first write. Builder `R9One` per entered cell: renderer and physics remove, dtor, descriptor x / z and position floats
+to the slot (R-8's exact adds), EA's descriptor build (`0xC2A840` path), ctor, the `0xC815E0` field copy, the R-7 entry
+(source = the entered place), stream step, clone, add; R-8's model list gets the new model (no freed pointer kept).
+`R9Undo` rebuilds the cells that wrapped in, in reverse. Log: `R-9: StripBuild=..., EA builders n/12 match ...; grid
+half not built (r9-grid-source)` at start, `R-9 plan: step (dx, dz), entered n cells (first source (x, z)), sources a/b,
+lots in the leaving strip k` and `R-9 REFUSED <code>: entered strip not built, it stays unmapped; nothing written` per
+one-way check, `R-9 counters at run end | world quit: gates, ready, refused, built, undone`.
+
+Not wired into the live run: the build frees the cell's shape and model, which pass P / V items and the snapshot still
+point at, so it must run as one atomic main-thread step after Verify with those lists swapped; built together with the
+data half. Until then the gate's refusal is the only live effect, and `terrain entered strip` stays in the unmapped
+list (its text now names the R-9 gate). One-way slides also stay refused by the other unmapped holders (routing world-lot
+tree, FrameDatabase, effects, scene maps, window restore).
+
+Self-check (fakes that do what the disassembly says): 21 R-9 checks, rebase total PASS 407/407: gate refusals (round
+trip, lot in the leaving column, builder mismatch, no source 0/12, no grid half, east step with source x -256), the
+unmapped list, then a -256 m one-way slide on the R-8 fake world plus the strip build equals the world built at x 0 on
+every cell's x, z, size, centre, rect and flag byte, every descriptor position, frame and shape, every model
+translation and every R-7 source key (entered x 1024); EA's call order per cell; the entered cells in EA's load state;
+R-8's model list clean; the rollback brings every position back. A mutation of the source formula fails 4.
+
+Claims:
+
+- V-022-76 `0xC815E0` builds no geometry: per descriptor it runs the ctor `0xC86170` and copies x, z, w, h, centre,
+  rect and flags; `0xC85270` adds the stream step `0xC83D00` and the physics clone `0xC2A040` per cell.
+- V-022-77 In live mode the frame update `0xC845C0` streams a cell whenever +0x5C != +0x60 (`0xC84AE0..0xC84AF2`).
+- V-022-78 EA's per-cell teardown at world unload is renderer remove `0x6E84C0`, physics remove `0x686F50`, dtor
+  `0xC85F10` (`0xC7E6D0` from `0xC7F2C0`).
+- V-022-79 The descriptor mesh shape comes from `0x033B2B66` {(z << 16) + x, group 1} through resource slot +0xC and
+  `0xC2A840` with pos {0, TD+0x34 * 0.5, 0, 0}; the paint record, type map and blend layers have whole-world readers
+  only.
+- V-022-80 No Atlas code registers a resource database; region world files carry region-local cell instances.
+- I-022-54 `0xC83D00`, the physics block and the cell dtor / ctor are safe from a main-thread slice outside the load
+  chain (same thread as `0xC845C0`; in-flight handle loads are released by the dtor as at world unload).
+- I-022-55 `0xF7EB40` is `_allmul`, so the geometry instance carries the LOD-1 flag at bit 48.
+- I-022-56 Cell bodies moved between regions are exact only with one height quantisation across the set.
+
 ### 8.9 Routing tiles beyond the live window (design, Rodney 2026-11-26; not built)
 
 Framing: the 16-bit routing chunk id (shorelineMap key `chunk << 16 | wp`, §8.8.12; the lot portal's 14 stored bits,
