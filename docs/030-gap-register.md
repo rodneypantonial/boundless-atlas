@@ -574,6 +574,23 @@ Severity: **GAME** = blocks a game run, **SHIP** = blocks a ship, **NICE** = nic
 | G-516 | 047 §3.3, §5 CW-3 | 4096 m seam window `window cut` / `window merge` not built; chunk and tile key re-map at a 1024 m offset inferred | CAW, regions | SHIP | build in `world-regions.ts` with self-checks + 2 CAW jobs | 3-5 h |
 | G-517 | 047 §3.5, I-047-4 | block routing: whether waypoint links between adjacent chunks are stored in 0x05CD4BB3 (then the region join must add them across seams) or found at load | W8192, regions | GAME | static read of the graph link storage, then join + game job with a Sim crossing a seam | 1-2 h static + 2-4 h build + 2-3 game jobs |
 | G-518 | 047 §4 H-6, §5 CW-6 | `check` has no block-mode rule for at most 256 distinct paint keys across a set, nor a seam-crossing lot check from the lot table | regions | SHIP | add rules + self-check cases | 30-60 min |
+| G-560 | 049 §10 HS-MW-1 | memory floor of an 8192 m world with Q live and filler terrain in [0, 4096): never measured (docs/039 +233-607 MB is for a filled world); decides how many windows fit | multiWindow, W8192 | GAME | P0 thin load with `[MemDiag]`, filled vs filler variant (needs G-002) | 2 game jobs |
+| G-561 | 049 §3.4, I-049-4 | render isolation of non-camera slots: scene cull site for objects and Sims, terrain cell model unregister (`0x6E84B0` -> `0x6E6480`), imposter veto `0xAD9F80` | multiWindow, rings | SHIP | static read (MW-0) | 2-3 h |
+| G-562 | 049 §3.5 | cross-slot leakage: script distance / nearest calls on world-wide lists (meta autonomy, services, situations) and native off-screen searches (`FindPlaceOnRoadOffScreen`, random-lot positions) | multiWindow | SHIP | census like s3 docs/141 (MW-0) | 2-4 h |
+| G-563 | 049 §6.1 | world-lot routing trees permute only at the 2048 m depth; a 256 m masked step needs the levels below | multiWindow, rebase | SHIP | static read of the world-lot tree levels | 1-2 h |
+| G-564 | 049 §3.2 | audio of objects in other slots: audible radius and a mute per slot | multiWindow | NICE | static read of the audio component update `0x9436A0` | 30-60 min |
+| G-565 | 049 §3.2 | physics raycasts longer than the 256 m guard (camera collision, line of sight) | multiWindow | NICE | raycast caller census | 1 h |
+| G-566 | 049 §2.2 | rabbit-hole Sim: physics shape while faded, and what `ExitRabbitHole` placement needs around the lot | multiWindow | NICE | decompile + native read | 30-60 min |
+| G-567 | 049 §5 | Apex bridge in-process memory numbers as controller input | multiWindow, Apex | NICE | ask Apex (they own it) | - |
+| G-568 | 049 §2.4, HS-MW-6 | grow-before-plan wait at the 512 tier (4-35 s inferred) for household trips: acceptable or drop the 512 tier for awake Sims | multiWindow | SHIP | Rodney's call; page-in timers (G-034) | decision |
+| G-569 | 049 §4.2 | world-lot objects (trees, street objects) are not in lot pages: per-64 m-square paging for them | multiWindow, pagedLots | SHIP | static: world-lot object list and its readers | 1-2 h |
+| G-570 | 049 §3.2 | lot scoring distance `0xC62D80`: I-patch that makes lots outside the camera slot unreachable | multiWindow | SHIP | static shape check (MW-0) | 30 min |
+| G-571 | 049 §3.2, §6.6 | camera clamp per slot at `0x978CA7` and the camera cut on selecting a Sim in another slot | multiWindow | SHIP | static shape check + MW-6 | 1 h |
+| G-572 | 049 §5 | shrinking never returns address space (Boehm, EA cores): controller high-water model unvalidated | multiWindow | SHIP | grow / shrink stress job | 1 game job |
+| G-573 | 049 §6.5 | 6th split policy: merge-if-fits then world switch (recommended) vs other options | multiWindow | SHIP | Rodney's decision | decision |
+| G-574 | 049 §7 | sidecar `slots` format, load rebuild and the missing-sidecar fallback | multiWindow, rebase | SHIP | build MW-8 + self-check | 2-4 h |
+| G-575 | 049 §3.4 | camera slot stand-ins draw over other slots' areas: needs those areas undrawn | multiWindow, rings | SHIP | with G-561 | - |
+| G-576 | 049 §13 | tile clipping (512 m tile entered in part, rest stashed) if snapped window centres are too coarse for the guard | multiWindow, longRoute | NICE | design note on the P3 stash | 1 h |
 
 ## 5. docs/022 kill criteria status (§10)
 
