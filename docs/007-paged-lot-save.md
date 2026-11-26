@@ -1,8 +1,13 @@
-# 007. Paged-lot save path: far lots in page files next to the save (2026-11-26)
+# 007. Paged-lot save path: far lots in page files outside the save (2026-11-26)
 
 Design, nothing built or run. Rodney 2026-11-26: "we are fine with a different save path". For 4096 m and 8192 m
-worlds, far lots and their objects may live in files next to the `.sims3`, so that objects which are not in memory
-also lower the **peak** at save time, the moment the game is closest to Error 12.
+worlds, far lots and their objects may live in page files of ours, so that objects which are not in memory also
+lower the **peak** at save time, the moment the game is closest to Error 12.
+
+Decided by Rodney 2026-11-26 after the first version of this doc: (1) he accepts that far lots load unfurnished
+when the save is opened without the mod or copied without its pages; (2) the page files go **outside** the `Saves`
+folder, under the sidecar root of docs/343, so EA's save handling and cloud sync of the save folder never touch
+them. Copying a save then needs our tool (§8.1).
 
 Inputs (sims3-modernization): docs/320 §7.5-7.8 (`<Save>.lw/` sketch), docs/344 (lazy instantiation, verdict "L3
 no-go inside a `.sims3`"), docs/343 (sidecar rules), docs/15 (EA save sequence), docs/25 and docs/26 (world write,
@@ -166,19 +171,31 @@ writer (§11 B5) in its splice form would be the way.
 
 ### 6.1 Where
 
+Same root and same key as the far sidecar (sims3-modernization docs/343 §2):
+
 ```
-Saves\<name>.sims3\                  EA's save folder, untouched
-Saves\<name>.sims3.lw\               ours
-    manifest.json                    committed state, matches the .sims3
+<Documents>\Electronic Arts\The Sims 3\Saves\<name>.sims3\       EA's save folder, untouched
+<Documents>\Electronic Arts\The Sims 3\ts3native\lw\<key>\       ours, one folder per save
+    manifest.json                    committed state, matches the save
     manifest.next.json               write-ahead, only around a save
     manifest.backup.json             matches <name>.sims3.backup
     <world>\<lotid16>-<gen8>.page    immutable page files
 ```
 
-Not inside `<name>.sims3\`: EA deletes that folder and copies the working copy over it on every save (docs/15 step
-9). A sibling folder travels with the save when a player copies both, and EA already puts `<name>.sims3.backup`
-there. That the save list ignores a folder ending in `.lw` is [inferred; open 1]. Fallback: the `ts3native\`
-folder of docs/343 §2 with the same layout under `lw\<key>\`.
+- `<key>` is `SaveCleanupCore.PlayedKey` unchanged (save file name, folders cut, `[A-Za-z0-9._-]` only, at most
+  100, `unsaved_<world>` before the first save), with the native check `PlKeyOk`. The folder is found through
+  `UserSims3Dir`, as the sidecar is. `<world>` is the world file name sanitised the same way.
+- Nothing of ours is in `Saves\`: EA deletes `Saves\<name>.sims3` and copies the working copy over it on every
+  save (docs/15 step 9), the save list and the launcher read `Saves\`, and cloud sync tools that watch the save
+  folder would upload hundreds of MB of pages. None of them sees `ts3native\lw\`.
+- Nothing in this design reads `Saves\` either (docs/343 §11: on a localised install `ts3native\` may not sit in
+  the folder that holds `Saves\`). The link between a save and its pages is the key plus the stamp (§6.3), never
+  a path.
+- If Documents itself is moved into OneDrive, `ts3native\` moves with it and a sync tool can hold a `.tmp`: that
+  is the write-failure row of §6.4, as in docs/343.
+
+The price of this place: the pages do not travel with the save folder. A save copied, renamed or moved outside
+the game keeps its pages only through §6.5 (same machine) or the tool of §8.1 (another machine).
 
 ### 6.2 Page file
 
@@ -195,9 +212,15 @@ token class. A page is refused when the header, a CRC, the lot id or the version
 
 ### 6.3 Manifest
 
-JSON, one object per world: stamp (game guid, sim clock at the save, Sim description count, as docs/343 §5.2), and
+JSON, one object per world: stamp, and
 per paged lot: lot id, generation, page length and CRC, per-class object counts, count of resident objects left on
 the lot. Household data is never stored (docs/343 §8).
+
+**Stamp.** Nothing of ours can be put in the `.sims3` to bind the two, so the binding is EA state, as in docs/343
+§5.2: `ticks` (the world's sim clock at the save) and `sims` (the number of `SimDescription`s in the world). This
+format adds the game guid (finding 11) as a third value, because here a wrong match is not harmless: a manifest is
+used only when all three are equal to the loaded world's. If the guid turns out not to be stable per save (open
+9), the stamp falls back to the docs/343 pair plus the per-lot check of §7.
 
 ### 6.4 Order and crash cases
 
@@ -217,12 +240,32 @@ Pages are written during play, the manifest only with a save:
 | Between step 2 and EA's step 9 | old `.sims3`, both manifests | stamp matches `manifest.json`; `next` is deleted |
 | After EA's step 9, before step 4 | new `.sims3`, both manifests | stamp matches `manifest.next.json`; it is promoted |
 | Player restores `<name>.sims3.backup` | older `.sims3` | stamp matches `manifest.backup.json`; its pages were kept |
-| Save copied without the `.lw` folder, or folder deleted | no manifest | far lots load as the `.sims3` has them (unfurnished); one dialog and a log line, never silent; nothing is created or deleted |
-| Stamp matches nothing (a vanilla save in between) | manifests of other saves | same as missing |
+| Save renamed or copied outside the game, same machine | no folder under the new key | §6.5 finds the pages by stamp and adopts them |
+| Save moved to another machine without the tool, or the page folder deleted | no manifest anywhere | far lots load as the `.sims3` has them (unfurnished); one dialog and a log line, never silent; nothing is created or deleted |
+| Save deleted and a new game saved under the same name | folder of the old save under this key | no stamp match; the first save writes a new manifest, the old one becomes `manifest.backup.json` for one generation, then its pages are orphans |
+| Page or manifest write fails (disk full, a sync or antivirus tool holding the `.tmp`) | no new page, or no `manifest.next.json` | page-out: the lot stays resident. Write-ahead: every lot paged since the last committed manifest is paged in before EA's save runs, so the save matches the old manifest's lots or holds them in full |
+| Stamp matches nothing (a vanilla save in between) | manifests of other saves | same as the page folder deleted |
 | One page fails its check | manifest entry without a usable page | that lot stays as saved; logged and counted; other lots unaffected |
 
 The rule "a missing sidecar is harmless" of docs/343 cannot hold here: the pages are the only copy of those objects.
 That is the price of the different save path, and why the dialog is not optional.
+
+### 6.5 Finding pages after a rename or copy (same machine)
+
+When the folder for the loaded save's key is missing, or none of its three manifests matches the stamp, the other
+folders under `ts3native\lw\` are searched for a manifest with an equal stamp (guid, ticks, sims). Exactly one
+match: a folder is made under the new key, the referenced pages are hard-linked into it (copied when linking
+fails) and that manifest becomes its `manifest.json`; the source folder is left as it is. No match, or more than
+one match with different content: treated as missing, with the dialog. This runs behind the loading screen, reads
+manifests only (a few KB each), and is logged with both keys. It makes a rename or a copy inside `Saves\` on the
+same machine work without the tool.
+
+### 6.6 Orphans
+
+A page folder is the only copy of its objects, so nothing here is deleted on a timer the way docs/343 deletes old
+sidecars. Inside a folder, pages no manifest refers to go at the next save (§6.4 step 5). Whole folders are removed
+only by the tool (`prune`, §8.1), which lists size and last use first. The game logs the total size of
+`ts3native\lw\` once per start and counts it (`lwBytesOnDisk`).
 
 ## 7. Load path
 
@@ -240,7 +283,9 @@ with the second session. A world too large for that first load has to be born pa
 
 | Event | Action |
 |---|---|
-| Save As, first save of a new game | new `<name2>.sims3.lw\`; referenced pages are hard-linked (`CreateHardLinkW`), copied when linking fails; then the manifest steps of §6.4 |
+| Save As, first save of a new game | the key is read again after the save (`PlayedSyncKey` call sites, docs/343 §1); a folder under the new key gets hard links (`CreateHardLinkW`) to the referenced pages, copies when linking fails; then the manifest steps of §6.4 under the new key. The old save keeps its folder |
+| Rename or copy of the save outside the game | nothing at that time; §6.5 at the next load on this machine; the tool of §8.1 for another machine |
+| Delete of the save outside the game | the page folder stays until the tool prunes it (§6.6) |
 | Travel out | the home world's manifest is captured in memory, pages stay; the travel save does not update `Saves\` (docs/15 step 7), so no manifest is written |
 | In the destination world | paging off in the first version (vacation worlds are small) |
 | Return | the home world is loaded from the working copy; the captured manifest is matched by stamp as at a normal load |
@@ -249,6 +294,27 @@ with the second session. A world too large for that first load has to be born pa
 | Household moves to a paged lot, or buys it | page in, and the lot joins the never list |
 | Export of a lot or household to the library | page in first |
 | Mod save paths that skip `OptionsModel.SaveGame` | the write-ahead hook must sit at `LoadSaveManager.SaveGame` or lower (same question as docs/343 SD-4); until answered, such a save is followed by a forced page-in of everything |
+
+### 8.1 Save tool: copy, rename, export, import
+
+Because the pages are outside `Saves\`, moving a paged save between machines, sharing it, or backing it up by
+hand needs a tool. `tools/atlas-save.ts` (`node`, Windows / Ubuntu / macOS, no dependencies), run with the game
+closed:
+
+| Command | Does |
+|---|---|
+| `list` | every save with a page folder: key, worlds, paged lots, bytes, stamp, whether a `Saves\` folder of that name exists |
+| `verify <save>` | header, CRC and manifest check of every page; stamp of each manifest; exit code for scripts |
+| `copy <save> <new>` / `rename <save> <new>` | copies or renames the EA save folder (and its `.backup` when present) and the page folder under the new key in one step |
+| `export <save> <out>` | one bundle: the EA save folder, the manifests and the pages they refer to, plus a small index with sizes and CRCs |
+| `import <bundle>` | checks the bundle, writes the save folder and the page folder; refuses to overwrite either without `--force` |
+| `prune` | lists page folders with no matching save and deletes the ones named; never without a name |
+
+The tool finds both folders from the user folder (same shell-folder lookup as `UserSims3Dir`, with `--user-dir` to
+override). It never edits a `.sims3` or a page; it copies whole files and checks CRCs after the copy. It reads
+`Saves\` because the user asked it to act on a save; the game side still never does. A bundle is the supported
+way to hand a paged save to someone else; a bundle opened by a player without the mod still loads, unfurnished
+(§5). `unpack` (§5) stays an in-game action, because only the game can page lots in.
 
 ## 9. Memory and time
 
@@ -269,7 +335,7 @@ EA worlds (about 11k per 2048 m world, docs/333). Lots per world taken as about 
 | Writer tables at save (about 40 bytes per record, 170k-300k records today) | 7-12 MB | 27-48 MB | 110-190 MB |
 | Save-time transient with paging (object share of the records unknown; taken as half) | -30% | -37% | -39% |
 | Save time, script part (6.3 s of 12 s today [measured, docs/15]) | no change that matters | ~25 s -> ~16 s | ~100 s -> ~60 s |
-| Page folder on disk (0.1-0.2 MB per lot) | 9-17 MB | 45-90 MB | 190-370 MB |
+| Page folder on disk, under `ts3native\lw\` (0.1-0.2 MB per lot) | 9-17 MB | 45-90 MB | 190-370 MB |
 
 Not counted: the 86.8 MB pagefile-backed view at save (docs/215 #9), whose scaling with world size is unknown
 (open 6); Sims (the far-Sim work in sims3-modernization); lot shells, imposters and terrain, which this design
@@ -321,11 +387,13 @@ build until the matrix passes.
 | P2 | Token class and marshaler, seeding, page file write / read with checks, self-tests on synthetic streams; round-trip diff of one lot through a real save | 4-6 h | 3 jobs |
 | P3 | Manifest, write-ahead order, stamp matching, orphan cleanup, dialog; self-tests for every row of §6.4 | 3-4 h | save matrix part 1 |
 | P4 | Lot selection, quiesce rules, triggers, prefetch, thrash guard, count table, counters and leak checks | 6-10 h | 5+ jobs |
-| P5 | Save As, travel, Edit Town, move, export, unpack command | 4-6 h | save matrix part 2 |
+| P5 | Save As, travel, Edit Town, move, export, unpack command; stamp search of §6.5 | 4-6 h | save matrix part 2 |
+| P5b | Save tool `tools/atlas-save.ts` (§8.1): list, verify, copy, rename, export, import, prune; self-tests on synthetic save and page folders incl. a failed copy, a full disk and a name that needs sanitising | 2-3 h | none for the build; matrix rows 3a-3e |
 | P6 | Memory and hitch A/B on the 4096 m test world (largest free block, save-time low point, page-in times) | 1 h | smoke + 4-6 jobs, 10 min each |
 | P7 | Later: lot shell and imposter paging; offline writer (B5) | 8-16 h each | - |
 
-Order: P0 first and alone. P1 and the reader half of P2 can run side by side after it. Nothing here starts before
+Order: P0 first and alone. P1 and the reader half of P2 can run side by side after it. P5b needs only the formats
+of P2 and P3 and no game, so it can be built beside P4. Nothing here starts before
 the 4096 m test world exists for P6 (docs/003, docs/004), but P0-P3 run on EA worlds.
 
 ## 12. Save test matrix (required before any default-on)
@@ -338,10 +406,16 @@ script error, counters `pageLost` 0 and `manifestWrong` 0.
 |---|---|
 | 1 | Save, quit, load, page everything in, compare with the off arm |
 | 2 | Save twice without a page change; save after page-out; save after page-in |
-| 3 | Save As to a new name; load both names |
+| 3 | Save As to a new name; load both names; then delete the first save's page folder and load the second (its links must still hold the pages) |
+| 3a | Rename the save folder by hand, same machine: the load finds the pages by stamp (§6.5); the old key's folder is untouched |
+| 3b | Copy the save folder by hand to a second name, same machine: both names load paged; page out in one, save, load the other (they must not share a manifest) |
+| 3c | Tool `copy` and `rename`: load the result; `verify` passes; the source is intact after `copy` and gone after `rename` |
+| 3d | Tool `export` on one machine, `import` into a clean user folder (the EA laptop for the cross-edition row): load, page everything in, compare with the off arm |
+| 3e | Save folder moved to another user folder **without** the tool: dialog, unfurnished far lots, nothing deleted; then `import` of the bundle repairs it |
 | 4 | Load `<name>.sims3.backup` |
 | 5 | Kill the process: after a page-out, after the write-ahead, after EA's copy step, after the manifest rename |
-| 6 | Delete the `.lw` folder; copy the save without it; corrupt one page; truncate the manifest |
+| 6 | Delete the page folder `ts3native\lw\<key>\`; corrupt one page; truncate the manifest; two folders with an equal stamp and different content (§6.5 must refuse) |
+| 6a | Delete the save and start a new game under the same name: the old folder's manifests must not match; the first save replaces them |
 | 7 | Load the paged save without the mod, save there, load again with the mod |
 | 8 | Travel out and back, with page-outs before the trip; save abroad; save after return |
 | 9 | Edit Town: bulldoze, place and move a paged lot; move an NPC household out of and into one |
@@ -366,7 +440,7 @@ script error, counters `pageLost` 0 and `manifestWrong` 0.
 | I-007-2 | The three load functions can run again during play for one lot | V-007-1; not run, conventions not read | inferred (P1) |
 | I-007-3 | Seeding the writer's visited table with token indices cuts the walk and round-trips to the live object | V-007-4, finding 7; not run | inferred (P2) |
 | I-007-4 | Paging far objects keeps 66-150 MB out at 4096 m | docs/344 I-613-1, §9 | inferred (P0 sizes, P6) |
-| I-007-5 | A folder `Saves\<name>.sims3.lw` is ignored by the game's save list and the launcher | EA's own `.backup` sibling | inferred (open 1) |
+| I-007-5 | The stamp (game guid, ticks, Sim description count) identifies one save state well enough to find its pages under another key | docs/343 §5.2 for the pair; guid not read natively | inferred (open 9, matrix rows 3a, 3b, 6) |
 | I-007-6 | Vanilla loads a paged save and shows far lots without their paged objects | EA writes lots from live memory (docs/26); not run | inferred (matrix row 7) |
 
 Proposed for the sims3-modernization ledger (docs/51), not entered by this package: V-007-1 and V-007-2 answer
@@ -374,8 +448,7 @@ docs/344 §7 questions 2 and 3.
 
 ## 14. Open
 
-1. Does the save list or the launcher react to a sibling folder ending in `.lw`? One look at a save folder listing
-   in the game, no AI needed; else read the save enumeration statically.
+1. Closed by Rodney 2026-11-26: pages live under `ts3native\lw\<key>\`, outside `Saves\` (§6.1).
 2. Second-run behaviour of the managed load events (`ObjectGroupsPreLoad` / `PostLoad`, the group formatter, the
    shared-object table of `Sim`) and whether the page should carry the lot's group record at all.
 3. Calling conventions of the four native entries; whether `0xC6F520` can write to a memory stream outside a
@@ -384,8 +457,12 @@ docs/344 §7 questions 2 and 3.
 5. Object share of the script stream's records (sets the save-time gain) and the per-lot page size: P0.
 6. What sizes the 86.8 MB save view.
 7. EA 1.69 addresses for every native entry here.
-8. Whether Rodney accepts the visible price: a paged save opened without the mod, or copied without its `.lw`
-   folder, has unfurnished far lots.
+8. Closed by Rodney 2026-11-26: accepted. A paged save opened without the mod, or moved without its pages, has
+   unfurnished far lots; the dialog and the tool of §8.1 are the answer.
+9. Where the game guid comes from natively, whether it survives Save As (two saves with one guid would then be
+   told apart only by ticks and the Sim count), and whether a hand copy keeps it. Decides how strict §6.5 can be.
+10. Bundle container for `export`: a plain folder is enough for the first version; a single file needs a zip
+    writer without dependencies.
 
 ## 15. Method notes
 

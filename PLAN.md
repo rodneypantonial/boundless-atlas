@@ -15,7 +15,7 @@ Resume point after a context reset. Standards: sims3-modernization (see AGENTS.m
 
 - Game static pass done (docs/006, handoff docs/handoffs/game-re-1126.md): `TS3W.exe` has no cap that blocks 4096 m (three limits sit exactly at 4096 m and fit; world origin must be (0, 0); ini line `SceneQuadTree=4096,512,7`); 8192 m needs the physics root `0xFEFBCC`, the paint tile index, per-region routing graphs and streaming. **Next: a thin 4096 m load job** (docs/006 §5 item 1).
 
-- Paged-lot save path designed (docs/007, handoff docs/handoffs/paged-lot-save-1126.md): far lots in page files next to the save, one script index space per page, `.sims3` stays EA format without the paged objects. Go for 4096 m behind proofs P0-P2, no-go at 2048 m, 8192 m blocked. **Waits for Rodney: docs/007 §14 item 8 (visible price) and the folder place.** First package P0 is an offline census, no game run.
+- Paged-lot save path designed (docs/007, handoff docs/handoffs/paged-lot-save-1126.md): far lots in page files under `ts3native\lw\<key>\` (outside `Saves\`, sidecar root of docs/343), one script index space per page, `.sims3` stays EA format without the paged objects. Go for 4096 m behind proofs P0-P2, no-go at 2048 m, 8192 m blocked. Rodney 2026-11-26: unfurnished far lots without the mod or the pages accepted; pages outside `Saves\`, so copying a save needs our tool (`tools/atlas-save.ts`, package P5b). First package P0 is an offline census, no game run.
 
 - 8192 m patch plan written (docs/008): in-memory patches only; routing is the hard item (14-bit chunk field in the planner node, exactly 4096 m); packages P0-P6. **First package: P0, an empty 8192 m world with the physics root write and the scene tree ini line; its load job waits for Rodney's go.**
 
