@@ -1197,11 +1197,11 @@ hooks and dual queries 40-80 h, 15-30 game jobs. Until then the fade stays.
 
 #### 8.8.9 Added claims
 
-V-022-47 pause bits: direct callers use 1, 2, 4; `0x8` free for our gate. V-022-48 two direct synchronous calls to
+V-022-52 pause bits: direct callers use 1, 2, 4; `0x8` free for our gate. V-022-53 two direct synchronous calls to
 the sim thread (`0x84170F`, `0xC65AFE`). I-022-27 EA's synchronous wait in `0x7D98C0` can run a lot add on the
-waiting sim thread, so slides post async and wait on their own event. I-022-28 the vacated-half test makes O, P
-and V idempotent once the dropped column is unloaded. I-022-29 group L (camera, lots, terrain cell and paint
-tables) is the only store set that main-thread code compares across stores between slices. I-022-30 no
+waiting sim thread, so slides post async and wait on their own event. I-022-32 the vacated-half test makes O, P
+and V idempotent once the dropped column is unloaded. I-022-33 group L (camera, lots, terrain cell and paint
+tables) is the only store set that main-thread code compares across stores between slices. I-022-34 no
 main-thread reader derives a pointer from a height or grid value.
 
 ## 9. Phases and effort
@@ -1682,12 +1682,12 @@ deeper callees of the H2 sites, and EA 1.69.
 | V-022-45 | `0x705B70` re-hangs a model in the scene quadtree inside the writer, with no lock and no post | verified (RB-2); corrects s3 docs/48 "static tree" |
 | V-022-46 | A yielded task keeps one cell per depth at `state+0x3C + 4 * depth` with the arena base `+0x20` and size `+0x24`; the arena is not copied | verified (s3 130 §1.6, §10.5) |
 | I-022-26 | Parented effects follow their object; unparented ones are restarted under the fade | inferred, particle layout open |
-| V-022-47 | Direct callers of `GameClock_SetPauseFlags 0x594300` / `ClearPauseFlags 0x594330` pass only bits 1, 2, 4; bit `0x8` is free for the slide gate | verified (capstone, direct calls; other writers of `clock+0x40` not scanned) |
-| V-022-48 | Two direct synchronous calls to the sim thread: `0x84170F` (in `0x8416D0`) and `0xC65AFE` (in `0xC65AD0`); `0x869111` targets the sim with a register async flag | verified (capstone, 21 direct callers of `0x7D98C0`); calling threads open |
+| V-022-52 | Direct callers of `GameClock_SetPauseFlags 0x594300` / `ClearPauseFlags 0x594330` pass only bits 1, 2, 4; bit `0x8` is free for the slide gate | verified (capstone, direct calls; other writers of `clock+0x40` not scanned) |
+| V-022-53 | Two direct synchronous calls to the sim thread: `0x84170F` (in `0x8416D0`) and `0xC65AFE` (in `0xC65AD0`); `0x869111` targets the sim with a register async flag | verified (capstone, 21 direct callers of `0x7D98C0`); calling threads open |
 | I-022-27 | A sim thread waiting in EA's synchronous `0x7D98C0` can run queued lot adds mid-slide; slides post async and wait on their own event | inferred (s3 28 §5.2 verified help-run; s3 I-61-3 / I-61-4) |
-| I-022-28 | With the dropped column unloaded first, the vacated-half test makes the object, physics and render passes idempotent | inferred, exact by §8.1 |
-| I-022-29 | Camera, lots, terrain cell table and paint tables (group L) are the only stores main-thread code compares between slices | inferred |
-| I-022-30 | No main-thread reader derives a pointer or index from a height or grid value | inferred; height readers on the main thread not enumerated |
+| I-022-32 | With the dropped column unloaded first, the vacated-half test makes the object, physics and render passes idempotent | inferred, exact by §8.1 |
+| I-022-33 | Camera, lots, terrain cell table and paint tables (group L) are the only stores main-thread code compares between slices | inferred |
+| I-022-34 | No main-thread reader derives a pointer or index from a height or grid value | inferred; height readers on the main thread not enumerated |
 | I-022-9 | EA tolerates saved lot state for lots the world file lacks (C1); has a fixup for a Sim outside the world (C2) | open, BK-0 |
 
 ## 14. Method

@@ -357,7 +357,7 @@ chunk from its low 14 bits.
 Built 2026-11-26 19:23 PHT from this commit's sources, 212,992 bytes, sha256
 `b23b108c571235f4edcd508df3c43524c863a28ea2c39232571e5ddb3241b650`, staged at the mod's
 `game-copy/atlas-w8192/atlas.asi`. Not run in the game.
-| V-026-9 | The generator's version-4 map has the byte order of §3.1 and reads back tile for tile through a port of the reader math; a map of 65,536 tiles or fewer is written as version 3, byte for byte as before | §9.2 | verified (offline) |
-| V-026-10 | In `AtlasStrip_8192.world` two lots and 3,973 waypoints are above chunk 16,383, and the rebuild formula gives the true chunk for every waypoint within 100 m of each lot | §9.3 | verified (offline, file) |
+| V-026-13 | The generator's version-4 map has the byte order of §3.1 and reads back tile for tile through a port of the reader math; a map of 65,536 tiles or fewer is written as version 3, byte for byte as before | §9.2 | verified (offline) |
+| V-026-14 | In `AtlasStrip_8192.world` two lots and 3,973 waypoints are above chunk 16,383, and the rebuild formula gives the true chunk for every waypoint within 100 m of each lot | §9.3 | verified (offline, file) |
 | I-026-6 | The game accepts the grown paint data: 768 added cell records with one layer and no block, and the base layer painted on every new tile | the shape CAW writes for a flat cell (docs/017 §2.3) | inferred, check: job 4 |
 | I-026-7 | A portal reader (R1-R7) runs in a world with lots but no Sim | not traced | inferred, check: job 4 counters |
