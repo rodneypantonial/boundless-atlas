@@ -337,7 +337,15 @@ namespace Atlas
         // ---- Rd: the script-held positions (P3: RebaseWalk, a bounded heap walk from the live objects and the statics) ----
 
         static List<Type> sStaticTypes;
-        internal static void ForgetTypes() { sStaticTypes = null; RebaseWalk.Forget(); }
+        internal static void ForgetTypes() { sStaticTypes = null; RebaseWalk.Forget(); if (sClock != null) { try { sClock.Dispose(); } catch (Exception) { } sClock = null; } }
+
+        // EA's microsecond StopWatch for the walk's slices (the game's System.dll has no Stopwatch); freed at Halt
+        static StopWatch sClock;
+        static long ClockUs()
+        {
+            if (sClock == null) { sClock = StopWatch.Create(StopWatch.TickStyles.Microseconds); sClock.Start(); }
+            return (long)sClock.GetElapsedTime();
+        }
 
         // the static roots: every non-generic type of the game and mod script assemblies (System ones left out)
         static List<Type> StaticTypes()
@@ -388,7 +396,7 @@ namespace Atlas
             float[] b = Box();
             RebaseWalk w = new RebaseWalk();
             w.X0 = b[0]; w.X1 = b[1]; w.Z0 = b[2]; w.Z1 = b[3]; w.Dx = dx; w.Dz = dz; w.Mode = mode;
-            w.Record = record; w.BudgetMs = kSliceMs; w.Yield = delegate { Simulator.Sleep(0); };
+            w.Record = record; w.BudgetMs = kSliceMs; w.NowUs = ClockUs; w.Yield = delegate { Simulator.Sleep(0); };
             w.Run(Roots(), RootScope, StaticTypes());
             Say("pass Rd " + what + " (script half): " + w.Line());
             int n = 0;

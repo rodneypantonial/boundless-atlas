@@ -24,7 +24,7 @@
 // one-way path), 2 round trip (every non-leave, non-refuse hit moved by the step and back at once, compared bit for bit,
 // restored on a mismatch, so the world is whole at every yield).
 //
-// Slices: with BudgetMs >= 0 and a Yield callback the walk yields whenever a slice has run BudgetMs (Stopwatch); the
+// Slices: with BudgetMs >= 0 and a Yield callback the walk yields whenever a slice has run BudgetMs (clock NowUs); the
 // queue and the visited set are the resumable cursor. Past MaxTotalMs the walk stops as truncated (it must finish
 // under the gate's fade). The heap can change between slices: a one-way slide uses the recorded shift hits only after
 // Validate (every recorded holder still reads its recorded value) in the same tick as the slide, and the caller
@@ -67,6 +67,8 @@ namespace Atlas
         public int BudgetMs = -1, MaxTotalMs = 20000;   // BudgetMs < 0: one slice; 0: yield after every object (self-check)
         public bool Record;                              // mode 0: keep the shift hits for Validate / Apply
         public Tick Yield;
+        public delegate long Clock();                    // microseconds
+        public Clock NowUs;                              // null: Environment.TickCount (10-16 ms steps); the game passes EA's StopWatch
         public readonly Dictionary<string, Kind> Table = new Dictionary<string, Kind>();
         // results
         public int Objects, Roots, StaticTypes, StaticFields, UnreadTypes, UnreadFields, Fields, InWindow, Moved, Skipped, Mismatches, Errors, DepthCut;
@@ -76,7 +78,10 @@ namespace Atlas
         public int Ms, Slices = 1, MaxSliceMs;
         public int Recorded { get { return mRec.Count; } }
         readonly List<Rec> mRec = new List<Rec>();
-        readonly System.Diagnostics.Stopwatch mSlice = new System.Diagnostics.Stopwatch(), mTotal = new System.Diagnostics.Stopwatch();
+        long mSlice0, mTotal0;   // slice and walk start, microseconds
+        long Now() { return NowUs != null ? NowUs() : Environment.TickCount * 1000L; }
+        int SliceMs() { return (int)((Now() - mSlice0) / 1000); }
+        int TotalMs() { return (int)((Now() - mTotal0) / 1000); }
 
         static readonly Dictionary<Type, FieldInfo[]> sFields = new Dictionary<Type, FieldInfo[]>();
         public static void Forget() { sFields.Clear(); }
@@ -100,7 +105,7 @@ namespace Atlas
 
         public void Run(IEnumerable<object> roots, Scope scope, IEnumerable<Type> staticTypes)
         {
-            mTotal.Reset(); mTotal.Start(); mSlice.Reset(); mSlice.Start();
+            mTotal0 = mSlice0 = Now();
             foreach (object r in roots)
             {
                 if (r == null) continue;
@@ -111,8 +116,8 @@ namespace Atlas
             }
             Drain();
             if (staticTypes != null) foreach (Type t in staticTypes) { if (!Slice()) break; Statics(t); Drain(); }
-            int last = (int)mSlice.ElapsedMilliseconds; if (last > MaxSliceMs) MaxSliceMs = last;
-            Ms = (int)mTotal.ElapsedMilliseconds;
+            int last = SliceMs(); if (last > MaxSliceMs) MaxSliceMs = last;
+            Ms = TotalMs();
         }
 
         void Push(object o, string label, bool hh, bool keyed)
@@ -130,12 +135,13 @@ namespace Atlas
         // ends the slice when it has run its budget: yield, then false when the walk is past MaxTotalMs (truncated)
         bool Slice()
         {
-            if (Truncated && mTotal.ElapsedMilliseconds > MaxTotalMs) return false;
-            if (Yield == null || BudgetMs < 0 || mSlice.ElapsedMilliseconds < BudgetMs) return true;
-            int ms = (int)mSlice.ElapsedMilliseconds; if (ms > MaxSliceMs) MaxSliceMs = ms;
+            if (Truncated && TotalMs() > MaxTotalMs) return false;
+            int ms = SliceMs();
+            if (Yield == null || BudgetMs < 0 || ms < BudgetMs) return true;
+            if (ms > MaxSliceMs) MaxSliceMs = ms;
             Slices++; Yield();
-            mSlice.Reset(); mSlice.Start();
-            if (mTotal.ElapsedMilliseconds <= MaxTotalMs) return true;
+            mSlice0 = Now();
+            if (TotalMs() <= MaxTotalMs) return true;
             Truncated = true;
             return false;
         }
