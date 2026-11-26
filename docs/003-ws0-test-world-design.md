@@ -1,6 +1,6 @@
 # 003. WS-0a: large test world design sheet, stage A 2048 m (2026-11-26)
 
-**Status: DRAFT, waits for Rodney's OK.** Nothing is built. Package WS-0a of sims3-modernization docs/340 §6.6 / §8
+**Status: ACCEPTED by Rodney 2026-11-26 (answers in §7, first build = §4.4).** Nothing is built yet. Package WS-0a of sims3-modernization docs/340 §6.6 / §8
 (home moved to this repo). Inputs: docs/002 §5.1 (stage A recipe), sims3-modernization docs/340 (bands, state machines,
 measurement plan), docs/322 (band probe and measured band load), docs/332 §2.6 (WS packages).
 
@@ -23,7 +23,10 @@ library bins on Rodney's install; no EA asset is copied into the repo.
 - Two populations on the same world: **P1** 38 households (~120 Sims, Bridgeport-like) and **P2** 110 households
   (~350 Sims, the "4x world" load of docs/322).
 - Hand build estimate: **~4.7 h in CAW + ~1.9 h in game** = 6.6 h, above the 3-6 h budget. §4.3 lists cuts that bring
-  it to ~5.1 h. Rodney picks (§7 question 2).
+  it to ~5.1 h. **Accepted: the cut build first (§4.4), 130 lots, population by script starting at ~70
+  households, base game plus 8 allowed packs (§1.5).**
+- **The 4096 m world is built on the stitched base of docs/004** (Rodney 2026-11-26). `AtlasPG` stays the 2048 m
+  hand-built flat option, and this sheet's requirements and tests apply to both (§8).
 
 ## 1. Layout
 
@@ -111,7 +114,7 @@ road centre. A slot is named by its distance `d` along the avenue from X0. Dista
 | Home | `H0` | 1 | 40 x 40 | residential, test household | (448, 448), 0 m |
 | Avenues, near | `N/W/E/S-090, -125` both sides | 16 | 30 x 40 | residential | 75-148 m |
 | Avenues, 150-200 | `*-175` | 8 | 30 x 40 | residential | 160-196 m |
-| Avenues N and W, 200-300 | `N/W-245, -280` | 8 | 30 x 40 | **community, near set**: park, library, gym, laundromat, coffeehouse or hangout, small bar, consignment shop, pool | 230-299 m |
+| Avenues N and W, 200-300 | `N/W-245, -280` | 8 | 30 x 40 | **community, near set**: park, library, gym, pool, art gallery, hangout, small bar, second small park | 230-299 m |
 | Avenues E and S, 200-450 | `E/S-245 .. -405` | 20 | 30 x 40 | residential | 230-423 m |
 | Avenues E and S, T3 | `E/S-495 .. -600` | 16 | 30 x 40 | residential | 480-617 m |
 | South avenue spares | `S-670, S-705` | 4 | 30 x 40 | residential, **left empty** (Edit Town and lot-add tests) | 655-722 m |
@@ -119,10 +122,10 @@ road centre. A slot is named by its distance `d` along the avenue from X0. Dista
 | Midtown MT3 | block (1024, 960) | 2 | 64 x 64 + 40 x 60 | rabbit holes: school; bookstore + spa | ~770 m |
 | Midtown MT4 | block (768, 1088) | 4 | 40 x 40 | rabbit holes / shops: bistro, grocery, diner, business office | ~715 m |
 | Midtown MT5 | block (896, 1088) | 2 | 64 x 64 + 40 x 60 | rabbit holes: hospital; city hall + police | ~780 m |
-| Midtown MT6 | block (1024, 1088) | 4 | 40 x 40 | venues: bar, club, lounge, show venue | 860-951 m |
+| Midtown MT6 | block (1024, 1088) | 4 | 40 x 40 | venues: bar, dance club, lounge, second lounge | 860-951 m |
 | Far town, residential | 8 blocks of the 3 x 4 grid (centres x 1568 / 1696 / 1824, z 448 / 576 / 704 / 832) | 32 | 30 x 40, 4 per block | residential | 1056-1500 m |
 | Far town, big rabbit holes | 2 blocks | 4 | 64 x 64 + 40 x 60 each | stadium + theatre; science lab + military or criminal warehouse | ~1250-1400 m |
-| Far town, community | 2 blocks | 8 | 40 x 40 | park, graveyard (mausoleum), second grocery, second bar, second gym, fire station, junkyard, subway or fishing park | ~1250-1400 m |
+| Far town, community | 2 blocks | 8 | 40 x 40 | park, graveyard (mausoleum), second grocery, second bar, second gym, art gallery, small park, subway | ~1250-1400 m |
 | Remote | `RM1-4` on the east ring, z 1000-1400 | 4 | 30 x 40 | residential, "well beyond" | ~1550-1700 m |
 | Harbour | `PW` West port (448, 1600), `PE` East port (1696, 1600) | 2 | per CAW's port lot rules | community, port | 1152 m, 1698 m |
 | Harbour | `HB1-3` near PW, `HB4-6` near PE, on open water z ~1680 | 6 | a houseboat size CAW offers | residential, houseboat | 1240-1760 m |
@@ -140,6 +143,13 @@ Totals without the optional rows: **152 lots**, 115 residential (16 near, 8 at 1
 - Deviation from docs/002 §5.1 ("30+ per ring"): the two near rings hold 16 and 8 lots. A real near load is small
   (Bridgeport: 2.7 + 8.7 walking Sims inside 150 m, docs/322 §3 [measured]) and the lots would not fit band-pure.
   Question 3.
+
+- **Packs (question 7): base game plus 8 allowed packs:** Island Paradise, World Adventures, Ambitions, Generations, Seasons, University Life, Late Night, Pets.
+  No lot type, building, object or spawner from any other pack (so no Showtime venue, no Supernatural or Into the
+  Future lot). The lot lists above stay valid; Ambitions and University lots (fire station, junkyard, laundromat,
+  consignment shop, coffeehouse) may replace a duplicate where a test wants them.
+- **Check, not a fact:** the EA 1.69 laptop must have these 8 packs installed to load the world and its saves.
+  Which packs it has is not verified; read its pack list before the first EA run (RC-3 of docs/340).
 
 ## 2. Populations
 
@@ -162,6 +172,9 @@ employed adult per household (rabbit-hole careers in Midtown and Far town) and c
 - **P2 "4x load"**: every residential lot but the spares is lived in. This is the load docs/322 §3 projects for a
   4x-area world (~1,100 ms/s of NPC time at ~4 ms/s per walking Sim) [inferred]: the vanilla arm is expected to fall
   behind real time, and that is the thing the far-Sim model has to fix. P2 is filled by script (§5), not by hand.
+- **P2a, the first scripted population (question 6): ~70 households (~225 Sims)** on the cut build: 10 inside 150 m,
+  5 at 150-200 m, 13 at 200-450 m, 16 at 450-1000 m, 26 beyond 1000 m (6 on houseboats). P1 and the full P2 follow
+  by script once P2a runs.
 - Service Sims, tourists, pets and wildlife come from EA on top; spawners sit near the far lots (docs/002 §5.1 step 5).
 - Test household: adult A works at the hospital (Midtown), adult B at the stadium (Far town), the teen goes to school
   (Midtown). Each has at least one friend in every ring and one relative in Far town, so the "tied to the household =
@@ -249,6 +262,18 @@ Sheet S-1 is steps 13-15 plus the reload.
 | No inlet, bridge, island, dive lots (already optional, not in the totals) | 0 | - |
 | Midtown MT6 venues block left as empty community lots | ~10 | `Venue` state has fewer targets |
 
+### 4.4 Accepted first build (Rodney 2026-11-26)
+
+All four cuts of §4.3 apply; the optional parts (inlet, bridge, island, dive lots) come later.
+
+- Far town is 2 x 3 blocks: grid x = 1504, 1632, 1760 and z = 384, 512, 640, 768 (the connector still meets it at
+  z = 768); 16 residential lots, 1 big rabbit-hole block (stadium + theatre), 1 community block (4 lots). The second
+  big rabbit-hole block (science lab + military or criminal warehouse) waits for the later session.
+- **130 lots** (99 residential, 31 community), below the 150 target of docs/002 §5.1 until Far town is completed.
+- Rodney places only the test household, the rabbit-hole buildings and the venues by hand; houses and NPC households
+  come from the population script (§5 item 5), which therefore moves ahead of sheet S-2.
+- Steps 14 and 15 shrink to ~45 min and ~10 min. Estimate: ~4.1 h CAW + ~1.0 h game = **~5.1 h**.
+
 ## 5. What an agent does (no hand work)
 
 | # | Item | Where | Est | When |
@@ -258,7 +283,7 @@ Sheet S-1 is steps 13-15 plus the reload.
 | 3 | Ring report: lot id, type, size, centre, nearest and farthest distance to X0 / XM / XF / XP, band; compared with §1.4-1.5. From a harness dump of the loaded world's lots [inferred: simplest source], or from the world file once the lot record is decoded | sims3-modernization harness + this repo | ~45 min + 1 job | after step 13 |
 | 4 | Scenario queues for S-1 .. S-12 (camera tours as harness jobs) | sims3-modernization | ~30 min per sheet, with its package | per package |
 | 5 | Population scripts: place library houses on empty lots and fill households to P1 / P2 from templates, by ring [inferred feasible through EA's own lot and household calls from the harness; not built] | sims3-modernization harness | ~1-2 h + 2 jobs | after `AtlasPG-built` |
-| 6 | Stage B, 4096 m: `world-gen.ts grow --size 4096` on the export (WS-0d); paint data (WS-3); copy the Far town blocks as template lots into the three new quadrants so that 1000-3000 m rings exist (WS-4a); routing edges and a playable save (WS-4b); then S-1, S-2, S-11 rerun (ME-2, WS-5) | this repo | per docs/332 §2.6 | after stage A measures |
+| 6 | Stage B, 4096 m (**superseded as the main route by the stitched base of docs/004, see §8; kept as fallback**): `world-gen.ts grow --size 4096` on the export (WS-0d); paint data (WS-3); copy the Far town blocks as template lots into the three new quadrants so that 1000-3000 m rings exist (WS-4a); routing edges and a playable save (WS-4b); then S-1, S-2, S-11 rerun (ME-2, WS-5) | this repo | per docs/332 §2.6 | after stage A measures |
 | 7 | CAW harness (PLAN task 2): rebuild this world from the sheet as data, so a layout change does not cost Rodney another session | this repo | open (docs/002 §7.7) | later |
 
 Stage A puts the home lot in the north-west on purpose: a 4096 m grow keeps the template in its original quadrant
@@ -275,20 +300,48 @@ Stage A puts the home lot in the north-west on purpose: a 4096 m grow keeps the 
 | I-003-4 | A harness script can place library lots and households | inferred; item 5 |
 | C-003-1 | Map edge unusable; boats need water depth; port and houseboat lot rules; rabbit-hole footprints; story progression moves households | community; checked in steps 1, 8, 14 |
 
-## 7. Questions for Rodney before the build
+## 7. Questions: closed (Rodney 2026-11-26)
 
-1. **Layout OK?** Home in the north-west at (448, 448), sea on the south edge only (22%), one ridge. Or more ocean
-   (for example a second sea strip in the east) at the cost of Far town lots?
-2. **Budget:** the full build is ~6.6 h (4.7 h CAW + 1.9 h game). Take it in two sessions, or apply the §4.3 cuts
-   (~5.1 h)?
-3. **Near rings:** 16 lots inside 150 m and 8 at 150-200 m instead of "30+ per ring". OK, or add a second row of lots
-   behind the avenue lots?
-4. **Story progression** on in timing saves and off in correctness saves?
-5. **CAW aids:** does CAW show cursor coordinates or a grid good enough to place roads within ~5 m? If not, the agent
-   can put small guide marks into the heightmap (flattened afterwards) or the layout gets coarser tolerances.
-6. **Populations:** P1 = 38 households by hand or by script; P2 = 110 households by script only. Are ~350 Sims the
-   right "4x" target, or a step in between first (~70 households)?
-7. **Packs in the world:** all installed packs may be used for venues and rabbit holes (a save then needs all of
-   them). OK, or base game + Late Night + Island Paradise only, so the EA 1.69 laptop can load it?
-8. **Optional parts:** inlet + bridge, island, dive lots: in or out of the first build?
-9. **Name:** `AtlasPG` / "Atlas Proving Ground"?
+| # | Question | Answer |
+|---:|---|---|
+| 1 | Layout: home north-west at (448, 448), sea on the south edge only, one ridge | OK |
+| 2 | Full build (~6.6 h) or the cut build | Cut build first (~5.1 h), §4.4 |
+| 3 | Near rings of 16 and 8 lots instead of "30+ per ring" | Enough as drafted |
+| 4 | Story progression | On in timing saves, off in correctness saves |
+| 5 | CAW coordinate accuracy (cursor coordinates or grid) | Checked in build step 1; guide marks or coarser tolerances only if that check fails |
+| 6 | Populations | By script, starting with ~70 households (P2a, §2) |
+| 7 | Packs | Base game plus 8 allowed packs: Island Paradise, World Adventures, Ambitions, Generations, Seasons, University Life, Late Night, Pets. The EA 1.69 laptop needs the same 8 to load the world: to be checked, not verified |
+| 8 | Inlet + bridge, island, dive lots | Later, not in the first build |
+| 9 | Name | `AtlasPG` |
+
+## 8. Two routes to the base world
+
+**Chosen (Rodney 2026-11-26): the 4096 m world is built on the stitched base of `004-stitched-world-route.md`**
+(four 2048 m Mod The Sims worlds joined into one). That replaces the generator grow of §5 item 6 as the way to
+4096 m; `world-gen.ts grow` stays a fallback and a cap-test tool.
+
+**`AtlasPG` at 2048 m stays as the hand-built flat option, and is still useful** for three things: (a) band-pure
+lots at computed distances from one anchor, which worlds built for play do not give, so the edge, flap and go-live
+sheets (S-4, S-5) have exact cases; (b) a 2048 m world that stock CAW and the game load today, so S-1 .. S-12 do
+not wait for the 4096 m caps and the stitch tool; (c) a controlled pack list and population. Whether the ~5.1 h
+hand build still runs before the stitched world, or only if the stitched base cannot give band-pure slots, is
+Rodney's call once docs/004 has its first load result.
+
+This sheet allows either base: the hand build of §4, or a stitched base that the same lots, populations and tests
+are laid onto.
+
+- **Route-independent (the requirements):** one viewer anchor with residential lots a known distance on both sides
+  of the 150, 200, ~300 and 450 m edges (the slot table of §1.4 read as distances, not coordinates); a dense zone
+  with the household's work and school at 500-950 m; a second district and water lots beyond 1000 m with one long
+  road route between them; the lot counts and types of §1.5 / §4.4; the pack list; the populations of §2; the
+  anchors, camera tours and sheets S-1 .. S-12 of §3, which name zones and slots, not map coordinates.
+- **Hand-build only:** the coordinates of §1.1-§1.3, the zone positions in §1.5 and the CAW steps of §4.1.
+- **On a stitched base:** X0 is picked on existing flat land that has ~620 m of straight road in two directions (or
+  the avenues are added in CAW); Midtown, Far town and the harbour are mapped to existing districts by distance;
+  seams between the source worlds should fall beyond 450 m from X0 so that no band edge crosses one. A stitched
+  4096 m base also gives the 1000-3000 m rings that §5 item 6 otherwise gets from the generator.
+- **The same acceptance for both:** the ring report (§5 item 3) measures every lot against the anchors and assigns
+  its band, and sheet S-1 is the pass line. A base that passes S-1 with the required slots filled is a valid WS-0
+  world, whichever route made it.
+- Source worlds for a stitched base are other authors' work: they stay outside git like every world file, and their
+  terms of use are that package's question, not this sheet's.
