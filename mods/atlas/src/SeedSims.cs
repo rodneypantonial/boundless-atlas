@@ -50,6 +50,8 @@ namespace Atlas
         static long sWrittenTicks = -1;  // one write per save: the first object group of a save at this tick
         static string sKey, sWorld, sStatus;
         static SeedCore.World sCur;  // this world's seed and pg; null = stand down for this world
+        static int sLots = -1, sMembers = -1;  // last generation of this world; -1 none
+        static ulong sHash;
         static int cLoads, cGens, cWrites, cWriteFail, cMissing, cStale, cBad, cVersion, cPgNew, cCollide, cEa, cHousehold, cMatch, cMismatch, cErrors, cLotLines;
 
         // hook-in point (Instantiator): event handlers only, no internal call yet (no race with the native registration)
@@ -90,7 +92,7 @@ namespace Atlas
 
         static void OnLoad()
         {
-            sCur = null; sKey = null; sWorld = null; sStatus = null; sWrittenTicks = -1;
+            sCur = null; sKey = null; sWorld = null; sStatus = null; sWrittenTicks = -1; sLots = -1; sMembers = -1; sHash = 0;
             if (!On()) return;
             try
             {
@@ -107,7 +109,7 @@ namespace Atlas
                 if (sStatus == "pgnew") { Say("atlas:seed SKIP pgnew world=" + sWorld + ": generator " + st.Pg + " is newer than this build (" + SeedCore.kPgNewest + "); nothing generated, sidecar left as it is"); return; }
                 sCur = st;
                 Census c = Run(st.Seed, st.Pg, ticks);
-                cGens++;
+                cGens++; sLots = c.Refused == null ? c.Lots.Count : -1; sMembers = c.Members; sHash = c.Hash;
                 Say("atlas:seed gen world=" + sWorld + " pg=" + st.Pg + " t=" + ticks + " lots=" + c.Lots.Count + " members=" + c.Members
                     + " skip household=" + c.Household + " ea=" + c.Ea + " collide=" + c.Collide + " notResidential=" + c.NotResidential
                     + " hash=" + SeedCore.Hex16(c.Hash) + (c.Refused != null ? " refused=" + c.Refused : ""));
@@ -118,6 +120,16 @@ namespace Atlas
                 }
             }
             catch (Exception e) { cErrors++; sCur = null; Say("atlas:seed ERROR S1 load: " + e.GetType().Name + " " + e.Message); }
+        }
+
+        // for the harness (reflect_call Atlas.SeedSims.State): the last load of this session
+        public static Dictionary<string, object> State()
+        {
+            Dictionary<string, object> r = new Dictionary<string, object>();
+            r["on"] = sState == 1; r["status"] = sStatus ?? ""; r["world"] = sWorld ?? ""; r["lots"] = sLots; r["members"] = sMembers;
+            r["hash"] = SeedCore.Hex16(sHash); r["loads"] = cLoads; r["match"] = cMatch; r["mismatch"] = cMismatch; r["writes"] = cWrites;
+            r["writeFail"] = cWriteFail; r["collide"] = cCollide; r["errors"] = cErrors;
+            return r;
         }
 
         static void Count(string status)
