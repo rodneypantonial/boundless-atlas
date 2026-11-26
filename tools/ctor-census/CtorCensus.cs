@@ -1,6 +1,6 @@
 // Offline constructor census (docs/035 §9): how many records of recorded script streams belong to classes whose
-// constructor SrCtorCensus (mods/atlas/src/StreamReader.cs) proves safe to run early, why the rest fail, and how a
-// ladder of offline-only rules (SrCtorCensus.Rules) would change that. Driver: tools/ctor-census.ts. Compiled with
+// constructor SrCtorCensus (mods/atlas/src/StreamReader.cs) proves safe to run early at each [PagedLots] CtorRules level
+// (SrCtorCensus.SetLevel), why the rest fail, and the offline-only pure-callee rule. Driver: tools/ctor-census.ts. Compiled with
 // StreamReader.cs and tools/stream-reader-test/StreamReaderTest.cs (structural validate of recorded streams).
 //   ctorcensus.exe self-test
 //   ctorcensus.exe [--dll <script dll>]... [--stream <label>=<file.objs>]... [--csv <file>]
@@ -18,7 +18,7 @@ namespace Atlas.Census
     {
         public string Name, Asm, Kind;                 // Kind: census, unresolved, delegate, ipersistable
         public string[] Why = new string[Program.L], Detail = new string[Program.L]; // per ladder level, null = pass
-        public long Records; public bool Hook; public int Streams;
+        public long Records; public bool Hook; public int Streams; public Type Type;
         public int FirstPass { get { for (int i = 0; i < Program.L; i++) if (Why[i] == null) return i; return -1; } }
     }
 
@@ -31,9 +31,14 @@ namespace Atlas.Census
 
     public static class Program
     {
-        // cumulative rule ladder (SrCtorCensus.Rules bits): level 0 is the rule set the game uses today
-        public static readonly int[] Ladder = { 0, 1, 1 | 4 | 8, 1 | 2 | 4 | 8, 1 | 2 | 4 | 8 | 16, 1 | 2 | 4 | 8 | 16 | 32 };
-        public static readonly string[] LadderNames = { "L0 game rules", "L1 + strict statics", "L2 + intrinsics and System collections", "L3 + pure callees", "L4 + type initializers already run", "L5 + own delegates" };
+        // the ladder: [PagedLots] CtorRules levels 1..5 (SrCtorCensus.Level), then level 5 plus the offline-only pure callees.
+        // Offline, level 5 assumes every type initializer has run (an upper bound: in game the native check decides per class).
+        public static readonly int[] Ladder = { 1, 2, 3, 4, 5, 5 };
+        public static readonly bool[] Pure = { false, false, false, false, false, true };
+        public static readonly string[] Tag = { "R1", "R2", "R3", "R4", "R5", "R5+pure" };
+        public static readonly string[] LadderNames = { "R1 CtorRules=1 (default: game rules + strict statics)", "R2 =2 + intrinsics and System collections",
+            "R3 =3 + own delegates", "R4 =4 + adapters (reviewed generics, own override, depth 8)", "R5 =5 + type initializers already run (offline: assumed for all)",
+            "R5+pure (offline only) + pure callees" };
         public const int L = 6;
         static readonly List<Assembly> sAsms = new List<Assembly>();
         static readonly Dictionary<string, string> sPaths = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -63,11 +68,11 @@ namespace Atlas.Census
                 if (kv.Key == "mscorlib" || kv.Key == "System" || kv.Key == "System.Xml") continue;
                 try { sAsms.Add(Assembly.LoadFrom(kv.Value)); } catch (Exception e) { Console.WriteLine("load " + kv.Key + ": " + e.GetType().Name); bad++; }
             }
-            for (int i = 0; i < L; i++) Console.WriteLine("ladder " + LadderNames[i] + " (rules " + Ladder[i] + ")");
+            for (int i = 0; i < L; i++) Console.WriteLine("ladder " + LadderNames[i]);
             Tally all = new Tally();
             foreach (KeyValuePair<string, string> kv in streams) Console.WriteLine(Line(kv.Key, Stream(File.ReadAllBytes(kv.Value), all)));
             if (streams.Count > 1) Console.WriteLine(Line("all streams", all));
-            if (streams.Count > 0) Tops(all);
+            if (streams.Count > 0) { Tops(all); if (!ReviewedCheck(all)) bad++; }
             Dlls();
             if (csv != null) Csv(all, csv);
             return bad == 0 ? 0 : 1;
@@ -80,7 +85,7 @@ namespace Atlas.Census
             StringBuilder sb = new StringBuilder("stream " + label + ": " + t.N + " records; no constructor " + t.NoCtor + " (" + Pct(t.NoCtor, t.N) + "), formatter classes "
                 + t.Formatter + " (" + Pct(t.Formatter, t.N) + "), fix-up offline " + t.FixOther + " (" + Pct(t.FixOther, t.N) + "), delegate " + t.Delegate + ", IPersistable "
                 + t.Persistable + ", unresolved " + t.Unresolved + ", load hooks " + t.Hook + "; census classes " + t.Census + " records (" + Pct(t.Census, t.N) + ") pass:");
-            for (int i = 0; i < L; i++) sb.Append(" L" + i + " " + t.Pass[i] + " (" + Pct(t.Pass[i], t.Census) + " of census, " + Pct(t.Pass[i], t.N) + " of all)" + (i + 1 < L ? ";" : ""));
+            for (int i = 0; i < L; i++) sb.Append(" " + Tag[i] + " " + t.Pass[i] + " (" + Pct(t.Pass[i], t.Census) + " of census, " + Pct(t.Pass[i], t.N) + " of all)" + (i + 1 < L ? ";" : ""));
             return sb.ToString();
         }
 
@@ -117,7 +122,7 @@ namespace Atlas.Census
             all.N += t.N; all.NoCtor += t.NoCtor; all.FixOther += t.FixOther; all.Formatter += t.Formatter;
             return t;
         }
-        static Row Copy(Row r) { Row a = new Row(); a.Name = r.Name; a.Asm = r.Asm; a.Kind = r.Kind; a.Why = r.Why; a.Detail = r.Detail; a.Hook = r.Hook; return a; }
+        static Row Copy(Row r) { Row a = new Row(); a.Name = r.Name; a.Asm = r.Asm; a.Kind = r.Kind; a.Why = r.Why; a.Detail = r.Detail; a.Hook = r.Hook; a.Type = r.Type; return a; }
 
         static void Count(Tally t, Row row, long n)
         {
@@ -138,7 +143,7 @@ namespace Atlas.Census
             Row v;
             if (sVerdicts.TryGetValue(name, out v)) return v;
             v = new Row(); v.Name = name;
-            Type t = Resolve(enc);
+            Type t = Resolve(enc); v.Type = t;
             if (t == null) v.Kind = "unresolved";
             else
             {
@@ -149,7 +154,7 @@ namespace Atlas.Census
                 {
                     v.Kind = "census";
                     ConstructorInfo ctor = t.IsValueType ? null : t.GetConstructor(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, Type.EmptyTypes, null);
-                    for (int i = 0; i < L; i++) v.Why[i] = Run(t, ctor, Ladder[i], out v.Detail[i]);
+                    for (int i = 0; i < L; i++) v.Why[i] = Run(t, ctor, i, out v.Detail[i]);
                     v.Hook = HasHook(t);
                 }
             }
@@ -158,14 +163,14 @@ namespace Atlas.Census
             return v;
         }
 
-        // one census verdict under a rule set (the memo is per rule set: Rules resets it)
-        public static string Run(Type t, ConstructorInfo ctor, int rules, out string detail)
+        // one census verdict at ladder step i (the memo is per level: SetLevel resets it)
+        public static string Run(Type t, ConstructorInfo ctor, int i, out string detail)
         {
-            SrCtorCensus.Rules(rules);
+            SrCtorCensus.SetLevel(Ladder[i], Pure[i]); SrCtorCensus.Inited = delegate(Type x) { return 1; };
             string w;
             try { w = SrCtorCensus.Why(t, ctor); detail = SrCtorCensus.Detail(t); }
             catch (Exception e) { w = "census threw"; detail = "census threw " + e.GetType().Name; } // a type that does not load offline
-            SrCtorCensus.Rules(0);
+            SrCtorCensus.SetLevel(1, false); SrCtorCensus.Inited = null;
             return w;
         }
 
@@ -228,27 +233,48 @@ namespace Atlas.Census
                 : detail.StartsWith("native call ") ? detail.Substring(12) : detail.StartsWith("delegate in ") ? detail.Substring(12) : detail;
         }
 
+        // the level 4 reviewed generic helpers: every saved instantiation's parameterless constructor must pass a full scan
+        // when member tokens are resolved with the generic arguments (level 3, so the list itself is not used)
+        static bool ReviewedCheck(Tally all)
+        {
+            Dictionary<Type, long> inst = new Dictionary<Type, long>();
+            foreach (Row r in all.Rows.Values)
+                for (Type b = r.Type; b != null; b = b.BaseType)
+                    if (b.IsGenericType && Array.IndexOf(SrCtorCensus.Reviewed, b.GetGenericTypeDefinition().FullName) >= 0) { long v; inst.TryGetValue(b, out v); inst[b] = v + r.Records; }
+            bool ok = true; int n = 0;
+            foreach (KeyValuePair<Type, long> kv in inst)
+            {
+                ConstructorInfo c = kv.Key.GetConstructor(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, Type.EmptyTypes, null);
+                SrCtorCensus.SetLevel(3, false); SrCtorCensus.GenericContext = true;
+                string w = c == null ? "no parameterless constructor" : SrCtorCensus.CheckCtor(c);
+                SrCtorCensus.GenericContext = false; SrCtorCensus.SetLevel(1, false);
+                n++;
+                if (w != null) { ok = false; Console.WriteLine("reviewed check FAIL " + kv.Key + " (" + kv.Value + " records): " + w); }
+            }
+            Console.WriteLine("reviewed check: " + n + " saved instantiations of " + SrCtorCensus.Reviewed.Length + " reviewed generic helpers, " + (ok ? "PASS" : "FAIL"));
+            return ok;
+        }
         static void Tops(Tally all)
         {
             List<Row> fails = new List<Row>();
             foreach (Row r in all.Rows.Values) if (r.Why[0] != null && r.Kind != "delegate" && r.Kind != "ipersistable") fails.Add(r);
             fails.Sort(delegate(Row x, Row y) { return y.Records.CompareTo(x.Records); });
-            Console.WriteLine("top failing classes at L0 (records over all streams; first passing level, or what still blocks at the last level):");
+            Console.WriteLine("top failing classes at R1 (records over all streams; first passing level, or what still blocks at the last level):");
             for (int i = 0; i < fails.Count && i < 40; i++)
             {
                 Row r = fails[i]; int fp = r.FirstPass;
-                Console.WriteLine("  " + r.Records + "\t" + r.Name + "\t[" + r.Asm + "]\t" + r.Why[0] + ": " + r.Detail[0] + "\t" + (fp >= 0 ? "passes at L" + fp : "L" + (L - 1) + " still: " + r.Why[L - 1] + ": " + r.Detail[L - 1]) + (r.Hook ? "\thook" : ""));
+                Console.WriteLine("  " + r.Records + "\t" + r.Name + "\t[" + r.Asm + "]\t" + r.Why[0] + ": " + r.Detail[0] + "\t" + (fp >= 0 ? "passes at " + Tag[fp] : Tag[L - 1] + " still: " + r.Why[L - 1] + ": " + r.Detail[L - 1]) + (r.Hook ? "\thook" : ""));
             }
             for (int lv = 0; lv < L; lv += L - 1)
             {
                 int l = lv;
-                Group(all, "refusal kinds at L" + l + " (records):", l, delegate(Row r) { return Root(r.Why[l], r.Detail[l]); });
-                Group(all, "blocking members at L" + l + " (records, top 25):", l, delegate(Row r) { return Target(r.Detail[l]); });
+                Group(all, "refusal kinds at " + Tag[l] + " (records):", l, delegate(Row r) { return Root(r.Why[l], r.Detail[l]); });
+                Group(all, "blocking members at " + Tag[l] + " (records, top 25):", l, delegate(Row r) { return Target(r.Detail[l]); });
             }
             List<Row> hooks = new List<Row>();
             foreach (Row r in all.Rows.Values) if (r.Hook) hooks.Add(r);
             hooks.Sort(delegate(Row x, Row y) { return y.Records.CompareTo(x.Records); });
-            StringBuilder sb = new StringBuilder("classes with a load hook (records, L0 verdict): ");
+            StringBuilder sb = new StringBuilder("classes with a load hook (records, R1 verdict): ");
             for (int i = 0; i < hooks.Count && i < 12; i++) sb.Append(hooks[i].Name).Append(' ').Append(hooks[i].Records).Append(hooks[i].Why[0] == null ? " pass; " : " fail; ");
             Console.WriteLine(sb.ToString());
         }
@@ -285,19 +311,19 @@ namespace Atlas.Census
                         ConstructorInfo ctor = t.IsValueType ? null : t.GetConstructor(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, Type.EmptyTypes, null);
                         if (!t.IsValueType && ctor == null) continue; // EA's loader needs a parameterless constructor [inferred]
                         string d; n++;
-                        for (int i = 0; i < L; i++) if (Run(t, ctor, Ladder[i], out d) == null) pass[i]++;
+                        for (int i = 0; i < L; i++) if (Run(t, ctor, i, out d) == null) pass[i]++;
                     }
                     catch (Exception) { skipped++; }
                 }
                 StringBuilder sb = new StringBuilder("dll " + a.GetName().Name + ": " + n + " concrete classes (parameterless constructor) and value types; pass:");
-                for (int i = 0; i < L; i++) sb.Append(" L" + i + " " + pass[i] + " (" + Pct(pass[i], n) + ")");
+                for (int i = 0; i < L; i++) sb.Append(" " + Tag[i] + " " + pass[i] + " (" + Pct(pass[i], n) + ")");
                 Console.WriteLine(sb.Append("; types not loadable offline " + skipped).ToString());
             }
         }
 
         static void Csv(Tally all, string file)
         {
-            StringBuilder sb = new StringBuilder("records,streams,class,assembly,kind,first_pass_level,why_L0,detail_L0,why_last,detail_last,hook\n");
+            StringBuilder sb = new StringBuilder("records,streams,class,assembly,kind,first_pass_level,why_R1,detail_R1,why_last,detail_last,hook\n");
             List<Row> l = new List<Row>(all.Rows.Values);
             l.Sort(delegate(Row x, Row y) { return y.Records.CompareTo(x.Records); });
             foreach (Row r in l)
@@ -315,7 +341,7 @@ namespace Atlas.Census
             sAsms.Add(typeof(T.COk).Assembly);
             T.Writer w = new T.Writer();
             int cOk = w.Class(typeof(T.COk), "D", 1), cStatic = w.Class(typeof(T.CStatic)), cPure = w.Class(typeof(T.CPure), "A", 9),
-                cReads = w.Class(typeof(T.CReadsBad), "A", 9), cTypeof = w.Class(typeof(Cases.CTypeof)), cQueue = w.Class(typeof(Cases.CQueue)), cDel = w.Class(typeof(T.CDelegate));
+                cReads = w.Class(typeof(T.CReadsBad), "A", 9), cTypeof = w.Class(typeof(T.CTypeof)), cQueue = w.Class(typeof(T.CQueue)), cDel = w.Class(typeof(T.CDelegate));
             // records: COk x3, CStatic x2, CPure, CReadsBad, CTypeof, CQueue, CDelegate, and a boxed int (no constructor)
             int[] classes = { cOk, cOk, cOk, cStatic, cStatic, cPure, cReads, cTypeof, cQueue, cDel };
             foreach (int c in classes)
@@ -327,22 +353,16 @@ namespace Atlas.Census
             Tally t = Stream(w.Build(), new Tally());
             Console.WriteLine(Line("self-test", t));
             Check(t.N == 11 && t.NoCtor == 1 && t.Census == 10, "self-test: 11 records, 1 without a constructor, 10 census (" + t.N + ", " + t.NoCtor + ", " + t.Census + ")");
-            long[] want = { 4, 3, 5, 6, 7, 8 }; // L0 COk x3 + CReadsBad; L1 drops CReadsBad; L2 adds CTypeof, CQueue; L3 adds CPure; L4 adds CReadsBad back; L5 adds CDelegate
-            for (int i = 0; i < L; i++) Check(t.Pass[i] == want[i], "self-test: L" + i + " pass " + t.Pass[i] + ", want " + want[i]);
+            long[] want = { 3, 5, 6, 6, 7, 8 }; // R1 COk x3; R2 adds CTypeof, CQueue; R3 CDelegate; R4 same; R5 CReadsBad (initializer ran); +pure CPure
+            for (int i = 0; i < L; i++) Check(t.Pass[i] == want[i], "self-test: " + Tag[i] + " pass " + t.Pass[i] + ", want " + want[i]);
             Row s = t.Rows[typeof(T.CStatic).FullName];
             Check(s.FirstPass == -1 && Root(s.Why[0], s.Detail[0]) == "static store" && Target(s.Detail[0]).EndsWith("CStatic.N"), "self-test: CStatic never passes, root and target (" + Root(s.Why[0], s.Detail[0]) + ", " + Target(s.Detail[0]) + ")");
-            Row ty = t.Rows[typeof(Cases.CTypeof).FullName];
-            Check(ty.FirstPass == 2 && Root(ty.Why[0], ty.Detail[0]) == "type initializer: native call", "self-test: typeof in a type initializer passes at L2 (" + ty.FirstPass + ", " + Root(ty.Why[0], ty.Detail[0]) + ")");
+            Row ty = t.Rows[typeof(T.CTypeof).FullName];
+            Check(ty.FirstPass == 1 && Root(ty.Why[0], ty.Detail[0]) == "type initializer: native call", "self-test: typeof in a type initializer passes at R2 (" + ty.FirstPass + ", " + Root(ty.Why[0], ty.Detail[0]) + ")");
             Check(Root("type initializer of X", "call outside the chain System.Console.WriteLine") == "type initializer: call outside the chain", "self-test: type initializer root");
             Check(Target("virtual call A.B.Go") == "A.B.Go" && Target("static store A.B.c in A.B..ctor") == "A.B.c" && Target("type initializer of A.B: native call C.D") == "C.D", "self-test: target parse");
             Console.WriteLine((fails == 0 ? "PASS" : "FAIL") + " " + checks + " checks, " + fails + " failed");
             return fails == 0 ? 0 : 1;
         }
     }
-}
-
-namespace Atlas.Census.Cases
-{
-    public class CTypeof { static readonly Type sT = typeof(int); public Type Get() { return sT; } }   // L2: typeof helper in a type initializer
-    public class CQueue { public System.Collections.Generic.Queue<int> Q = new System.Collections.Generic.Queue<int>(); } // L2: System.dll collection
 }

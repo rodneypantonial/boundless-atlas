@@ -63,37 +63,48 @@ namespace Atlas
         public byte KeyCode, ValCode;                           // dictionary kinds: EA's code for K and V (16, 17 -> 1)
     }
 
-    // Static IL census of the constructors our reader may run ticks before EA's call (docs/035 §4.1): a class is built
-    // early only when its parameterless constructor, the base constructors it calls, the methods of its own class chain
-    // they call and the type initializers on the chain store no static field, take no static field address, make no
+    // Static IL census of the constructors our reader may run ticks before EA's call (docs/035 §4.1, §9, §10): a class is
+    // built early only when its parameterless constructor, the base constructors it calls, the methods of its own class
+    // chain they call and the type initializers on the chain store no static field, take no static field address, make no
     // delegate, no indirect or virtual call, and call nothing outside the class chain except object's constructor and
-    // mscorlib collections (System.Collections, System.Collections.Generic) and System.String. Anything else: fix-up
-    // (EA builds it inside its own call, as without our reader). Unreadable IL, and a token the game's mscorlib cannot resolve without a generic
-    // context (its Module.Resolve* take the token only), count as unsafe.
+    // mscorlib collections (System.Collections, System.Collections.Generic) and System.String. A read of another class's
+    // static runs that class's type initializer, so that initializer must pass the type initializer rule too (strict
+    // statics, always on). Anything else: fix-up (EA builds it inside its own call, as without our reader). Unreadable IL,
+    // and a token the game's mscorlib cannot resolve without a generic context (its Module.Resolve* take the token only),
+    // count as unsafe.
     //
-    // Detail(t) names the first refusal found (the innermost blocking instruction, docs/035 §9). Two stricter or looser
-    // rules exist only for the offline census (tools/ctor-census.ts) and stay off in game: StrictStatics (a read of
-    // another class's static runs that class's type initializer, so it must pass the type initializer rule) and
-    // PureCallees (a non-virtual call outside the chain is allowed when the callee and its class's type initializer pass
-    // the same scan; native calls never), Intrinsics (RuntimeHelpers.InitializeArray and Type.GetTypeFromHandle, the
-    // array-literal and typeof helpers, write nothing outside the new array), SystemCollections (System.dll's
-    // System.Collections.Generic, e.g. Queue<T>, counts as mscorlib's) and AssumeInitialized (every type initializer has
-    // already run, as for classes with live instances at page-in; in game this needs a per-class runtime check) and
-    // OwnDelegates (a delegate bound to an own-chain method and stored in an own instance field, see OwnDelegate).
+    // Level ([PagedLots] CtorRules, 1..5, cumulative; docs/035 §10):
+    //   1 the rules above (default)
+    //   2 + RuntimeHelpers.InitializeArray and Type.GetTypeFromHandle (array literal, typeof: write nothing outside the
+    //       new array) and System.dll's System.Collections.Generic (Queue<T> and the like) as mscorlib's collections
+    //   3 + own delegates: "ldarg.0; ldftn <chain method>; newobj <delegate>.ctor; stfld <chain instance field>"
+    //   4 + adapters: the parameterless constructors of the reviewed generic helpers (Reviewed), a parameterless virtual
+    //       call on this resolved to the own class's override, call depth 8 instead of 6
+    //   5 + a type initializer that has already run (Inited, the native Mono check) is no longer scanned
+    // PureCallees is an offline-only rule (tools/ctor-census.ts): a non-virtual call outside the chain passes when the
+    // callee and its class's type initializer pass the same scan; native calls never.
+    // Detail(t) names the first refusal found (the innermost blocking instruction).
+    public delegate int SrInited(Type t); // 1 its type initializer has run, 0 not yet, -1 unknown (= not run)
+
     public static class SrCtorCensus
     {
-        static readonly Dictionary<MethodBase, string> sMemo = new Dictionary<MethodBase, string>(); // null = safe
+        static readonly Dictionary<KeyValuePair<MethodBase, Type>, string> sMemo = new Dictionary<KeyValuePair<MethodBase, Type>, string>(); // null = safe
         static readonly Dictionary<Type, string> sTypes = new Dictionary<Type, string>(), sDetail = new Dictionary<Type, string>();
-        public static int Checked, Unsafe;
-        public static bool StrictStatics, PureCallees, Intrinsics, SystemCollections, AssumeInitialized, OwnDelegates;
+        public static int Checked, Unsafe, InitYes, InitNo, InitUnknown;
+        public static int Level = 1;
+        public static bool PureCallees;
+        public static SrInited Inited;
+        // level 4: generic helpers whose parameterless constructor only builds collections (reviewed, docs/035 §10.2; the
+        // token-only Module.ResolveMethod cannot resolve their generic member references). tools/ctor-census.ts proves
+        // each one with a generic-context resolve on every saved instantiation.
+        public static readonly string[] Reviewed = { "Sims3.Gameplay.Utilities.ListSorted`1", "Sims3.Gameplay.Utilities.GenericManager`3",
+            "Sims3.Gameplay.Socializing.ForgetfulList`1" }; // PairedListDictionary`2 failed the review (its constructor can build an ArgumentOutOfRangeException)
+        // offline only: resolve member tokens with the declaring type's generic arguments (the self-check of Reviewed)
+        public static bool GenericContext;
+        static MethodInfo sResolve3;
 
-        public static void Reset() { sMemo.Clear(); sTypes.Clear(); sDetail.Clear(); Checked = Unsafe = 0; }
-        // the offline-only rules as a bit set: 1 StrictStatics, 2 PureCallees, 4 Intrinsics, 8 SystemCollections, 16 AssumeInitialized, 32 OwnDelegates
-        public static void Rules(int r)
-        {
-            Reset();
-            StrictStatics = (r & 1) != 0; PureCallees = (r & 2) != 0; Intrinsics = (r & 4) != 0; SystemCollections = (r & 8) != 0; AssumeInitialized = (r & 16) != 0; OwnDelegates = (r & 32) != 0;
-        }
+        public static void Reset() { sMemo.Clear(); sTypes.Clear(); sDetail.Clear(); Checked = Unsafe = InitYes = InitNo = InitUnknown = 0; }
+        public static void SetLevel(int level, bool pureCallees) { Reset(); Level = level < 1 ? 1 : level > 5 ? 5 : level; PureCallees = pureCallees; }
 
         // null = safe to construct early, else the reason
         public static string Why(Type t, ConstructorInfo ctor)
@@ -104,10 +115,10 @@ namespace Atlas
             Checked++;
             w = null;
             string d = null;
-            for (Type b = t; !AssumeInitialized && b != null && b != typeof(object) && w == null; b = b.BaseType)
+            for (Type b = t; b != null && b != typeof(object) && w == null; b = b.BaseType)
             {
                 ConstructorInfo ti = b.TypeInitializer;
-                if (ti != null && (d = Safe(ti, t, b, 0)) != null) w = "type initializer of " + b.Name;
+                if (ti != null && !Ran(b) && (d = Safe(ti, t, b, 0)) != null) w = "type initializer of " + b.Name;
             }
             if (w == null && ctor != null && (d = Safe(ctor, t, null, 0)) != null) w = "constructor";
             if (w != null) { Unsafe++; sDetail[t] = d; }
@@ -118,8 +129,21 @@ namespace Atlas
         // the first refusal behind Why(t) (null when safe or not checked)
         public static string Detail(Type t) { string d; return t != null && sDetail.TryGetValue(t, out d) ? d : null; }
 
+        // offline: one constructor alone (the Reviewed self-check)
+        public static string CheckCtor(ConstructorInfo c) { return Safe(c, c.DeclaringType, null, 0); }
+
         public static string Name(MethodBase m) { Type d = m.DeclaringType; return (d == null ? "" : d.Namespace + "." + d.Name + ".") + m.Name; }
         static bool Native(MethodBase m) { return (m.GetMethodImplementationFlags() & MethodImplAttributes.InternalCall) != 0 || (m.Attributes & MethodAttributes.PinvokeImpl) != 0; }
+
+        // level 5: the type initializer of t has already run (it cannot run again, so moving it early is a no-op)
+        static bool Ran(Type t)
+        {
+            if (Level < 5) return false;
+            int r = -1;
+            try { if (Inited != null) r = Inited(t); } catch (Exception) { r = -1; }
+            if (r == 1) InitYes++; else if (r == 0) InitNo++; else InitUnknown++;
+            return r == 1;
+        }
 
         static bool InChain(Type t, Type d)
         {
@@ -132,51 +156,98 @@ namespace Atlas
         {
             if (d == null) return false;
             if (d == typeof(string)) return true;
-            if (SystemCollections && d.Assembly == typeof(Queue<>).Assembly && d.Namespace == "System.Collections.Generic") return true;
+            if (Level >= 2 && d.Assembly == typeof(Queue<>).Assembly && d.Namespace == "System.Collections.Generic") return true;
             return d.Assembly == typeof(object).Assembly && (d.Namespace == "System.Collections" || d.Namespace == "System.Collections.Generic");
-        }
-        // OwnDelegates: "ldarg.0; ldftn <chain method>; newobj <delegate>.ctor; stfld <chain instance field>" only binds a
-        // delegate to this object and keeps it in its own field (nothing runs, nothing outside sees it). p is just past the
-        // ldftn opcode; returns the offset after the newobj (the stfld is scanned as usual), or 0.
-        static int OwnDelegate(MethodBase m, byte[] il, int p, Type own)
-        {
-            if (p < 3 || il[p - 3] != 0x02 || p + 14 > il.Length || il[p + 4] != 0x73 || il[p + 9] != 0x7D) return 0;
-            try
-            {
-                MethodBase f = m.Module.ResolveMethod(BitConverter.ToInt32(il, p)), c = m.Module.ResolveMethod(BitConverter.ToInt32(il, p + 5));
-                FieldInfo fi = m.Module.ResolveField(BitConverter.ToInt32(il, p + 10));
-                if (f == null || c == null || fi == null || !InChain(own, f.DeclaringType) || !typeof(Delegate).IsAssignableFrom(c.DeclaringType)
-                    || fi.IsStatic || !InChain(own, fi.DeclaringType)) return 0;
-            }
-            catch (Exception) { return 0; }
-            return p + 9;
         }
         static bool Intrinsic(MethodBase t)
         {
-            return Intrinsics && t.DeclaringType != null && t.DeclaringType.Assembly == typeof(object).Assembly
+            return Level >= 2 && t.DeclaringType != null && t.DeclaringType.Assembly == typeof(object).Assembly
                 && (t.Name == "InitializeArray" && t.DeclaringType.FullName == "System.Runtime.CompilerServices.RuntimeHelpers"
                     || t.Name == "GetTypeFromHandle" && t.DeclaringType == typeof(Type));
         }
+        static bool IsReviewed(MethodBase m)
+        {
+            if (Level < 4 || !m.IsConstructor || m.IsStatic || m.GetParameters().Length != 0) return false;
+            Type d = m.DeclaringType;
+            return d != null && d.IsGenericType && Array.IndexOf(Reviewed, d.GetGenericTypeDefinition().FullName) >= 0;
+        }
+
+        static MethodBase ResolveMethod(MethodBase m, int token)
+        {
+            try { return m.Module.ResolveMethod(token); } catch (Exception) { if (!GenericContext) return null; }
+            return (MethodBase)ResolveWith(m, "ResolveMethod", token);
+        }
+        static FieldInfo ResolveField(MethodBase m, int token)
+        {
+            try { return m.Module.ResolveField(token); } catch (Exception) { if (!GenericContext) return null; }
+            return (FieldInfo)ResolveWith(m, "ResolveField", token);
+        }
+        // Module.Resolve*(token, typeArgs, methodArgs) by reflection: the game's mscorlib may not have it (offline use only)
+        static object ResolveWith(MethodBase m, string name, int token)
+        {
+            try
+            {
+                MethodInfo r = name == "ResolveMethod" ? sResolve3 : null;
+                if (r == null) r = typeof(Module).GetMethod(name, new Type[] { typeof(int), typeof(Type[]), typeof(Type[]) });
+                if (r == null) return null;
+                if (name == "ResolveMethod") sResolve3 = r;
+                Type[] ta = m.DeclaringType != null && m.DeclaringType.IsGenericType ? m.DeclaringType.GetGenericArguments() : null;
+                Type[] ma = m.IsGenericMethod ? m.GetGenericArguments() : null;
+                return r.Invoke(m.Module, new object[] { token, ta, ma });
+            }
+            catch (Exception) { return null; }
+        }
+
+        // level 3: "ldarg.0; ldftn <chain method>; newobj <delegate>.ctor; stfld <chain instance field>" only binds a delegate to
+        // this object and keeps it in its own field (nothing runs, nothing outside sees it). p is just past the ldftn opcode;
+        // returns the offset after the newobj (the stfld is scanned as usual), or 0.
+        static int OwnDelegate(MethodBase m, byte[] il, int p, Type own)
+        {
+            if (p < 3 || il[p - 3] != 0x02 || p + 14 > il.Length || il[p + 4] != 0x73 || il[p + 9] != 0x7D) return 0;
+            MethodBase f = ResolveMethod(m, BitConverter.ToInt32(il, p)), c = ResolveMethod(m, BitConverter.ToInt32(il, p + 5));
+            FieldInfo fi = ResolveField(m, BitConverter.ToInt32(il, p + 10));
+            if (f == null || c == null || fi == null || !InChain(own, f.DeclaringType) || !typeof(Delegate).IsAssignableFrom(c.DeclaringType)
+                || fi.IsStatic || !InChain(own, fi.DeclaringType)) return 0;
+            return p + 9;
+        }
+
+        // level 4: a parameterless virtual call on this (ldarg.0 right before it) runs the own class's override
+        static MethodBase OwnOverride(MethodBase t, Type own)
+        {
+            MethodInfo v = t as MethodInfo;
+            if (v == null || v.GetParameters().Length != 0) return null;
+            MethodInfo bd = v.GetBaseDefinition();
+            for (Type b = own; b != null; b = b.BaseType)
+            {
+                MethodInfo mi = b.GetMethod(v.Name, BindingFlags.DeclaredOnly | BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, Type.EmptyTypes, null);
+                if (mi != null && mi.IsVirtual && mi.GetBaseDefinition() == bd) return mi.IsAbstract ? null : mi;
+            }
+            return null;
+        }
 
         // own: the type being built; cctorOf: the declaring type when m is a type initializer (its own statics may be set)
-        // null = safe, else the first refusal
+        // null = safe, else the first refusal. The memo is per (method, own): chain and override decisions depend on own.
         static string Safe(MethodBase m, Type own, Type cctorOf, int depth)
         {
             string r;
-            if (cctorOf == null && sMemo.TryGetValue(m, out r)) return r;
-            if (depth > 6) return "call depth over 6 at " + Name(m);
-            if (cctorOf == null) sMemo[m] = "recursive call " + Name(m); // a cycle counts as unsafe until proven
+            KeyValuePair<MethodBase, Type> k = new KeyValuePair<MethodBase, Type>(m, own);
+            if (cctorOf == null && sMemo.TryGetValue(k, out r)) return r;
+            int max = Level >= 4 ? 8 : 6;
+            if (depth > max) return "call depth over " + max + " at " + Name(m);
+            if (IsReviewed(m)) return null;
+            if (cctorOf == null) sMemo[k] = "recursive call " + Name(m); // a cycle counts as unsafe until proven
             r = Scan(m, own, cctorOf, depth);
-            if (cctorOf == null) sMemo[m] = r;
+            if (cctorOf == null) sMemo[k] = r;
             return r;
         }
 
-        // a type initializer that touching class d (static read or call) would run; null = none or safe
+        // a type initializer that touching class d (static read or call) would run; null = none, already run, or safe
         static string Cctor(Type d, Type own, Type cctorOf, int depth)
         {
-            if (AssumeInitialized || d == null || d == cctorOf || InChain(own, d) || Allowed(d)) return null;
+            if (d == null || d == cctorOf || InChain(own, d) || Allowed(d)) return null;
             ConstructorInfo ti = d.TypeInitializer;
-            string w = ti == null ? null : Safe(ti, d, d, depth + 1);
+            if (ti == null || Ran(d)) return null;
+            string w = Safe(ti, d, d, depth + 1);
             return w == null ? null : "type initializer of " + d.Namespace + "." + d.Name + ": " + w;
         }
 
@@ -186,23 +257,24 @@ namespace Atlas
             if (Native(m)) return "native call " + Name(m);
             try { MethodBody body = m.GetMethodBody(); il = body == null ? null : body.GetILAsByteArray(); } catch (Exception) { il = null; }
             if (il == null) return "no IL body " + Name(m);
+            int prevOp = -1, curOp = -1;                                              // previous and current opcode (0x100 | second byte for 0xFE)
             for (int p = 0; p < il.Length; )
             {
                 int op = il[p++], arg = 0;
+                prevOp = curOp; curOp = op == 0xFE && p < il.Length ? 0x100 | il[p] : op;
                 if (op == 0xFE)
                 {
                     if (p >= il.Length) return "IL truncated in " + Name(m);
                     int o2 = il[p++];
-                    if (o2 == 0x06 && OwnDelegates) { int q = OwnDelegate(m, il, p, own); if (q > 0) { p = q; continue; } }
+                    if (o2 == 0x06 && Level >= 3) { int q = OwnDelegate(m, il, p, own); if (q > 0) { p = q; continue; } }
                     if (o2 == 0x06 || o2 == 0x07) return "delegate in " + Name(m);     // ldftn, ldvirtftn: a delegate
                     arg = o2 >= 0x09 && o2 <= 0x0E ? 2 : o2 == 0x12 || o2 == 0x19 ? 1 : o2 == 0x15 || o2 == 0x16 || o2 == 0x1C ? 4 : 0;
                     p += arg; continue;
                 }
-                if (op == 0x80 || op == 0x7F || (op == 0x7E && StrictStatics))        // stsfld, ldsflda (ldsfld: strict rule only)
+                if (op == 0x80 || op == 0x7F || op == 0x7E)                           // stsfld, ldsflda, ldsfld
                 {
                     if (p + 4 > il.Length) return "IL truncated in " + Name(m);
-                    FieldInfo fi;
-                    try { fi = m.Module.ResolveField(BitConverter.ToInt32(il, p)); } catch (Exception) { fi = null; }
+                    FieldInfo fi = ResolveField(m, BitConverter.ToInt32(il, p));
                     if (fi == null) return "unresolved field token in " + Name(m);
                     string fn = fi.DeclaringType == null ? fi.Name : fi.DeclaringType.Namespace + "." + fi.DeclaringType.Name + "." + fi.Name;
                     if (op == 0x7F) return "static field address " + fn + " in " + Name(m);
@@ -214,14 +286,21 @@ namespace Atlas
                 if (op == 0x28 || op == 0x6F || op == 0x73)                           // call, callvirt, newobj
                 {
                     if (p + 4 > il.Length) return "IL truncated in " + Name(m);
-                    MethodBase t;
-                    try { t = m.Module.ResolveMethod(BitConverter.ToInt32(il, p)); } catch (Exception) { t = null; }
+                    // ldarg.0 right before the callvirt. shortcut: a branch landing on the callvirt with another receiver is not
+                    // traced (no such branch in the constructors the census passes today, docs/035 §10.2); trace stacks if one appears
+                    bool onThis = op == 0x6F && prevOp == 0x02;
+                    MethodBase t = ResolveMethod(m, BitConverter.ToInt32(il, p));
                     p += 4;
                     if (t == null) return "unresolved method token in " + Name(m);
                     Type d = t.DeclaringType;
                     if (d == typeof(object) && t.IsConstructor) continue;
                     if (Allowed(d) || Intrinsic(t)) continue;
-                    if (t.IsVirtual && !t.IsFinal) return "virtual call " + Name(t);
+                    if (t.IsVirtual && !t.IsFinal)
+                    {
+                        MethodBase o = Level >= 4 && onThis && InChain(own, d) ? OwnOverride(t, own) : null;
+                        if (o == null) return "virtual call " + Name(t);
+                        t = o; d = o.DeclaringType;
+                    }
                     string w;
                     if (InChain(own, d)) w = Safe(t, own, null, depth + 1);
                     else if (!PureCallees || Native(t)) w = (Native(t) ? "native call " : "call outside the chain ") + Name(t);

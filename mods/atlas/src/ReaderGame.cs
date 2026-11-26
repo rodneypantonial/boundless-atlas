@@ -19,7 +19,7 @@ namespace Atlas
 {
     public static class OwnReader
     {
-        public const string kBuild = "reader-1"; // read back by the harness
+        public const string kBuild = "reader-2"; // read back by the harness
         static string sHook;                     // null = not tried, "ok", else why it is not in
         static int sMode;
         static ScriptStreamReader sReader, sArmed;
@@ -44,10 +44,22 @@ namespace Atlas
             if (sHook != null) return;
             try { if (Native.OwnReader(5) == 0) return; sMode = Native.OwnReader(0); } catch (Exception) { return; } // native half not registered or its switches not read yet (loader A installs late): try later
             if (sMode == 0) { sHook = "off"; Say("hook", 0, "OwnReader=0: nothing installed (" + kBuild + ")"); return; }
+            CtorRules(Native.OwnReader(6));
             string why = EaBinder.Init();
             if (why == null) why = FreezeSwap.Patch(typeof(ScriptCore.LoadSaveManager), "BeginLoadObjects", new Type[] { typeof(uint), typeof(uint) }, typeof(OwnReader), "BeginHook", "BeginOrig");
             sHook = why ?? "ok";
-            Say("hook", 0, (why == null ? "ok" : "REFUSED " + why + ": OwnReader acts as 0") + " at " + where + ", mode " + sMode + ", K " + Native.OwnReader(2) + ", budget " + Native.OwnReader(1) + " us, Verbose " + Native.OwnReader(3) + " (" + kBuild + ")");
+            Say("hook", 0, (why == null ? "ok" : "REFUSED " + why + ": OwnReader acts as 0") + " at " + where + ", mode " + sMode + ", K " + Native.OwnReader(2) + ", budget " + Native.OwnReader(1) + " us, Verbose " + Native.OwnReader(3) + ", ctor rules " + SrCtorCensus.Level + " (" + kBuild + ")");
+        }
+
+        // [PagedLots] CtorRules (docs/035 §10): the census level; at 5 the native Mono check says which type initializers ran
+        internal static void CtorRules(int level)
+        {
+            SrCtorCensus.SetLevel(level, false);
+            SrCtorCensus.Inited = SrCtorCensus.Level >= 5 ? new SrInited(Inited) : null;
+        }
+        static int Inited(Type t)
+        {   // Mono keeps a nested class's namespace empty; a name that does not match reads as unknown (= not run)
+            return Native.ClassInited(t.TypeHandle.Value, t.Name, t.IsNested ? "" : (t.Namespace ?? ""));
         }
 
         static long MicrosL() { return (long)Native.Micros(); }
@@ -128,7 +140,8 @@ namespace Atlas
             if (sArmed != null && !sConsumed) { cUnused++; Say("unused", lot, "the graph was ready but EA's call did not ask for it (loadA " + rc + "): dropped"); }
             Say("summary", lot, "run: " + (sConsumed ? "our graph" : "EA's reader") + ", loadA " + rc + ", wall " + ((Native.Micros() - sT0) / 1000.0).ToString("F2") + " ms; session runs " + cRuns + ", ready " + cReady + ", consumed " + cConsumed
                 + ", fallback " + cFallback + ", late fallback " + cLateFallback + ", mismatch " + cMismatch + ", unused " + cUnused + ", faults " + cFaults + ", save waits " + cSaveWaits
-                + ", compares " + cCompares + ", compare diffs " + cCompareDiffs + ", compare faults " + cCompareFaults + ", census unsafe " + SrCtorCensus.Unsafe + " of " + SrCtorCensus.Checked + ", worst tick " + (cWorstStepUs / 1000.0).ToString("F2") + " ms, lines suppressed " + Suppressed());
+                + ", compares " + cCompares + ", compare diffs " + cCompareDiffs + ", compare faults " + cCompareFaults + ", census unsafe " + SrCtorCensus.Unsafe + " of " + SrCtorCensus.Checked + " (ctor rules " + SrCtorCensus.Level
+                + ", initializers ran " + SrCtorCensus.InitYes + ", not yet " + SrCtorCensus.InitNo + ", unknown " + SrCtorCensus.InitUnknown + ", native faults " + Native.OwnReader(10) + "), worst tick " + (cWorstStepUs / 1000.0).ToString("F2") + " ms, lines suppressed " + Suppressed());
             Drop(); sBegun = false; sDone = false;
         }
 

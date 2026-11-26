@@ -4,7 +4,8 @@
 one page-in step loader A cannot slice: 4-20 ms per ordinary lot, 20-150 ms per dense lot [inferred]) and §9.10 (loader A as
 built). Page format: docs/020.
 
-Switch: `[PagedLots] OwnReader=0` (default off), `ReaderK=64`, `ReaderBudgetUs=2000`; needs `LoaderA=1`.
+Switch: `[PagedLots] OwnReader=0` (default off), `ReaderK=64`, `ReaderBudgetUs=2000`, `CtorRules=1` (constructor census
+level 1..5, §10); needs `LoaderA=1`.
 Queue: `atlas-stream-reader-1126` on s3 branch `feature/atlas-stream-reader-1126` (dry-run only).
 
 Claims are marked **[verified]** (read in the binary or the managed assemblies, or measured offline on recorded streams),
@@ -101,7 +102,8 @@ Stages: header, classes, validate, precreate, create, ready (or fallback). `Step
   parameterless constructor, the base constructors and own-chain methods it calls, and the type initializers on its
   chain safe: no static store (a type initializer may set its own statics only), no static field address, no delegate,
   no indirect, `jmp` or virtual call, and no call outside the class chain except `object`'s constructor, `System.String`
-  and the mscorlib collections. Anything else, or IL the scan cannot read or resolve, is a fix-up: EA builds it inside its
+  and the mscorlib collections; a read of another class's static needs that class's type initializer to pass too (strict
+  statics, since §10). Higher `CtorRules` levels widen this (§10). Anything else, or IL the scan cannot read or resolve, is a fix-up: EA builds it inside its
   own call, as without our reader. **[synthetic]** on 9 test classes (§5.1); its effect on the real fix-up share is only
   seen in game (`atlas:reader ready` lists `constructor census` among the fix-up reasons); offline coverage on recorded world streams in §9 (51.0% of census records pass today).
 - **Late fallback**: a fault after precreate began (constructors of census-safe classes already ran) logs
@@ -348,3 +350,93 @@ MasterController 29.6% / 32.9%. No NRaas class is in the test saves, so these do
   resolve some tokens differently (gap 5 of §7 stays open until the compare arm runs).
 - Per-lot page streams (not world streams) may weight classes differently; rerun the tool on page files once the P1 probe
   has written them.
+- Superseded by §10: the exploratory L0..L5 bits above became the game's `CtorRules` levels (strict statics always on).
+
+## 10. Constructor rule levels as built (`[PagedLots] CtorRules`, 2026-11-27)
+
+Built on `feature/ctor-census-1126`, offline self-checks only, no game run. Strict statics (§9.2 L1) is now part of the
+game rules at every level (an early foreign type initializer was a gap). `CtorRules` (default 1, clamped 1..5) sets the
+cumulative level; native reads it with the other reader switches, `atlas:reader start ... CtorRules=<n> ... sr 2` and the
+managed hook line `..., ctor rules <n> (reader-2)` read it back; the per-lot summary adds `(ctor rules n, initializers
+ran a, not yet b, unknown c, native faults d)`.
+
+| Level | Adds | Census records passing (3 streams) | SV / IP / BP | Our reader builds (all records) |
+|---|---|---|---|---|
+| 1 (default) | game rules + strict statics | 114,175 (50.3%) | 50.1 / 48.7 / 52.0% | 73.7% |
+| 2 | `InitializeArray`, `GetTypeFromHandle`, System.dll `System.Collections.Generic` | 138,108 (60.9%) | 61.3 / 59.0 / 62.2% | 76.7% |
+| 3 | delegates bound to the object in its own field | 138,117 (60.9%) | 61.3 / 59.0 / 62.2% | 76.7% |
+| 4 | adapters: reviewed generic helpers, own override of a virtual call on `this`, call depth 8 | 143,937 (63.5%) | 64.1 / 61.2 / 64.8% | 77.4% |
+| 5 | type initializers that already ran are not scanned (native Mono check) | 187,254 (82.6%) **[upper bound]** | 83.4 / 81.3 / 82.9% | 82.9% |
+| offline only | level 5 + pure callees | 216,072 (95.3%) | 95.9 / 94.6 / 95.3% | 86.5% |
+
+**[verified]** offline on the three aged world streams (`node tools/ctor-census.ts`), except level 5, which offline assumes
+every type initializer ran; in game the native check decides per class. Level 3 alone adds almost nothing: the 1,077
+`GameObject` classes it frees are still blocked by `GameObject`'s type initializer until level 5, where 3 + 4 + 5 together
+add 43.3 k records.
+
+### 10.1 Levels 2 and 3
+
+As §9.2 L2 and L5. Level 3's pattern check reads the opcode bytes around `ldftn` (`ldarg.0` before, `newobj` of a
+delegate constructor and `stfld` of an own-chain instance field after); a delegate to a method outside the chain, a static
+target or a store elsewhere stays unsafe **[synthetic]**.
+
+### 10.2 Level 4 adapters
+
+- **Reviewed generic helpers** (`SrCtorCensus.Reviewed`): the parameterless constructors of `ListSorted<T>`,
+  `GenericManager<,,>` and `ForgetfulList<T>` pass without a scan (EA's token-only `Module.ResolveMethod` cannot resolve
+  their generic member references). The census tool proves the list on every saved instantiation by scanning each
+  constructor with a generic-context resolve (`reviewed check: 14 saved instantiations of 3 reviewed generic helpers,
+  PASS`) **[verified]** offline. `PairedListDictionary<,>` failed that review (its constructor can build an
+  `ArgumentOutOfRangeException`), so it is not listed (1.6 k records stay fix-ups). A failing review makes the tool exit 1.
+- **Own override**: a parameterless `callvirt` whose previous instruction is `ldarg.0` (tracked in the forward scan, not
+  by peeking at bytes) and whose method is on the class chain is resolved to the most derived override on the class being
+  built (same base definition); an abstract or missing override stays unsafe. The memo is now per (method, class), since
+  this and chain decisions depend on the class. `Skill.CreateSkillJournalInfo`: 552 of 1,540 records pass at level 4,
+  the rest call outside the chain from their override. Limit (code comment): a branch landing on the `callvirt` with
+  another receiver is not traced.
+- **Call depth** 8 instead of 6.
+
+### 10.3 Level 5 native check (`native/atlas/streamreader.inl`, `ClassInited`)
+
+The script half passes `Type.TypeHandle.Value`, `Type.Name` and the namespace (empty for nested classes) to the internal
+call `Atlas.Native::ClassInited`; it answers 1 (ran), 0 (not yet) or -1 (unknown); unknown counts as not run, so the type
+initializer is scanned as at level 4. Mono layout, Steam 1.67, **[verified]** by capstone (static RE pass 2026-11-27):
+
+- `RuntimeTypeHandle.Value` is the `MonoType*` (`internal_from_handle 0xE7AB60` passes it to `mono_class_from_mono_type
+  0xE70D50`; `0xEA8AC3` stores it in the type object).
+- `MonoType`: data at +0; dword +4 = attrs, type byte (bits 16-23, read at `0xE70D54`), byref `0x40000000` (`0xEA8A93`).
+  CLASS `0x12` / VALUETYPE `0x11`: data is the `MonoClass*` (`0xE70EC5`). GENERICINST `0x15`: data is the
+  `MonoGenericClass*`, its class at +0x10, null until made (`0xE6E05B`). Any other kind, or byref: unknown.
+- `MonoClass` name +0x34, namespace +0x38 (`0xEA357F`, `0xEA356C`): both must equal the managed names, else unknown.
+  `runtime_info` +0xB8 (may be null: not yet): u16 `max_domain`, vtables at +4 + 4 x id for id <= max_domain (inclusive,
+  `0xEA2AD0`); entries may be null. Each non-null vtable must point back at the class (+0, unknown otherwise).
+- `MonoVTable +0x18`: mask 2 initialized (set after the type initializer returns, `0xEA3696`), mask 4 init_failed
+  (`0xEA359A`); `mono_runtime_class_init 0xEA3370` returns at once when mask 2 is set. Ran = every non-null vtable has
+  mask 2 and none mask 4; failed = unknown; no vtable = not yet.
+- One script domain [inferred] (root domain id 0 not read live); requiring every non-null vtable covers more domains.
+- Every read runs under SEH; a fault answers unknown and is counted (`native faults`). Answers only at `CtorRules=5`
+  (else -1). Not checked: other writers that clear +0x18 (s3 MonoJit, S3SS), EA app 1.69 (Atlas native runs only on
+  Steam 1.67).
+
+### 10.4 Self-checks
+
+- Stream reader suite: **PASS 76 checks** (census cases per level: strict statics; level 2 `typeof` and `Queue<T>`;
+  level 3 own delegate vs outside delegate; level 4 own override safe, unsafe override, receiver from a local, depth 7,
+  reviewed generic via a test class, list unused below 4, generic-context resolve; level 5 ran / unknown / throwing check /
+  no check, static store stays unsafe; offline pure callees).
+- Census tool self-test **PASS 11 checks** (expected pass count per level on a synthetic stream) plus the reviewed check
+  on the real DLLs.
+- Native self-check **PASS 14 checks** (`AtlasReaderSelfCheck`, rundll32; 4 RefPack incl. one save, 10 `ClassInited`
+  cases on hand-built Mono structs: ran, generic instance, other class, not yet, failed, byref, generic class not made,
+  no runtime info, vtable of another class, a faulting pointer). Also run at start when `OwnReader` is on; a failure turns
+  the reader off.
+- Builds: `node tools/build-mod.ts` (against the game's reference assemblies) and `native\atlas\build.cmd` (`/W4 /WX`)
+  clean.
+
+### 10.5 Queue and what is left
+
+- s3 queue `atlas-ctor-rules-1126` (branch `feature/atlas-ctor-rules-1126` from `feature/atlas-main3-queues-1126`): one
+  `OwnReader=2` compare arm per level 1..5, dry-run only. Each level ships only when its compare arm passes.
+- Remaining fix-ups at the offline top level: `SimClock` reads (2.9 k, must stay: the value depends on when the
+  constructor runs), `Type.op_Equality` (1.8 k), `PairedListDictionary` (1.6 k), native calls (`EventQueue` 1.2 k,
+  `Thread` 0.9 k), real static stores (`Sim.sNumberOfActors`, `Mailbox` alarm).

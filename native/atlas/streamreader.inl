@@ -10,12 +10,15 @@
 //
 // Internal calls:
 //   OwnReader(what)          0 switch, 1 budget us, 2 K, 3 Verbose ([PagedLots] Verbose), 4 loader A latched for a save,
-//                            5 switches read (0: ask again later; before that every value reads as off)
+//                            5 switches read (0: ask again later; before that every value reads as off), 6 CtorRules,
+//                            7..10 ClassInited answers: ran, not yet, unknown, faults
+//   ClassInited(handle, name, ns) has the class's type initializer run (CtorRules=5; 1, 0, -1 unknown)
 //   LoadAState()             loader A's stage (0 idle, 1 W1, 2 ready for the call, 3.. after the call); no log line
 //   ScriptStream(byte[] dst) the page's script stream (0x06B981ED, instance 1), RefPack unpacked: with a null or short
 //                            dst returns -(size) and keeps the bytes; with dst of that size copies and returns size.
 //                            Negative codes below -(1 << 28) are refusals (see kSr*), logged with their reason.
-static int g_ownReader, g_srBudgetUs = 2000, g_srK = 64, g_srDropped;
+static int g_ownReader, g_srBudgetUs = 2000, g_srK = 64, g_srDropped, g_srCtorRules = 1;
+static const int kSrVersion = 2;               // read back by the start line ("sr 2")
 static bool g_srInit;                         // switches read (StreamReaderInit runs in loader A's install, after the internal calls)
 static BYTE* g_srBytes; static DWORD g_srLen;
 static const int kSrState = -(1 << 28) - 1, kSrFile = kSrState - 1, kSrMissing = kSrState - 2, kSrPack = kSrState - 3, kSrCopy = kSrState - 4, kSrChanged = kSrState - 5;
@@ -32,9 +35,11 @@ static void StreamReaderInit(const wchar_t* ini) {
   if (g_srK < 1) g_srK = 1; if (g_srK > 65536) g_srK = 65536;
   g_srBudgetUs = (int)GetPrivateProfileIntW(L"PagedLots", L"ReaderBudgetUs", 2000, ini);
   if (g_srBudgetUs < 100) g_srBudgetUs = 100; if (g_srBudgetUs > 50000) g_srBudgetUs = 50000;
+  g_srCtorRules = (int)GetPrivateProfileIntW(L"PagedLots", L"CtorRules", 1, ini);     // docs/035 §10: 1..5, cumulative
+  if (g_srCtorRules < 1) g_srCtorRules = 1; if (g_srCtorRules > 5) g_srCtorRules = 5;
   if (g_ownReader && SrSelfCheck(NULL)) { Log("atlas:reader start lot=0x0000000000000000 self-check FAIL: OwnReader off"); g_ownReader = 0; }
-  Log("atlas:reader start lot=0x0000000000000000 OwnReader=%d ReaderK=%d ReaderBudgetUs=%d Verbose=%d LoaderA=%d%s", g_ownReader, g_srK, g_srBudgetUs,
-      g_laVerbose, g_loaderA, g_ownReader && !g_loaderA ? " (OwnReader needs LoaderA=1: off)" : "");
+  Log("atlas:reader start lot=0x0000000000000000 OwnReader=%d ReaderK=%d ReaderBudgetUs=%d CtorRules=%d Verbose=%d LoaderA=%d sr %d%s", g_ownReader, g_srK, g_srBudgetUs, g_srCtorRules,
+      g_laVerbose, g_loaderA, kSrVersion, g_ownReader && !g_loaderA ? " (OwnReader needs LoaderA=1: off)" : "");
   g_srInit = true;
 }
 
@@ -103,6 +108,87 @@ static int SrLoad() {
   return r;
 }
 
+// Has this class's type initializer run? (CtorRules=5, docs/035 §10.3). Mono layout, Steam 1.67, [verified] by capstone:
+//   MonoType: +0 data, dword +4 = attrs | type byte << 16 | byref 0x40000000 (type byte read at 0xE70D54, byref
+//     tested at 0xEA8A93); CLASS 0x12 / VALUETYPE 0x11: data = MonoClass* (0xE70EC5); GENERICINST 0x15: data =
+//     MonoGenericClass*, its class at +0x10, null until made (0xE6E05B)
+//   MonoClass: +0x34 name, +0x38 namespace (0xEA357F / 0xEA356C), +0xB8 runtime_info or null: u16 max_domain at +0,
+//     vtables at +4 + 4 * id for id <= max_domain (0xEA2AD0); MonoVTable +0 klass (docs/104 of the s3 repo)
+//   MonoVTable +0x18: mask 2 initialized (set after the type initializer, 0xEA3696), mask 4 init_failed (0xEA359A);
+//     mono_runtime_class_init 0xEA3370 returns at once when mask 2 is set
+// Returns 1 ran (every vtable of the class has mask 2, none has mask 4), 0 not yet (no class, no runtime info, no vtable,
+// or a vtable without mask 2), -1 unknown (anything else: other type kinds, byref, a name that does not match, a failed
+// initializer, a fault). name and ns are MonoString*: length at +4, UTF-16 at +8 (docs/104).
+static bool SrSameName(const char* a, const BYTE* ms) {
+  if (!a || !ms) return false;
+  int n = *(const int*)(ms + 4); const WORD* w = (const WORD*)(ms + 8);
+  if (n < 0 || n > 1024) return false;
+  for (int i = 0; i < n; i++) if (!a[i] || (BYTE)a[i] != w[i]) return false;
+  return a[n] == 0;
+}
+static int SrClassInitedRaw(const BYTE* type, const BYTE* name, const BYTE* ns) {
+  if (!type) return -1;
+  DWORD w = *(const DWORD*)(type + 4); BYTE kind = (BYTE)(w >> 16);
+  if (w & 0x40000000) return -1;
+  const BYTE* klass;
+  if (kind == 0x11 || kind == 0x12) klass = *(const BYTE* const*)type;
+  else if (kind == 0x15) { const BYTE* gc = *(const BYTE* const*)type; if (!gc) return -1; klass = *(const BYTE* const*)(gc + 0x10); if (!klass) return 0; }
+  else return -1;
+  if (!klass || !SrSameName(*(const char* const*)(klass + 0x34), name) || !SrSameName(*(const char* const*)(klass + 0x38), ns)) return -1;
+  const BYTE* ri = *(const BYTE* const*)(klass + 0xB8);
+  if (!ri) return 0;
+  int max = *(const WORD*)ri, seen = 0;
+  for (int id = 0; id <= max; id++) {
+    const BYTE* vt = *(const BYTE* const*)(ri + 4 + 4 * id);
+    if (!vt) continue;
+    if (*(const BYTE* const*)vt != klass) return -1;
+    BYTE f = vt[0x18];
+    if (f & 4) return -1;
+    if (!(f & 2)) return 0;
+    seen++;
+  }
+  return seen ? 1 : 0;
+}
+static int g_srInitYes, g_srInitNo, g_srInitUnknown, g_srInitFaults;
+static int SrClassInited(const BYTE* type, const BYTE* name, const BYTE* ns) {
+  int r = -1;
+  __try { r = SrClassInitedRaw(type, name, ns); }
+  __except (EXCEPTION_EXECUTE_HANDLER) { r = -1; g_srInitFaults++; }  // a stale pointer: unknown, never a guess
+  if (r == 1) g_srInitYes++; else if (r == 0) g_srInitNo++; else g_srInitUnknown++;
+  return r;
+}
+
+// the class-initialized reader on hand-built Mono structs (the layout above): ran, not yet, failed, name mismatch,
+// byref, generic instance with and without its class, no runtime info, an unreadable pointer
+static int SrInitSelfCheck(int* checks) {
+  int fails = 0;
+  struct MS { DWORD vt; int len; WORD c[16]; };
+  MS nm = { 0, 3, { 'F', 'o', 'o' } }, ns = { 0, 2, { 'N', 's' } }, other = { 0, 3, { 'B', 'a', 'r' } };
+  static BYTE klass[0xC0], vt[0x20], ri[12], type[8], gclass[0x14], gtype[8];
+  memset(klass, 0, sizeof klass); memset(vt, 0, sizeof vt); memset(ri, 0, sizeof ri);
+  *(const char**)(klass + 0x34) = "Foo"; *(const char**)(klass + 0x38) = "Ns"; *(BYTE**)(klass + 0xB8) = ri;
+  *(WORD*)ri = 1; *(BYTE**)(ri + 4) = vt;                                  // domain 0 has a vtable, domain 1 none
+  *(BYTE**)vt = klass;
+  *(BYTE**)type = klass; *(DWORD*)(type + 4) = 0x12u << 16;
+  *(BYTE**)gtype = gclass; *(DWORD*)(gtype + 4) = 0x15u << 16; *(BYTE**)(gclass + 0x10) = klass;
+  const BYTE *n = (const BYTE*)&nm, *s = (const BYTE*)&ns;
+  vt[0x18] = 2;  (*checks)++; if (SrClassInited(type, n, s) != 1) fails++;
+  (*checks)++; if (SrClassInited(gtype, n, s) != 1) fails++;
+  (*checks)++; if (SrClassInited(type, (const BYTE*)&other, s) != -1) fails++;     // another class
+  vt[0x18] = 0;  (*checks)++; if (SrClassInited(type, n, s) != 0) fails++;
+  vt[0x18] = 6;  (*checks)++; if (SrClassInited(type, n, s) != -1) fails++;      // initializer failed
+  vt[0x18] = 2; *(DWORD*)(type + 4) |= 0x40000000; (*checks)++; if (SrClassInited(type, n, s) != -1) fails++; // byref
+  *(DWORD*)(type + 4) = 0x12u << 16;
+  *(BYTE**)(gclass + 0x10) = NULL; (*checks)++; if (SrClassInited(gtype, n, s) != 0) fails++; // generic class not made yet
+  *(BYTE**)(klass + 0xB8) = NULL; (*checks)++; if (SrClassInited(type, n, s) != 0) fails++;  // no runtime info
+  *(BYTE**)(klass + 0xB8) = ri; *(BYTE**)vt = vt; (*checks)++; if (SrClassInited(type, n, s) != -1) fails++; // vtable of another class
+  *(BYTE**)vt = klass;
+  BYTE bad[8]; *(DWORD*)bad = 0x10; *(DWORD*)(bad + 4) = 0x12u << 16;     // klass pointer into the null page: a fault
+  int f0 = g_srInitFaults; (*checks)++; if (SrClassInited(bad, n, s) != -1 || g_srInitFaults != f0 + 1) fails++;
+  g_srInitYes = g_srInitNo = g_srInitUnknown = g_srInitFaults = 0;
+  return fails;
+}
+
 // Self-check: a hand-built RefPack stream (literal run, overlapping back copy, stop code with a literal) and two damaged
 // copies; with a file name on the command line also that package's script stream, logged as size and CRC-32 so that
 // tools/stream-reader-check.ts can compare it with its own decoder. Returns the failed count.
@@ -114,6 +200,7 @@ static int SrSelfCheck(const char* file) {
   BYTE bad[sizeof kVec]; memcpy(bad, kVec, sizeof kVec); bad[11] = 0x20;   // back copy before the start
   checks++; o = RefPack(bad, sizeof bad, &got); if (o) { fails++; free(o); }
   checks++; o = RefPack(kVec, sizeof kVec - 1, &got); if (o) { fails++; free(o); } // truncated
+  fails += SrInitSelfCheck(&checks);
   if (file && *file) {
     char path[MAX_PATH]; strncpy(path, file + (*file == '"'), MAX_PATH - 1); path[MAX_PATH - 1] = 0; // rundll32 keeps the quotes
     for (char* q = path + strlen(path); q > path && (q[-1] == '"' || q[-1] == ' '); ) *--q = 0;
@@ -155,10 +242,13 @@ static void SrDrop() {
 }
 
 static int __cdecl IcOwnReader(int what) {
-  switch (what) { case 0: return g_loaderA ? g_ownReader : 0; case 1: return g_srBudgetUs; case 2: return g_srK; case 3: return g_laVerbose; case 4: return la.saving ? 1 : 0; case 5: return g_srInit ? 1 : 0; }
+  switch (what) { case 0: return g_loaderA ? g_ownReader : 0; case 1: return g_srBudgetUs; case 2: return g_srK; case 3: return g_laVerbose; case 4: return la.saving ? 1 : 0; case 5: return g_srInit ? 1 : 0; case 6: return g_srCtorRules; case 7: return g_srInitYes; case 8: return g_srInitNo; case 9: return g_srInitUnknown; case 10: return g_srInitFaults; }
   return -1;
 }
 static int __cdecl IcLoadAState() { return la.state; }
+// ClassInited(type handle, name, namespace): 1 ran, 0 not yet, -1 unknown; only at CtorRules=5 (else -1, which the script half
+// treats as not run). Counted, summarised by OwnReader(7..10) for the script half's summary line.
+static int __cdecl IcClassInited(const BYTE* type, const BYTE* name, const BYTE* ns) { return g_srCtorRules >= 5 ? SrClassInited(type, name, ns) : -1; }
 // a MonoArray of bytes: data at +16 (sims3-modernization autshadow-run.cpp); the length comes from the script half
 static int __cdecl IcScriptStream(BYTE* arr, int cap) {
   int r = kSrCopy;
