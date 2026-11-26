@@ -24,6 +24,11 @@ static class SeedTest
         Sidecar();
         Versions();
         Repair();
+        Looks();
+        Evict();
+        FarAndShadow();
+        SaveAudit();
+        Virtual();
         Console.WriteLine("seedsims selftest: " + (sFails == 0 ? "PASS" : "FAIL") + " (" + sChecks + " checks, " + sFails + " failed)");
         return sFails == 0 ? 0 : 1;
     }
@@ -251,5 +256,155 @@ static class SeedTest
         Check(SeedCore.Resolve(f, "SunsetValley", 5000, 150, 77, out st) == "ok" && st.Seed == WS, "no-mod load without save: seed kept");
         Check(SeedCore.Resolve(f, "SunsetValley", 9000, 150, 77, out st) == "stale" && st.Seed == WS, "no-mod save: stale, seed kept");
         Check(SeedCore.Resolve("garbage\n", "SunsetValley", 9000, 150, 77, out st) == "bad" && st.Seed == 77, "only a lost or broken file draws a new seed");
+    }
+
+    // ---- P2: looks pool (SeedRules) ----
+    static SeedRules.Pool FullPool(int n)
+    {
+        SeedRules.Pool p = new SeedRules.Pool();
+        p.Pg = 1; p.Type = 0x12345678; p.Group = 0;
+        for (int k = 0; k < SeedRules.kBuckets; k++) { p.Count[k] = n; p.Cats[k] = k < 4 ? 1 : 31; }
+        return p;
+    }
+
+    static void Looks()
+    {
+        // golden instances shared with tools/looks-pool.ts (its self-check holds the same two values)
+        Check(SeedCore.Hex16(SeedRules.PoolInstance(1, 3, 7, 0)) == "09d39d2bb54aaf70", "pool instance golden (" + SeedCore.Hex16(SeedRules.PoolInstance(1, 3, 7, 0)) + ")");
+        Check(SeedCore.Hex16(SeedRules.IndexInstance(1)) == "2c1e61e524b42380", "index instance golden (" + SeedCore.Hex16(SeedRules.IndexInstance(1)) + ")");
+        Dictionary<ulong, bool> seen = new Dictionary<ulong, bool>();
+        for (int b = 0; b < SeedRules.kBuckets; b++) for (int i = 0; i < 40; i++) for (int c = 0; c < 5; c++) seen[SeedRules.PoolInstance(1, b, i, c)] = true;
+        Check(seen.Count == SeedRules.kBuckets * 40 * 5, "pool instances distinct");
+        Check(SeedRules.PoolInstance(1, 0, 0, 0) != SeedRules.PoolInstance(2, 0, 0, 0), "pg is in the pool key");
+        SeedRules.Pool p = FullPool(37);
+        string why;
+        SeedRules.Pool q = SeedRules.ParseIndex(SeedRules.FormatIndex(p), 1, out why);
+        Check(q != null && why == null && q.Type == p.Type && q.Count[13] == 37 && q.Cats[0] == 1 && q.Cats[13] == 31, "index round trip");
+        Check(q != null && q.Hash == SeedCore.Fnv(SeedRules.FormatIndex(p), SeedCore.kFnvBasis), "index hash over the canonical text");
+        Check(SeedRules.ParseIndex(SeedRules.FormatIndex(p), 2, out why) == null && why.StartsWith("pg"), "index of another pg refused");
+        Check(SeedRules.ParseIndex(null, 1, out why) == null && why == "no index", "no index: no pool");
+        string t = SeedRules.FormatIndex(p);
+        Check(SeedRules.ParseIndex(t.Replace("b13 37 31\n", ""), 1, out why) == null && why == "buckets missing", "bucket missing refused");
+        Check(SeedRules.ParseIndex(t.Replace("b13 37 31", "b13 999 31"), 1, out why) == null, "bucket over the cap refused");
+        Check(SeedRules.ParseIndex(t.Replace("b13 37 31", "b12 37 31"), 1, out why) == null, "bucket twice refused");
+        Check(SeedRules.ParseIndex(t.Replace("atlas-looks 1", "atlas-looks 2"), 1, out why) == null && why.StartsWith("index version"), "newer index refused");
+        Check(SeedRules.ParseIndex(t.Replace("\n", "\r\n"), 1, out why) != null, "CRLF index read");
+        // pick: deterministic, inside the bucket, every looks value lands; empty bucket = no create
+        for (int looks = 0; looks < SeedCore.kLooksPool; looks++)
+        {
+            int i = SeedRules.Pick(p, 4, 1, looks);
+            Check(i >= 0 && i < 37 && i == looks % 37, "pick in bucket");
+        }
+        p.Count[SeedRules.Bucket(6, 0)] = 0;
+        Check(SeedRules.Pick(p, 6, 0, 5) == -1, "empty bucket: -1 (never EA's random CAS)");
+        // every generated member maps to a bucket of the 14
+        for (ulong lot = 1; lot < 200; lot++)
+            foreach (SeedCore.Member m in SeedCore.Generate(WS, lot, 40 * D, 1).Members)
+                Check(SeedRules.Bucket(m.Stage, m.Gender) >= 0 && SeedRules.Bucket(m.Stage, m.Gender) < SeedRules.kBuckets, "member bucket");
+    }
+
+    // ---- P3: the evict test ----
+    static SeedRules.Facts Clean(SeedCore.Household h)
+    {
+        SeedRules.Facts f = new SeedRules.Facts();
+        f.Funds = h.Funds; f.Observed = SeedRules.SpecLines(h);
+        return f;
+    }
+
+    static void Evict()
+    {
+        SeedCore.Household h = null;
+        for (ulong lot = 42; h == null; lot++) { SeedCore.Household x = SeedCore.Generate(WS, lot, 40 * D, 1); if (x.Members.Count >= 2) h = x; }
+        Check(SeedRules.Verdict(Clean(h), h) == null, "untouched household: evict");
+        // household rule first: each alone promotes, whatever else holds
+        SeedRules.Facts f;
+        f = Clean(h); f.Household = true; Check(SeedRules.Verdict(f, h) == "household", "household member: promote");
+        f = Clean(h); f.EverHousehold = true; Check(SeedRules.Verdict(f, h) == "household", "was household once: promote");
+        f = Clean(h); f.Selected = true; Check(SeedRules.Verdict(f, h) == "selected", "selected: promote");
+        f = Clean(h); f.Unknown = true; Check(SeedRules.Verdict(f, h) == "unknown", "unknown scope: promote");
+        f = Clean(h); f.Unknown = true; f.Household = true; Check(SeedRules.Verdict(f, h) == "household", "household wins over unknown");
+        Check(SeedRules.Verdict(null, h) == "unknown" && SeedRules.Verdict(Clean(h), null) == "unknown", "no facts or no spec: promote");
+        f = Clean(h); f.OutsideRelations = 1; Check(SeedRules.Verdict(f, h) == "relation", "any outside relationship: promote");
+        f = Clean(h); f.InboundRefs = 1; Check(SeedRules.Verdict(f, h) == "inbound", "inbound reference: promote");
+        f = Clean(h); f.MiniProtected = true; Check(SeedRules.Verdict(f, h) == "mini", "protected mini record (L1): promote");
+        f = Clean(h); f.Occult = true; Check(SeedRules.Verdict(f, h) == "occult", "occult: promote");
+        f = Clean(h); f.Pregnant = true; Check(SeedRules.Verdict(f, h) == "pregnant", "pregnant: promote");
+        f = Clean(h); f.Funds = -1; Check(SeedRules.Verdict(f, h) == "funds", "funds unknown: promote");
+        f = Clean(h); f.Funds = h.Funds * 3; Check(SeedRules.Verdict(f, h) == "funds", "funds out of band: promote");
+        f = Clean(h); f.Funds = h.Funds / 2; Check(SeedRules.Verdict(f, h) == null, "funds at the band edge: evict");
+        f = Clean(h); f.Observed = null; Check(SeedRules.Verdict(f, h) == "unread", "unread members: promote");
+        f = Clean(h); f.Observed.RemoveAt(0); Check(SeedRules.Verdict(f, h) == "members", "a member gone: promote");
+        f = Clean(h); f.Observed.Add("1 X Y Adult M  None"); f.Observed.Sort(StringComparer.Ordinal); Check(SeedRules.Verdict(f, h) == "members", "a member joined: promote");
+        f = Clean(h); f.Observed[0] = f.Observed[0] + "x"; Check(SeedRules.Verdict(f, h) == "durable", "a durable field changed: promote");
+        // MemberLine: trait order does not matter, names are case-exact
+        string a = SeedRules.MemberLine(3, "A", "B", "Adult", true, new List<string> { "Neat", "Brave" }, "None");
+        string b = SeedRules.MemberLine(3, "A", "B", "Adult", true, new List<string> { "Brave", "Neat" }, "None");
+        Check(a == b, "trait order free");
+        Check(a != SeedRules.MemberLine(3, "a", "B", "Adult", true, new List<string> { "Brave", "Neat" }, "None"), "names exact");
+        Check(a != SeedRules.MemberLine(3, "A", "B", "Adult", false, new List<string> { "Brave", "Neat" }, "None"), "gender in the line");
+        // verdict names are the counter names, all distinct
+        Dictionary<string, bool> v = new Dictionary<string, bool>();
+        foreach (string s in SeedRules.kVerdicts) v[s] = true;
+        Check(v.Count == SeedRules.kVerdicts.Length && v.ContainsKey("household") && v.ContainsKey("durable"), "verdict names");
+        // spec lines of many households: one per living member, sorted
+        for (ulong lot = 1; lot < 100; lot++)
+        {
+            SeedCore.Household x = SeedCore.Generate(WS, lot, 33 * D, 1);
+            List<string> l = SeedRules.SpecLines(x);
+            Check(l.Count == x.Members.Count, "spec line per member");
+            for (int i = 1; i < l.Count; i++) Check(string.CompareOrdinal(l[i - 1], l[i]) <= 0, "spec lines sorted");
+            Check(SeedRules.Verdict(Clean(x), x) == null, "clean generated household evicts");
+        }
+    }
+
+    // ---- P3: far test and shadow pick ----
+    static void FarAndShadow()
+    {
+        Check(SeedRules.IsFar(300, 300, 200), "far from both");
+        Check(!SeedRules.IsFar(150, 300, 200), "near a household Sim: kept");
+        Check(!SeedRules.IsFar(300, 150, 200), "near the camera: kept");
+        Check(!SeedRules.IsFar(-1, 300, 200) && !SeedRules.IsFar(300, -1, 200), "distance unknown: near (kept)");
+        Check(!SeedRules.IsFar(200, 300, 200), "on the band: near");
+        List<ulong> lots = new List<ulong> { 5, 3, 9, 4 };
+        List<float> d = new List<float> { 450, 900, 900, 100 };
+        Check(SeedRules.ShadowPick(lots, d, 400) == 1, "farthest, ties by lot id");
+        Check(SeedRules.ShadowPick(lots, d, 1000) == -1, "none past the minimum");
+        Check(SeedRules.ShadowPick(new List<ulong>(), new List<float>(), 0) == -1, "no slots");
+    }
+
+    // ---- P4: save gate and relationship audit ----
+    static void SaveAudit()
+    {
+        string why;
+        Check(SeedRules.Gate(false, 0, 0, out why) == SeedRules.kAllow && why == null, "clean save allowed");
+        Check(SeedRules.Gate(false, 1, 0, out why) == SeedRules.kRefuseCode && why == "evict-pending 1", "evict pending (C6): normal save refused");
+        Check(SeedRules.Gate(false, 0, 2, out why) == SeedRules.kRefuseCode && why == "sim-outside-world 2", "household Sim outside the world (N1): refused");
+        Check(SeedRules.Gate(true, 1, 2, out why) == SeedRules.kAllow && why != null, "travel save cannot be refused: allowed, reason kept for the count");
+        Check(SeedRules.kRefuseCode == 4281420, "refuse code is SaveBracket.kRefuseCode");
+        Check(SeedRules.RelationAction(true, true, true) == SeedRules.kRelKeep, "other side in the save: keep");
+        Check(SeedRules.RelationAction(false, true, true) == SeedRules.kRelPromote, "generated, slot free: promote");
+        Check(SeedRules.RelationAction(false, true, false) == SeedRules.kRelStrip, "generated, no slot: strip (last resort)");
+        Check(SeedRules.RelationAction(false, false, true) == SeedRules.kRelStrip, "not generated and not in the save: strip");
+    }
+
+    // ---- P4: virtual record ----
+    static void Virtual()
+    {
+        List<ulong> slots = new List<ulong>();
+        for (ulong l = 100; l < 140; l++) slots.Add(l);
+        int found = 0;
+        foreach (ulong l in slots)
+            foreach (SeedCore.Member m in SeedCore.Generate(WS, l, 50 * D, 1).Members)
+            {
+                ulong lot;
+                SeedCore.Member v = SeedRules.FindVirtual(WS, slots, 50 * D, 1, m.Id, out lot);
+                Check(v != null && lot == l && v.Slot == m.Slot, "virtual id found on its lot");
+                found++;
+            }
+        Check(found > 40, "virtual members to look up");
+        ulong lot2;
+        Check(SeedRules.FindVirtual(WS, slots, 50 * D, 1, 0x1000UL, out lot2) == null && lot2 == 0, "EA id (bit 0 clear): never ours");
+        Check(SeedRules.FindVirtual(WS, slots, 50 * D, 1, 0x1001UL, out lot2) == null, "unknown generated id: none");
+        Check(SeedRules.FindVirtual(WS, new List<ulong>(), 50 * D, 1, 0x1001UL, out lot2) == null, "no slots: none");
     }
 }

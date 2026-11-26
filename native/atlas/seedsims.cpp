@@ -1,6 +1,8 @@
-// Native half of seed-only far Sims, phase P1 (sims-3-modernization docs/361 §6.1). Reads [Regions] SeedSims and Verbose
+// Native half of seed-only far Sims, phases P1-P4 (sims-3-modernization docs/361 §6.1). Reads [Regions] SeedSims, Verbose,
+// SeedLooksBake, SeedShadow and SeedSave (P2-P4, default 0, read back only; the script half acts on them)
 // from atlas.ini and, only with SeedSims=1, registers the internal calls of the script half (mods/atlas/src/SeedSims.cs):
-//   Atlas.SeedNative::Switch(string)        -> SeedSims, Verbose or Version as read back; -1 unknown name
+//   Atlas.SeedNative::Switch(string)        -> SeedSims, Verbose, SeedLooksBake, SeedShadow, SeedSave or Version as read
+//                                              back; -1 unknown name
 //   Atlas.SeedNative::Log(string)           -> one line in atlas.log
 //   Atlas.SeedNative::ReadLen(string key)   -> reads <Documents>\Electronic Arts\The Sims 3\ts3native\atlas\<key>.seed.jsonl
 //                                              into a buffer: length, -1 no file, -2 refused (key, size, read error)
@@ -22,14 +24,14 @@
 #include "atlas_mem.h"
 #include "atlas_icall.h"
 
-#define SD_VERSION 1
+#define SD_VERSION 2  // 2: P2-P4 switches
 extern const int g_verSeed = SD_VERSION;  // atlas.cpp start line
 
 static const DWORD kSdHostStamp = 0x52DEC247, kSdHostSize = 0x00E5A000;  // TS3W.exe Steam 1.67
 static const int kSdMaxFile = 65536;                                      // SeedCore.kMaxFileBytes
 
 static wchar_t g_sdDir[MAX_PATH], g_sdRoot[MAX_PATH];
-static int g_sdOn, g_sdVerbose, g_sdLen;
+static int g_sdOn, g_sdVerbose, g_sdLen, g_sdBake, g_sdShadow, g_sdSave;
 static char g_sdBuf[kSdMaxFile];
 
 static void SdLog(const char* fmt, ...) {
@@ -89,6 +91,9 @@ static int __cdecl IcSdSwitch(const void* name) {
   char s[64]; SdStr(name, s, sizeof s);
   if (!strcmp(s, "SeedSims")) return g_sdOn;
   if (!strcmp(s, "Verbose")) return g_sdVerbose;
+  if (!strcmp(s, "SeedLooksBake")) return g_sdBake;
+  if (!strcmp(s, "SeedShadow")) return g_sdShadow;
+  if (!strcmp(s, "SeedSave")) return g_sdSave;
   if (!strcmp(s, "Version")) return SD_VERSION;
   return -1;
 }
@@ -155,6 +160,9 @@ static DWORD WINAPI SdBoot(LPVOID) {
   wchar_t ini[MAX_PATH]; _snwprintf(ini, MAX_PATH, L"%satlas.ini", g_sdDir); ini[MAX_PATH - 1] = 0;
   g_sdOn = (int)GetPrivateProfileIntW(L"Regions", L"SeedSims", 0, ini);
   g_sdVerbose = (int)GetPrivateProfileIntW(L"Regions", L"Verbose", 0, ini);
+  g_sdBake = (int)GetPrivateProfileIntW(L"Regions", L"SeedLooksBake", 0, ini);
+  g_sdShadow = (int)GetPrivateProfileIntW(L"Regions", L"SeedShadow", 0, ini);
+  g_sdSave = (int)GetPrivateProfileIntW(L"Regions", L"SeedSave", 0, ini);
   if (g_sdOn != 1) { SdLog("atlas:seed off (SeedSims=%d)", g_sdOn); return 0; }
   const BYTE* img = (const BYTE*)GetModuleHandleA(NULL);
   const BYTE* nt = img + *(const LONG*)(img + 0x3C);
@@ -167,6 +175,7 @@ static DWORD WINAPI SdBoot(LPVOID) {
     { "Atlas.SeedNative::Clean", (const void*)IcSdClean } };
   if (!AtlasIcallsAdd(kIcGroupSeed, "seed", kIcs, 7)) { SdLog("atlas:seed SKIP internal calls not registered"); return 0; }
   SdLog("atlas:seed native %d on (SeedSims=1, Verbose=%d), 7 internal calls registered, folder %s", SD_VERSION, g_sdVerbose, SdRoot() ? "ok" : "MISSING");
+  SdLog("atlas:seed native switches SeedLooksBake=%d SeedShadow=%d SeedSave=%d", g_sdBake, g_sdShadow, g_sdSave);
   return 0;
 }
 

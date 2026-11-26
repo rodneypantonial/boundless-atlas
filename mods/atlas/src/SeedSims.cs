@@ -1,7 +1,12 @@
-// Game half of seed-only far Sims, phase P1 (sims-3-modernization docs/361 §6.1): with [Regions] SeedSims=1 in atlas.ini,
+// Game half of seed-only far Sims, phases P1-P4 (sims-3-modernization docs/361 §6.1; Atlas docs/048): with [Regions] SeedSims=1 in atlas.ini,
 // at every world load it reads the world's seed from the sidecar (or draws a new one), runs G over every lot EA holds
 // empty and logs the population hash; after every EA save it writes the sidecar (seed, pg, stamp, hash). It creates,
-// changes and removes nothing in the game: P1 is the generator and its file only. Household objects come in P3.
+// changes and removes nothing in the game: P1 is the generator and its file only. P2-P4 (each its own switch, default 0,
+// each needing SeedSims=1): SeedLooksBake=1 lets the harness bake the looks pool (SeedLooks), SeedShadow=1 lets the
+// harness create a generated household on the farthest free slot (Shadow) and runs the hourly go-far pass (evict or
+// promote, SeedHouse), SeedSave=1 adds the save gate (order 40: an evict still pending or a household Sim outside the
+// world refuses a normal save) and the pre-save audit (transient households promoted, no relationship to a generated id
+// outside the save). Born-paged far lots (docs/036) join the slot list as virtual only: never created, found by Virtual.
 //
 // Household rule: the active household's home and properties are never slots, and with the active household unknown no
 // lot is (unknown = household). A lot with an EA household, or whose planned ids meet an EA Sim, is left to EA.
@@ -19,6 +24,7 @@ using System.Collections.Generic;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Text;
+using Sims3.Gameplay;
 using Sims3.Gameplay.Actors;
 using Sims3.Gameplay.CAS;
 using Sims3.Gameplay.Core;
@@ -46,7 +52,11 @@ namespace Atlas
 
     public static class SeedSims
     {
-        public const string kVersion = "0.1.0-seed1";
+        public const string kVersion = "0.2.0-seed2";
+        public const float kFarBand = 200f;  // m: docs/322 middle band; past it from every household Sim and the camera = far
+        static int sShadow, sSave, sBake;   // P3, P4, P2 bake switches as read back (-1 = asi without them)
+        static List<ulong> sSlots = new List<ulong>(), sBorn = new List<ulong>();
+        static int cShadow, cFindMiss;
         static int sState;          // 0 not tried, 1 on, -1 off
         static int sVerbose;
         static string sBracket = "not tried";
@@ -65,7 +75,7 @@ namespace Atlas
             World.OnWorldQuitEventHandler += delegate { OnQuit(); };
         }
 
-        static void Say(string line) { if (AtlasNative.Has(AtlasNative.kSeed)) { try { SeedNative.Log(line); } catch (Exception) { } } }
+        public static void Say(string line) { if (AtlasNative.Has(AtlasNative.kSeed)) { try { SeedNative.Log(line); } catch (Exception) { } } }
 
         static bool On()
         {
@@ -74,15 +84,27 @@ namespace Atlas
             sState = -1;
             int sw, native;
             if (!AtlasNative.Has(AtlasNative.kSeed)) return false; // never call a missing internal call (AtlasNative.cs)
-            try { sw = SeedNative.Switch("SeedSims"); sVerbose = SeedNative.Switch("Verbose"); native = SeedNative.Switch("Version"); }
+            try
+            {
+                sw = SeedNative.Switch("SeedSims"); sVerbose = SeedNative.Switch("Verbose"); native = SeedNative.Switch("Version");
+                sShadow = SeedNative.Switch("SeedShadow"); sSave = SeedNative.Switch("SeedSave"); sBake = SeedNative.Switch("SeedLooksBake");
+            }
             catch (Exception) { return false; }  // asi without seedsims.cpp, or SeedSims=0: nothing registered
             if (sw != 1) return false;
             string bad = SeedCore.SelfCheck();
             if (bad != null) { Say("atlas:seed self-check FAIL " + bad + ": feature off"); return false; }
-            sBracket = SaveBracket.Register("seed", 40, null, delegate(object token, string kind, uint result) { SavePost(kind, result); }) ?? "ok";
+            SaveBracket.PreHandler pre = null;
+            if (sSave == 1)
+            {
+                pre = delegate(string kind, bool travelling) { try { SeedHouse.PreSave(); } catch (Exception e) { cErrors++; Say("atlas:seed ERROR P4 pre-save: " + e.GetType().Name + " " + e.Message); } return null; };
+                string g = SaveBracket.RegisterGate("seed", 40, delegate(string kind, LoadSaveFileInfo info, bool travelling) { return SeedHouse.Gate(kind != "save"); });
+                if (g != null) { Say("atlas:seed SeedSave gate refused (" + g + "): feature off"); return false; }
+            }
+            sBracket = SaveBracket.Register("seed", 40, pre, delegate(object token, string kind, uint result) { SavePost(kind, result); }) ?? "ok";
+            if (sShadow == 1) AlarmManager.Global.AddAlarmRepeating(1f, TimeUnit.Hours, FarPass, 1f, TimeUnit.Hours, "Atlas seed far pass", AlarmType.NeverPersisted, null);
             sState = 1;
             Say("atlas:seed on " + kVersion + " (SeedSims=1, Verbose=" + sVerbose + "), native " + native + ", pg newest " + SeedCore.kPgNewest
-                + ", self-check PASS, save bracket " + sBracket);
+                + ", self-check PASS, save bracket " + sBracket + ", looksBake=" + sBake + " shadow=" + sShadow + " save=" + sSave);
             return true;
         }
 
@@ -125,6 +147,9 @@ namespace Atlas
                 Say("atlas:seed gen world=" + sWorld + " pg=" + st.Pg + " t=" + ticks + " lots=" + c.Lots.Count + " members=" + c.Members
                     + " skip household=" + c.Household + " ea=" + c.Ea + " collide=" + c.Collide + " notResidential=" + c.NotResidential
                     + " hash=" + SeedCore.Hex16(c.Hash) + (c.Refused != null ? " refused=" + c.Refused : ""));
+                sSlots = c.Refused == null ? c.Lots : new List<ulong>();
+                sBorn = BornSlots();
+                if (sShadow == 1 || sBake == 1) Say("atlas:seed looks pool pg=" + st.Pg + " " + SeedLooks.Open(st.Pg) + (sBorn.Count > 0 ? ", born-paged virtual slots=" + sBorn.Count : ""));
                 if (sStatus == "ok" && st.Hash != 0 && c.Refused == null)
                 {
                     if (st.Hash == c.Hash && st.Lots == c.Lots.Count) { cMatch++; Say("atlas:seed regen match world=" + sWorld + " lots=" + c.Lots.Count + " hash=" + SeedCore.Hex16(c.Hash)); }
@@ -142,6 +167,9 @@ namespace Atlas
             r["hash"] = SeedCore.Hex16(sHash); r["loads"] = cLoads; r["match"] = cMatch; r["mismatch"] = cMismatch; r["writes"] = cWrites;
             r["writeFail"] = cWriteFail; r["collide"] = cCollide; r["errors"] = cErrors;
             r["seed"] = sCur != null ? SeedCore.Hex16(sCur.Seed) : ""; r["reseed"] = cReseed; r["keyChanged"] = cKeyChanged; r["stale"] = cStale;
+            r["shadowSwitch"] = sShadow; r["saveSwitch"] = sSave; r["bakeSwitch"] = sBake; r["looks"] = SeedLooks.Status(); r["looksMiss"] = SeedLooks.OutfitMisses;
+            r["shadow"] = cShadow; r["slots"] = sSlots.Count; r["born"] = sBorn.Count; r["findMiss"] = cFindMiss;
+            SeedHouse.Fill(r);
             return r;
         }
 
@@ -168,8 +196,83 @@ namespace Atlas
             if (sState != 1) return;
             Say("atlas:seed counters loads=" + cLoads + " gens=" + cGens + " writes=" + cWrites + " writeFail=" + cWriteFail + " missing=" + cMissing
                 + " stale=" + cStale + " bad=" + cBad + " version=" + cVersion + " pgnew=" + cPgNew + " household=" + cHousehold + " ea=" + cEa
-                + " collide=" + cCollide + " reseed=" + cReseed + " keyChanged=" + cKeyChanged + " match=" + cMatch + " mismatch=" + cMismatch + " errors=" + cErrors);
+                + " collide=" + cCollide + " reseed=" + cReseed + " keyChanged=" + cKeyChanged + " match=" + cMatch + " mismatch=" + cMismatch + " errors=" + cErrors
+                + " shadow=" + cShadow + " findMiss=" + cFindMiss + " " + SeedHouse.Counters() + " " + SeedLooks.Counters());
             sCur = null;
+            SeedHouse.Quit(); SeedLooks.Quit(); sSlots = new List<ulong>(); sBorn = new List<ulong>();
+        }
+
+        // switch read back for SeedLooks (1 = on); an asi without the name answers -1 = off
+        public static bool Switch(string name)
+        {
+            if (sState != 1) return false;
+            if (name == "SeedLooksBake") return sBake == 1;
+            if (name == "SeedShadow") return sShadow == 1;
+            if (name == "SeedSave") return sSave == 1;
+            return false;
+        }
+
+        static void FarPass()
+        {
+            if (sState != 1 || sShadow != 1 || !GameStates.IsLiveState || GameStates.IsGameShuttingDown) return;  // never in CAS, build or menus
+            try { SeedHouse.Pass(kFarBand); } catch (Exception e) { cErrors++; Say("atlas:seed ERROR P3 pass: " + e.GetType().Name + " " + e.Message); }
+        }
+
+        // P4 join: lots born paged (docs/036, skipped at birth) are slots that are never created, only answered by Virtual
+        static List<ulong> BornSlots()
+        {
+            List<ulong> r = new List<ulong>();
+            if (!AtlasNative.Has(AtlasNative.kBorn)) return r;
+            try { int n = Native.BornCount(); for (int i = 0; i < n; i++) r.Add(Native.BornId(i)); } catch (Exception) { r.Clear(); }
+            return r;
+        }
+
+        // harness (P3 shadow, docs/361 §6.1): one generated household on the free slot farthest from the household's home
+        // (at least 2 x kFarBand), created from G at this tick; live = 1 instantiates the members on the lot. Returns State().
+        public static Dictionary<string, object> Shadow(int live)
+        {
+            if (!On() || sShadow != 1 || sCur == null) { Say("atlas:seed shadow refused: " + (sShadow != 1 ? "SeedShadow=0" : "no world state")); return State(); }
+            Household act = Household.ActiveHousehold;
+            if (act == null || act.LotHome == null) { Say("atlas:seed shadow refused: active household unknown"); return State(); }
+            Vector3 home = act.LotHome.Position;
+            List<ulong> lots = new List<ulong>(); List<float> dist = new List<float>();
+            foreach (ulong id in sSlots)
+            {
+                Lot l = LotManager.GetLot(id);
+                if (l == null || l.Household != null) continue;
+                float dx = l.Position.x - home.x, dz = l.Position.z - home.z;
+                lots.Add(id); dist.Add((float)Math.Sqrt(dx * dx + dz * dz));
+            }
+            int pick = SeedRules.ShadowPick(lots, dist, 2 * kFarBand);
+            if (pick < 0) { Say("atlas:seed shadow refused: no free slot " + (2 * kFarBand) + " m from the household's home (slots " + lots.Count + ")"); return State(); }
+            SeedCore.Household spec = SeedCore.Generate(sCur.Seed, lots[pick], SimClock.CurrentTicks, sCur.Pg);
+            Household h;
+            ulong begin = SafeMicros();
+            string why = SeedHouse.Create(spec, sCur.Seed, LotManager.GetLot(lots[pick]), live == 1, out h);
+            ulong us = begin != 0 ? SafeMicros() - begin : 0;
+            if (why == null) cShadow++;
+            Say("atlas:seed shadow lot=" + lots[pick] + " dist=" + (int)dist[pick] + " members=" + spec.Members.Count + " live=" + live
+                + (why == null ? " created household=" + h.HouseholdId + " us=" + us : " FAIL " + why));
+            return State();
+        }
+
+        static ulong SafeMicros() { if (!AtlasNative.Has(AtlasNative.kP1)) return 0; try { return Native.Micros(); } catch (Exception) { return 0; } }
+
+        // harness (C5): evicted objects still alive after a full collection (seedEvictLeft, must be 0)
+        public static int Leak() { int n = SeedHouse.LeakCheck(); Say("atlas:seed leak check evictLeft=" + n + " pending=" + SeedHouse.Pending()); return n; }
+
+        // P4 virtual record: the generated member an id names in this world now ("" = none). The SimDescription.Find miss
+        // hook of docs/359 calls this once that build is in; seedFindMiss counts hits (must stay 0, docs/361 §3).
+        public static string Virtual(ulong id)
+        {
+            if (sState != 1 || sCur == null) return "";
+            List<ulong> all = new List<ulong>(sSlots); all.AddRange(sBorn);
+            ulong lot;
+            SeedCore.Member m = SeedRules.FindVirtual(sCur.Seed, all, SimClock.CurrentTicks, sCur.Pg, id, out lot);
+            if (m == null) return "";
+            cFindMiss++;
+            Say("atlas:seed virtual id=" + SeedCore.Hex16(id) + " lot=" + lot + " slot=" + m.Slot);
+            return "lot=" + lot + " slot=" + m.Slot + " born=" + (sBorn.Contains(lot) ? 1 : 0);
         }
 
         static int DescriptionCount()
