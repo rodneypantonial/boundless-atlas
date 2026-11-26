@@ -3,18 +3,18 @@
 //   Atlas.FreezeNative::Switch(string) -> the value read back for FreezeLeftBehind, Verbose or Version
 //   Atlas.FreezeNative::Log(string)    -> one line in atlas.log
 // Everything else is managed. With the switch off nothing is registered, the script half's first call throws and it
-// stays off (no method is swapped).
+// stays off (no method is swapped): it asks AtlasNative.Has(4) first, so it never calls a missing one.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <stdio.h>
 #include <stdarg.h>
 #include <wchar.h>
+#include "atlas_icall.h"
 
 #define FZ_VERSION 1
 extern const int g_verFz = FZ_VERSION;  // atlas.cpp start line
 
 static const DWORD kFzHostStamp = 0x52DEC247, kFzHostSize = 0x00E5A000;  // TS3W.exe Steam 1.67 (same as pagedlots.cpp)
-static const DWORD kFzScriptHostPP = 0x011EE514, aFzAddIcall = 0x00E82550;
 
 static wchar_t g_fzDir[MAX_PATH];
 static int g_fzOn, g_fzVerbose;
@@ -62,18 +62,11 @@ static DWORD WINAPI FzBoot(LPVOID) {
   const BYTE* nt = img + *(const LONG*)(img + 0x3C);
   DWORD stamp = *(const DWORD*)(nt + 8), size = *(const DWORD*)(nt + 0x50);
   if (stamp != kFzHostStamp || size != kFzHostSize) { FzLog("atlas:freeze SKIP not-steam-1.67 (link stamp 0x%08X, image size 0x%08X)", stamp, size); return 0; }
-  // the script half asks at tuning time: poll the script domain often so the calls exist before the tuning loader runs.
-  // Fail-safe when this thread loses the race: the script half's first Switch call throws MissingMethodException, Boot()
-  // catches it and the feature stays off (the retry at app start may fail the same way, Mono can keep the failed lookup
-  // in the call's wrapper): nothing is swapped, no hold is possible, and the queue's required startup line fails the job.
-  for (int i = 0; ; i++, Sleep(5)) {
-    DWORD host = *(DWORD*)(DWORD_PTR)kFzScriptHostPP;
-    if (host && FzReadable(host + 0xAC4, 4) && *(DWORD*)(DWORD_PTR)(host + 0xAC4)) break;
-    if (i == 120000) { FzLog("atlas:freeze SKIP no-script-host (600 s)"); return 0; }
-  }
-  typedef void(__cdecl* AddIcall)(const char*, const void*);
-  ((AddIcall)(DWORD_PTR)aFzAddIcall)("Atlas.FreezeNative::Switch", (const void*)IcFzSwitch);
-  ((AddIcall)(DWORD_PTR)aFzAddIcall)("Atlas.FreezeNative::Log", (const void*)IcFzLog);
+  // the script half asks at tuning time: AtlasIcallsAdd polls the script domain every 5 ms so the calls exist before the
+  // tuning loader runs. Fail-safe when this thread loses the race: the script half asks AtlasNative.Has(4) first, sees no
+  // flag and the feature stays off: nothing is swapped, no hold is possible, and the queue's required startup line fails.
+  static const AtlasIcall kIcs[] = { { "Atlas.FreezeNative::Switch", (const void*)IcFzSwitch }, { "Atlas.FreezeNative::Log", (const void*)IcFzLog } };
+  if (!AtlasIcallsAdd(kIcGroupFreeze, "freeze", kIcs, 2)) { FzLog("atlas:freeze SKIP internal calls not registered"); return 0; }
   FzLog("atlas:freeze native %d on (FreezeLeftBehind=1, Verbose=%d), 2 internal calls registered", FZ_VERSION, g_fzVerbose);
   return 0;
 }

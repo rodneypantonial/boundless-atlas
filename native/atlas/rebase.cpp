@@ -87,6 +87,7 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
+#include "atlas_icall.h"
 #include <malloc.h>
 
 #define RB_VERSION 4
@@ -1210,10 +1211,10 @@ static void SelfCheckP2(Item* objItems, int nObj, Item* shItems, int nSh, Item* 
 static const DWORD kHostStamp = 0x52DEC247, kHostSize = 0x00E5A000;
 static const DWORD kObjSvcPP = 0x011DC350, kTransformBitP = 0x011E9158, kPhysWorldPP = 0x011CF490, kWorldMgrPP = 0x011ECBC4;
 static const DWORD kCamSvcPP = 0x011E9400, kRoutingWorldPP = 0x011D9128, kClock = 0x011CDD48, kSimIdP = 0x011D8A8C, kMainIdP = 0x011D8A88;
-static const DWORD kLotVt = 0x01065268, kCamVt = 0x01045CF8, kChunkM = 0x01020C78, kRtLockCounter = 0x01021CF0, kHostPP = 0x011EE514;
+static const DWORD kLotVt = 0x01065268, kCamVt = 0x01045CF8, kChunkM = 0x01020C78, kRtLockCounter = 0x01021CF0;
 static const DWORD aDispatch = 0x007D98C0, aAddRef = 0x005044C0, aRelease = 0x00692720, aQuery = 0x007D9810;
 static const DWORD aPauseSet = 0x00594300, aPauseClear = 0x00594330, aReinsert = 0x00681E40, aLotMoved = 0x00AB8CF0;
-static const DWORD aLockEnter = 0x004E16F0, aLockLeave = 0x004E17B0, aAddIcall = 0x00E82550;
+static const DWORD aLockEnter = 0x004E16F0, aLockLeave = 0x004E17B0;
 static const DWORD kSomPP = 0x011D1CF8, kLocoPP = 0x011D9140, aFlood = 0x0066CE10;
 
 // every code byte below was read with capstone on the Steam 1.67 copy (2026-11-26); a differing byte = SKIP
@@ -1889,19 +1890,14 @@ static DWORD WINAPI Boot(LPVOID) {
         lh == 1 ? "on" : lh == 0 ? "SKIP shape" : "SKIP memory", gOk, (int)(sizeof kShapeGrid / sizeof kShapeGrid[0]), g_gridKeys,
         g_gridKeys && !g_gridShape ? ", off: shape" : "", r7, g_inferred);
   }
-  for (int i = 0; i < 1200; i++, Sleep(500)) {
-    DWORD host = RD(kHostPP);
-    if (host && Readable(host + 0xAC4, 4) && RD(host + 0xAC4)) break;
-    if (i == 1199) { Log("SKIP no script host in 600 s"); return 0; }
-  }
-  static const struct { const char* name; const void* fn; } kIcs[] = {
+  static const AtlasIcall kIcs[] = {
     { "Atlas.RebaseNative::Version", (const void*)IcVersion }, { "Atlas.RebaseNative::Log", (const void*)IcLog },
     { "Atlas.RebaseNative::Drain", (const void*)IcDrain }, { "Atlas.RebaseNative::Run", (const void*)IcRun },
     { "Atlas.RebaseNative::Damaged", (const void*)IcDamaged }, { "Atlas.RebaseNative::Slide", (const void*)IcSlide },
     { "Atlas.RebaseNative::Window", (const void*)IcWindow }, { "Atlas.RebaseNative::WindowSave", (const void*)IcWindowSave },
     { "Atlas.RebaseNative::WindowCheck", (const void*)IcWindowCheck } };
   const int nIc = (int)(sizeof kIcs / sizeof kIcs[0]);
-  for (int i = 0; i < nIc; i++) ((void(__cdecl*)(const char*, const void*))(DWORD_PTR)aAddIcall)(kIcs[i].name, kIcs[i].fn);
+  if (!AtlasIcallsAdd(kIcGroupRebase, "rebase", kIcs, nIc)) { Log("SKIP internal calls not registered"); return 0; }
   g_enabled = 1;
   Log("shape: %d/%d, entries behind a ts3native detour:%s", ok, kShapeN + 1, g_detoured[0] ? g_detoured : " none");
   Log("on (Enable=1, SliceMs=%d, FallbackMs=%d, Verbose=%d), version %d, shape %d/%d, %d internal calls registered", g_sliceMs, g_fallbackMs, g_verbose,
