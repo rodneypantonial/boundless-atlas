@@ -135,6 +135,12 @@ is a later goal, not a requirement of this plan.
 
 ## 3. B6 memory and streaming at 8192 m (all [inferred])
 
+> **Replaced 2026-11-26 by docs/011 §3.2.** The 8192 m world gets a content budget (two to three towns' worth,
+> world check rule) and a paint layer cap (three full layers) instead of streaming; the only streaming targets are
+> the imposter cap and far residents as `SimDescription` only. Height samples, water grid and routing stay
+> resident (213 MB). Terrain paging is dropped. A world filled like 16 towns is dropped as a goal. Paged lots
+> (docs/007) are a reserve, not a need. The table and bullets below are kept as the earlier estimate.
+
 | Item | 8192 m, resident | With paging |
 |---|---|---|
 | Height samples | 134 MB | 8.4 MB per 2048 m page near the camera and household; ~35-70 MB |
@@ -175,6 +181,10 @@ ray cost with 8 m leaves; water grid build at 4.2 M cells (its docs/100 §13); w
 
 **Total to a routed, thin 8192 m world (P0-P4): about 21-32 h of agent work, ~12-15 game jobs, 2-3 CAW runs.**
 P5 and P6 are days each and depend on docs/007 and the far-Sim work.
+
+Changed 2026-11-26 (docs/011): P5 becomes "imposter cap and far-Sim model on, content budget raised step by step
+from two towns' worth"; paged far lots are a reserve. P6 "all quarters filled" is dropped; the long-session and
+save matrix run on the budgeted world.
 
 **First package: P0.**
 

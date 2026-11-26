@@ -22,10 +22,12 @@ Resume point after a context reset. Standards: sims3-modernization (see AGENTS.m
 
 - CAW test harness, first slice built and run (docs/009, handoff docs/handoffs/caw-harness-1126.md): `tools/caw/` starts the CAW copy inside our own .NET host and runs JSON jobs with PASS / FAIL / VOID. Live: smoke, flat 4096 m create + 4 lots + save + reopen, and the stitched 4096 m world (sea 29, quadrant and seam numbers, screenshots) all PASS; peak address space 1.45-1.49 GB. **docs/005's one CAW run is done** (I-002-2 and I-002-3 verified; the paint read-back is left). This machine's game registration is broken for CAW (stale `Install Dir`, `Locale` `en_US`, no `ExePath`); the harness answers in its own process, a hand-started CAW will fail until the registration is repaired (Rodney's call). Size gate for players: proxy DLL design, no `CAW.exe` edit (docs/009 §7), not built.
 
+- Memory budget and streaming decision (docs/011, Rodney's rule 2026-11-26: stream only what is heavy): filled 4096 m needs two targets only (imposter and unnamed-core cap, far residents as `SimDescription` only); all objects stay resident there, so docs/007 P1-P6 are parked (reserve R1) and only its P0 census runs. 8192 m gets a content budget of two to three towns' worth and a paint cap of three layers; terrain stays resident; terrain paging and the 16-town fill are dropped. All numbers [inferred]; measurements M1-M5 of docs/011 §4 come first.
+
 ## Next tasks
 
 0. WS-0 stage A (docs/003 accepted): the heightmap generator (docs/003 §5 item 1), then his CAW build (WS-0c), then the world file check and ring report.
 1. CAW static analysis, pass 3 (docs/005 §8): ~~the 4096 m proof run~~ (done by the harness, docs/009 §4-5), file trace of a failing layer save, PNG loader and routing rebuild size tables, headless use of `Sims3.CSHost.World`. Passes 1 and 2 are done.
 2. CAW agent and test harness: first slice done (docs/009). Next (docs/009 §8): paint step and read-back, lots from a lot table (docs/004 `lots.csv`), routing rebuild at 4096 m, export step, the proxy DLL, a job queue; then world file checks and the game load job on the sims3-modernization + Apex baseline.
 3. CAW patch and fixes, behind switches, each with an automated check.
-4. Game world-size cap patches (docs/320 cap list), then streaming, after the sims3-modernization far-Sim and far-object work lands.
+4. Game world-size cap patches (docs/320 cap list). Streaming is limited to the docs/011 set: imposter cap (after its static read, M1) and far Sims from sims3-modernization; docs/007 P0 census as measurement; content budget and paint layer rule in the world check.

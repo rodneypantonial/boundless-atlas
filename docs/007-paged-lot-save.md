@@ -18,6 +18,14 @@ is quoted; addresses and short descriptions only.
 Tags: **[verified]** = read in the decompile or the decompiled scripts of our copy; **[inferred]**;
 **[measured]** = number from a sims3-modernization doc.
 
+> **Status changed 2026-11-26 (docs/011, stream only what is heavy):** at 4096 m all objects stay resident; this
+> design is the **reserve target R1**, built only if a filled 4096 m run measures under 800 MB largest free block
+> with the imposter cap and far Sims on. P0 (offline census) stays as a measurement. P1-P6 and P5b are parked; P7
+> (shell and imposter paging) and B5 (offline page writer) are dropped. If R1 is built it pages only far furniture
+> and leaf decor on an allow-list: a class with an inbound holder or a shared owned record stays resident instead
+> of getting a token, so only the `object` and `null` token kinds of §3 remain (`description` and `household`
+> are dropped, pending P0). The verdict table below is the state before this change.
+
 ## 0. Verdict
 
 **Feasible in stages, not proven. Worth building for 4096 m; not for 2048 m; 8192 m stays blocked by other work.**
