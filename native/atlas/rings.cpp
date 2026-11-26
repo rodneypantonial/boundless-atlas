@@ -790,6 +790,13 @@ static DWORD WINAPI Boot(LPVOID) {
   return 0;
 }
 
+// patch registry (atlas.cpp, docs/025 §6.1): the boot thread starts when the registry is released ([PagedLots] Oop=0:
+// in DllMain, as before; Oop=1: when the region store arms on the sim thread), never after a stand-down
+typedef bool (*AtlasInstallFn)();
+void AtlasPatchRegister(const char* name, AtlasInstallFn fn);
+bool AtlasStartBoot(LPTHREAD_START_ROUTINE fn);
+static bool RingsInstall() { return AtlasStartBoot(Boot); }
+
 static struct RingsStarter {
   RingsStarter() {
     InitializeCriticalSection(&g_cs);
@@ -802,7 +809,6 @@ static struct RingsStarter {
     const char* base = strrchr(exe, '\\'); base = base ? base + 1 : exe;
     strcpy(g_ini + n - 3, "ini");
     if (_stricmp(base, "TS3W.exe")) return;
-    HANDLE t = CreateThread(NULL, 0, Boot, NULL, 0, NULL);
-    if (t) CloseHandle(t);
+    AtlasPatchRegister("rings", RingsInstall);
   }
 } g_ringsStarter;

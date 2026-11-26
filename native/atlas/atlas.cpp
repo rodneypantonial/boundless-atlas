@@ -19,6 +19,15 @@
 // the scene manager is made (0xEC9CD0). A helper thread waits for the scene manager pointer at 0x11D1860, follows
 // [+8] -> [+0x2C] to the quadtree and logs its size (f32 at +0x30 / +0x34 / +0x38) and depth (int at +0x60) once. It
 // writes nothing to the game. The pointer chain is [inferred] until the first job shows a sane line.
+//
+// Patch registry (docs/025 §6.1): every part of atlas.asi that changes the game (code, data, internal calls) registers
+// its install with AtlasPatchRegister: physics root and W8192 (here), rings, freeze and rebase (their boot threads, from
+// their static starters, AtlasStartBoot) and loader A (pagedlots.cpp). [PagedLots] Oop=0: DllMain releases the registry
+// at once, so each install runs where it ran before (DllMain starts the boot threads, as the starters did; loader A on
+// the paged-lots thread). Oop=1: held until the region store arms on the sim thread (oop.cpp, AtlasPatchesApply; the
+// boot threads are then waited for, so their internal calls exist before the world loads), or never
+// (AtlasPatchesRefuse at a stand-down). The region store's own client (oop.cpp) and the P1 probe calls are not in it:
+// the store is what the gate decides, and every page-out / page-in asks the store's state (pagedlots.cpp).
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <stdio.h>
@@ -28,12 +37,15 @@
 // 0.<minor>.<patch>, no feature tag (docs/031 §5.2): main bumps <patch> once per merged branch. Each feature keeps
 // its own integer, all printed on the start line; queues read back the feature integer plus "atlas 0\.3\.\d+".
 #define ATLAS_VERSION "0.3.6"
-extern const int g_verP1, g_verLoadA, g_verW8192, g_verRings, g_verFz, g_verRb;  // pagedlots.cpp, loadera.inl,
-                                                                    // world8192.cpp, rings.cpp, freeze.cpp, rebase.cpp
+extern const int g_verP1, g_verLoadA, g_verW8192, g_verRings, g_verFz, g_verRb, g_verOop;  // pagedlots.cpp, loadera.inl,
+                                                                    // world8192.cpp, rings.cpp, freeze.cpp, rebase.cpp, oop.cpp
 
 void World8192Install(const char* ini, DWORD stamp);  // world8192.cpp
 
 static const DWORD kRootAddr = 0x00FEFBCC, kRootReader = 0x00682337; // reader: 2 opcode bytes, then the address
+// The physics world (verified 2026-11-26, capstone on Steam 1.67): set at 0x687397 when it is made, cleared at 0x686D94,
+// read by the getter 0x686A90. Non-null = the physics tree is built: its root size can no longer change.
+static const DWORD kPhysicsWorld = 0x011CF490;
 static const DWORD kSceneMgrPtr = 0x011D1860, kSceneMgrSetter = 0x006E8340; // setter: 4 bytes, opcode A1, then the address
 static FILE* g_log;
 static char g_logPath[MAX_PATH];
@@ -53,23 +65,28 @@ static bool Readable(DWORD addr, SIZE_T n) {
       && (DWORD_PTR)addr + n <= (DWORD_PTR)m.BaseAddress + m.RegionSize;
 }
 
-static void PhysicsRoot(const char* ini) {
+static DWORD PhysicsWorld() { return Readable(kPhysicsWorld, 4) ? *(const volatile DWORD*)(DWORD_PTR)kPhysicsWorld : 0xFFFFFFFF; }
+
+// True: the root size was written.
+static bool PhysicsRoot(const char* ini) {
   int want = (int)GetPrivateProfileIntA("WorldSize", "PhysicsRootM", 0, ini);
   const char* by = "";
   if (!want && GetPrivateProfileIntA("World8192", "PhysicsRoot", 0, ini)) { want = 8192; by = ", [World8192] PhysicsRoot=1"; }
   DWORD ref = 0; float have = 0;
-  if (!Readable(kRootReader + 2, 4) || !Readable(kRootAddr, 4)) { Log("physics root: SKIP address not mapped (PhysicsRootM=%d)", want); return; }
+  if (!Readable(kRootReader + 2, 4) || !Readable(kRootAddr, 4)) { Log("physics root: SKIP address not mapped (PhysicsRootM=%d)", want); return false; }
   memcpy(&ref, (void*)(DWORD_PTR)(kRootReader + 2), 4); memcpy(&have, (void*)(DWORD_PTR)kRootAddr, 4);
-  if (ref != kRootAddr || have != 4096.0f) { Log("physics root: SKIP not the expected game image (reader 0x%08X, value %g, PhysicsRootM=%d)", ref, have, want); return; }
-  if (want == 0) { Log("physics root: off (PhysicsRootM=0), 0x%08X holds %g", kRootAddr, have); return; }
-  if (want < 4096 || want > 65536 || (want & (want - 1))) { Log("physics root: SKIP PhysicsRootM=%d is not a power of two from 4096 to 65536", want); return; }
+  if (ref != kRootAddr || have != 4096.0f) { Log("physics root: SKIP not the expected game image (reader 0x%08X, value %g, PhysicsRootM=%d)", ref, have, want); return false; }
+  if (want == 0) { Log("physics root: off (PhysicsRootM=0), 0x%08X holds %g", kRootAddr, have); return false; }
+  if (want < 4096 || want > 65536 || (want & (want - 1))) { Log("physics root: SKIP PhysicsRootM=%d is not a power of two from 4096 to 65536", want); return false; }
+  if (const DWORD pw = PhysicsWorld()) { Log("physics root: SKIP tree already built (physics world 0x%08lX); PhysicsRootM=%d not written", pw, want); return false; }
   float v = (float)want; DWORD old = 0, bits = 0;
-  if (!VirtualProtect((void*)(DWORD_PTR)kRootAddr, 4, PAGE_READWRITE, &old)) { Log("physics root: SKIP VirtualProtect failed (%lu)", GetLastError()); return; }
+  if (!VirtualProtect((void*)(DWORD_PTR)kRootAddr, 4, PAGE_READWRITE, &old)) { Log("physics root: SKIP VirtualProtect failed (%lu)", GetLastError()); return false; }
   memcpy((void*)(DWORD_PTR)kRootAddr, &v, 4);
   VirtualProtect((void*)(DWORD_PTR)kRootAddr, 4, old, &old);
   memcpy(&bits, (void*)(DWORD_PTR)kRootAddr, 4);
   DWORD put = 0; memcpy(&put, &v, 4);
   Log("physics root: %g -> %d m at 0x%08X, read back 0x%08X%s%s", have, want, kRootAddr, bits, bits == put ? "" : " (READ-BACK DIFFERS)", by);
+  return bits == put;
 }
 
 static bool Rd(DWORD addr, void* out) { if (!Readable(addr, 4)) return false; memcpy(out, (void*)(DWORD_PTR)addr, 4); return true; }
@@ -91,6 +108,74 @@ static DWORD WINAPI SceneQuadTree(LPVOID) {
   return 0;
 }
 
+static char g_ini[MAX_PATH];
+static DWORD g_stamp;
+
+// ---- patch registry ----
+typedef bool (*AtlasInstallFn)();  // true: it changed the game; false: off, skipped or not this game (its own line says why)
+static struct { const char* name; AtlasInstallFn fn; } g_installs[16];
+static int g_nInstalls;
+static SRWLOCK g_regLock = SRWLOCK_INIT;  // static zero init: usable from any static initializer or thread
+static int g_regState;                    // 0 held, 1 released, 2 refused
+static volatile LONG g_regOnSim;          // 1: released by the region store on the sim thread (not in DllMain)
+
+static void RunInstall(const char* name, AtlasInstallFn fn, const char* when) {
+  const bool did = fn();
+  Log("patches: %s %s (%s)", name, did ? "installed" : "not installed", when);
+}
+
+// Every install of atlas.asi goes through here. Before the release it waits; after it, it runs at once on the caller's
+// thread; after a refusal it never runs.
+void AtlasPatchRegister(const char* name, AtlasInstallFn fn) {
+  AcquireSRWLockExclusive(&g_regLock);
+  const int st = g_regState;
+  if (st == 0 && g_nInstalls < 16) g_installs[g_nInstalls++] = { name, fn };
+  ReleaseSRWLockExclusive(&g_regLock);
+  if (st == 1) RunInstall(name, fn, "registered after the release");
+  else if (st == 2) Log("patches: %s not installed (the region store gate stood down)", name);
+  else if (g_nInstalls >= 16) Log("patches: %s DROPPED, registry full (16)", name);
+}
+
+// A boot thread as an install. Released in DllMain it only starts (it runs once the loader lock is released, as from
+// the starter before); released on the sim thread it is waited for up to 10 s, so its internal calls are in before the
+// world loads (the script host exists by then, so the boot's wait for it ends at once).
+bool AtlasStartBoot(LPTHREAD_START_ROUTINE fn) {
+  HANDLE t = CreateThread(NULL, 0, fn, NULL, 0, NULL);
+  if (!t) { Log("patches: FAULT step=boot CreateThread failed (error %lu)", GetLastError()); return false; }
+  if (g_regOnSim && WaitForSingleObject(t, 10000) != WAIT_OBJECT_0) Log("patches: a boot thread still runs after 10 s on the sim thread: going on without it");
+  CloseHandle(t);
+  return true;
+}
+
+// Releases the registry once: every held install runs now, on this thread, in registration order.
+static void Release(bool onSim) {
+  AcquireSRWLockExclusive(&g_regLock);
+  const bool first = g_regState == 0;
+  if (first) g_regState = 1;
+  ReleaseSRWLockExclusive(&g_regLock);
+  if (!first) return;
+  g_regOnSim = onSim;
+  Log("patches: release of %d installs; physics world [0x%08lX] = 0x%08lX at apply", g_nInstalls, kPhysicsWorld, PhysicsWorld());
+  for (int i = 0; i < g_nInstalls; i++) RunInstall(g_installs[i].name, g_installs[i].fn, "released");
+}
+void AtlasPatchesApply() { Release(true); }  // oop.cpp, on the sim thread
+
+// The gate stood down: nothing held runs, and nothing registered later.
+void AtlasPatchesRefuse(const char* why) {
+  AcquireSRWLockExclusive(&g_regLock);
+  const bool first = g_regState == 0;
+  if (first) g_regState = 2;
+  ReleaseSRWLockExclusive(&g_regLock);
+  if (first) Log("patches: none of %d installs will run: %s", g_nInstalls, why);
+}
+
+static bool InstallPhysicsRoot() { return PhysicsRoot(g_ini); }
+// true when a W8192 switch is on (its own lines say which groups went in or why one was skipped)
+static bool InstallWorld8192() {
+  World8192Install(g_ini, g_stamp);
+  return GetPrivateProfileIntA("World8192", "Routing", 0, g_ini) || GetPrivateProfileIntA("World8192", "PaintIndex", 0, g_ini);
+}
+
 BOOL WINAPI DllMain(HINSTANCE self, DWORD why, LPVOID) {
   if (why != DLL_PROCESS_ATTACH) return TRUE;
   DisableThreadLibraryCalls(self);
@@ -103,11 +188,16 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD why, LPVOID) {
   DWORD stamp = 0; const BYTE* img = (const BYTE*)GetModuleHandleA(NULL);
   if (img) stamp = *(const DWORD*)(img + *(const LONG*)(img + 0x3C) + 8);
   const char* name = strrchr(exe, '\\');
-  Log("atlas " ATLAS_VERSION " p1=%d loadA=%d w8192=%d rings=%d fz=%d rebase=%d built " __DATE__ " " __TIME__ ", %s link stamp 0x%08X",
-      g_verP1, g_verLoadA, g_verW8192, g_verRings, g_verFz, g_verRb, name ? name + 1 : exe, stamp);
+  Log("atlas " ATLAS_VERSION " p1=%d loadA=%d w8192=%d rings=%d fz=%d rebase=%d oop=%d built " __DATE__ " " __TIME__ ", %s link stamp 0x%08X",
+      g_verP1, g_verLoadA, g_verW8192, g_verRings, g_verFz, g_verRb, g_verOop, name ? name + 1 : exe, stamp);
   strcpy(path + n - 3, "ini");
-  PhysicsRoot(path);
-  World8192Install(path, stamp);
+  strcpy(g_ini, path); g_stamp = stamp;
+  Log("physics world [0x%08lX] = 0x%08lX at DllMain", kPhysicsWorld, PhysicsWorld());
+  AtlasPatchRegister("physics-root", InstallPhysicsRoot);
+  AtlasPatchRegister("w8192", InstallWorld8192);
+  // docs/025 §6.1: with the region store on, nothing is patched before its gate passes (oop.cpp calls AtlasPatchesApply)
+  if (GetPrivateProfileIntA("PagedLots", "Oop", 0, path) == 1) Log("patches: held until the region store gate passes ([PagedLots] Oop=1)");
+  else Release(false);
   if (g_log) { fclose(g_log); g_log = NULL; }
   strcpy(path + n - 3, "log"); strcpy(g_logPath, path);
   HANDLE t = CreateThread(NULL, 0, SceneQuadTree, NULL, 0, NULL); // runs once the loader lock is released; read only

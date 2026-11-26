@@ -1,0 +1,228 @@
+// x64 unit checks of the Atlas store plugin (atlas-oop.dll) without a host: the page core, then the plugin's handler
+// through its real export ApexOopPluginInit with a fake host API. Usage: unit.exe <atlas-oop.dll> <work dir>
+// Built and run by run.ps1.
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include "../../atlas/atlas_oop.h"
+#include "../apex/oop_plugin.h"
+#include "testpages.h"
+#include <stdio.h>
+#include <string>
+#include <vector>
+
+static int g_fail, g_checks;
+#define CHECK(c) do { g_checks++; if (!(c)) { printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #c); g_fail++; } } while (0)
+
+static const DWORD kStamp = 0x52DEC247;
+static const uint32_t kPayload = 256u << 10;
+static std::vector<BYTE> g_io(kPayload);
+static ApexOopHandler g_h;
+static void HostLog(const wchar_t*) {}
+
+static bool Op(uint32_t op, uint32_t arg, const void* in, uint32_t inLen, std::vector<BYTE>* out = nullptr) {
+  if (inLen) memcpy(g_io.data(), in, inLen);
+  uint32_t n = 0;
+  bool ok = g_h(op, arg, g_io.data(), inLen, &n);
+  if (out) out->assign(g_io.begin(), g_io.begin() + n);
+  return ok;
+}
+static AoPage Page(u64 lot, DWORD gen, const std::wstring& path) { AoPage p{}; p.lotId = lot, p.gen = gen; wcsncpy_s(p.path, path.c_str(), _TRUNCATE); return p; }
+static bool Prepare(const AoPage& p) {
+  std::vector<BYTE> in(sizeof(AoPrepareIn) + sizeof p), out;
+  AoPrepareIn h{1, 0};
+  memcpy(in.data(), &h, sizeof h), memcpy(in.data() + sizeof h, &p, sizeof p);
+  return Op(kAoPrepare, 0, in.data(), (uint32_t)in.size(), &out) && out.size() == 4 && *(uint32_t*)out.data() == 1;
+}
+static AoStatus Status(u64 lot, DWORD gen, bool waitDone) {
+  AoKey k{lot, gen, 0};
+  AoStatus s{};
+  std::vector<BYTE> out;
+  for (int i = 0; i < 400; i++) {
+    if (Op(kAoStatus, 0, &k, sizeof k, &out) && out.size() == sizeof s) memcpy(&s, out.data(), sizeof s);
+    if (!waitDone || (s.state != kAoQueued && s.verify != kAoVerifyPending)) break;
+    Sleep(5);
+  }
+  return s;
+}
+static std::vector<BYTE> FetchAll(u64 lot, DWORD gen, uint32_t buf, uint32_t size, int* calls) {
+  std::vector<BYTE> all, out;
+  *calls = 0;
+  while (all.size() < size) {
+    AoFetchIn f{lot, gen, buf, (uint32_t)all.size(), 0};
+    if (!Op(kAoFetch, 0, &f, sizeof f, &out) || out.empty()) break;
+    all.insert(all.end(), out.begin(), out.end());
+    ++*calls;
+  }
+  return all;
+}
+static std::string Drain(AoDrain* d) {
+  std::vector<BYTE> out;
+  std::string lines;
+  if (!Op(kAoDrain, 0, nullptr, 0, &out) || out.size() < sizeof(AoDrain)) return lines;
+  memcpy(d, out.data(), sizeof *d);
+  for (size_t i = sizeof(AoDrain); i < out.size(); i++) lines += out[i] ? (char)out[i] : '\n';
+  return lines;
+}
+
+static void PageCore() {
+  CHECK(Crc32((const BYTE*)"123456789", 9) == 0xCBF43926);
+  // RefPack: the 2-byte command with 3 literals and a 6-byte overlapping copy, then the end
+  const BYTE a[] = { 0x10, 0xFB, 0, 0, 9, 0x0F, 0x02, 'a', 'b', 'c', 0xFC };
+  BYTE o[16] = {};
+  CHECK(RefPack(a, sizeof a, nullptr, 0) == 9 && RefPack(a, sizeof a, o, sizeof o) == 9 && !memcmp(o, "abcabcabc", 9));
+  CHECK(RefPack(a, sizeof a, o, 8) == -1);                     // does not fit
+  CHECK(RefPack(a, sizeof a - 1, o, sizeof o) == -1);          // no end command
+  const BYTE far_[] = { 0x10, 0xFB, 0, 0, 9, 0x0F, 0x05, 'a', 'b', 'c', 0xFC };  // copy from 6 back with 3 written
+  CHECK(RefPack(far_, sizeof far_, o, sizeof o) == -1);
+  const BYTE e3[] = { 0x10, 0xFB, 0, 0, 7, 0xE0, 'w', 'x', 'y', 'z', 0xFF, 'q', 'r', 's' };  // 4-literal block, end with 3
+  CHECK(RefPack(e3, sizeof e3, o, sizeof o) == 7 && !memcmp(o, "wxyzqrs", 7));
+  const BYTE big[] = { 0x10, 0xFB, 0, 0, 8, 0xFC };            // size says 8, stream gives 0
+  CHECK(RefPack(big, sizeof big, o, sizeof o) == -1);
+  // the test encoder, long copies through the 4-byte command, against the decoder
+  TestPage t = MakeTestPage(0x1122334455667788ull, 1, kStamp, 1000, 5000);
+  std::vector<BYTE> packed = TestRefPack(t.script, 400), back(t.script.size());
+  CHECK(RefPack(packed.data(), packed.size(), back.data(), back.size()) == (long long)t.script.size() && back == t.script);
+  CHECK(packed.size() < t.script.size() / 4);
+  CHECK(!HeaderCheck(&t.h, sizeof t.h, kStamp) && HeaderCheck(&t.h, sizeof t.h, kStamp + 1));
+  DWORD sz = 0;
+  CHECK(Dbpf(t.pkg.data(), t.pkg.size(), kTypeObjects, t.h.lotId, &sz, nullptr) == 3 && sz == 1000);
+  CHECK(Dbpf(t.pkg.data(), t.pkg.size() - 4, kTypeObjects, t.h.lotId, &sz, nullptr) == -1);
+}
+
+int wmain(int argc, wchar_t** argv) {
+  if (argc < 3) return printf("usage: unit <atlas-oop.dll> <work dir>\n"), 2;
+  PageCore();
+
+  HMODULE dll = LoadLibraryW(argv[1]);
+  auto init = dll ? (ApexOopPluginInitFn)GetProcAddress(dll, "ApexOopPluginInit") : nullptr;
+  CHECK(init != nullptr);
+  if (!init) return 1;
+  ApexOopHostApi bad{0x00020000, 2, kPayload, 1234, HostLog}, api{kApexOopAbi, 2, kPayload, 1234, HostLog};
+  ApexOopPluginInfo info{};
+  CHECK(init(&bad, &info) == 0);                                // another ABI major: refused
+  CHECK(init(&api, &info) == kApexOopAbi && info.tag == kAtlsTag && info.pluginVersion == kAtlasOopPluginVersion && info.handler);
+  g_h = info.handler;
+
+  // work tree: <work>\Documents\ts3native\lw\key\ for good pages, <work>\elsewhere\ for a refused path
+  std::wstring work = argv[2];
+  if (work.back() != L'\\') work += L'\\';
+  std::wstring dir = work + L"ts3native\\lw\\key\\";
+  CreateDirectoryW(work.c_str(), nullptr), CreateDirectoryW((work + L"ts3native").c_str(), nullptr);
+  CreateDirectoryW((work + L"ts3native\\lw").c_str(), nullptr), CreateDirectoryW(dir.c_str(), nullptr);
+  CreateDirectoryW((work + L"elsewhere").c_str(), nullptr);
+
+  const u64 L1 = 0x00000000000A0001ull, L2 = 0x00000000000A0002ull, L3 = 0x00000000000A0003ull, L4 = 0x00000000000A0004ull;
+  TestPage p1 = MakeTestPage(L1, 1, kStamp, 300 << 10, 200000);  // object list over one payload: two fetches
+  std::wstring path1 = WriteTestPage(dir, p1);
+
+  // before Hello: only Hello and Drain answer
+  CHECK(!Prepare(Page(L1, 1, path1)));
+  AoHelloIn hi{kAtlasOopProto, kPageFormat, ATLAS_PAGECORE_HASH ^ 1, kStamp, 0, 0, {}};
+  wcsncpy_s(hi.lwRoot, (work + L"ts3native\\lw\\").c_str(), _TRUNCATE);
+  std::vector<BYTE> out;
+  CHECK(Op(kAoHello, 0, &hi, sizeof hi, &out) && out.size() == sizeof(AoHelloOut));
+  CHECK(((AoHelloOut*)out.data())->pageCoreHash == ATLAS_PAGECORE_HASH);
+  CHECK(!Prepare(Page(L1, 1, path1)));                          // hash mismatch: still closed
+  hi.pageCoreHash = ATLAS_PAGECORE_HASH;
+  AoHelloIn wrongRoot = hi;                                      // a root that is not ...\ts3native\lw\: every page refused
+  wcsncpy_s(wrongRoot.lwRoot, (work + L"elsewhere\\").c_str(), _TRUNCATE);
+  CHECK(Op(kAoHello, 0, &wrongRoot, sizeof wrongRoot, &out) && !Prepare(Page(L1, 1, path1)));
+  CHECK(Op(kAoHello, 0, &hi, sizeof hi, &out));
+  AoDrain d{};
+  std::string lines = Drain(&d);
+  CHECK(lines.find("page root ") != std::string::npos && lines.find("is not usable") != std::string::npos);
+  CHECK(lines.find("atlas-oop plugin 1 loaded") != std::string::npos && lines.find("MISMATCH") != std::string::npos && lines.find(": match") != std::string::npos);
+
+  // Prepare, Status, Fetch: decoded buffers equal what was written
+  CHECK(Prepare(Page(L1, 1, path1)));
+  AoStatus s = Status(L1, 1, true);
+  CHECK(s.state == kAoReady && s.reason == kAoOk && s.resources == 3 && s.size[0] == p1.objects.size() && s.size[1] == p1.script.size() && s.size[2] == 64);
+  CHECK(s.idHits == -1 && s.verify == kAoVerifyNone && s.pkgCrc == p1.h.pkgCrc);
+  int calls = 0;
+  CHECK(FetchAll(L1, 1, kAoObjects, s.size[0], &calls) == p1.objects && calls == 2);
+  CHECK(FetchAll(L1, 1, kAoScript, s.size[1], &calls) == p1.script && calls == 1);
+  CHECK(FetchAll(L1, 1, kAoTable, s.size[2], &calls) == p1.table);
+  AoFetchIn f{L1, 1, 3, 0, 0};
+  CHECK(!Op(kAoFetch, 0, &f, sizeof f));                        // no such buffer
+  f.buffer = 0, f.offset = s.size[0] + 1;
+  CHECK(!Op(kAoFetch, 0, &f, sizeof f));                        // past the end
+
+  // bad pages: each has its reason, the lot is never "ready"
+  TestPage p2 = MakeTestPage(L2, 1, kStamp, 4000, 3000);
+  std::wstring path2 = WriteTestPage(dir, p2);
+  { FILE* x = _wfopen(path2.c_str(), L"r+b"); fseek(x, 200, SEEK_SET); fputc(0x5A, x); fclose(x); }  // a byte flipped after the header was sealed
+  CHECK(Prepare(Page(L2, 1, path2)));
+  s = Status(L2, 1, true);
+  CHECK(s.state == kAoBad && s.reason == kAoLengthCrc);
+  TestPage p3 = MakeTestPage(L3, 1, kStamp + 1, 4000, 3000);    // written by another game build
+  std::wstring path3 = WriteTestPage(dir, p3);
+  CHECK(Prepare(Page(L3, 1, path3)));
+  CHECK(Status(L3, 1, true).reason == kAoHeader);
+  CHECK(Prepare(Page(L4, 1, TestPagePath(dir, L4, 1))));        // no files
+  CHECK(Status(L4, 1, true).reason == kAoOpen);
+  CHECK(!Prepare(Page(L1, 1, TestPagePath(work + L"elsewhere\\", L1, 1))));  // outside ...\ts3native\lw\: refused
+  CHECK(!Prepare(Page(L1, 2, path1)));                          // the name is of another generation: refused
+  CHECK(!Prepare(Page(L1, 1, dir + L"..\\key\\" + path1.substr(dir.size()))));  // ".." refused
+  // a junction below the root that leads outside: the name passes, the final path does not
+  const std::wstring outside = work + L"elsewhere\\", jdir = work + L"ts3native\\lw\\jkey";
+  TestPage p5 = MakeTestPage(0xA0005, 1, kStamp, 4000, 3000);
+  WriteTestPage(outside, p5);
+  _wsystem((L"cmd /c rmdir \"" + jdir + L"\" 2>nul & mklink /J \"" + jdir + L"\" \"" + outside + L"\" >nul").c_str());
+  CHECK(GetFileAttributesW(jdir.c_str()) != INVALID_FILE_ATTRIBUTES && (GetFileAttributesW(jdir.c_str()) & FILE_ATTRIBUTE_REPARSE_POINT));
+  CHECK(Prepare(Page(0xA0005, 1, TestPagePath(jdir + L"\\", 0xA0005, 1))));
+  CHECK(Status(0xA0005, 1, true).reason == kAoPathRefused);
+
+  // Verify: the game's view against the host's re-read; ids kept for the id pre-check
+  std::vector<BYTE> vin(sizeof(AoVerifyIn) + 3 * 8);
+  AoVerifyIn v{};
+  v.page = Page(L1, 1, path1), v.pkgLength = p1.h.pkgLength, v.pkgCrc = p1.h.pkgCrc, v.objectCount = 12, v.censusHash = 0xC0FFEE, v.idCount = 3;
+  const u64 ids[3] = { 0x900000001ull, 0x900000002ull, 0x900000003ull };
+  memcpy(vin.data(), &v, sizeof v), memcpy(vin.data() + sizeof v, ids, sizeof ids);
+  CHECK(Op(kAoVerify, 0, vin.data(), (uint32_t)vin.size(), &out) && *(uint32_t*)out.data() == 1);
+  s = Status(L1, 1, true);
+  CHECK(s.verify == kAoVerifyGood && s.idHits == 0);
+  const u64 live[2] = { 0x900000003ull, 0x900000001ull };
+  CHECK(Op(kAoLiveIds, 0, live, sizeof live, &out) && *(uint32_t*)out.data() == 2);
+  CHECK(Status(L1, 1, false).idHits == 2);
+  const u64 more[1] = { 0x900000002ull };
+  CHECK(Op(kAoLiveIds, 1, more, sizeof more, &out) && *(uint32_t*)out.data() == 3 && Status(L1, 1, false).idHits == 3);
+  v.censusHash ^= 1;                                             // the game wrote another census than the page holds
+  memcpy(vin.data(), &v, sizeof v);
+  CHECK(Op(kAoVerify, 0, vin.data(), (uint32_t)vin.size(), &out));
+  s = Status(L1, 1, true);
+  CHECK(s.verify == kAoVerifyBad && s.verifyReason == kAoExpected);
+  v = AoVerifyIn{};
+  v.page = Page(L2, 1, path2), v.pkgLength = p2.h.pkgLength, v.pkgCrc = p2.h.pkgCrc, v.objectCount = 12, v.censusHash = 0xC0FFEE;
+  CHECK(Op(kAoVerify, 0, &v, sizeof v));
+  s = Status(L2, 1, true);
+  CHECK(s.verify == kAoVerifyBad && s.verifyReason == kAoLengthCrc);
+
+  // Release keeps the verify answer, drops the bytes; Forget drops everything of the lot
+  AoKey k{L1, 1, 0};
+  CHECK(Op(kAoRelease, 0, &k, sizeof k));
+  s = Status(L1, 1, false);
+  CHECK(s.state == kAoUnknown && s.size[0] == 0 && s.verify == kAoVerifyBad);
+  k.gen = 0;
+  CHECK(Op(kAoForget, 0, &k, sizeof k) && Status(L1, 1, false).verify == kAoVerifyNone);
+
+  // rate limit: the same bad reason over and over is 5 lines, the rest counted
+  for (int i = 0; i < 8; i++) { CHECK(Prepare(Page(L2, 1, path2))); Status(L2, 1, true); k = {L2, 0, 0}; Op(kAoForget, 0, &k, sizeof k); }
+  lines = Drain(&d);
+  size_t crcLines = 0;
+  for (size_t at = 0; (at = lines.find("length or crc", at)) != std::string::npos; at++) crcLines++;
+  CHECK(crcLines == 5);  // prepare and verify of L2 above, 3 of the 8 here; 5 counted
+  CHECK(d.suppressed == 5 && d.bad == 14 && d.errors == 4 && d.calls > 30 && d.worstCallUs < 100000);
+  // world quit: Forget with lot 0 erases every entry, counted
+  const uint32_t erasedBefore = d.erased;
+  k = {0, 0, 0};
+  CHECK(Op(kAoForget, 0, &k, sizeof k));
+  Drain(&d);
+  CHECK(d.cachePages == 0 && d.erased >= erasedBefore + 3);
+  printf("plugin counters: calls %u, errors %u, jobs %u, bad %u, verified %u, read %llu bytes, worst call %u us, worst job %u us, suppressed %u, erased %u\n",
+         d.calls, d.errors, d.jobs, d.bad, d.verified, (unsigned long long)d.bytesRead, d.worstCallUs, d.worstJobUs, d.suppressed, d.erased);
+  printf(g_fail ? "atlas-oop unit: FAIL (%d of %d checks)\n" : "atlas-oop unit: PASS (%d checks)\n", g_fail ? g_fail : g_checks, g_checks);
+  return g_fail ? 1 : 0;
+}

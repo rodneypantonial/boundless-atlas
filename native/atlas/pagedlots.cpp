@@ -47,69 +47,12 @@ static void Log(const char* fmt, ...) {
   fputc('\n', f); fclose(f);
 }
 
-// ---- page format: ours is the 64-byte header file; the page itself is an EA package written by EA's code ----
-//
-//   <lotid16>-<gen8>.page       EA package (DBPF 2.0): object list (0x4D1A5589, lot id), script stream (0x06B981ED, 1),
-//                               resource table (0x05ED1226, group 0xF0B54D, lot id)
-//   <lotid16>-<gen8>.page.hdr   PageHeader below, written last: a page without a valid header does not exist
-#pragma pack(push, 1)
-struct PageHeader {
-  DWORD magic;        // 'ATLP'
-  WORD version, size; // 1, 64
-  u64 lotId;
-  DWORD generation, worldHash;
-  u64 gameGuid, simTicks;
-  DWORD linkStamp;    // TS3W.exe build the page was written by
-  DWORD pkgLength, pkgCrc;
-  DWORD objectCount, censusHash; // FNV-1a over the sorted "id:class" lines (script half)
-  DWORD headerCrc;    // CRC-32 of the 60 bytes before it
-};
-#pragma pack(pop)
-static const DWORD kMagic = 0x504C5441, kTypeObjects = 0x4D1A5589, kTypeScript = 0x06B981ED, kTypeTable = 0x05ED1226, kTableGroup = 0x00F0B54D;
-
-static DWORD Crc32(const BYTE* p, size_t n) {
-  DWORD c = 0xFFFFFFFF;
-  for (size_t i = 0; i < n; i++) { c ^= p[i]; for (int k = 0; k < 8; k++) c = (c >> 1) ^ (0xEDB88320 & (0 - (c & 1))); }
-  return ~c;
-}
-static DWORD Fnv(const char* s) { DWORD h = 2166136261u; for (; *s; s++) { h ^= (BYTE)*s; h *= 16777619u; } return h; }
-
-static void HeaderSeal(PageHeader* h) { h->magic = kMagic; h->version = 1; h->size = sizeof *h; h->headerCrc = Crc32((const BYTE*)h, 60); }
-// NULL = good; else the reason the header is refused
-static const char* HeaderCheck(const PageHeader* h, size_t n, DWORD linkStamp) {
-  if (n != sizeof *h) return "length";
-  if (h->magic != kMagic) return "magic";
-  if (h->version != 1 || h->size != sizeof *h) return "version";
-  if (h->headerCrc != Crc32((const BYTE*)h, 60)) return "header crc";
-  if (!h->lotId || !h->generation || !h->pkgLength) return "empty field";
-  if (h->linkStamp != linkStamp) return "game build";
-  return NULL;
-}
-
-// DBPF 2.0 index walk. Returns the resource count, -1 when the bytes are not a complete package. For each resource
-// that matches (type, instance) *size gets its stored size. cb (may be NULL) sees every entry.
-typedef void (*DbpfCb)(DWORD type, DWORD group, u64 inst, DWORD size);
-static int Dbpf(const BYTE* p, size_t n, DWORD type, u64 inst, DWORD* size, DbpfCb cb) {
-  if (size) *size = 0;
-  if (n < 96 || memcmp(p, "DBPF", 4) || *(const DWORD*)(p + 4) != 2) return -1;
-  DWORD count = *(const DWORD*)(p + 36), isize = *(const DWORD*)(p + 44), ioff = *(const DWORD*)(p + 64);
-  if (!count) return 0;
-  if (ioff < 96 || isize < 4 || (u64)ioff + isize > n) return -1;
-  const DWORD* q = (const DWORD*)(p + ioff), * end = (const DWORD*)(p + ioff + (isize & ~3u));
-  DWORD flags = *q++, k[4] = { 0, 0, 0, 0 };
-  for (int i = 0; i < 4; i++) if (flags & (1u << i)) { if (q >= end) return -1; k[i] = *q++; }
-  for (DWORD e = 0; e < count; e++) {
-    DWORD f[4];
-    for (int i = 0; i < 4; i++) if (flags & (1u << i)) f[i] = k[i]; else { if (q >= end) return -1; f[i] = *q++; }
-    if (q + 4 > end) return -1;
-    DWORD off = q[0], fsz = q[1] & 0x7FFFFFFF; q += 4; // offset, file size, memory size, compression words
-    if ((u64)off + fsz > n) return -1;
-    u64 id = (u64)f[2] << 32 | f[3];
-    if (cb) cb(f[0], f[1], id, fsz);
-    if (size && f[0] == type && id == inst) *size = fsz;
-  }
-  return (int)count;
-}
+// ---- page format: pagecore.h (shared with the 64-bit store plugin, native/atlas-oop; docs/025 §3.3) ----
+#include "pagecore.h"
+// region store client (oop.cpp, docs/025): all answer "no change" while [PagedLots] Oop=0
+void AtlasOopVerifySubmit(u64 lot, DWORD gen, const wchar_t* page, const PageHeader* h);
+int AtlasOopPageGate(u64 lot, DWORD gen);
+bool AtlasOopPagingStopped(bool out);
 
 // Sidecar key (sims3-modernization SaveCleanupCore.PlayedKey / PlKeyOk): file name only, [A-Za-z0-9._-], 1-100 chars,
 // no leading dot; empty save id -> unsaved_<world>.
@@ -257,6 +200,8 @@ static bool Root() {
   wcscpy(g_root, p);
   return true;
 }
+// The page root for the region store's Hello (oop.cpp): the plugin reads only below it.
+const wchar_t* AtlasPageRoot() { return Root() ? g_root : NULL; }
 
 static BYTE* ReadAll(const wchar_t* path, DWORD* len) {
   *len = 0;
@@ -412,6 +357,7 @@ static void LogEntry(DWORD type, DWORD group, u64 inst, DWORD size) {
 
 static int OutBegin(u64 lotId, const char* saveId, const char* world, u64 guid, u64 ticks) {
   if (g.stage) return -1;
+  if (AtlasOopPagingStopped(true)) return -7; // [PagedLots] Oop=1 and the store is not armed (logged there)
   const char* busy = Busy(); if (busy) { Log("p1 out: REFUSED %s", busy); return -2; }
   DWORD lot = FindLot(lotId);
   if (!lot) { Log("p1 out: REFUSED lot 0x%016I64X is not a plain lot of this world", lotId); return -3; }
@@ -502,6 +448,7 @@ static int OutWrite(DWORD count, DWORD census) {
   if (_snwprintf(hdr, MAX_PATH, L"%s.hdr", g.page) < 0 || _snwprintf(last, MAX_PATH, L"%sp1-last.txt", g_root) < 0) return -23;
   if (!WriteAll(hdr, &h, sizeof h) || !WriteAll(last, hdr, (DWORD)((wcslen(hdr) + 1) * sizeof(wchar_t)))) { Log("p1 out: FAIL header not written (%lu)", GetLastError()); return -23; }
   Log("p1 out: page %S, %lu bytes, crc 0x%08X, generation %lu, object list %lu bytes, script stream %lu bytes, %d resources", Rel(g.page), len, crc, g.gen, objs, script, entries);
+  AtlasOopVerifySubmit(g.lotId, g.gen, g.page, &h); // the host re-reads it before drop may destroy anything
   return 0;
 }
 
@@ -553,6 +500,7 @@ static int PageOk(u64 lotId) {
   const char* why = LastPage(&h, page);
   if (why) { Log("p1 page: not good: %s", why); return 1; }
   if (h.lotId != lotId) { Log("p1 page: the last page is of lot 0x%016I64X, not 0x%016I64X", h.lotId, lotId); return 2; }
+  if (int v = AtlasOopPageGate(h.lotId, h.generation)) return v; // 3 verify pending, 4 bad, 5 store not armed (logged there)
   return 0;
 }
 
@@ -568,6 +516,7 @@ static void LoaderAAfter(DWORD lot);
 static int In(u64 guid, const char* world, int mode) {
   if (g.stage) return -1;
   const char* busy = Busy(); if (busy) { Log("p1 in: REFUSED %s", busy); return -2; }
+  if (AtlasOopPagingStopped(false)) return -7; // [PagedLots] Oop=1 and the store is not armed (logged there)
   PageHeader h; wchar_t page[MAX_PATH];
   double tFile = Now(), tOpen = 0, tTable = 0, tLoad = 0, tNames = 0, tScene = 0, tEa = -1;
   const char* why = mode ? (LoaderAPage(&h, page, &tFile) ? NULL : "loader A has no checked page") : LastPage(&h, page);
@@ -851,6 +800,12 @@ static DWORD __cdecl IcLast(int what) {
   return what == 0 ? (DWORD)h.lotId : what == 1 ? (DWORD)(h.lotId >> 32) : what == 2 ? h.objectCount : what == 3 ? h.censusHash : 0;
 }
 
+typedef bool (*AtlasInstallFn)();
+void AtlasPatchRegister(const char* name, AtlasInstallFn fn);  // atlas.cpp
+// Loader A through the patch registry: until it is released g_loaderA stays 0 and "loadA" takes EA's path.
+static wchar_t g_laIni[MAX_PATH];
+static bool LoaderAInstall() { LoaderAInit(g_laIni); return g_loaderA && g_laShape; }
+
 static DWORD WINAPI Boot(LPVOID) {
   wchar_t ini[MAX_PATH]; _snwprintf(ini, MAX_PATH, L"%satlas.ini", g_dir); ini[MAX_PATH - 1] = 0;
   int probe = (int)GetPrivateProfileIntW(L"PagedLots", L"Probe", 0, ini);
@@ -884,7 +839,8 @@ static DWORD WINAPI Boot(LPVOID) {
     { "Atlas.Native::LoadASaveDrain", (const void*)IcLoadASaveDrain } };
   for (int i = 0; i < (int)(sizeof kIcs / sizeof kIcs[0]); i++) ((void(__cdecl*)(const char*, const void*))(DWORD_PTR)aAddIcall)(kIcs[i].name, kIcs[i].fn);
   Log("paged lots: probe on (Probe=1, FarM=%d), %d internal calls registered, command file atlas-cmd.txt next to the asi", g_farM, (int)(sizeof kIcs / sizeof kIcs[0]));
-  LoaderAInit(ini);
+  wcscpy(g_laIni, ini);
+  AtlasPatchRegister("loader-a", LoaderAInstall);
   return 0;
 }
 

@@ -405,6 +405,210 @@ Fork `77c39812` (`feature/oop-helper-1120`), scratch worktree, the host test's o
 - **Limits found:** (1) one request or answer is 256 KB at most; a bigger page is a loop of calls, and each call frees its slot, so no slot is held between chunks. (2) One thread drives one slot, so 1 of 8 slots and 1 of 2 host workers; parallel slots were not measured and nothing here needs them. (3) The wait is a 20 us spin, then an event wait; the long tail (p99.9 0.4-1.7 ms, max 3-14 ms) is thread scheduling on the test machine, not the channel; a caller should treat about 15 ms as the ceiling and use the 2 s timeout only as the death signal. (4) A timeout or dead host leaves the slot claimed for good (by design, `OopCall`), so the latch to `HostLost` is the only exit. (5) Not measured: cold source buffers, the game running alongside, handler cost.
 - Build and run: `pwsh run-bench.ps1 -OutDir <dir>` (this scratch copy uses a fixed Visual Studio 2022 path; the fork's `run.ps1` finds it through `vswhere`).
 
+### 9.2 Status 2026-11-26: A4 built (plugin, client, gate), no game run
+
+Branch `feature/oop-plugin-1126`, against Apex PR #158 (`loinyx/Sims3-ApexRadiance`, `feature/oop-plugin-host`,
+`2d0907a6`). Both builds clean at `/W4 /WX`. No game run, no game files.
+
+**Built.**
+
+| Part | Where | What |
+|---|---|---|
+| Page core | `native/atlas/pagecore.h` | the P1 header, CRC-32, FNV, header check and DBPF walk moved out of `pagedlots.cpp` unchanged (the probe's self-check still passes: 29 checks), plus a RefPack decoder. One source for x86 and x64; `pagecore-hash.ts` hashes it (LF line ends) into `ATLAS_PAGECORE_HASH` for both builds |
+| Protocol | `native/atlas/atlas_oop.h` | tag `ATLS`, protocol 1, ops 0-8: the seven of §4.3 plus `LiveIds` (7, the id snapshot upload, chunked by append) and `Drain` (8, the plugin's counters and key log lines; also the liveness ping). Fixed-width structs with size asserts |
+| Plugin | `native/atlas-oop/plugin.cpp`, `build.cmd` | x64 `atlas-oop.dll`, one export `ApexOopPluginInit`. Handler only queues, looks up and copies; one thread of its own reads, checks and decodes. Read-only opens with full sharing. Paths accepted only under `\ts3native\lw\`, no `..`, file name equal to the lot and generation. Cache cap 256 MB, least recently used first. Every op but `Hello` / `Drain` is refused until a `Hello` with equal protocol, page format and page-core hash |
+| Client | `native/atlas/oop.cpp` (in `atlas.asi`) | switch `[PagedLots] Oop=0` (default off) and `OopVerbose=0`. Gate D1-D7 on its own thread, which then is the one Atlas worker (verify submit and poll, drain once a second, 500 ms call timeout). States off / gate / armed / stood down / host lost |
+| Probe wiring | `pagedlots.cpp`, 3 lines | after a page-out: `AtlasOopVerifySubmit` (no wait); `PageOk`: 3 = verify pending, 4 = bad, 5 = store not armed, so `drop` refuses and the lot stays live; `In`: -7 when the store is not armed. With `Oop=0` all three are no-ops |
+| Checks | `native/atlas-oop/test/run.ps1 -ApexDir <PR #158 checkout>` | x64 unit checks; x86 round trip through Apex's own `features/oop_client.cpp` (in a test `ApexRadiance.asi` with stub config and log) and its own test host (`check.cpp` + `oop_host.cpp`) with the plugin loaded from `[oop] plugins` |
+
+**Gate as built.** D1 waits up to 10 s for `ApexRadiance.asi` (ASI load order), needs the four exports and ABI major
+1. D2 host ready within 10 s. D3 `ApexOop_Service('ATLS')`. D7 the 256 KB echo, compared. D4 `Hello`. D5
+`ts3native.asi` loaded and exporting `ts3native_caps` (version >= 1; the real version range stays open, §11 item 1).
+D6 waits up to 600 s for the script half's report through the new internal call `Atlas.Native::OopGate(int)`
+(registered by `oop.cpp` on Steam 1.67 once the script host is up). Order D1, D2, D3, D7, D4, D5, D6: the channel is
+proven before Hello rides on it.
+
+**Results [measured, quiet machine, no game].**
+
+- x64 unit: **PASS, 60 checks.** Page core (CRC vector, RefPack: overlapping copy, 4-literal block, end command with
+  literals, refusals for too small, truncated, offset before the start, short stream; the test encoder's long copies
+  round-trip), the export (another ABI major refused), `Hello` mismatch keeps every op closed, `Prepare` / `Status` /
+  `Fetch` of a page with a 300 KB object list (2 fetches) and a RefPack script stream equal to what was written,
+  bad pages by reason (flipped byte = length or crc, other game build = header, no files = open), refused paths
+  (outside `lw`, other generation, `..`), `Verify` good and bad (census differs from the game's page-out), id
+  pre-check hits after `LiveIds` replace and append, `Release` keeps the verify answer, `Forget` drops it, the rate
+  limit (5 lines of one reason, the rest counted). Plugin worst call 43-63 us, worst job 3.6 ms (1 MB page read and
+  CRC, cold).
+- x86 to x64 round trip: **PASS, all 7 modes.** `full` (36 checks): gate D1-D7 pass, armed; verify good gives drop
+  0, a flipped page gives 4, a page never submitted 3; `Prepare` + `Fetch` through `ApexOop_Call`, bytes compared in
+  the 32-bit process: 145 KB page in 3 calls, 251-371 us; 1.1 MB page in 6 calls, 1.7-1.8 ms; then the host is
+  killed: host lost within the next ping, drop 5, page-in refused, Save As refused (2), same-name save allowed (0),
+  notice "Region streaming stopped ...". `off`: nothing starts, every call "no change". Stand-downs each with its line
+  and notice: `noapex` D1, `noplugin` D3, `badhash` D4 (page core 0xDCAFB29C against 0x00000001), `nots3native` D5,
+  `noscript` D6.
+- `atlas.asi` loaded by `rundll32` (no game): `p1 self-check: PASS (29 checks)` and `atlas:oop start: ... Oop=0`.
+
+**Log lines (light, per the 2026-11-26 rule).** Tags `atlas:oop` (client) and `atlas:oop-host` (plugin, drained
+through the channel; the host has no log file). Always: `start: client 1, Oop=.. OopVerbose=.. (read back),
+protocol, page format, page core, link stamp`; `D1 pass` .. `D7 pass` with what was found; `armed: service N`;
+`[Atlas] stood down: Dn: <what is missing and what to do>`; `host lost: <ended | did not answer in time> during op
+<op>`; `summary (<why>)` with calls, errors, busy, bytes, worst call us, verifies good / bad, refused drops /
+page-ins / saves, and the plugin's calls, errors, jobs, bad, verified, bytes read, worst call / job us, cache MB /
+pages, suppressed and dropped lines (at `OopStatus`, every 30 min while armed, at a host loss); `call <op> failed`;
+`verify bad: lot gen: <reason>; the lot stays live`; `drop refused`, `page-in refused`, `save refused`. Plugin:
+`atlas-oop plugin N loaded`, `hello: ... match | MISMATCH`, `prepare bad` / `verify bad` with the reason (and the
+header check's own reason), `refused path`, `fault in op N`. Per page in steady state: counters only; `OopVerbose=1`
+adds `verify good` and the plugin's `prepare good` / `verify good` with sizes and us. Identical lines: first 5 per key,
+then counted (`suppressed` in the summary).
+
+**Gaps** (at the first commit; items 1, 3, 5 and the save hook of 4 are closed in §9.3).
+
+1. ~~Script half not written~~ (§9.3).
+2. **Ids for the pre-check.** The object list record layout is not mapped, so the plugin cannot read a page's ids;
+   it keeps the ids the game sends with `Verify` (this session only) and reports -1 otherwise. `pagedlots.cpp` sends
+   none yet. Exactness stays with the sim-thread recheck (docs/016 §4).
+3. ~~Gate before patches~~ (§9.3).
+4. **Not wired:** `Prepare` / `Fetch` into the staged loader (A6). D7 failure and the 256 MB eviction are not forced
+   by a test. D5 reads presence and the caps block, not a version range.
+5. ~~Install step~~ (§9.3).
+6. `apex/oop_plugin.h` is a vendored copy of PR #158's header (MIT); `run.ps1` refuses to run when it differs from
+   the Apex checkout.
+
+### 9.3 Status 2026-11-26 (second commit): `Oop=1` runnable in a game job, no game run
+
+**Built.**
+
+- **Script half** (`mods/atlas/src/Oop.cs`, hooks in `PagedLots.cs`). The D6 report `Native.OopGate(code, wait)` runs
+  from the Instantiator's static constructor (script load; dropped when the native calls are not registered yet) and
+  again at `World.OnWorldLoadStartedEventHandler` with `wait = 1`. Codes: 0 ts3fixes with `Ts3Fixes.SaveGates`,
+  1 ts3fixes missing, 2 ts3fixes too old (no save gates). Types are found by name over the loaded assemblies, with no
+  compile-time reference. Notices: an EA system notification (`StyledNotification`, `kSystemMessage`) once per session
+  for the stand-down (with the D number and what is missing) and once for a host loss. They are checked at world load
+  finished and every ~300 polls of the probe task. Save hook: the Atlas gate is added to `Ts3Fixes.SaveGates` (s3
+  branch `feature/atlas-oop-1126`, called in ts3fixes' `OptionsModel.SaveGame` swap before the game saves). It calls
+  `OopSaveOk(needsPageCopies)` with `needsPageCopies = !(forceUseSaveName && !forceSaveAs)` and on 2 refuses (returns
+  false, notice, log line). Probe `drop`: on "verify pending" (3) it sleeps 10 ms in its task and retries, up to 60
+  tries, then logs `p1: drop waited N tries for the store's verify, page check C` once.
+- **Gate before patches.** `atlas.cpp` `DllMain` reads `[PagedLots] Oop`. At 1 it logs `patches: held until the region
+  store gate passes ([PagedLots] Oop=1)` and skips `PhysicsRoot` / `World8192Install`. Both now sit in
+  `AtlasPatchesApply()`, which runs once. With `Oop=0`, `DllMain` calls it as before (same order, same lines; read
+  back by the self-check). `oop.cpp` calls it under a verdict lock right before the state goes to armed (`armed:
+  service N, D1-D7 pass; world-size patches now`). There is one verdict only: the world load's `OopGate(code, 1)`
+  waits up to 10 s, and with no verdict by then it forces a stand-down at the check in progress (`the dependency gate
+  did not decide before the first world load (at Dn after 10 s)`). The worker's later verdict is then dropped, so
+  patches never go in during or after a world load. `world8192.cpp` and `pagedlots.cpp` are unchanged by this step.
+- **Install step** `tools/atlas-oop-install.ts --bin <Game\Bin> [--dll] [--toml] [--dry-run] [--uninstall]`, and
+  `--self-check`. It copies `atlas-oop.dll` next to `ts3wrap.exe` (refuses without that), sets `[ui] restart_host =
+  true` and adds `"atlas-oop.dll"` to a one-line `[oop] plugins`. Every other line, comment, order and line end stays.
+  It writes a backup `<toml>.atlas-bak`, writes by rename and reads back. It refuses shapes it does not edit
+  (multi-line array, dotted root keys, inline tables, more than 8 plugins). Apex keeps `[oop]` as it is when it saves
+  its own settings (`apex_config.cpp`: "read only; a save keeps the table as it is").
+- **Log appends** in `oop.cpp` are one `WriteFile` per line on an append-only handle (no interleaving with lines from
+  other threads).
+- **Game queue** on s3 branch `feature/atlas-oop-1126` (from `feature/atlas-p0-load-1126` for `extraAsi`):
+  `tools/harness/queues/atlas-oop-1126.json` and repro `atlas-oop-probe-sv` (inspect, one P1 cycle on a small far lot,
+  `Atlas.Native.OopStatus`, a Save As, clean). Bin state `apex-oop-atlas` in `tools/turbo-compat.ts` is apex-oop plus
+  `atlas-oop.dll` from `game-copy/apex-oop-test`; `apexToml` sets `ui.restart_host` and `oop.plugins`. The dry run
+  passes. It is not runnable until an Apex build of PR #158 is parked (`ApexRadiance.asi.pr158`, `ts3wrap.exe.pr158`)
+  and a chain copies those and the plugin into `game-copy/apex-oop-test`.
+
+**Results.** Unit PASS (60). Round trip PASS in 8 modes:
+- full: 38 checks; patches applied exactly once, at arm; a second world-load wait returns at once.
+- off, noapex, noplugin, badhash, nots3native, noscript.
+- late (new): the world load waits 1.5 s with no script report. Forced stand-down at D6; the worker's own D6
+  stand-down 4 s later is dropped; one stand-down line, no patches.
+
+`rundll32` self-check with `Oop=0` and `Oop=1`: p1 PASS (29), the start line reads the switch back, and `Oop=1` logs the
+held line and no patch lines. `atlas-oop-install.ts --self-check` PASS. AtlasMod.dll builds. s3: ts3fixes builds,
+`turbo-compat.ts --self-check` OK, queue dry run OK.
+
+**Log lines added.**
+- Native: `patches: held ...`; `armed: ... world-size patches now`; `[Atlas] stood down: Dn: the dependency gate did
+  not decide before the first world load ...`.
+- Script half (through `Native.Log`): `atlas:oop script D6 ok|code N at script|world load`; `atlas:oop save gate added
+  to ts3fixes` or `NOT added: <exception>`; `atlas:oop save refused (forceUseSaveName .., forceSaveAs ..)`;
+  `p1: drop waited N tries ...`.
+
+**Gaps left.**
+
+1. **Object-list ids** (item 2 above). No real page exists on disk to map against (no `ts3native\lw` folder yet; the
+   P1 queue has not run), and a static map of the record layout is over the 1 h limit. Next: after the P1 job leaves
+   a page, dump its `0x4D1A5589` resource and map the record stride and id offset.
+2. **Patch timing (inferred).** With `Oop=1` the world-size patches go in from the store worker after the script half
+   reports (script load or the main menu), not in `DllMain`. Two things are not checked: when the game first reads the
+   physics root value (`PhysicsRoot`), and whether any patched routing or paint-index code can run on another thread
+   at that moment. The queue runs with all three switches off, so it proves the order only. Check both statically
+   before a job turns them on with `Oop=1`.
+3. **Apex build of PR #158** is not built or parked. The queue's note says how the chain gets the Bin state.
+4. (Closed by §9.5: the save gate is a `SaveBracket` gate; ts3fixes is not needed for it.)
+5. `Native.Log` (the script half's lines) is registered only with `Probe=1`. With `Oop=1 Probe=0` the script half's
+   own lines are dropped; the native gate lines stay.
+
+### 9.4 Status 2026-11-26 (third commit): rule-review fixes
+
+- **Physics root with `Oop=1`:** at apply, a non-null physics world `[0x011CF490]` means the tree is built: `physics
+  root: SKIP tree already built (physics world 0x...)`, not counted as installed. Lines `physics world [0x011CF490] =
+  0x... at DllMain` and `patches: release of N installs; physics world ... at apply`, so one game run settles when the
+  tree is built. Addresses verified with capstone on Steam 1.67: written at `0x687397` (made) and `0x686D94`
+  (cleared), getter `0x686A90`.
+- **Apply point:** the worker only reaches the verdict (`verdict: D1-D7 pass ...`). The sim thread arms in
+  `OopGate(code, 1)` at world load start, under the verdict lock, only when the routing world `[0x011D9128]` (set
+  `0x836222`, cleared `0x836268`, getter `0x836200`) and the world manager `[0x011ECBC4]` (set `0xC67883` / `0xC6D0CC`,
+  cleared `0xC6B507` / `0xC7E281`) are both 0; else `stood down: D8: a world is already in memory before the patches
+  (routing world 0x..., world manager 0x...)`. Both addresses verified with capstone. Whether the routing world or the
+  world manager already exist at the main menu is not known: if one does, every `Oop=1` run stands down at D8, and the
+  line says which.
+- **Script load** reports only a pass; codes 1/2 only at world load.
+- **`OutBegin`** refuses with -7 when the store is not armed (`page-out refused: <state>`).
+- **Worlds over 4096 m with Atlas stood down** (`World.GetTerrainExtents`): a notice that the world was made with Atlas
+  and cannot run without it, and every save refused through the save gate; never "plays as without Atlas".
+- **Patch registry** in `atlas.cpp`: `AtlasPatchRegister(name, fn)`, `AtlasPatchesApply()` (release, once),
+  `AtlasPatchesRefuse(why)` (at every stand-down). `Oop=0` releases it in `DllMain`, so each install runs where it ran
+  before; one line per install. On this branch it holds physics root and W8192; the other installers join at rebase.
+- **Plugin:** Hello carries the page root (protocol 2); a page must be under it by name, and its final path
+  (`GetFinalPathNameByHandleW`) must be the root's final path plus the same tail, so no junction below the root is
+  followed (reason "path refused"). The page-core hash covers `pagecore.h` and `atlas_oop.h` (0x84FF2779). `Forget`
+  with lot 0 erases every entry; the client sends it at world quit (`OopWorldQuit`, which also resets the verify
+  slots); `erased` counter in the drain and the summary. Client counters are interlocked.
+- **Install script:** `<toml>.atlas-install.json` records what the install changed; `--uninstall` reverts exactly
+  that (a replaced dll comes back from `atlas-oop.dll.atlas-prev`); `.atlas-bak` only when absent; refuses quoted keys
+  and table names, `[[ui]]` / `[[oop]]`, and multi-line arrays with `[` inside.
+- **Results:** unit PASS (67, with a junction case), round trip PASS in 9 modes (new `worldup`: D8 stand-down, no
+  patches; every stand-down refuses the registry once), install self-check PASS, `rundll32` self-check PASS.
+
+### 9.5 Status 2026-11-26: on Atlas main 0.3.6 (SaveBracket v2)
+
+The branch is one commit on main `a97e18b` (the three earlier commits squashed; the old tip stays as local branch
+`oop-plugin-1126-pre-rebase`, `476d120`). Conflicts: `build.cmd` (one `cl` line, sources plus `oop.cpp`, the page-core
+define), `atlas.ini` (`Oop` / `OopVerbose` after `SaveGuard` in `[PagedLots]`), `PagedLots.cs` (one set of load / quit
+handlers, each call in its own try), `docs/index.md`.
+
+- **Save gate:** `SaveBracket.RegisterGate("oop", 30, Oop.SaveGate)`, registered by the script half only when the store's
+  calls answer (`Oop=1`; with `Oop=0` nothing is swapped for it). It compares `info.ID` with the loaded save
+  (`LoadSaveManager.GetCurrentSaveGameInfo().ID`, without case and the `.sims3` ending): the same file goes on; another
+  file or a first save asks `OopSaveOk(1)` and is refused with `SaveBracket.kRefuseCode` only after a host loss (EA's
+  save-failed dialog plus our notice). A travel save returns the code after a host loss and the bracket logs
+  `atlas:save travel-unrefusable gate=oop` (it cannot be refused). A stood-down world over 4096 m refuses every save the
+  same way. Lines: `atlas:oop save gate oop order 30 live|NOT live: <why>`, `atlas:oop save refused (<kind>, ...)`.
+- **D6** is now "the save gate is registered with both `SaveBracket` swaps live" (code 0), code 2 when a swap was
+  refused (the D6 line carries `SaveBracket.Status()`). The ts3fixes `SaveGates` dependency is gone; ts3fixes stays
+  as players have it.
+- **Patch registry covers every installer on main:** physics root, W8192, rings, freeze, rebase (their boot threads,
+  `AtlasStartBoot`) and loader A (`LoaderAInit`; until released `loadA` takes EA's path). `Oop=0`: `DllMain` releases at
+  once, so the boot threads start where the starters started them (rings only in TS3W.exe, rebase not in rundll32, as
+  before). `Oop=1`: the release runs on the sim thread at world load start and waits up to 10 s for each boot thread,
+  so rings' and rebase's internal calls are in before the world loads. Freeze's managed swaps want its calls at tuning
+  time: with `Oop=1` its first `Switch` call throws and freeze stays off (its documented fail-safe); `Freeze.BootLate`
+  at world load start now runs after `Oop.Report(true)`, so it retries once the calls exist. Whether Mono lets that
+  retry bind is not known [inferred off]. The P1 probe calls and the store client are not in the registry (paging asks
+  the store's state on every page-out / page-in).
+- **Start line:** `atlas 0.3.6 ... rebase=2 oop=1` (feature integer `g_verOop` 1). `ATLAS_VERSION` goes to 0.3.7 at the
+  merge.
+- **Results:** `rundll32` self-checks P1 30/30, W8192 212/212, rings 41/41, loader A 20/20, rebase 195/195; offline
+  savebracket 17/17, freeze 440/440; store unit 67, round trip 9 modes; install self-check; world-pack, world-empty,
+  world-stitch, world-regions, lot-census self-checks exit 0. Not run: the CAW dll checks (caw-b7, caw-run, caw-setup;
+  no file of theirs changed). No game run.
+
 ## 10. Claims
 
 | # | Claim | Tag | Check |

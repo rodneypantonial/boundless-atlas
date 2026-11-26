@@ -1196,6 +1196,13 @@ static DWORD WINAPI Boot(LPVOID) {
   return 0;
 }
 
+// patch registry (atlas.cpp, docs/025 §6.1): the boot thread starts when the registry is released ([PagedLots] Oop=0:
+// in DllMain, as before; Oop=1: when the region store arms on the sim thread), never after a stand-down
+typedef bool (*AtlasInstallFn)();
+void AtlasPatchRegister(const char* name, AtlasInstallFn fn);
+bool AtlasStartBoot(LPTHREAD_START_ROUTINE fn);
+static bool RbInstall() { return AtlasStartBoot(Boot); }
+
 static struct RbStarter {
   RbStarter() {
     HMODULE self = NULL;
@@ -1212,7 +1219,6 @@ static struct RbStarter {
     wchar_t exe[MAX_PATH] = L""; GetModuleFileNameW(NULL, exe, MAX_PATH);
     const wchar_t* b = wcsrchr(exe, L'\\'); b = b ? b + 1 : exe;
     if (_wcsicmp(b, L"rundll32.exe") == 0) return;
-    HANDLE t = CreateThread(NULL, 0, Boot, NULL, 0, NULL);
-    if (t) CloseHandle(t);
+    AtlasPatchRegister("rebase", RbInstall);
   }
 } g_rbStarter;
