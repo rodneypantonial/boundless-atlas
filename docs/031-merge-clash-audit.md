@@ -697,8 +697,8 @@ per-index tables. 15 new shape sites (91 sites plus the chunk constant: 92 check
 line `G-519: n closed-list rebuilds with footprint-hash clears, m skipped`. Left: in-game proof on a one-way slide (T-L2 /
 T-L3).
 
-Self-checks of 05a0e61: rundll32 P1 30, physics 14, loader A 20, born 22, reader 13, rings 41, **rebase 360** (P3/R-7's
-349 minus overlaps, plus FindClosest marks and open-list cap, redo once per move, other R refused, lock refused, W+0xC0
+Self-checks of 05a0e61: rundll32 P1 30, physics 14, loader A 20, born 22, reader 13, rings 41, **rebase 360** (R-7 branch 349; new:
+FindClosest marks and open-list cap, redo once per move, other R refused, lock refused, W+0xC0
 swap values), W8192 212, ready 12; readable 9; freeze 444, park 64, savebracket 18, seedsims 53333, ready 62, rebasewalk
 27; stream reader 76, ctor census 11; world and CAW tools OK; seam-band 13; atlas-oop.dll, store unit 99/99, tiles 24,
 paint 24, heights 96, terrainopt oracle 108/108, paint oracle 800/800, heights oracle 1000/1000. Native `/W4 /WX` clean.
