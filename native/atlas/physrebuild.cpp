@@ -21,6 +21,7 @@
 // exactly the shapes that were in it are inserted again; the result is checked and logged.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include "atlas_mem.h"
 #include <stdio.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -68,11 +69,7 @@ static const struct { DWORD a; BYTE n; BYTE b[10]; const char* what; } kSites[] 
   { 0x0076B37F, 5, { 0xB9, 0x48, 0xDD, 0x1C, 0x01 }, "clock 0x11CDD48" },
 };
 
-static bool Readable(DWORD addr, SIZE_T n) {
-  MEMORY_BASIC_INFORMATION m;
-  return addr && VirtualQuery((void*)(DWORD_PTR)addr, &m, sizeof m) && m.State == MEM_COMMIT && !(m.Protect & (PAGE_NOACCESS | PAGE_GUARD))
-      && (DWORD_PTR)addr + n <= (DWORD_PTR)m.BaseAddress + m.RegionSize;
-}
+static bool Readable(DWORD addr, SIZE_T n) { return AtlasReadable((DWORD_PTR)addr, n); }  // atlas_mem.h: every region the range spans
 
 // ---- the core: pure memory work through two calls, so the self-check can run it on fake memory ----
 

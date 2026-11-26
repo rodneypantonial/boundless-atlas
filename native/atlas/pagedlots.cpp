@@ -28,6 +28,7 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
+#include "atlas_mem.h"
 #include "atlas_icall.h"
 
 #define P1_VERSION 2 // 2: loader A commands (loadera.inl)
@@ -174,11 +175,7 @@ static const DWORD aScriptSaveBegin = 0x0094ED90, aLotNames = 0x00C71740, aLotTo
 #define RB(addr)                 (*(BYTE*)(DWORD_PTR)(addr))
 #define VT(obj, off)             RD(RD(obj) + (off))
 
-static bool Readable(DWORD addr, SIZE_T n) {
-  MEMORY_BASIC_INFORMATION m;
-  return VirtualQuery((void*)(DWORD_PTR)addr, &m, sizeof m) && m.State == MEM_COMMIT && !(m.Protect & (PAGE_NOACCESS | PAGE_GUARD))
-      && (DWORD_PTR)addr + n <= (DWORD_PTR)m.BaseAddress + m.RegionSize;
-}
+static bool Readable(DWORD addr, SIZE_T n) { return AtlasReadable((DWORD_PTR)addr, n); }  // atlas_mem.h: every region the range spans
 
 static int g_farM = 250;
 static DWORD g_stamp;

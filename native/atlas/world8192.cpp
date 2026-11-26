@@ -33,6 +33,7 @@
 // word, MXCSR) with stand-ins for the game's globals, graphs, stream calls and read-fail exits.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include "atlas_mem.h"
 #include <stdio.h>
 #include <stdarg.h>
 #include <string.h>
@@ -347,11 +348,7 @@ static void Prepare(Site* s, DWORD writeBase) {  // writeBase = where byte 0 of 
   memset(s->put, 0x90, sizeof s->put);
   s->put[0] = 0xE8; Rel32(s->put + 1, writeBase, (DWORD_PTR)s->stub);
 }
-static bool Readable(DWORD_PTR addr, SIZE_T n) {
-  MEMORY_BASIC_INFORMATION m;
-  return VirtualQuery((void*)addr, &m, sizeof m) && m.State == MEM_COMMIT && !(m.Protect & (PAGE_NOACCESS | PAGE_GUARD))
-      && addr + n <= (DWORD_PTR)m.BaseAddress + m.RegionSize;
-}
+static bool Readable(DWORD_PTR addr, SIZE_T n) { return AtlasReadable((DWORD_PTR)addr, n); }  // atlas_mem.h: every region the range spans
 // at = the site's first byte. NULL = written and read back; else the reason.
 static const char* Match(const Site* s, const BYTE* at) {
   if (!Readable((DWORD_PTR)at - s->pre, (SIZE_T)s->pre + s->len)) return "address not mapped";
