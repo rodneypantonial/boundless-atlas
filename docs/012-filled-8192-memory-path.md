@@ -330,6 +330,11 @@ too (§3.3), so it no longer waits behind a 4096 m miss for its static half (C1s
 
 ## 8. Open
 
+- 2026-11-26, sims3-modernization docs/360: the terrain height map (134 MB at 8192 m) and the optimizer copy
+  (268 MB) are loaded on demand, not at world load, and the game's own unload frees both; they are a peak in
+  edit modes and on saves with dirty terrain, not a floor in live mode [static, live probe pending]. Budget rows
+  that count them as resident need a re-check.
+
 1. Whether the far-object model can compute a paged lot from its page record alone, or needs a small resident
    summary per lot (s3 docs/350).
 2. Population of far towns at new game: households inside the pages (token `household`) or one population

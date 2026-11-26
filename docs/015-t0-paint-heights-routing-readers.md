@@ -247,9 +247,17 @@ becomes 403 MB with the optimizer copy.
 
 ## 7. Open
 
-1. The gate before the optimizer copy at `0xC84C04` and who reads the optimizer grid (`0xC87C60..0xC88B30`).
-2. Whether the terrain part of the save (`0xC6BCC0`) posts the reload `0xC63840` on every save: at 8192 m that
-   is 134 MB read again plus all paint, per save.
+Items 1 and 2 are answered in sims3-modernization docs/360 (2026-11-26, static): the game loads terrain in
+on-demand mode, so the height map and the optimizer copy are **not** allocated at world load (I-015-3 does not
+hold for the game); they appear in edit modes, Edit Town, bulldoze and saves with dirty terrain, the game's own
+unload `0xC638E0` frees both, and Build mode exit never calls it. H1, H6 and the MB tables below §2.4 need a
+re-read against that doc.
+
+1. Answered (s3 docs/360 §2, §3): the gate at `0xC84C04` runs in live mode about 1 s after terrain edits stop,
+   only while the height map is loaded; readers are the kd-tree chunk builder `0xC26810` and the threshold
+   search `0xC88B30`.
+2. Answered (s3 docs/360 §2): `0xC6BCC0` posts the load only when the terrain dirty byte `world+0x46` is set
+   and the map is not loaded, and unloads again after.
 3. Whether resource 0x3D8632D0 is stored compressed in world packages (decides sidecar or direct reads).
 4. `0xC26440` (P1 caller reached only indirectly) and the brush layer vector `+0x3C` users.
 5. S3SS / S3PP hook check for the sites of §1.4 and §2.4.
