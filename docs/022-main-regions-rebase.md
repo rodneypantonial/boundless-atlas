@@ -63,6 +63,10 @@ re-read; **[measured]** = counted in this pass; **[inferred]**; **[community]**.
   script tasks of household Sims: a conservative scan vetoes the slide until they are clean (§8.5).
 - **First static check: F0** (§11), 1-2 h, decompiled scripts only: EA's travel save and return, per Sim. It
   decides the switch mode and the freeze. The rebase has its own first check, RB-0.
+  **F0 result (2026-11-26, §11.1): switch mode and the freeze hold statically; the fallback "household crosses
+  together" is not needed.** Three conditions are new: the left-behind Sim must be taken out of the travel
+  household **and** off the traveller list before EA's switch; a switch cannot carry zero Sims; the home copy
+  has no buffs. U1 as written is out (EA's export strips the traveller's buffs before the save).
 
 ## 1. New facts of this pass
 
@@ -320,6 +324,8 @@ That is what "frozen until fetched" means and what EA's own travel does (fact 5)
 **U1 (optional, after F0):** bring the home copy up to the leave state by running EA's export and merge for B
 *after* R's travel save, on state that is not saved again. Only if F0 shows the export leaves nothing behind in
 the loaded world that the next save would write.
+**F0 answer (§11.1 rows 6 and 10):** U1 in this form is out; a narrower form U1b is possible, and EA already
+refreshes relationships, family tree and age stage of the home copy by itself.
 
 ### 6.4 No-mod load, lost files
 
@@ -331,6 +337,8 @@ the loaded world that the next save would write.
 | Region closed by the check (§5.1) or deleted | B greyed, "region unavailable"; "bring home" deletes the placement line, B continues from the home copy |
 
 ### 6.5 Fallback ladder
+
+F0 (§11.1) found no static reason for step 2 or 3; both stay as the answer to a failed RG-3 or F0b.
 
 1. As above. 2. RG-3 shows EA cannot save a travel world with a traveller left in it: the truth becomes EA's
 travel export of B, held unmerged (EA's returned-traveller state: lossy for queue and motives, but EA's own).
@@ -555,6 +563,44 @@ Rebase: 27-48 h, after block mode loads an 8192 m world with paged lots.
 5. Members without a Sim object at a plain save load: any instantiate path besides fact 7.
 6. An unmodded load of a save whose current world is a `UserCreated` world reached by travel.
 
+### 11.1 F0 result (2026-11-26, static, Steam 1.67 script decompile; EA 1.69 not read)
+
+Line numbers are of the local decompile. B = the Sim left behind in region R, A = the Sims that go on.
+
+| # | Question | Finding | Source | Tag |
+|---|---|---|---|---|
+| 1 | Who is written at a departure | The three store steps act on household members **whose id is in the traveller list**. The export takes the **whole household** in both directions. At the arrival of a trip the imported members that are not travellers are removed and disposed, and counted as "left behind". At the end of a trip the previous-traveler move takes **every** member of the travel household and destroys its Sim object | `GameStates.StoreHouseholdBuffsForTravel` 1826, `StoreOpportunitiesForTravel` 1837, `StashHousehold` 1848, `SwitchWorlds` 1580-1690, `ImportTravellingHousehold` 2122-2148; `Bin.ExportHouseholdForTravel` (`Bin.cs` 98); `Household.MoveToPreviousTravelerHousehold` 3868 | [verified] |
+| 2 | Merge back by id | At home every imported description is looked up by id and merged into the home copy (description merge, travel buffs, pregnancy, inventory import); a home copy without a Sim object is instantiated first. **A traveller id that is not in the import is a death:** `PostTravelingFixUp` removes that home copy from the household and disposes it. Members that are not travellers get EA's stay-at-home merge from their mini record: relationship values and states, family tree, age stage | `GameStates.ImportTravellingHousehold` 2192-2300, `PostTravelingFixUp` 2466-2475 and 2533-2555; `SimDescription.MergeTravelInformation` 7161 and 7273; `AgingState.MergeTravelInformation` 119 | [verified] |
+| 3 | The home copy | The home world is saved with the travellers' Sim objects in it: before `SaveTravel` they are only reset, nothing destroys them. So the no-mod record has a Sim object and F0 item 5 is not needed for it. But the store step runs **before** that save, so the home copy is saved **with no buffs** (the travel-flagged ones sit in a list on the description) and with its opportunities stored | `SwitchWorlds` 1625-1646; `BuffManager.StoreBuffsForTravel` 1732; `OpportunityManager.StoreOpportunitiesForTravel` 5676 | [verified] order; the native save not read |
+| 4 | A world saved with one household member left in it | Not with EA's path as it stands (row 1: the travel household is emptied). It works when B is **out of the travel household before the switch**: every step of row 1 walks the household or the traveller list, so none touches B, and the travel save then writes R with B's Sim object. EA has this state itself: an early-departure Sim is taken out of the household, kept as a Sim object with motives frozen and autonomy off, saved with the travel world, and adopted into the service-NPC household at load. That adoption is keyed on the trip's travel data, which a later trip replaces, so B needs a real household in R (not the previous-traveler one: EA merges the home copy **into** its members at the next arrival, which is the wrong direction) | `GameStates.PerformEarlyDepartureToHomeWorld.Run` 211-262, `CleanupEarlyDepatures` 1166; `Sim.OnLoad` 52000; `ImportTravellingHousehold` 2152-2166 | [verified] EA paths; "B survives save and load in a parking household" [inferred], RG-3 |
+| 5 | A switch that carries no Sim | Fails: the departure reads the first traveller before the home save; with an empty list that throws, the handler swallows it, and the game goes on to the departure state **with no home save and no export**. So the fetch of §6.3 step 5 carries B's home copy as the EA traveller; at the arrival that imported copy is discarded (EA's own discard call for an imported twin) and R's B joins the travel household instead, with no merge | `SwitchWorlds` 1628-1632 and the handler at 1686; `ImportTravellingHousehold` 2152-2163 | [verified] failure; the fetch form [inferred], RG-3 |
+| 6 | What the export changes before the save (F0 item 2) | For each traveller: **all buffs removed** (only travel-flagged ones kept on the description), opportunities stored and the import flag set, phone state stashed, the Sim reset. For the household: vacation alarms removed, tents moved to an inventory, the return event sent. The constructor that reads the household for the travel bin only builds the inventory list; the native store behind it is not read | rows 1 and 3; `GameStates.ReturnFromVacationWorld` 1399-1480; `HouseholdContents` constructor (`HouseholdContents.cs` 52) | [verified] script side |
+| 7 | Aging list against the saved flag | The aging manager is not saved; its list is rebuilt at load from the saved flag bit, behind a guard field that is not saved either. `AgingManager.RemoveSimDescription` takes a member off the list and **does not touch the flag**. It does cancel the member's three age-transition alarms, whose handles are saved fields, so a hold either keeps the alarms (its own list removal) or puts the member back before every save and lets the daily pass arm them again. After every load EA puts the member back, so the hold is applied again at load | `AgingManager.cs` 25 (class), 1216-1256, 2216; `SimDescription.cs` 654-655, 939, 3657; `Sim.cs` 52186 | [verified]; that the daily pass arms the same alarms again [inferred, 1722-1740 read in part] |
+| 8 | Alarms of an away member | EA has no hold for them in the travel code. The early-departure state freezes motives and autonomy only; alarms of a description are dropped only when it is disposed. The alarm hold of §6.3 is ours from start to end and stays with F0b | row 4; `SimDescription.Dispose` 3962 | [verified] absence in the travel code; the alarm manager not read |
+| 9 | Must the household travel together | No. The boarding check tests each traveller alone (too young, pregnant, dying, jail, boarding school, transformed, ...) and that it belongs to the household; nothing asks for everyone. Young children left alone only get a sitter message. In the travel world EA lets a subset leave early, but only as the held state of row 4: the real return always takes the whole household plus the early leavers | `TravelUtil.FinalBoardingCall` 2575, `CheckForReasonsToFailTravel` 2334, `AssurePlayerThatBabiesAndToddlersAreFine` 2507, `GatherReturnHomeAttributes` 2176; `GameStates.ReturnFromVacationWorld` 1431-1439 | [verified]; the trip planner dialog itself not read |
+| 10 | Q-B: refresh the home copy without EA's export | **Not at each save:** while R is loaded the main world's `.nhd` is a closed file; script has no write into another world's save [inferred, native save not read]. **At the switch into the main world, part of it is EA's own:** with B off the traveller list (row 2) the stay-at-home merge updates B's home copy from its mini record, which is rebuilt from R's B just before the export: relationship values and states, family tree, age stage. **U1b for the rest:** B stays in the exported household but off the traveller list. The store steps skip it (row 1), the return merge walks the import and not the traveller list, so the home copy gets B's description state and inventory at leave time. Price: B is reset once in R before the save, and B must leave the household between the export and the previous-traveler move, which are adjacent calls (one managed patch). Buffs, motives and the queue never cross | rows 1, 2, 6; `MiniSimDescription.AddMiniSims` 546 | [verified] parts; U1b as a whole [inferred], RG-3 |
+| 11 | F0 item 6, first part | A user-made world has world type Base. So fact 5 does not apply in a region: aging is not forced off there and "is on vacation" is false. The freeze does not depend on it (a world that is not loaded does not run), but EA's vacation-only steps (member counts, the return test) do not fire in a region by themselves. The unmodded load of a save whose current world is a region is not traced | `GameUtils.GetWorldType` (`GameUtils.cs` 119) | [verified]; rest open |
+
+**What the switch out of R with B staying has to do (replaces §6.3 step 1 where they differ):**
+
+1. Before EA's switch: take B out of the travel household into a parking household of R, and take B's id off
+   the traveller list (it has a public setter). Without the second step the main world deletes B's home copy
+   (row 2). Without the first, B's Sim object is destroyed (row 1).
+2. EA's switch then runs unchanged for A. R is saved with B live.
+3. In the main world B's home copy is treated by EA as a member who stayed at home. The mod holds it (§6.3
+   step 4). It has no buffs (row 3); EA's own call that loads the stored travel buffs can be run on it once.
+4. Fetch: row 5. Coming home: B is a traveller of an ordinary EA return.
+
+Side effects to carry into RG-3: the arrival disposes the imported non-travellers, which clears the
+"instantiated" bit of the mini record by id and so also for a live B in R (set it again); B is counted as
+"left behind" while it is in fact in R (household count one too high in R).
+
+**Verdict.** Switch mode plus the freeze holds on the script side. No check forces the household to travel
+together, the home copy exists with a Sim object, and the aging list can be changed with no saved change. The
+fallback is not triggered. Open and not static: the parking household across save and load, the fetch form,
+the two side effects (RG-3); the alarm hold (F0b); F0 item 6 second part; items 5 and the hold census F0b were
+not done in this pass.
+
 **F0b (same agent, 1-2 h):** every system that advances a description or a parked Sim object by the world clock
 (aging list, alarms by owner, pregnancy, occupation and school absence, relationship update, bills by member
 count), and for each whether it can be held without a saved change.
@@ -570,7 +616,7 @@ footprint); (2) whether scene and physics nodes store absolute boxes; (3) the la
 | # | Question | Who |
 |---|---|---|
 | Q-A | Block and window mode: a save made while a household Sim stands outside the main world cannot be shown correctly by an unmodded game unless C2 passes. Accept "this save needs the mod" for that case, or keep such sets on switch mode? | Rodney, after BK-0 |
-| Q-B | §6.3 step 2: without the mod the left-behind Sim is as it was when it left **home**. Enough, or is U1 wanted (state at the moment it was left behind) at the price of F0 item 2? | Rodney, after F0 |
+| Q-B | §6.3 step 2: without the mod the left-behind Sim is as it was when it left **home**. Enough, or is U1 wanted (state at the moment it was left behind) at the price of F0 item 2? **F0 (§11.1 row 10):** a refresh at each save is not possible (the main world's `.nhd` is not loaded while the region runs); a refresh at the switch is: EA's own part comes free, U1b adds skills, traits, outfits and inventory for one reset of the Sim and one managed patch. Buffs and the queue never reach the home copy. Is U1b wanted? | Rodney |
 | Q-C | Window mode shows at most 768 m of live world toward the nearest edge before proxies and fog. Acceptable view distance? | Rodney, with pictures from RB-2 |
 | Q-D | A wider, inexact window ([0, 8192), up to 0.24 mm rounding on slides toward higher coordinates) is not offered because of the household rule. Confirm | Rodney |
 | Q-E | Where the manifest, blocks and proxies are installed (beside the worlds or under the mod) | with the installer |
@@ -586,8 +632,15 @@ footprint); (2) whether scene and physics nodes store absolute boxes; (3) the la
 | V-022-5 | Members without a Sim object are instantiated when a household is chosen for play; one caller (fact 7); pupils age (fact 8) | verified |
 | V-022-6 | 161 of 1,932 `ScriptCore` externs carry a vector type; about 394 vector fields in the script assemblies | measured |
 | V-022-7 | Adding or subtracting 2048 inside [4096, 8192) is exact in f32 | verified (format) |
-| I-022-1 | The home `.nhd` holds the travellers' Sim objects, not only descriptions | inferred, F0 item 3 |
-| I-022-2 | EA's travel save can be run with one member left in the travel household | inferred, F0 item 1, RG-3 |
+| I-022-1 | The home `.nhd` holds the travellers' Sim objects, not only descriptions | verified in script order (§11.1 row 3); the native save itself not read |
+| I-022-2 | EA's travel save can be run with one member left in the travel household | **corrected by F0:** not left *in* the travel household (EA empties it), but taken out of it and off the traveller list first; then no script step touches the Sim (§11.1 rows 1, 2, 4). Save and later load: inferred, RG-3 |
+| V-022-8 | A traveller id that is missing from the return import is handled as a death: the home copy is removed and disposed (§11.1 row 2) | verified |
+| V-022-9 | EA's switch with an empty traveller list throws before the home save (§11.1 row 5) | verified |
+| V-022-10 | The export path removes every buff of a traveller and keeps only the travel-flagged ones (§11.1 row 6) | verified |
+| V-022-11 | The aging manager's list is not saved; it is rebuilt from the saved flag at load (§11.1 row 7) | verified |
+| V-022-12 | A user-made world has world type Base: aging is not switched off in a region world (§11.1 row 11) | verified |
+| I-022-10 | U1b: a member kept in the exported household but off the traveller list is merged into its home copy with no buff or opportunity change in the region | inferred, RG-3 |
+| I-022-11 | A Sim of the household can be parked in another household of the region across the travel save and a later load | inferred (EA does it for early-departure Sims inside one trip, §11.1 row 4), RG-3 |
 | I-022-3 | The far-Sim park mechanics freeze a household Sim object with no saved change | inferred, F0b, FZ-2 |
 | I-022-4 | In-game edits cannot change a seam (no terrain in saves, lot edges follow the world terrain) | inferred from [verified 018] + community |
 | I-022-5 | A world switch cannot lose its loading screen by threading: teardown, script world and lot loads are sim-thread work | inferred; thread map not traced |
