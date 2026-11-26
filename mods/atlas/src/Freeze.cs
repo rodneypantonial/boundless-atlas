@@ -82,7 +82,7 @@ namespace Atlas
         // counters (Status, and the release line's guard hits)
         internal static int cPump, cActors, cDesc, cListener, cDecay, cHolds, cReleases, cRefused, cErrors, cSaveRelease,
             cSaveRehold, cAgingReadd, cLoadRehold, cAlarmDropped, cOneShotR2, cChecksPass, cChecksFail, cUnhideSkip, cHookErrors,
-            cReleaseFail, cSelectedRelease, cLoadCleared;
+            cReleaseFail, cSelectedRelease, cLoadCleared, cGoneDropped, cDiedReleased;
         static string sBracket = "not registered";
 
         class Seg { public long H, Now; }
@@ -370,6 +370,7 @@ namespace Atlas
         // hourly: anything that put a held Sim back on the aging list (EA's load re-add, NRaas CleanupAging) is undone
         static void HourlyCheck()
         {
+            try { DropGone(); } catch (Exception e) { Error("hourly gone", 0, e); }
             try { ReleaseSelected(); } catch (Exception e) { Error("hourly selected", 0, e); }
             try { if (sRelPending.Count > 0) RetryPending(); } catch (Exception e) { Error("hourly retry", 0, e); }
             IList l = AgingList();
@@ -382,6 +383,22 @@ namespace Atlas
                 if (sLines.Allow("aging-readd")) Say("atlas:freeze aging-readd sim " + h.Id + ": back on the aging list while held, taken off again");
                 int i = l.IndexOf(st); l.RemoveAt(i);
                 if (h.Aging == null) { h.Aging = st; h.AgingIndex = i; }
+            }
+        }
+
+        // docs/031 §7 leak rule: a held Sim whose description was disposed (deleted) is dropped without a release (nothing
+        // of it is left to put back); one that died is released, so EA's death handling sees its timers and aging again.
+        static void DropGone()
+        {
+            if (sHeldCount == 0) return;
+            foreach (Held h in new List<Held>(sHeld.Values))
+            {
+                if (h.Desc == null || !h.Desc.IsValidDescription)
+                {
+                    sHeld.Remove(h.Id); sHeldCount = sHeld.Count; sLinkCache.Clear(); sRelPending.Remove(h.Id); cGoneDropped++;
+                    Say("atlas:freeze gone-dropped sim " + h.Id + ": description disposed while held, hold dropped (no release)");
+                }
+                else if (h.Desc.IsDead) { cDiedReleased++; Say(FinalRelease(h.Id, "died")); }
             }
         }
 
@@ -1147,7 +1164,7 @@ namespace Atlas
                 + ", refused " + cRefused + ", errors " + cErrors + ", guard hits pump " + cPump + " actors " + cActors + " descriptions " + cDesc + " listeners " + cListener + " decay " + cDecay
                 + ", save release " + cSaveRelease + " re-hold " + cSaveRehold + ", load re-hold " + cLoadRehold + ", aging re-added " + cAgingReadd + ", alarms dropped " + cAlarmDropped + ", one-shot R2 " + cOneShotR2
                 + ", checks pass " + cChecksPass + " fail " + cChecksFail + ", unhide skipped " + cUnhideSkip + ", hook errors " + cHookErrors
-                + ", load re-hold cleared " + cLoadCleared + ", link cache " + sLinkCache.Count + "/" + kLinkCacheMax + ", suppressed lines: " + sLines.Summary();
+                + ", load re-hold cleared " + cLoadCleared + ", load re-hold list " + sReholdAfterLoad.Count + ", gone dropped " + cGoneDropped + ", died released " + cDiedReleased + ", link cache " + sLinkCache.Count + "/" + kLinkCacheMax + ", suppressed lines: " + sLines.Summary();
             Say(s);
             return s;
         }

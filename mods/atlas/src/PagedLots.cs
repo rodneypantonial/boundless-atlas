@@ -238,7 +238,9 @@ namespace Atlas
             try { if (Native.LoadAAbort() != 0) Say("atlas:loadA world-quit lot=0x" + sLot.ToString("X16") + " loader A was in flight; parked proxies released"); } catch (Exception) { }
             if (sStage == kWritten || sStage == kDropped) { Say("p1: world quit with a page out (stage " + sStage + "); the page is abandoned"); sStage = kNone; sLot = 0; }
             else if (sStage == kIn) sStage = kInReloaded;
-            sBefore = null; sQueued = null; sBusy = false;
+            // docs/031 §7: the statics map holds strong refs to the world's objects; rebuilt on the next page-out (BuildStatics)
+            if (sStatics != null) Say("p1: world quit, statics map dropped (" + sStatics.Count + " entries)");
+            sStatics = null; sBefore = null; sQueued = null; sBusy = false;
         }
 
         // ---- entry points ----
@@ -315,7 +317,8 @@ namespace Atlas
                     case kCmdIn: r = In(); break;
                     case kCmdVerify: r = Verify(); break;
                     case kCmdClean: r = Clean(); break;
-                    case kCmdStatus: r = (sDamaged ? "FAIL" : "PASS") + " status stage " + sStage + " lot 0x" + sLot.ToString("X16") + (sDamaged ? " damaged" : "") + " loadA state " + Native.LoadAStatus() + " path " + Native.LoadAPath(); break;
+                    case kCmdStatus: r = (sDamaged ? "FAIL" : "PASS") + " status stage " + sStage + " lot 0x" + sLot.ToString("X16") + (sDamaged ? " damaged" : "") + " loadA state " + Native.LoadAStatus() + " path " + Native.LoadAPath()
+                        + " statics " + (sStatics == null ? 0 : sStatics.Count) + " before " + (sBefore == null ? 0 : sBefore.Count); break;
                     case kCmdLoadA: r = LoadA(arg); break;
                     case kCmdRun:
                         r = Out(arg);
