@@ -45,7 +45,7 @@ namespace Atlas
             sInstance = new RebaseTask();
             Simulator.AddObject(sInstance);
             try { CommandSystem.RegisterCommand("rebase", "Atlas: rebase dx dz (dev check: 0 0 identity, else a round trip)", new CommandHandler(Rebase.OnCheat)); } catch (Exception) { }
-            Rebase.Say("script half ready, native version " + RebaseNative.Version());
+            Rebase.Say("script half ready (rebase-1), native version " + RebaseNative.Version());
         }
 
         public static void Halt()
@@ -97,6 +97,8 @@ namespace Atlas
             Dictionary<string, object> r = new Dictionary<string, object>();
             bool busy = sBusy || sQueued != null, pass = !busy && sResult != null && sResult.StartsWith("RESULT PASS");
             r["busy"] = busy; r["pass"] = pass; r["failed"] = !busy && sResult != null && !pass;
+            // done: a result is in; fail: a FAIL (a REFUSED wrote nothing: the round trip may be refused by the binade rule)
+            r["done"] = !busy && sResult != null; r["fail"] = !busy && sResult != null && sResult.StartsWith("RESULT FAIL");
             r["result"] = sResult ?? ""; r["command"] = sCommand ?? "";
             int damaged = 0; try { damaged = RebaseNative.Damaged(); } catch (Exception) { }
             r["damaged"] = damaged != 0;

@@ -68,13 +68,11 @@ typedef void* P;
 
 static wchar_t g_dir[MAX_PATH];
 static int g_verbose, g_quiet;   // g_quiet: the self-check's own runs log nothing but its FAIL and result lines
+void AtlasLogV(const char* fmt, va_list a);  // atlas.cpp: the one writer of atlas.log
 static void Log(const char* fmt, ...) {
   if (g_quiet && strncmp(fmt, "self-check", 10)) return;
-  wchar_t path[MAX_PATH]; _snwprintf(path, MAX_PATH, L"%satlas.log", g_dir); path[MAX_PATH - 1] = 0;
-  FILE* f = _wfopen(path, L"a"); if (!f) return;
-  fputs("atlas:rebase ", f);
-  va_list a; va_start(a, fmt); vfprintf(f, fmt, a); va_end(a);
-  fputc('\n', f); fclose(f);
+  char f[512]; _snprintf(f, sizeof f, "atlas:rebase %s", fmt); f[sizeof f - 1] = 0;
+  va_list a; va_start(a, fmt); AtlasLogV(f, a); va_end(a);
 }
 
 // ---- values ----
