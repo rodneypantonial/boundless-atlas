@@ -282,3 +282,24 @@ under `game-copy/caw/ghidra/`; "file" means a decode on the downloaded worlds, n
 | V-004-8 | Setra is 2048 m | bounds resource and heightmap | verified (file) |
 | I-004-4 | Sea levels 20 / 23 / 29 / 9.5 m (Isla Paradiso, Champs Les Sims, Great Sunset Valley, Setra) | lowest group of land lots per world | inferred; not read from any file |
 | I-004-2 | Step 1 needs no decode beyond the heightmap and the lot table, because CAW regenerates every derived resource | docs/002 §3 export path | inferred; the first stitched build confirms |
+
+## 8. CAW run of the stitched heightmap (2026-11-26)
+
+Run by the CAW harness (docs/009 §5, job `tools/caw/jobs/stitched-4096.json`): the 4096 x 4096 PNG of §3 was taken
+by CAW at max height 300, the world saved (93.4 MB `.world`, 63 s), closed, reopened in a new CAW start (8.6 s) with
+size 4096 x 4096, sea level set to 29 and saved again. Peak private memory 828 MB, peak address space 1.49 GB. No
+dialog and no save error [verified, run]. The world was created through the harness host, which skips the New World
+dialog, so neither the PNG swap nor the size patch was needed.
+
+| Quadrant | Under water at sea 29 | Reading |
+|---|---:|---|
+| Setra (x 0-2048, z 0-2048) | 14.5% | dry land, but water stands in a net of channels across it: check its sea estimate of 9.5 m (lift +19.5 m may be too small) against the source world |
+| Great Sunset Valley (x 2048+, z 0-2048) | 27.4% | right: sea at the coast only |
+| Isla Paradiso (x 0-2048, z 2048+) | 64.4% | right: islands in open sea |
+| Champs Les Sims (x 2048+, z 2048+) | 9.9% | right: dry, one river |
+
+Hill seams, height step over 32 m across the line: Setra / Isla Paradiso max 27.4 m (x 1404), mean 12.7 m, reads as
+a steep coast with visible straight terraces on the sea floor; Great Sunset Valley / Champs Les Sims max 38.4 m
+(x 3868), mean 10.7 m, hills join without a wall but one cliff face is too steep to build on. The two sea seams are
+mild (mean 5.1 m and 2.7 m). Screenshots and logs: docs/009 §5. Next for the stitcher: Setra's sea level, a wider
+or smoothed band at the two named places, then the lots of `lots.csv` through the harness's `lot` step.

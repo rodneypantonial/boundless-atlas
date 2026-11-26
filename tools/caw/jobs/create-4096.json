@@ -1,0 +1,35 @@
+{
+  "id": "create-4096",
+  "note": "docs/005 §8 item 1 on a flat map: create a 4096 m world from a generated flat heightmap, place one lot per quadrant (the last one beyond 2048 m on both axes, near the far corner), save, close, reopen in a new CAW start and read the size and lot count back.",
+  "readyTimeoutS": 300,
+  "timeoutMin": 45,
+  "heightmaps": [{ "file": "flat-4096.png", "size": 4096 }],
+  "runs": [
+    { "steps": [
+      { "op": "new", "image": "${out}/flat-4096.png", "heightScale": 100, "timeoutS": 1800 },
+      { "op": "info", "expect": { "sizeX": 4096, "sizeZ": 4096, "lots": 0 } },
+      { "op": "layer" },
+      { "op": "lot", "x": 500, "z": 500, "w": 30, "h": 40 },
+      { "op": "lot", "x": 3500, "z": 500, "w": 30, "h": 40 },
+      { "op": "lot", "x": 500, "z": 3500, "w": 30, "h": 40 },
+      { "op": "lot", "x": 4000, "z": 4000, "w": 64, "h": 64, "type": "Commercial" },
+      { "op": "wait", "s": 5 },
+      { "op": "screenshot", "path": "${out}/created.png" },
+      { "op": "save", "path": "${out}/Atlas4096.world", "timeoutS": 1800 },
+      { "op": "info", "expect": { "sizeX": 4096, "sizeZ": 4096, "lots": 4 } },
+      { "op": "close" }
+    ] },
+    { "steps": [
+      { "op": "open", "path": "${out}/Atlas4096.world", "timeoutS": 1800 },
+      { "op": "info", "expect": { "sizeX": 4096, "sizeZ": 4096, "lots": 4 } },
+      { "op": "quadrants", "step": 64 },
+      { "op": "wait", "s": 5 },
+      { "op": "screenshot", "path": "${out}/reopened.png" },
+      { "op": "close" }
+    ] }
+  ],
+  "expect": {
+    "files": [{ "path": "${out}/Atlas4096.world", "minBytes": 1000000 }],
+    "maxPeakVirtMB": 3800
+  }
+}

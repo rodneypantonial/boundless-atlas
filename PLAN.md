@@ -19,10 +19,12 @@ Resume point after a context reset. Standards: sims3-modernization (see AGENTS.m
 
 - 8192 m patch plan written (docs/008): in-memory patches only; routing is the hard item (14-bit chunk field in the planner node, exactly 4096 m); packages P0-P6. **First package: P0, an empty 8192 m world with the physics root write and the scene tree ini line; its load job waits for Rodney's go.**
 
+- CAW test harness, first slice built and run (docs/009, handoff docs/handoffs/caw-harness-1126.md): `tools/caw/` starts the CAW copy inside our own .NET host and runs JSON jobs with PASS / FAIL / VOID. Live: smoke, flat 4096 m create + 4 lots + save + reopen, and the stitched 4096 m world (sea 29, quadrant and seam numbers, screenshots) all PASS; peak address space 1.45-1.49 GB. **docs/005's one CAW run is done** (I-002-2 and I-002-3 verified; the paint read-back is left). This machine's game registration is broken for CAW (stale `Install Dir`, `Locale` `en_US`, no `ExePath`); the harness answers in its own process, a hand-started CAW will fail until the registration is repaired (Rodney's call). Size gate for players: proxy DLL design, no `CAW.exe` edit (docs/009 §7), not built.
+
 ## Next tasks
 
 0. WS-0 stage A (docs/003 accepted): the heightmap generator (docs/003 §5 item 1), then his CAW build (WS-0c), then the world file check and ring report.
-1. CAW static analysis, pass 3 (docs/005 §8): the 4096 m proof run (PNG swap, create, save, reopen), file trace of a failing layer save, PNG loader and routing rebuild size tables, headless use of `Sims3.CSHost.World`. Passes 1 and 2 are done.
-2. CAW agent and test harness: build, edit and save worlds from code; world file checks; game load job on the sims3-modernization + Apex baseline.
+1. CAW static analysis, pass 3 (docs/005 §8): ~~the 4096 m proof run~~ (done by the harness, docs/009 §4-5), file trace of a failing layer save, PNG loader and routing rebuild size tables, headless use of `Sims3.CSHost.World`. Passes 1 and 2 are done.
+2. CAW agent and test harness: first slice done (docs/009). Next (docs/009 §8): paint step and read-back, lots from a lot table (docs/004 `lots.csv`), routing rebuild at 4096 m, export step, the proxy DLL, a job queue; then world file checks and the game load job on the sims3-modernization + Apex baseline.
 3. CAW patch and fixes, behind switches, each with an automated check.
 4. Game world-size cap patches (docs/320 cap list), then streaming, after the sims3-modernization far-Sim and far-object work lands.

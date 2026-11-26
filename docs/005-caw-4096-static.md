@@ -239,3 +239,16 @@ write is refuted (V-005-4). I-002-2 stays inferred until one run.
   reached through a vtable and has no function in the project). The project itself was not changed.
 - Byte scans with short Python snippets over the DLL and exe copies. One trap worth knowing: section-relative
   offsets must not have the raw file offset subtracted again, or every address is 0x400 low.
+
+## 11. Live result (2026-11-26, CAW harness, docs/009)
+
+§8 item 1 was run, without the paint part: two jobs created a 4096 m world from a 4096 x 4096 PNG, saved it, and a
+new CAW start loaded it again with size 4096 x 4096 (flat map with 4 lots, one of them 64 x 64 at x 4000, z 4000;
+and the stitched map of docs/004 at max height 300). Save took 30-63 s, load 3-9 s, peak address space 1.45-1.49 GB
+on an empty world. **I-002-2 -> verified. I-002-3 -> verified at run time for create, save, load and lots**
+(docs/009 V-009-2..5). §8 item 6: a copied CAW folder runs (V-009-1).
+
+Changes to §6: the harness needs neither route A nor route B (its host calls the create sequence behind the dialog);
+route B exists as `tools/caw/caw-setup.ts patch` for lab use on the copy; the form for players is a proxy DLL that
+writes the same four bytes in the mapped image at RVA `0x17E70` (docs/009 §7), by Rodney's direction not to edit
+`CAW.exe`. Still open from §8: the paint read-back in the last tile row (item 1 rest), items 2-5 and 7.

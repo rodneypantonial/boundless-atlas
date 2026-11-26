@@ -65,3 +65,11 @@ reads the Sims3Pack directly). Stitch output: `game-copy/worlds/stitched/` (`sti
 - No login by the agent. Two downloads went through the sims3-modernization `tools/mts-helper` CLI in Rodney's own
   browser session, as relayed by the coordinator; the other three needed no login.
 - Creators' terms: private use only; no re-upload, no publishing of a stitched world.
+
+## Update: CAW run (2026-11-26, CAW harness)
+
+The stitched PNG went through CAW: created at 4096 m, saved, reopened, sea level 29 (docs/004 §8, docs/009 §5; job
+`tools/caw/jobs/stitched-4096.json`, PASS). Three quadrants look right; Setra has water standing in channels
+(14.5% under water), so its sea estimate of 9.5 m needs a check against the source. Hill seams: largest step 27.4 m
+(Setra / Isla Paradiso, x 1404) and 38.4 m (Great Sunset Valley / Champs Les Sims, x 3868) over 32 m. Rerun after a
+stitcher change: `node tools/caw/caw-run.ts tools/caw/jobs/stitched-4096.json` (about 4 minutes).

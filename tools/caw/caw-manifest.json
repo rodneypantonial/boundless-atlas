@@ -1,0 +1,29 @@
+{
+  "note": "sha256 of the code and config files of our CAW copy (CAW.exe in its stock form); caw-setup.ts check",
+  "files": {
+    "CAW.exe": "e0d0ee053aec38ac35c631dfddaa243b6391b27f442a3af5e24a7b91fa8483dd",
+    "CAW.exe.config": "4b32ae0c7d654c626c164aafd5df61c72389d4a2508f15fbebe018dce9ef5326",
+    "CSHostWrap.dll": "0ce6682bd15b27125a1d89ae3fdc0db84dc167e8369990673c9b9fadceed51df",
+    "CameraOverrides.xml": "c9803d6ae3091f19f53a5347eb723eeb69f5669cb227d642a659ebf7086f387a",
+    "DBDataLib.dll": "66f1062483548320392dfe78fe6b9d359d224dbaefa1b69487542b8dcbc649c0",
+    "DbDataLayer.dll": "4dbac36cf01c06012df284097a5a051109d121f8f177480c851ba42cfbb5a2ce",
+    "Default.ini": "b0ae08377b28d6babba427c0d8d9fc580ca64ff8ca150687775e18aee87d9e91",
+    "DotNetMagic.DLL": "bdebac9425657c520b1ee95dcde7c26370837b22986b648a9695b678af6f7db5",
+    "GameEngine.dll": "a6db532511389ad9c99f39e0f77ab13fafab13b96e8b4fa6eee698b604a45841",
+    "LDAL.dll": "cf593abc72ccf9ff7ce4f51e3be3be586ef8dffe664d2327e8322d0c49f9ab56",
+    "Resource.cfg": "27edf6f1b6f6f54a4886c901422b1ecf7600c923f5c2646d0c627af387210849",
+    "ScriptCore.dll": "791ee05122ded8a6b51b86a19f16c610065179d230b9eac71e5dd3421082c413",
+    "SharedDotNet.dll": "b4efc0584a41efcc8fcc4a347180f480e7b147afb31103b628c642fe405baefe",
+    "SimIFace.dll": "62dc91369df79e2766f124e00bbf42d9d834c596f95355e40cbd491b1ba213d9",
+    "Sims3Common.dll": "058d88135da2cecec33c24588327e374f459ffc8b1885b597d56bde4b6735699",
+    "Sims3Metadata.dll": "f6b4ff5c36226f3a550d9f851e8c3a559e771cef09988125fc0256d97462d789",
+    "Sims3MetadataToolsOnly.dll": "32229b0ed3d62bc52b6a17172282cfea2df5fbbe1077aca2aae4d6d32e0ba5e9",
+    "Sims3Pipeline.dll": "be5c97de0bf7a8ceb090eb3d28344c7d8ecc2be8d3a3e7ea91dce8d5d98eb3f8",
+    "Sims3PipelineHelper.dll": "311d36f501c7741ba5aad93e6f79c5dfb20d9f2e101a2af36b3f8de18225293f",
+    "ToolUtil.dll": "d0bcb49c1b96021b30dab5992afc545f83f7ee45d3ad250bda04b0ce9e825a6d",
+    "code_version.txt": "4ddbe6686d0b2b97a5974310a91a37cbf1b8e69022ec6e53c8b61a181f474d2d",
+    "readme.txt": "7a738484e89dad63e36e7e6e3c5551e2b92e9797b371096ec099c95f030d6d3f",
+    "usertool.config.xml": "e80a0f30bd04833f19bdbc1206ba7b4b197b9c806c2af99956f83cb8ddbc38b1",
+    "worldbuilder.ini": "c190b3da699545195d391e1a52ac036735522d2afb468c87423f383c5b0330db"
+  }
+}

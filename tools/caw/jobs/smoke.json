@@ -1,0 +1,17 @@
+{
+  "id": "smoke",
+  "note": "Harness smoke: start the CAW copy under the host, open a copy of a small stock world, read its size, screenshot, close. No save.",
+  "readyTimeoutS": 300,
+  "timeoutMin": 15,
+  "copyWorlds": ["Sunset Valley_Lite"],
+  "runs": [
+    { "steps": [
+      { "op": "open", "path": "${out}/Sunset Valley_Lite.world", "timeoutS": 600 },
+      { "op": "info", "expect": { "sizeX": 2048, "sizeZ": 2048 } },
+      { "op": "wait", "s": 5 },
+      { "op": "screenshot", "path": "${out}/smoke.png" },
+      { "op": "close" }
+    ] }
+  ],
+  "expect": { "files": [{ "path": "${out}/smoke.png", "minBytes": 10000 }], "maxPeakVirtMB": 3800 }
+}

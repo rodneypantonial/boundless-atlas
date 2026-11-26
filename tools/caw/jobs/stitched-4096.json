@@ -1,0 +1,55 @@
+{
+  "id": "stitched-4096",
+  "note": "docs/004 step 1 proof and docs/005 §8 item 1: create a 4096 m world from the stitched heightmap (tools/world-stitch.ts output, max height 300), save, close, reopen in a new CAW start, set sea level 29, measure each quadrant and the two hill seams, one screenshot per quadrant and seam, save again. Quadrants: q1 Setra (x 0-2048, z 0-2048), q2 Great Sunset Valley (x 2048+, z 0-2048), q3 Isla Paradiso (x 0-2048, z 2048+), q4 Champs Les Sims (x 2048+, z 2048+).",
+  "readyTimeoutS": 300,
+  "timeoutMin": 60,
+  "runs": [
+    { "steps": [
+      { "op": "new", "image": "${modernization}/game-copy/worlds/stitched/stitched-4096.png", "heightScale": 300, "timeoutS": 1800 },
+      { "op": "info", "expect": { "sizeX": 4096, "sizeZ": 4096 } },
+      { "op": "wait", "s": 5 },
+      { "op": "screenshot", "path": "${out}/created.png" },
+      { "op": "save", "path": "${out}/Stitched4096.world", "timeoutS": 1800 },
+      { "op": "info", "expect": { "sizeX": 4096, "sizeZ": 4096 } },
+      { "op": "close" }
+    ] },
+    { "steps": [
+      { "op": "open", "path": "${out}/Stitched4096.world", "timeoutS": 1800 },
+      { "op": "info", "expect": { "sizeX": 4096, "sizeZ": 4096 } },
+      { "op": "sea", "level": 29, "timeoutS": 1200, "expect": { "seaLevel": 29 } },
+      { "op": "quadrants", "step": 16 },
+      { "op": "seam", "axis": "z", "at": 2048, "from": 0, "to": 2048, "d": 16 },
+      { "op": "seam", "axis": "z", "at": 2048, "from": 2048, "to": 4096, "d": 16 },
+      { "op": "seam", "axis": "x", "at": 2048, "from": 0, "to": 2048, "d": 16 },
+      { "op": "seam", "axis": "x", "at": 2048, "from": 2048, "to": 4096, "d": 16 },
+      { "op": "camera", "x": 1024, "y": 1500, "z": 100, "tx": 1024, "ty": 30, "tz": 1024 },
+      { "op": "wait", "s": 6 },
+      { "op": "screenshot", "path": "${out}/q1-setra.png" },
+      { "op": "camera", "x": 3072, "y": 1500, "z": 100, "tx": 3072, "ty": 30, "tz": 1024 },
+      { "op": "wait", "s": 6 },
+      { "op": "screenshot", "path": "${out}/q2-great-sunset-valley.png" },
+      { "op": "camera", "x": 1024, "y": 1500, "z": 2148, "tx": 1024, "ty": 30, "tz": 3072 },
+      { "op": "wait", "s": 6 },
+      { "op": "screenshot", "path": "${out}/q3-isla-paradiso.png" },
+      { "op": "camera", "x": 3072, "y": 1500, "z": 2148, "tx": 3072, "ty": 30, "tz": 3072 },
+      { "op": "wait", "s": 6 },
+      { "op": "screenshot", "path": "${out}/q4-champs-les-sims.png" },
+      { "op": "camera", "x": 100, "y": 450, "z": 1600, "tx": 1200, "ty": 60, "tz": 2048 },
+      { "op": "wait", "s": 6 },
+      { "op": "screenshot", "path": "${out}/seam-setra-isla.png" },
+      { "op": "camera", "x": 2148, "y": 450, "z": 1600, "tx": 3248, "ty": 60, "tz": 2048 },
+      { "op": "wait", "s": 6 },
+      { "op": "screenshot", "path": "${out}/seam-gsv-champs.png" },
+      { "op": "save", "timeoutS": 1800 },
+      { "op": "close" }
+    ] }
+  ],
+  "expect": {
+    "files": [
+      { "path": "${out}/Stitched4096.world", "minBytes": 1000000 },
+      { "path": "${out}/q1-setra.png", "minBytes": 10000 },
+      { "path": "${out}/q4-champs-les-sims.png", "minBytes": 10000 }
+    ],
+    "maxPeakVirtMB": 3800
+  }
+}

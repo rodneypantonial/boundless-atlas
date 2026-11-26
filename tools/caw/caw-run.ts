@@ -1,0 +1,396 @@
+// CAW test job runner (docs/009): starts the COPY of Create a World under AtlasCawHost.exe, feeds it scripted steps,
+// watches the host log (steps, memory, dialogs, hang) and prints one verdict.
+//   node tools/caw/caw-run.ts tools/caw/jobs/<job>.json [--dry-run] [--var name=value]
+//   node tools/caw/caw-run.ts --self-check        log parser (real host lines), job validation, verdicts, PNG writer; no CAW
+// Job file:
+//   { id, note?, readyTimeoutS?: 300, timeoutMin?: 30 (per CAW start), dismiss?: "<regex over dialog title + text>", cawArgs?: ["-l:en-US"],
+//     heightmaps?: [{ file, size, level?: 10652 }]     flat 16-bit grayscale PNGs written to the job folder before the first start
+//     copyWorlds?: ["Sunset Valley_Lite"]              worlds copied from the CAW copy's UserToolData/Worlds into the job folder
+//     runs: [{ steps: [{ op, ...args, timeoutS?, expect?: { key: value } }] }]   one CAW start per run; a `close` step is added when missing
+//     expect?: { files?: [{ path, minBytes? }], maxPeakVirtMB?: n } }
+//   Steps (AtlasCawHost.cs): new {image, heightScale?} | open {path} | save {path?} | info | layer (add a layer and make it active; lots need one) | lot {x, z, w?, h?, rot?, type?}
+//     | sea {level} | camera {x, y, z, tx, ty, tz} | quadrants {step?} (heights per world quadrant) | seam {axis, at, from?, to?, d?}
+//     | call {target: world|form|terrain, method, a0?, a1?...} | wait {s} | screenshot {path} | close
+//   ${out} = the job folder (probe-out/caw/<id>-<stamp>/), ${caw} = the CAW copy, ${modernization} = the sims3-modernization
+//   checkout (TS3_MODERNIZATION, default: the folder beside this repo); more with --var name=value. step.expect compares key=value pairs of the step's result.
+// Verdicts: PASS; FAIL = CAW misbehaved (failed step, unexpected dialog, hang, crash, missed expectation); VOID = the harness
+// could not measure (bad job, copy not valid, host missing, another CAW running, host never started). Exit code 0 / 1 / 2.
+// Fail fast: an unexpected dialog, a step timeout or a failed step stops the run; whatever was started is killed with its tree.
+// One CAW at a time: CAW itself holds a single-instance mutex, and the runner refuses to start beside a running one.
+import { execFileSync, spawn } from 'node:child_process';
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join, resolve, sep } from 'node:path';
+import { crc32, deflateSync, inflateSync } from 'node:zlib';
+import { COPY, HOST_EXE, ROOT, buildHost, copyProblem } from './caw-setup.ts';
+
+type Step = { op: string; timeoutS?: number; expect?: Record<string, string | number>; [k: string]: unknown };
+type Job = {
+  id: string; note?: string; readyTimeoutS?: number; timeoutMin?: number; dismiss?: string; cawArgs?: string[];
+  heightmaps?: { file: string; size: number; level?: number }[]; copyWorlds?: string[];
+  runs: { steps: Step[] }[]; expect?: { files?: { path: string; minBytes?: number }[]; maxPeakVirtMB?: number };
+};
+type Line = { at: string; kind: string; what: string; kv: Record<string, string> };
+type RunLog = {
+  started: boolean; readyMs: number | null; exitCode: number | null;
+  steps: { n: number; op: string; ok: boolean | null; ms: number | null; detail: string }[];
+  dialogs: { title: string; text: string; action: string; step: number }[];
+  hang: { n: number; dump: string } | null; exceptions: string[]; crashes: string[];
+  peak: { privMB: number; virtMB: number; wsMB: number };
+};
+
+const OPS: Record<string, string[]> = { new: ['image'], open: ['path'], save: [], info: [], layer: [], lot: ['x', 'z'], call: ['target', 'method'], sea: ['level'], camera: ['x', 'y', 'z', 'tx', 'ty', 'tz'], quadrants: [], seam: ['axis', 'at'], wait: ['s'], screenshot: ['path'], close: [] };
+
+// ---- host log (pure) ----
+
+// `<time> <kind> <what> key=value key="quoted \"value\""`
+export function parseLine(line: string): Line | null {
+  const m = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}) (\w+) (\w+)((?: \w+=(?:"(?:[^"\\]|\\.)*"|[^\s"]*))*)\s*$/.exec(line);
+  if (!m) return null;
+  const kv: Record<string, string> = {};
+  for (const p of m[4].matchAll(/ (\w+)=(?:"((?:[^"\\]|\\.)*)"|([^\s"]*))/g))
+    kv[p[1]] = p[2] !== undefined ? p[2].replace(/\\(.)/g, (_, c) => (c === 'n' ? '\n' : c)) : p[3];
+  return { at: m[1], kind: m[2], what: m[3], kv };
+}
+
+// key=value pairs inside a step's detail text ("sizeX=4096 sizeZ=4096 lots=0 ... file=C:\x y.world": the last value may hold spaces)
+export function detailKv(detail: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  const keys = [...detail.matchAll(/(?:^| )(\w+)=/g)];
+  keys.forEach((k, i) => { const from = k.index! + k[0].length; out[k[1]] = detail.slice(from, i + 1 < keys.length ? keys[i + 1].index : undefined).trim(); });
+  return out;
+}
+
+export function readRun(text: string): RunLog {
+  const r: RunLog = { started: false, readyMs: null, exitCode: null, steps: [], dialogs: [], hang: null, exceptions: [], crashes: [], peak: { privMB: 0, virtMB: 0, wsMB: 0 } };
+  for (const raw of text.split(/\r?\n/)) {
+    const l = parseLine(raw);
+    if (!l) continue;
+    const k = l.kv, key = `${l.kind} ${l.what}`;
+    if (key === 'host start') r.started = true;
+    else if (key === 'host ready') r.readyMs = Number(k.ms);
+    else if (key === 'host exit') r.exitCode = Number(k.code);
+    else if (key === 'step begin') r.steps.push({ n: Number(k.n), op: k.op, ok: null, ms: null, detail: '' });
+    else if (key === 'step end') { const s = r.steps.find(x => x.n === Number(k.n)); if (s) { s.ok = k.ok === '1'; s.ms = Number(k.ms); s.detail = k.detail ?? ''; } }
+    else if (l.kind === 'dialog') r.dialogs.push({ title: k.title ?? '', text: k.text ?? '', action: k.action, step: Number(k.step) });
+    else if (l.kind === 'hang') r.hang = { n: Number(k.n), dump: k.dump ?? '' };
+    else if (l.kind === 'crash') r.crashes.push(`access violation (${k.access} ${k.target}) at ${k.module}${k.ui === '1' ? '' : ' off the UI thread'}${k.step !== '0' ? ` in step ${k.step}` : ''}${k.dump ? `, dump ${k.dump}` : ''}`);
+    else if (l.kind === 'exception') r.exceptions.push(`${l.what}: ${(k.text ?? '').split('\n')[0]}`);
+    else if (l.kind === 'mem') {
+      r.peak.privMB = Math.max(r.peak.privMB, Number(k.privMB)); r.peak.wsMB = Math.max(r.peak.wsMB, Number(k.wsMB));
+      r.peak.virtMB = Math.max(r.peak.virtMB, Number(k.virtMB), Number(k.peakVirtMB));
+    }
+  }
+  return r;
+}
+
+// Dialogs with a known cause. verdict VOID = the machine or the harness, not a CAW result; the hint says what to do.
+export const KNOWN_DIALOGS: { id: string; re: RegExp; verdict: 'FAIL' | 'VOID'; hint: string }[] = [
+  { id: 'game-data-not-found', re: /game data was not found/i, verdict: 'VOID', hint: 'the registry value HKLM\\SOFTWARE\\WOW6432Node\\Sims\\The Sims 3 "Install Dir" names a folder without GameData (game moved?): set TS3_GAME_DIR to the real game folder (the host then overrides it in its own process), or repair the game registration' },
+  { id: 'game-not-installed', re: /installed (game|copy of The Sims 3)[^|]*not (be )?found|could not find[^|]*The Sims 3/i, verdict: 'VOID', hint: 'CAW found no installed game in the registry' },
+  { id: 'already-running', re: /already running/i, verdict: 'VOID', hint: 'another CAW holds the single-instance mutex' },
+  { id: 'layer-save-swap', re: /Error saving layer[\s\S]*Old version restored/i, verdict: 'FAIL', hint: 'the finished temp file could not be moved over the old .layer file (docs/005 §2): something holds the old file open' },
+  { id: 'caw-crashed', re: /has experienced a failure[\s\S]*Exception/i, verdict: 'FAIL', hint: 'CAW caught an exception in its main loop; the text names it' },
+];
+export const knownDialog = (title: string, text: string) => KNOWN_DIALOGS.find(k => k.re.test(`${title}\n${text}`));
+
+// why the watcher stops a run early ('' = keep going); pure
+export function stopReason(r: RunLog, s: { alive: boolean; ageS: number; readyTimeoutS: number; timeoutS: number }): string {
+  const d = r.dialogs.find(x => x.action === 'none');
+  if (d) { const k = knownDialog(d.title, d.text); return `unexpected dialog${k ? ` [${k.id}]` : ''} "${d.title}": ${d.text.slice(0, 300)}${k ? ` -- ${k.hint}` : ''}`; }
+  if (r.hang) return `step ${r.hang.n} passed its time limit (hang dump: ${r.hang.dump || 'none'})`;
+  if (!s.alive) return '';
+  if (r.readyMs === null && s.ageS > s.readyTimeoutS) return `CAW main window not up after ${s.readyTimeoutS} s`;
+  if (s.ageS > s.timeoutS) return `run passed its ${Math.round(s.timeoutS / 60)} min limit`;
+  return '';
+}
+
+// ---- job (pure) ----
+
+export function validateJob(j: Job): string[] {
+  const e: string[] = [];
+  if (!j || typeof j.id !== 'string' || !/^[\w-]+$/.test(j.id)) e.push('id: letters, digits, - and _ only');
+  if (!Array.isArray(j?.runs) || !j.runs.length) return [...e, 'runs: at least one'];
+  j.runs.forEach((run, ri) => {
+    if (!Array.isArray(run.steps) || !run.steps.length) return e.push(`run ${ri + 1}: no steps`);
+    run.steps.forEach((s, si) => {
+      const where = `run ${ri + 1} step ${si + 1}`;
+      if (!(s.op in OPS)) return e.push(`${where}: unknown op "${s.op}"`);
+      for (const need of OPS[s.op]) if (s[need] === undefined) e.push(`${where} (${s.op}): "${need}" missing`);
+      if (s.op === 'close' && si !== run.steps.length - 1) e.push(`${where}: close must be the last step`);
+      for (const [k, v] of Object.entries(s)) if (k !== 'expect' && /[\t\r\n]/.test(String(v))) e.push(`${where}: tab or newline in "${k}"`);
+    });
+  });
+  for (const h of j.heightmaps ?? []) if (!h.file || !(h.size > 0) || h.size % 256) e.push(`heightmap ${h.file}: size must be a multiple of 256`);
+  if (j.dismiss) try { new RegExp(j.dismiss); } catch { e.push('dismiss: not a regex'); }
+  return e;
+}
+
+// job files write paths with / (no JSON escapes); a value that names a variable is a path and gets the platform separator
+const expand = (v: unknown, vars: Record<string, string>) => { const s = String(v); return s.includes('${') ? s.replace(/\$\{(\w+)\}/g, (m, k) => vars[k] ?? m).replaceAll('/', sep) : s; };
+
+// the step file the host reads: op<TAB>key=value...; a close step is added when the run has none
+export function stepsTsv(steps: Step[], vars: Record<string, string>): string {
+  const all = steps.at(-1)?.op === 'close' ? steps : [...steps, { op: 'close' }];
+  return all.map(s => [s.op, ...Object.entries(s).filter(([k]) => k !== 'op' && k !== 'expect').map(([k, v]) => `${k}=${expand(v, vars)}`)].join('\t')).join('\n') + '\n';
+}
+
+export function judge(job: Job, runs: (RunLog & { stopped: string; processExit: number | null })[], files: { path: string; bytes: number | null; minBytes?: number }[]): { verdict: 'PASS' | 'FAIL' | 'VOID'; why: string[] } {
+  const why: string[] = [];
+  if (runs.some(r => !r.started)) return { verdict: 'VOID', why: ['the host never started (no "host start" line): harness or .NET problem, not a CAW result'] };
+  for (const r of runs) for (const d of r.dialogs) if (d.action === 'none' && knownDialog(d.title, d.text)?.verdict === 'VOID') { const k = knownDialog(d.title, d.text)!; return { verdict: 'VOID', why: [`dialog [${k.id}] "${d.text.slice(0, 200)}": ${k.hint}`] }; }
+  runs.forEach((r, ri) => {
+    const tag = `run ${ri + 1}`, want = job.runs[ri].steps;
+    if (r.stopped) why.push(`${tag}: ${r.stopped}`);
+    for (const x of r.exceptions) why.push(`${tag}: exception ${x}`);
+    if ((r.stopped || r.exitCode !== 0) && r.crashes.length) why.push(`${tag}: ${r.crashes[0]}`);
+    for (const s of r.steps) if (s.ok === false) why.push(`${tag} step ${s.n} (${s.op}) failed: ${s.detail.slice(0, 400)}`);
+    const open = r.steps.find(s => s.ok === null);
+    if (open && !r.stopped) why.push(`${tag} step ${open.n} (${open.op}) never ended`);
+    if (r.exitCode === null && !r.stopped) why.push(`${tag}: CAW died without a clean exit (process exit code ${r.processExit === null ? 'unknown' : '0x' + (r.processExit >>> 0).toString(16)})`);
+    else if (r.exitCode !== null && r.exitCode !== 0) why.push(`${tag}: CAW exit code ${r.exitCode}`);
+    want.forEach((w, si) => {
+      const got = r.steps.find(s => s.n === si + 1);
+      if (!got) { if (!why.length) why.push(`${tag} step ${si + 1} (${w.op}) did not run`); return; }
+      const kv = detailKv(got.detail);
+      for (const [k, v] of Object.entries(w.expect ?? {})) if (kv[k] !== String(v)) why.push(`${tag} step ${si + 1} (${w.op}): expected ${k}=${v}, got ${kv[k] ?? 'nothing'}`);
+    });
+    if (job.expect?.maxPeakVirtMB && r.peak.virtMB > job.expect.maxPeakVirtMB) why.push(`${tag}: peak address space ${r.peak.virtMB} MB over ${job.expect.maxPeakVirtMB} MB`);
+  });
+  for (const f of files) {
+    const min = f.minBytes ?? 1;
+    if (f.bytes === null) why.push(`file missing: ${f.path}`); else if (f.bytes < min) why.push(`file too small: ${f.path} (${f.bytes} < ${min} bytes)`);
+  }
+  return { verdict: why.length ? 'FAIL' : 'PASS', why };
+}
+
+// ---- flat heightmap PNG (16-bit grayscale, the format of CAW's own flat maps; level 10652 is their sample value) ----
+
+export function flatPng16(size: number, level = 10652): Buffer {
+  const row = Buffer.alloc(1 + size * 2); // filter byte 0, then big-endian samples
+  for (let x = 0; x < size; x++) row.writeUInt16BE(level, 1 + x * 2);
+  const raw = Buffer.alloc(row.length * size);
+  for (let y = 0; y < size; y++) row.copy(raw, y * row.length);
+  const chunk = (type: string, data: Buffer) => {
+    const body = Buffer.concat([Buffer.from(type, 'latin1'), data]), out = Buffer.alloc(body.length + 8);
+    out.writeUInt32BE(data.length, 0); body.copy(out, 4); out.writeUInt32BE(crc32(body), body.length + 4);
+    return out;
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(size, 0); ihdr.writeUInt32BE(size, 4); ihdr[8] = 16; // depth 16, colour type 0, no interlace
+  return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk('IHDR', ihdr), chunk('IDAT', deflateSync(raw, { level: 1 })), chunk('IEND', Buffer.alloc(0))]);
+}
+
+// ---- running ----
+
+const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
+const stamp = () => { const d = new Date(), p = (n: number) => String(n).padStart(2, '0'); return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`; };
+const cawRunning = () => { try { return /^(CAW|AtlasCawHost)\.exe/im.test(execFileSync('tasklist', ['/FO', 'CSV', '/NH'], { timeout: 30000 }).toString().replace(/"/g, '')); } catch { return false; } };
+const killTree = (pid: number) => { try { execFileSync('taskkill', ['/T', '/F', '/PID', String(pid)], { timeout: 30000, stdio: 'ignore' }); } catch { /* already gone */ } };
+
+// top-level entries of a folder with size and mtime: the game's user folder must look the same after a CAW run
+function dirState(dir: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (existsSync(dir)) for (const f of readdirSync(dir)) { try { const s = statSync(join(dir, f)); out[f] = `${s.size}:${Math.round(s.mtimeMs)}`; } catch { /* locked */ } }
+  return out;
+}
+
+// crash files written since the run began: our hang dumps, Windows local dumps, and anything CAW leaves in its user folder
+function newDumps(out: string, since: number): string[] {
+  const dirs = [out, join(process.env.LOCALAPPDATA ?? '', 'CrashDumps'), join(homedir(), 'Documents', 'Electronic Arts', 'The Sims 3 Create A World Tool')];
+  const found: string[] = [];
+  for (const d of dirs) if (d && existsSync(d)) for (const f of readdirSync(d)) {
+    if (!/\.(dmp|mdmp)$|^xcpt/i.test(f) || (d !== out && !/caw|xcpt/i.test(f))) continue;
+    try { if (statSync(join(d, f)).mtimeMs >= since) found.push(join(d, f)); } catch { /* gone */ }
+  }
+  return found;
+}
+
+// The game folder the host is told (it answers the engine's "Install Dir" read with it when the registry one is stale, and
+// supplies the "ExePath" value Steam registrations lack). The registry is only read (32-bit view), never written.
+export function gameDirOverride(registryDir: string | null, registryDirExists: boolean, candidates: string[], exists: (p: string) => boolean): { dir: string; problem: string } {
+  if (registryDir && registryDirExists) return { dir: registryDir, problem: '' };
+  const dir = candidates.find(c => c && exists(join(c, 'GameData')));
+  if (dir) return { dir, problem: '' };
+  return { dir: '', problem: `the registry "Install Dir" (${registryDir ?? 'missing'}) is not a game folder and no other was found: set TS3_GAME_DIR` };
+}
+
+export const regValue = (out: string, name: string) => new RegExp('^\\s*' + name + '\\s+REG_SZ\\s+(.+?)\\s*$', 'm').exec(out)?.[1] ?? null;
+function registryGame(): string {
+  try { return execFileSync('reg', ['query', 'HKLM\\SOFTWARE\\WOW6432Node\\Sims\\The Sims 3'], { timeout: 30000, stdio: ['ignore', 'pipe', 'ignore'] }).toString(); } catch { return ''; }
+}
+
+// The engine maps the registry "Locale" through a table of names like en-US and crashes at start-up on a name it does not
+// know (null read at Sims3Common.dll+0x92F747, first live runs 2026-11-26). Steam writes en_US. CAW's own -l: argument wins
+// over the registry, so the runner passes the hyphen form when the registry has the underscore form.
+export const localeArg = (registryLocale: string | null, cawArgs: string[]) =>
+  registryLocale && registryLocale.includes('_') && !cawArgs.some(a => a.toLowerCase().startsWith('-l:')) ? [`-l:${registryLocale.replace('_', '-')}`] : [];
+
+async function runOnce(job: Job, ri: number, out: string, vars: Record<string, string>, gameDir: string, extraArgs: string[]) {
+  const script = join(out, `run${ri + 1}-steps.tsv`), log = join(out, `run${ri + 1}-host.log`);
+  writeFileSync(script, stepsTsv(job.runs[ri].steps, vars));
+  // host options go through the environment: the engine reads the command line itself (AtlasCawHost.cs Main)
+  const env = { ...process.env, ATLAS_CAW_SCRIPT: script, ATLAS_CAW_LOG: log, ATLAS_CAW_DISMISS: job.dismiss ?? '', ATLAS_CAW_GAME_DIR: gameDir };
+  const t0 = Date.now();
+  const child = spawn(join(COPY, HOST_EXE), [...(job.cawArgs ?? []), ...extraArgs], { cwd: COPY, stdio: 'ignore', env });
+  let processExit: number | null = null, alive = true, stopped = '', shown = 0;
+  child.on('exit', code => { alive = false; processExit = code; });
+  child.on('error', e => { alive = false; stopped = `could not start the host: ${e.message}`; });
+  const read = () => readRun(existsSync(log) ? readFileSync(log, 'utf8') : '');
+  let r = read();
+  try {
+    while (alive) {
+      await sleep(1000);
+      r = read();
+      for (const s of r.steps.slice(shown)) { if (s.ok === null) break; shown++; console.log(`  run ${ri + 1} step ${s.n} ${s.op}: ${s.ok ? 'ok' : 'FAILED'} ${s.ms} ms  ${s.detail.slice(0, 200)}`); }
+      stopped = stopped || stopReason(r, { alive, ageS: (Date.now() - t0) / 1000, readyTimeoutS: job.readyTimeoutS ?? 300, timeoutS: (job.timeoutMin ?? 30) * 60 });
+      if (stopped) break;
+    }
+  } finally {
+    if (alive && child.pid) killTree(child.pid); // whatever we started never outlives the run
+  }
+  await sleep(500);
+  r = read();
+  return { ...r, stopped: stopped || stopReason(r, { alive: false, ageS: 0, readyTimeoutS: 0, timeoutS: 0 }), processExit, seconds: Math.round((Date.now() - t0) / 1000), log, dumps: newDumps(out, t0) };
+}
+
+async function main(): Promise<void> {
+  const argv = process.argv.slice(2);
+  if (argv.includes('--self-check')) return selfCheck();
+  const file = argv.find((a, i) => !a.startsWith('--') && argv[i - 1] !== '--var');
+  if (!file) { console.log('usage: node tools/caw/caw-run.ts <job.json> [--dry-run] | --self-check'); process.exit(2); }
+  const voided = (why: string): never => { console.log(`VOID: ${why}`); process.exit(2); };
+  let job: Job;
+  try { job = JSON.parse(readFileSync(file, 'utf8')); } catch (e) { return voided(`job file: ${(e as Error).message}`); }
+  const errors = validateJob(job);
+  if (errors.length) voided(`job ${file}: ${errors.join('; ')}`);
+  const out = join(ROOT, 'probe-out', 'caw', `${job.id}-${stamp()}`);
+  const vars: Record<string, string> = { out, caw: COPY, modernization: process.env.TS3_MODERNIZATION ?? join(ROOT, '..', 'sims-3-modernization') };
+  argv.forEach((a, i) => { const m = argv[i - 1] === '--var' && /^(\w+)=(.*)$/.exec(a); if (m) vars[m[1]] = m[2]; });
+  if (argv.includes('--dry-run')) {
+    job.runs.forEach((run, i) => console.log(`run ${i + 1}:\n${stepsTsv(run.steps, vars).replace(/\t/g, '  ')}`));
+    console.log(`dry run: job ok, copy: ${copyProblem() || 'ok'}`);
+    return;
+  }
+  const bad = copyProblem();
+  if (bad) voided(bad);
+  try { console.log(buildHost()); } catch (e) { voided(`host build: ${(e as Error).message}`); }
+  if (cawRunning()) voided('a CAW or AtlasCawHost process is already running (one CAW at a time)');
+  const regOut = registryGame(), reg = regValue(regOut, 'Install Dir'), locale = localeArg(regValue(regOut, 'Locale'), job.cawArgs ?? []);
+  if (locale.length) console.log(`  WARN: registry Locale ${regValue(regOut, 'Locale')} is not a name the engine knows; starting CAW with ${locale[0]}`);
+  const game = gameDirOverride(reg, !!reg && existsSync(join(reg, 'GameData')), [process.env.TS3_GAME_DIR ?? '', process.env.TS3_BIN ? resolve(process.env.TS3_BIN, '..', '..') : '', 'C:\\Program Files (x86)\\Steam\\steamapps\\common\\The Sims 3'], existsSync);
+  if (game.problem) voided(game.problem);
+  if (game.dir !== reg) console.log(`  WARN: the registry game folder (${reg ?? 'missing'}) has no GameData; the host overrides it with ${game.dir} in its own process`);
+  mkdirSync(out, { recursive: true });
+  for (const h of job.heightmaps ?? []) writeFileSync(join(out, h.file), flatPng16(h.size, h.level));
+  for (const w of job.copyWorlds ?? []) {
+    const src = join(COPY, 'UserToolData', 'Worlds');
+    for (const f of [w, `${w}.world`, `${w}.settings`]) if (existsSync(join(src, f))) cpSync(join(src, f), join(out, f), { recursive: true });
+    if (!existsSync(join(out, `${w}.world`))) voided(`world ${w} not in ${src}`);
+  }
+  const gameDir = join(homedir(), 'Documents', 'Electronic Arts', 'The Sims 3'), before = dirState(gameDir);
+  console.log(`job ${job.id}: ${job.runs.length} CAW start(s), output ${out}`);
+  const runs = [];
+  for (let i = 0; i < job.runs.length; i++) {
+    const r = await runOnce(job, i, out, vars, game.dir, locale);
+    runs.push(r);
+    console.log(`  run ${i + 1}: ${r.seconds} s, ready ${r.readyMs ?? '-'} ms, peak private ${r.peak.privMB} MB, peak address space ${r.peak.virtMB} MB, dialogs ${r.dialogs.length}${r.stopped ? `, stopped: ${r.stopped}` : ''}`);
+    if (r.stopped || r.exitCode !== 0 || r.steps.some(s => !s.ok)) break; // fail fast: no reopen after a failed create
+  }
+  const files = (job.expect?.files ?? []).map(f => { const p = expand(f.path, vars); return { path: p, minBytes: f.minBytes, bytes: existsSync(p) ? statSync(p).size : null }; });
+  const ran = { ...job, runs: job.runs.slice(0, runs.length) };
+  const v = runs.length < job.runs.length && !judge(ran, runs, []).why.length ? { verdict: 'FAIL' as const, why: ['not every run started'] } : judge(ran, runs, files);
+  const after = dirState(gameDir);
+  const gameUserDirChanged = [...new Set([...Object.keys(before), ...Object.keys(after)])].filter(k => before[k] !== after[k]);
+  writeFileSync(join(out, 'result.json'), JSON.stringify({ job: job.id, file: resolve(file), at: new Date().toString(), verdict: v.verdict, why: v.why, files, gameUserDirChanged, runs }, null, 2));
+  if (gameUserDirChanged.length) console.log(`  WARN: the game's user folder changed during the job: ${gameUserDirChanged.join(', ')}`);
+  for (const r of runs) for (const d of r.dumps) console.log(`  dump: ${d}`);
+  for (const w of v.why) console.log(`  ${w}`);
+  console.log(`${v.verdict}: ${job.id} (${join(out, 'result.json')})`);
+  process.exit(v.verdict === 'PASS' ? 0 : v.verdict === 'FAIL' ? 1 : 2);
+}
+
+function selfCheck(): void {
+  let fails = 0;
+  const t = (name: string, ok: boolean) => { if (!ok) { fails++; console.log(`FAIL ${name}`); } };
+  // REAL_LINES
+  const real = [
+    '2026-11-26T15:00:00.000 host start version=1 pid=1 steps=2 dir="C:\\\\x y\\\\"',
+    // from the first live start, 2026-11-26 (stale registry game folder)
+    '2026-11-26T15:38:20.654 dialog open class=#32770 title="The Sims 3 Create a World Tool \u2013 Beta has experienced a failure!" text="OK | The Sims 3 game data was not found.  The Sims 3 Create a World Tool \u2013 Beta may not function properly. | " action=none step=0',
+    // from the first passing smoke run, 2026-11-26
+    '2026-11-26T15:50:13.901 gamedir exepath value="C:\\\\Program Files (x86)\\\\Steam\\\\steamapps\\\\common\\\\The Sims 3\\\\Game\\\\Bin\\\\TS3.exe"',
+    '2026-11-26T15:50:17.412 host ready ms=4990 title="The Sims 3 Create a World Tool \u2013 Beta"',
+    '2026-11-26T15:50:17.660 step begin n=1 op=open',
+    '2026-11-26T15:50:21.120 step end n=1 op=open ok=1 ms=3460 detail="sizeX=2048 sizeZ=2048 seaLevel=28.07357 centerH=42.89246 lots=0 modified=False file=C:\\\\o\\\\Sunset Valley_Lite.world"',
+    '2026-11-26T15:50:22.004 mem sample privMB=547 virtMB=1269 peakVirtMB=1269 wsMB=512 step=0',
+    '2026-11-26T15:48:08.933 crash av n=1 at=0x1092F747 module=Sims3Common.dll+0x92F747 access=read target=0x00000000 thread=27384 ui=1 step=0 dump="C:\\\\o\\\\crash-av1.dmp" stack="   at System.Environment.get_StackTrace()\\n   at Sims3.CSHost.App.App3D_InitApp3D(String pName)"',
+    '2026-11-26T15:50:30.511 host exit code=0 stepsDone=5 steps=5',
+  ];
+  const rr = readRun(real.slice(2).join('\n'));
+  t('real run lines', rr.readyMs === 4990 && rr.steps[0].ok === true && rr.steps[0].ms === 3460 && detailKv(rr.steps[0].detail).sizeX === '2048' && detailKv(rr.steps[0].detail).file === 'C:\\o\\Sunset Valley_Lite.world' && rr.peak.virtMB === 1269 && rr.exitCode === 0 && rr.crashes[0].startsWith('access violation (read 0x00000000) at Sims3Common.dll+0x92F747'));
+  t('real lines parse', real.every(l => parseLine(l) !== null));
+  const gd = parseLine(real[1])!;
+  t('known dialog: game data not found', knownDialog(gd.kv.title, gd.kv.text)?.id === 'game-data-not-found' && knownDialog('x', 'Something else') === undefined);
+  t('known dialog: layer save', knownDialog('Error', 'Error saving layer "A".\nOld version restored')?.verdict === 'FAIL' && knownDialog('CAW', 'The Sims 3 Create a World Tool is already running.')?.id === 'already-running');
+  const gdRun = readRun(real.slice(0, 2).join('\n'));
+  t('game data dialog stops the run with the hint', stopReason(gdRun, { alive: true, ageS: 3, readyTimeoutS: 300, timeoutS: 600 }).includes('[game-data-not-found]'));
+  t('game data dialog is VOID', judge({ id: 'x', runs: [{ steps: [{ op: 'info' }] }] }, [{ ...gdRun, stopped: 'x', processExit: null }], []).verdict === 'VOID');
+  // reg query output of this machine, 2026-11-26 (paths shortened)
+  const regOut = 'HKEY_LOCAL_MACHINE\\SOFTWARE\\WOW6432Node\\Sims\\The Sims 3\r\n    SKU    REG_DWORD    0x7\r\n    DisplayName    REG_SZ    The Sims 3\r\n    Locale    REG_SZ    en_US\r\n    Install Dir    REG_SZ    D:\\Lib\\common\\The Sims 3\\\r\n';
+  t('reg values', regValue(regOut, 'Install Dir') === 'D:\\Lib\\common\\The Sims 3\\' && regValue(regOut, 'Locale') === 'en_US' && regValue(regOut, 'ExePath') === null && regValue(regOut, 'SKU') === null);
+  t('locale arg', localeArg('en_US', [])[0] === '-l:en-US' && localeArg('en-US', []).length === 0 && localeArg('en_US', ['-L:fr-FR']).length === 0 && localeArg(null, []).length === 0);
+  const has = (ok: string[]) => (p: string) => ok.includes(p);
+  t('game dir: registry fine', gameDirOverride('D:\\g', true, ['C:\\g'], has([join('C:\\g', 'GameData')])).dir === 'D:\\g');
+  t('game dir: stale registry', gameDirOverride('D:\\g', false, ['', 'C:\\g'], has([join('C:\\g', 'GameData')])).dir === 'C:\\g');
+  t('game dir: nothing found', gameDirOverride(null, false, ['C:\\g'], has([])).problem.includes('TS3_GAME_DIR'));
+  t('quoted value', parseLine(real[0])!.kv.dir === 'C:\\x y\\');
+  t('not a host line', parseLine('random text') === null && parseLine('') === null);
+  const q = parseLine('2026-11-26T15:00:01.000 dialog open class=#32770 title="Error" text="Error saving layer \\"A\\"\\nOld version restored | OK | " action=none step=3')!;
+  t('dialog line', q.kind === 'dialog' && q.kv.class === '#32770' && q.kv.text.includes('"A"\nOld version') && q.kv.action === 'none');
+  t('empty value', parseLine('2026-11-26T15:00:01.000 step end n=1 op=info ok=1 ms=0 detail=')!.kv.detail === '');
+  const kv = detailKv('layers=4 sizeX=4096 sizeZ=4096 lots=0 modified=True file=C:\\a b\\W.world');
+  t('detail kv', kv.sizeX === '4096' && kv.lots === '0' && kv.file === 'C:\\a b\\W.world' && kv.layers === '4');
+  const log = (lines: string[]) => lines.map(l => `2026-11-26T15:00:00.000 ${l}`).join('\r\n');
+  const good = readRun(log(['host start version=1 pid=1 steps=2', 'mem sample privMB=300 virtMB=900 peakVirtMB=1000 wsMB=280 step=0', 'host ready ms=20000 title=CAW',
+    'step begin n=1 op=info', 'step end n=1 op=info ok=1 ms=3 detail="sizeX=4096 sizeZ=4096 lots=0"', 'step begin n=2 op=close', 'step end n=2 op=close ok=1 ms=0 detail=', 'host exit code=0 stepsDone=2 steps=2']));
+  t('readRun', good.started && good.readyMs === 20000 && good.exitCode === 0 && good.steps.length === 2 && good.steps[0].ok === true && good.peak.virtMB === 1000 && good.peak.privMB === 300);
+  const job: Job = { id: 'x', runs: [{ steps: [{ op: 'info', expect: { sizeX: 4096 } }] }], expect: { maxPeakVirtMB: 3800 } };
+  const run = (r: RunLog, stopped = '', processExit: number | null = 0) => [{ ...r, stopped, processExit }];
+  t('PASS', judge(job, run(good), [{ path: 'a', bytes: 5 }]).verdict === 'PASS');
+  t('FAIL on expectation', judge({ ...job, runs: [{ steps: [{ op: 'info', expect: { sizeX: 2048 } }] }] }, run(good), []).why[0].includes('expected sizeX=2048, got 4096'));
+  t('FAIL on missing file', judge(job, run(good), [{ path: 'a', bytes: null }]).verdict === 'FAIL');
+  t('FAIL on small file', judge(job, run(good), [{ path: 'a', bytes: 5, minBytes: 10 }]).verdict === 'FAIL');
+  t('FAIL on memory', judge({ ...job, expect: { maxPeakVirtMB: 999 } }, run(good), []).verdict === 'FAIL');
+  const dlg = readRun(log(['host start version=1 pid=1 steps=1', 'host ready ms=1 title=CAW', 'step begin n=1 op=save', 'dialog open class=#32770 title=Error text="Error saving layer" action=none step=1']));
+  t('dialog stops the run', stopReason(dlg, { alive: true, ageS: 5, readyTimeoutS: 300, timeoutS: 600 }).startsWith('unexpected dialog "Error"'));
+  t('dismissed dialog does not', stopReason(readRun(log(['host start version=1', 'dialog open class=#32770 title=Info text=ok action=closed step=0'])), { alive: true, ageS: 5, readyTimeoutS: 300, timeoutS: 600 }) === '');
+  t('FAIL on dialog', judge({ id: 'x', runs: [{ steps: [{ op: 'save' }] }] }, run(dlg, 'unexpected dialog "Error": Error saving layer', null), []).verdict === 'FAIL');
+  const hang = readRun(log(['host start version=1', 'host ready ms=1 title=CAW', 'step begin n=1 op=new', 'hang step n=1 afterS=600 dump="C:\\\\o\\\\hang-step1.dmp" dumpOk=1']));
+  t('hang stops the run', hang.hang?.dump === 'C:\\o\\hang-step1.dmp' && stopReason(hang, { alive: true, ageS: 5, readyTimeoutS: 300, timeoutS: 600 }).includes('time limit'));
+  t('not ready stops the run', stopReason(readRun(log(['host start version=1'])), { alive: true, ageS: 301, readyTimeoutS: 300, timeoutS: 600 }).includes('not up'));
+  t('run limit stops the run', stopReason(good, { alive: true, ageS: 601, readyTimeoutS: 300, timeoutS: 600 }).includes('10 min limit'));
+  const crash = readRun(log(['host start version=1', 'host ready ms=1 title=CAW', 'step begin n=1 op=info']));
+  const cj = judge({ id: 'x', runs: [{ steps: [{ op: 'info' }] }] }, run(crash, '', 0xc0000005 | 0), []);
+  t('FAIL on crash', cj.verdict === 'FAIL' && cj.why.some(w => w.includes('0xc0000005')) && cj.why.some(w => w.includes('never ended')));
+  t('VOID when the host never started', judge(job, run(readRun('')), []).verdict === 'VOID');
+  t('FAIL on failed step', judge(job, run(readRun(log(['host start version=1', 'step begin n=1 op=info', 'step end n=1 op=info ok=0 ms=1 detail="world=none"', 'host exit code=0']))), []).why[0].includes('failed: world=none'));
+  t('validate ok', validateJob(job).length === 0);
+  t('validate errors', validateJob({ id: 'a b', runs: [{ steps: [{ op: 'nope' }, { op: 'close' }, { op: 'open' }, { op: 'lot', x: 1, z: 'a\tb' }] }], heightmaps: [{ file: 'f.png', size: 1000 }], dismiss: '(' }).length === 7);
+  t('validate no runs', validateJob({ id: 'a', runs: [] }).length === 1);
+  const tsv = stepsTsv([{ op: 'new', image: '${out}/f.png', timeoutS: 900, expect: { sizeX: 1 } }], { out: 'C:\\o' });
+  t('steps tsv', tsv === 'new\timage=C:\\o' + sep + 'f.png\ttimeoutS=900\nclose\n' && stepsTsv([{ op: 'close' }], {}) === 'close\n');
+  const png = flatPng16(32, 10652), idat = png.indexOf('IDAT');
+  const raw = inflateSync(png.subarray(idat + 4, idat + 4 + png.readUInt32BE(idat - 4)));
+  t('png header', png.readUInt32BE(16) === 32 && png.readUInt32BE(20) === 32 && png[24] === 16 && png[25] === 0 && png.subarray(1, 4).toString() === 'PNG');
+  t('png samples', raw.length === 32 * 65 && raw[0] === 0 && raw.readUInt16BE(1) === 10652 && raw.readUInt16BE(raw.length - 2) === 10652);
+  t('png crc', png.readUInt32BE(29) === crc32(png.subarray(12, 29)));
+  for (const f of readdirSync(join(import.meta.dirname, 'jobs')).filter(x => x.endsWith('.json'))) {
+    const e = validateJob(JSON.parse(readFileSync(join(import.meta.dirname, 'jobs', f), 'utf8')));
+    t(`job file ${f}: ${e.join('; ')}`, e.length === 0);
+  }
+  console.log(fails ? `self-check: ${fails} FAILED` : 'self-check: ok (caw-run)');
+  process.exit(fails ? 1 : 0);
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === import.meta.filename) await main();
