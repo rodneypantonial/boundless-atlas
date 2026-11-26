@@ -43,6 +43,10 @@ namespace T
     public class CVirtual { public CVirtual() { Go(); } protected virtual void Go() { } }
     public class CCctor { static readonly List<int> sL = new List<int>(); public int A; }
     public class CCctorBad { static int sN = Seed(); static int Seed() { Console.WriteLine(); return 1; } public int A; }
+    public class CReadsBad { public int A; public CReadsBad() { A = CBadHolder.X; } }       // StrictStatics: reading runs a bad type initializer
+    public static class CBadHolder { public static int X = Seed(); static int Seed() { Console.WriteLine(); return 2; } }
+    public class CPure { public int A; public CPure() { A = PureMath.Twice(3); } }          // PureCallees: a pure helper outside the chain
+    public static class PureMath { public static int Twice(int x) { return x + x; } }
 
     // ---- the model of EA's reader (docs/035 §3): recursive, two passes; also the fix-up engine of the test binder ----
     public sealed class RefModel
@@ -459,6 +463,27 @@ namespace T
             Check(SrCtorCensus.Why(typeof(CVirtual), typeof(CVirtual).GetConstructor(Type.EmptyTypes)) == "constructor", "census: virtual call = unsafe");
             string w = SrCtorCensus.Why(typeof(CCctorBad), typeof(CCctorBad).GetConstructor(Type.EmptyTypes));
             Check(w != null && w.StartsWith("type initializer"), "census: type initializer calling outside = unsafe (" + w + ")");
+            string d = SrCtorCensus.Detail(typeof(CStatic));
+            Check(d != null && d.StartsWith("static store ") && d.Contains("CStatic.N"), "census detail names the static store (" + d + ")");
+            d = SrCtorCensus.Detail(typeof(CDelegate));
+            Check(d != null && d.StartsWith("delegate in "), "census detail names the delegate (" + d + ")");
+            d = SrCtorCensus.Detail(typeof(CVirtual));
+            Check(d != null && d.StartsWith("virtual call ") && d.EndsWith(".Go"), "census detail names the virtual call (" + d + ")");
+            Check(SrCtorCensus.Detail(typeof(COk)) == null, "census detail of a safe class is null");
+            // default rules (as in game): a foreign static read passes, a pure outside helper does not
+            Check(SrCtorCensus.Why(typeof(CReadsBad), typeof(CReadsBad).GetConstructor(Type.EmptyTypes)) == null, "census default: foreign static read = safe");
+            Check(SrCtorCensus.Why(typeof(CPure), typeof(CPure).GetConstructor(Type.EmptyTypes)) == "constructor", "census default: pure outside helper = unsafe");
+            // offline what-if rules (tools/ctor-census.ts)
+            SrCtorCensus.Reset(); SrCtorCensus.StrictStatics = true;
+            Check(SrCtorCensus.Why(typeof(CReadsBad), typeof(CReadsBad).GetConstructor(Type.EmptyTypes)) == "constructor", "census strict: foreign static read with a bad type initializer = unsafe");
+            d = SrCtorCensus.Detail(typeof(CReadsBad));
+            Check(d != null && d.StartsWith("type initializer of ") && d.Contains("CBadHolder"), "census strict detail names the type initializer (" + d + ")");
+            Check(SrCtorCensus.Why(typeof(COk), typeof(COk).GetConstructor(Type.EmptyTypes)) == null, "census strict: safe class stays safe");
+            SrCtorCensus.Reset(); SrCtorCensus.StrictStatics = false; SrCtorCensus.PureCallees = true;
+            Check(SrCtorCensus.Why(typeof(CPure), typeof(CPure).GetConstructor(Type.EmptyTypes)) == null, "census pure callees: pure outside helper = safe");
+            Check(SrCtorCensus.Why(typeof(COutside), typeof(COutside).GetConstructor(Type.EmptyTypes)) == "constructor", "census pure callees: Console call stays unsafe");
+            Check(SrCtorCensus.Why(typeof(CStatic), typeof(CStatic).GetConstructor(Type.EmptyTypes)) == "constructor", "census pure callees: static store stays unsafe");
+            SrCtorCensus.Reset(); SrCtorCensus.PureCallees = false;
         }
 
         // ---- synthetic streams ----
@@ -683,20 +708,8 @@ namespace T
         static void Real(string file)
         {
             byte[] s = File.ReadAllBytes(file);
-            TestBinder tb = new TestBinder(); tb.Structural = true;
-            ScriptStreamReader r = null; int learned = 0; long t0 = Micros();
-            for (int round = 0; round < 400; round++)
-            {
-                r = new ScriptStreamReader(s, tb, Micros);
-                while (r.Stage <= ScriptStreamReader.SValidate && r.Step(4096, long.MaxValue)) { }
-                if (r.Stage != ScriptStreamReader.SFallback || r.WhyRecord < 0 || r.WhyRecord >= r.N) break;
-                // a class whose body is a formatter's (offline we cannot know): learn it as a fix-up and run again
-                int at = BitConverter.ToInt32(s, BitConverter.ToInt32(s, 20) + 4 * r.WhyRecord);
-                if (s[at] != 16) break;
-                SrClass c = r.Classes[BitConverter.ToInt32(s, at + 1)];
-                if (tb.LearnedFix.ContainsKey(c.Name) || c.Kind != SrClass.KPlain) break;
-                tb.LearnedFix[c.Name] = true; learned++;
-            }
+            int learned; long t0 = Micros();
+            ScriptStreamReader r = ValidateRecorded(s, out learned);
             long ms = (Micros() - t0) / 1000;
             bool ok = r.Stage == ScriptStreamReader.SPrecreate || r.Stage == ScriptStreamReader.SReady;
             int ours = r.N - r.FixRecords;
@@ -721,6 +734,26 @@ namespace T
                 Console.WriteLine(sb.ToString());
             }
             Check(ok, "real " + Path.GetFileName(file) + ": every record parses to its exact end or is a fix-up");
+        }
+
+        // validate stage of a recorded stream with the structural binder (also used by tools/ctor-census)
+        public static ScriptStreamReader ValidateRecorded(byte[] s, out int learned)
+        {
+            TestBinder tb = new TestBinder(); tb.Structural = true;
+            ScriptStreamReader r = null; learned = 0;
+            for (int round = 0; round < 400; round++)
+            {
+                r = new ScriptStreamReader(s, tb, Micros);
+                while (r.Stage <= ScriptStreamReader.SValidate && r.Step(4096, long.MaxValue)) { }
+                if (r.Stage != ScriptStreamReader.SFallback || r.WhyRecord < 0 || r.WhyRecord >= r.N) break;
+                // a class whose body is a formatter's (offline we cannot know): learn it as a fix-up and run again
+                int at = BitConverter.ToInt32(s, BitConverter.ToInt32(s, 20) + 4 * r.WhyRecord);
+                if (s[at] != 16) break;
+                SrClass c = r.Classes[BitConverter.ToInt32(s, at + 1)];
+                if (tb.LearnedFix.ContainsKey(c.Name) || c.Kind != SrClass.KPlain) break;
+                tb.LearnedFix[c.Name] = true; learned++;
+            }
+            return r;
         }
         static string[] Kinds(ScriptStreamReader r) { List<string> l = new List<string>(); for (int k = 0; k < r.KindCount.Length; k++) if (r.KindCount[k] > 0) l.Add(SrClass.KindNames[k] + " " + r.KindCount[k]); return l.ToArray(); }
     }

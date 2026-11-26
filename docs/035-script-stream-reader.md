@@ -103,7 +103,7 @@ Stages: header, classes, validate, precreate, create, ready (or fallback). `Step
   no indirect, `jmp` or virtual call, and no call outside the class chain except `object`'s constructor, `System.String`
   and the mscorlib collections. Anything else, or IL the scan cannot read or resolve, is a fix-up: EA builds it inside its
   own call, as without our reader. **[synthetic]** on 9 test classes (§5.1); its effect on the real fix-up share is only
-  seen in game (`atlas:reader ready` lists `constructor census` among the fix-up reasons).
+  seen in game (`atlas:reader ready` lists `constructor census` among the fix-up reasons); offline coverage on recorded world streams in §9 (51.0% of census records pass today).
 - **Late fallback**: a fault after precreate began (constructors of census-safe classes already ran) logs
   `atlas:reader late-fallback` (not `fallback`); the objects built so far are dropped and EA reads the stream. The queue
   forbids it.
@@ -155,7 +155,7 @@ suppressed). First 5 lines per code, then counted; per-tick trace only with `Ver
 
 ## 5. Self-checks (offline, `node tools/stream-reader-check.ts [--asi native/atlas/out/atlas.asi] [--save <folder>]`)
 
-### 5.1 Synthetic **[synthetic]**: PASS 47 checks
+### 5.1 Synthetic **[synthetic]**: PASS 59 checks (47 before the census work of §9)
 
 Streams written from the format (§2) against an independent recursive model of EA's two passes (§3): round trip; resume at
 K = 1, 2, 3, 7 and budget 0 (identical result at every record boundary); fix-ups (delegate records, IPersistable, patches,
@@ -213,7 +213,7 @@ arm 2 sets `TestHarness=1`. `extraAsi` pins `game-copy/atlas-stream-reader/atlas
    census (§4.1) are built early, so no early constructor stores a static, makes a delegate or calls code outside its
    class chain, mscorlib collections and `String` **[synthetic]** on the test classes. Not proven: that the census reads
    every game class's IL the same way the game's Mono runs it (it is a scan of IL bytes, not of the compiled code), and
-   how many classes it moves to fix-up in game.
+   how many classes it moves to fix-up in game (offline: §9, half of the census records).
 6. Fix-up share (11-14% of records on world streams) still runs inside the call; per-lot pages are expected to carry fewer
    delegates **[inferred]**. Build B (worker read, docs/023 §9) reuses this reader.
 
@@ -224,3 +224,127 @@ arm 2 sets `TestHarness=1`. `extraAsi` pins `game-copy/atlas-stream-reader/atlas
 - Start the queue with arm `own2` first when it runs: a compare FAIL names the record and field.
 - Fallback reasons in `atlas:reader fallback` point at §4.1 rules; add the case to the synthetic suite before changing the
   reader.
+- After a census rule change run `node tools/ctor-census.ts --dlls <script dll folder> --save <.sims3 folder> ...` (§9).
+
+## 9. Constructor census coverage (offline, 2026-11-26)
+
+Tool: `node tools/ctor-census.ts [--dlls <folder>] [--dll <mod dll>]... [--save <.sims3 folder>]... [--csv <file>]`
+(`tools/ctor-census/CtorCensus.cs`, compiled with `StreamReader.cs` and the stream reader test, x86, .NET Framework). It
+validates each recorded world stream with the structural binder of §5.2, resolves every saved class against the game's
+script DLLs (types and IL are read only; no game method or type initializer runs) and runs `SrCtorCensus` on it under a
+ladder of rule sets. `SrCtorCensus.Detail(t)` now names the first refusal (the innermost instruction and member). With no
+arguments the tool runs its self-test: a synthetic stream of known classes through the same counting path, **PASS 11
+checks** (one expected pass count per ladder level, root and target parsing). The stream reader suite grew to **PASS 59
+checks** (12 new census cases: refusal details and each new rule on and off).
+
+Inputs: the game's Steam 1.67 script DLLs (ScriptCore, SimIFace, Sims3Metadata, Sims3GameplaySystems,
+Sims3GameplayObjects, Sims3StoreObjects, UI). The EP/SP code ships inside those same assemblies (no separate EP
+assemblies exist) **[verified]**: every saved class of the three aged worlds resolves except 1 record. The 28 NRaas
+assemblies of our compat mod sets were censused DLL-wide only: no NRaas class is saved in the three test saves **[verified]**
+(0 unresolved apart from that 1 record). Saves: the aged `Baseline-SV`, `Baseline-IP`, `Baseline-BP` world streams
+(277,519 / 212,746 / 302,642 records; SV and IP were re-saved since §5.2).
+
+### 9.1 Record categories (all three streams, 792,907 records) **[verified]** (offline)
+
+| Category | Records | Share | Census? |
+|---|---|---|---|
+| No constructor (arrays, boxed values, enums, type records) | 245,850 | 31.0% | no |
+| Formatter classes (string, List, Queue, Stack, ArrayList, Dictionary, SortedList) | 223,998 | 28.3% | no (EA's formatter choice) |
+| Fix-up already (delegates, formatter bodies, group tokens, ambiguous dictionaries) | 96,282 | 12.1% | no |
+| Plain and value classes: census decides | 226,776 | 28.6% | yes |
+
+### 9.2 The ladder (cumulative rules; L0 is what the game runs today)
+
+| Level | Rule added (`SrCtorCensus.Rules` bit) | Census records passing | Share of census | Our reader builds (no ctor + formatter + pass) |
+|---|---|---|---|---|
+| L0 | game rules | 115,688 | **51.0%** | **73.8%** of all records |
+| L1 | strict statics (1) | 114,177 | 50.3% | 73.6% |
+| L2 | intrinsics `InitializeArray`, `GetTypeFromHandle` (4) and System.dll `System.Collections.Generic` (8) | 138,110 | 60.9% | 76.7% |
+| L3 | pure callees (2) | 143,893 | 63.5% | 77.4% |
+| L4 | type initializers already run (16) | 174,241 | 76.8% | 81.2% |
+| L5 | own delegates (32) | 205,099 | **90.4%** | **85.1%** |
+
+Per stream at L0 / L5: SV 50.7% / 91.1%, IP 49.3% / 89.7%, BP 52.8% / 90.5% of census records. So today half of the
+census records (14.0% of all records) become fix-ups because of the census, which takes the "ours" share of §5.2 (86-89%
+before the census) down to 73.8%.
+
+What each rule means and why it is safe or not:
+
+- **L1 strict statics** closes a gap of the game rules: a constructor may read another class's static (`ldsfld`), and that
+  read runs that class's type initializer early, which the game rules do not check. Strict mode requires that type
+  initializer to pass the type initializer rule. Cost: 1,511 records (0.7 points) **[verified]** offline. Recommended for
+  game (strictly safer).
+- **L2 intrinsics and System collections**: `RuntimeHelpers.InitializeArray` (array literal in a type initializer) and
+  `Type.GetTypeFromHandle` (`typeof`) are native but write nothing outside the new array; `Queue<T>` and the other
+  `System.Collections.Generic` classes of System.dll are the same kind of collection as mscorlib's **[inferred]** (no IL of
+  EA's runtime build read for them). +23.9 k records.
+- **L3 pure callees**: a non-virtual, non-native call outside the class chain passes when the callee and its class's
+  type initializer pass the same scan (with strict statics). +5.8 k records.
+- **L4 type initializers already run**: the largest single block at L0 is type initializers (94.9 k records, 1,355
+  classes): `GameObject`'s builds `EnvironmentMotive`s (25.9 k records, 910 classes), `Tuning`, `ReactionBroadcasterParams`,
+  `DateAndTime`'s makes a delegate. A type initializer runs once per process; a lot page-in happens while the world is
+  live, when classes with live instances (every object, component and Sim class) have run theirs **[inferred]**. Moving
+  them early is then a no-op. In game this needs a per-class check that the type initializer has run (Mono's vtable
+  `initialized` flag read by the native half; not built, Mono struct offsets in the s3 repo's Mono lane docs
+  [inferred]); a class whose initializer has not run stays a fix-up. +30.3 k records.
+- **L5 own delegates**: `GameObject`'s constructor binds `IsThisObjectOfSameType` to `this` and stores it in its own
+  instance field `TypeCompareDelegate` **[verified]** (IL read, names only). The pattern `ldarg.0; ldftn <chain method>;
+  newobj <delegate ctor>; stfld <chain instance field>` runs nothing and publishes nothing. One rule for 1,077 classes,
+  +30.9 k records.
+
+### 9.3 Top failing classes at L0 (records over the three streams) **[verified]** (offline)
+
+| Records | Class | First refusal | Passes at |
+|---|---|---|---|
+| 10,624 | `Autonomy.Motive` | type initializer: `InitializeArray` | L2 |
+| 7,444 | `DreamsAndPromises.ActiveDreamNode` | type initializer: `GetTypeFromHandle`, then outside calls | L4 |
+| 5,802 | `ObjectComponents.ScratchableRepairable` | type initializer: `Tuning..ctor` | L4 |
+| 4,765 | `ObjectComponents.PetSurfaceComponent` | type initializer: `InitializeArray` | L2 |
+| 3,873 | `Utilities.ListSorted<InventoryItem>` | constructor: unresolved generic method token | never (§9.4) |
+| 3,843 | `ObjectComponents.ItemComponent` | type initializer: `GetTypeFromHandle` | L2 |
+| 3,481 | `ObjectComponents.UpgradableComponent` | type initializer: `GlobalFunctions.CreateProductKey` | L4 |
+| 3,395 | `Utilities.DateAndTime` | type initializer: delegate | L4 |
+| 2,552 | `Objects.BookItemComponent` | type initializer of `ItemComponent` | L2 |
+| 1,663 | `ObjectComponents.CleanableComponent` | type initializer: `ReactionBroadcasterParams..ctor` | L3 |
+| 1,658 | `LifeEventManager+LifeEventActiveNode` | type initializer of `ActiveDreamNode` | L4 |
+| 1,440 | `Objects.BookGeneral` | type initializer of `Book`; at L4 `GameObject` delegate | L5 |
+| 1,349 | `Sims3.Gameplay.Inventory` | constructor: `CommodityInteractionMap..ctor` | L3 |
+| 1,244 | `ScriptCore.EventQueue` | constructor: `Queue<T>`, then a delegate and a native call | never |
+| 1,223 | `Socializing.Relationship` / `LongTermRelationship` | type initializer: `InitializeArray` / `DateAndTime..ctor` | L4 |
+| 771 | `CAS.SimDescription` | constructor: `SimClock.CurrentTime` | never (§9.4) |
+
+Refusal kinds at L0 (records): type initializer calling outside the chain 51.5 k, type initializer native call 37.9 k,
+constructor calling outside the chain 7.6 k, unresolved token 6.6 k, type initializer delegate 3.5 k, virtual call 1.9 k.
+
+Load hooks (`OnLoad`, `OnPostLoad` and similar) exist on classes with 104 k census records (`Motive`, components, doors)
+**[verified]**. They are not a census matter: EA calls them after its load call whoever built the object, so they are
+not a reason to refuse **[inferred]** from §4.2 (Finish runs inside EA's call). Native handles show up as refusals
+(`native call`), mostly inside `ScriptCore` (`EventQueue_CreateEventQueueImpl`, `Thread.GetFastDomainInternal`).
+
+### 9.4 What still fails at L5 (21.7 k census records, 2.7% of all) and what fixes it
+
+| Records | Blocker | Fix |
+|---|---|---|
+| 11,360 (115 classes) | unresolved generic method tokens in `ListSorted<T>`, `GenericManager<,,>`, `PairedListDictionary<,>`, `ForgetfulList<T>` constructors: the token-only `Module.ResolveMethod` cannot resolve a member of a generic instance | per-class adapter: a reviewed verdict list for these 4 helper definitions (their constructors only build collections [inferred], to confirm in IL), or resolve with the class's generic arguments where the runtime offers that overload [inferred: EA's mscorlib does not, docs/035 §4.1] |
+| 2,864 (29) | `static field address SimClock.sStartTime` (reading the sim clock: `SimDescription`, managers) | none: the value depends on when the constructor runs, and loader A runs while the sim clock moves; stays fix-up |
+| 3,045 (82) | virtual calls, mostly `Skill.CreateSkillJournalInfo` (2.2 k, 43 skill classes) on `this` | adapter: devirtualize a `ldarg.0; callvirt` to the own type's override and scan that; not built |
+| 2,692 (33) | native calls (`EventQueue` 1.2 k, `ScriptCore` threading) | none; stays fix-up |
+| 1,220 (60) | call depth over 6 (`ScriptObject..ctor` chains, `Thread`) | raising the depth limit to 8 would decide them; cost only offline time |
+| 440 (3) | real static stores (`Sim.sNumberOfActors`, `Mailbox` alarm) | none: correct refusals |
+
+Per DLL (unweighted, every concrete class with a parameterless constructor and every value type), L0 / L5:
+Sims3GameplaySystems 40.4% / 49.5% of 7,639; Sims3GameplayObjects 23.1% / 60.3% of 9,108; Sims3StoreObjects 39.6% /
+49.4%; ScriptCore 49.5% / 56.4%; SimIFace 68.1% / 96.2%; Sims3Metadata 61.8% / 98.5%; UI 72.1% / 74.8%. NRaas (28
+assemblies, compat sets, DLL-wide only): 24-62% at L0 for most mods (ErrorTrap 93.1%), +2 to +19 points at L5;
+MasterController 29.6% / 32.9%. No NRaas class is in the test saves, so these do not weight the coverage.
+
+### 9.5 Status and next steps
+
+- In game the rules stay at L0: the new rules are only switched on by the offline tool (`SrCtorCensus.Rules`), so the
+  reader's behaviour is unchanged. Proposed order: L1 + L2 + L5 into the game rules (static proofs, no runtime check needed;
+  offline L1 + L2 add 22.4 k records over L0, L5 adds 30.9 k on top of L4, its gain without L3 and L4 is not measured), then L4 with the native "type initializer has run" check, then L3. Each step
+  needs the `OwnReader=2` compare arm to PASS before it ships.
+- Offline only: the census reads IL bytes as the .NET Framework resolves them; the game's Mono and its mscorlib may
+  resolve some tokens differently (gap 5 of §7 stays open until the compare arm runs).
+- Per-lot page streams (not world streams) may weight classes differently; rerun the tool on page files once the P1 probe
+  has written them.
