@@ -11,6 +11,7 @@
 #include "testpages.h"
 #include "../../atlas/terrainopt.h"
 #include <stdio.h>
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -135,7 +136,7 @@ int wmain(int argc, wchar_t** argv) {
   AoDrain d{};
   std::string lines = Drain(&d);
   CHECK(lines.find("page root ") != std::string::npos && lines.find("is not usable") != std::string::npos);
-  CHECK(lines.find("atlas-oop plugin 1 loaded") != std::string::npos && lines.find("MISMATCH") != std::string::npos && lines.find(": match") != std::string::npos);
+  CHECK(lines.find("atlas-oop plugin " + std::to_string(kAtlasOopPluginVersion) + " loaded") != std::string::npos && lines.find("MISMATCH") != std::string::npos && lines.find(": match") != std::string::npos);
 
   // Prepare, Status, Fetch: decoded buffers equal what was written
   CHECK(Prepare(Page(L1, 1, path1)));
@@ -304,6 +305,52 @@ int wmain(int argc, wchar_t** argv) {
     Op(kAoTerStatus, 0, nullptr, 0, &tout); memcpy(&ts, tout.data(), sizeof ts);
     CHECK(ts.state == kAoTerNone && ts.hostMb == 0);
     printf("terrain store: N %u built in %u ms, threshold %u in %u ms, %u tiles served\n", tn, ts.buildMs, tf.thr, ts.thrMs, ts.tilesServed);
+  }
+  // paint block store (docs/044 TP-6): Put, Get the exact bytes, stale generation and missing keys refused, Forget frees
+  {
+    const uint32_t per = (kPayload - (uint32_t)sizeof(AoPaintIn)) / kAoPaintRec, total = 3000;
+    auto block = [](uint32_t key, uint32_t gen, BYTE* b) { for (int i = 0; i < 256; i++) b[i] = (BYTE)(key * 31 + i * 7 + gen); };
+    auto put = [&](uint32_t gen, uint32_t from, uint32_t n) {
+      std::vector<BYTE> in(sizeof(AoPaintIn) + (size_t)n * kAoPaintRec), ans;
+      AoPaintIn h{gen, n};
+      memcpy(in.data(), &h, sizeof h);
+      for (uint32_t i = 0; i < n; i++) {
+        const uint32_t key = ((from + i) % 3) << 24 | (from + i);
+        memcpy(&in[sizeof h + (size_t)i * kAoPaintRec], &key, 4);
+        block(key, gen, &in[sizeof h + (size_t)i * kAoPaintRec + 4]);
+      }
+      return Op(kAoPaintPut, 0, in.data(), (uint32_t)in.size(), &ans) && ans.size() == 4 ? *(uint32_t*)ans.data() : 0u;
+    };
+    auto get = [&](uint32_t gen, const std::vector<uint32_t>& keys, std::vector<BYTE>* got) {
+      std::vector<BYTE> in(sizeof(AoPaintIn) + keys.size() * 4);
+      AoPaintIn h{gen, (uint32_t)keys.size()};
+      memcpy(in.data(), &h, sizeof h), memcpy(in.data() + sizeof h, keys.data(), keys.size() * 4);
+      return Op(kAoPaintGet, 0, in.data(), (uint32_t)in.size(), got);
+    };
+    uint32_t held = 0;
+    for (uint32_t at = 0; at < total; at += per) held = put(11, at, std::min(per, total - at));
+    CHECK(held == total);
+    CHECK(put(11, 5, 1) == total);  // the same key again replaces, no growth
+    std::vector<uint32_t> keys;
+    for (uint32_t i = 0; i < total; i += 3) keys.push_back((i % 3) << 24 | i);
+    std::vector<BYTE> pout;
+    CHECK(get(11, keys, &pout) && pout.size() == keys.size() * 256);
+    bool same = true;
+    BYTE b[256];
+    for (size_t i = 0; i < keys.size(); i++) { block(keys[i], 11, b); same &= !memcmp(b, &pout[i * 256], 256); }
+    CHECK(same);
+    std::vector<uint32_t> big(1025, keys[0]);
+    CHECK(!get(11, big, &pout));                    // answer larger than the payload
+    CHECK(!get(12, keys, &pout));                   // stale generation
+    CHECK(!get(11, {0xFF000001u}, &pout));          // a key never put
+    CHECK(put(12, 0, 10) == 10 && !get(11, keys, &pout));  // a new generation drops the old map
+    AoPaintIn fg{12, 0};
+    CHECK(Op(kAoPaintForget, 0, &fg, sizeof fg) && !get(12, {0}, &pout));
+    CHECK(put(13, 0, 10) == 10);
+    k = {0, 0, 0};
+    CHECK(Op(kAoForget, 0, &k, sizeof k) && !get(13, {0}, &pout));  // world quit frees it too
+    AoPaintIn zero{0, 0};
+    CHECK(!Op(kAoPaintPut, 0, &zero, sizeof zero));  // generation 0 is never valid
   }
   printf(g_fail ? "atlas-oop unit: FAIL (%d of %d checks)\n" : "atlas-oop unit: PASS (%d checks)\n", g_fail ? g_fail : g_checks, g_checks);
   return g_fail ? 1 : 0;

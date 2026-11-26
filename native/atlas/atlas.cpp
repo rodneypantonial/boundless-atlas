@@ -40,7 +40,7 @@
 // 0.<minor>.<patch>, no feature tag (docs/031 §5.2): main bumps <patch> once per merged branch. Each feature keeps
 // its own integer, all printed on the start line; queues read back the feature integer plus "atlas 0\.3\.\d+".
 #define ATLAS_VERSION "0.3.13"
-extern const int g_verP1, g_verLoadA, g_verW8192, g_verRings, g_verFz, g_verRb, g_verOop, g_verSeed, g_verBorn, g_verTp;  // pagedlots.cpp, loadera.inl,
+extern const int g_verP1, g_verLoadA, g_verW8192, g_verRings, g_verFz, g_verRb, g_verOop, g_verSeed, g_verBorn, g_verTp, g_verPp;  // pagedlots.cpp, loadera.inl,
                                                                     // world8192.cpp, rings.cpp, freeze.cpp, rebase.cpp, oop.cpp,
                                                                     // seedsims.cpp
 
@@ -267,6 +267,8 @@ void AtlasPatchesRefuse(const char* why) {
 static bool InstallPhysicsRoot() { return PhysicsRoot(g_ini); }
 bool AtlasTilePagerInstall(const char* ini);  // terrainpager.cpp (docs/044)
 static bool InstallTilePager() { return AtlasTilePagerInstall(g_ini); }
+bool AtlasPaintPagerInstall(const char* ini);  // paintpager.cpp (docs/044 TP-6)
+static bool InstallPaintPager() { return AtlasPaintPagerInstall(g_ini); }
 // true when a W8192 switch is on (its own lines say which groups went in or why one was skipped)
 static bool InstallWorld8192() {
   World8192Install(g_ini, g_stamp);
@@ -285,14 +287,15 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD why, LPVOID) {
   DWORD stamp = 0; const BYTE* img = (const BYTE*)GetModuleHandleA(NULL);
   if (img) stamp = *(const DWORD*)(img + *(const LONG*)(img + 0x3C) + 8);
   const char* name = strrchr(exe, '\\');
-  Log("atlas " ATLAS_VERSION " p1=%d loadA=%d w8192=%d rings=%d fz=%d rebase=%d oop=%d seed=%d born=%d tiles=%d built " __DATE__ " " __TIME__ ", %s link stamp 0x%08X",
-      g_verP1, g_verLoadA, g_verW8192, g_verRings, g_verFz, g_verRb, g_verOop, g_verSeed, g_verBorn, g_verTp, name ? name + 1 : exe, stamp);
+  Log("atlas " ATLAS_VERSION " p1=%d loadA=%d w8192=%d rings=%d fz=%d rebase=%d oop=%d seed=%d born=%d tiles=%d paint=%d built " __DATE__ " " __TIME__ ", %s link stamp 0x%08X",
+      g_verP1, g_verLoadA, g_verW8192, g_verRings, g_verFz, g_verRb, g_verOop, g_verSeed, g_verBorn, g_verTp, g_verPp, name ? name + 1 : exe, stamp);
   strcpy(path + n - 3, "ini");
   strcpy(g_ini, path); g_stamp = stamp;
   Log("physics world [0x%08lX] = 0x%08lX at DllMain", kPhysicsWorld, PhysicsWorld());
   AtlasPatchRegister("physics-root", InstallPhysicsRoot);
   AtlasPatchRegister("w8192", InstallWorld8192);
   AtlasPatchRegister("terrain-pager", InstallTilePager);
+  AtlasPatchRegister("paint-pager", InstallPaintPager);
   // docs/025 §6.1: with the region store on, nothing is patched before its gate passes (oop.cpp calls AtlasPatchesApply)
   if (GetPrivateProfileIntA("PagedLots", "Oop", 0, path) == 1) Log("patches: held until the region store gate passes ([PagedLots] Oop=1)");
   else Release(false);

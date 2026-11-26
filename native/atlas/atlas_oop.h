@@ -5,8 +5,8 @@
 #include <stdint.h>
 
 static const uint32_t kAtlsTag = 0x534C5441;       // 'ATLS'
-static const uint32_t kAtlasOopProto = 3;          // bump on any change below (2: Hello carries the page root, Forget all, erased; 3: terrain store ops 9-14)
-static const uint32_t kAtlasOopPluginVersion = 2;   // 2: terrain copy store (protocol 3, docs/044)
+static const uint32_t kAtlasOopProto = 4;          // bump on any change below (2: Hello carries the page root, Forget all, erased; 3: terrain store ops 9-15; 4: paint ops 16-18)
+static const uint32_t kAtlasOopPluginVersion = 3;   // 2: terrain copy store (protocol 3, docs/044); 3: paint block store (protocol 4, docs/044 TP-6)
 
 enum AtlasOp : uint32_t {
   kAoHello = 0,    // AoHelloIn -> AoHelloOut
@@ -26,6 +26,10 @@ enum AtlasOp : uint32_t {
   kAoTerTiles = 13,     // AoTerTilesIn + uint32 keys[count] (tz << 16 | tx) -> count tiles of kAoTile bytes, back to back
   kAoTerThreshold = 14, // AoTerThrIn -> nothing; runs on the terrain thread, answer in AoTerStatus.thr
   kAoTerEnd = 15,       // uint32 gen -> nothing; frees the copy (unload, quit, stand-down)
+  // Paint block store (docs/044 TP-6): the 256-byte paint blocks of one map, keyed layer << 24 | tile.
+  kAoPaintPut = 16,     // AoPaintIn + count x (uint32 key, 256 bytes) -> uint32 blocks held; a new gen drops the old map
+  kAoPaintGet = 17,     // AoPaintIn + uint32 keys[count] -> count x 256 bytes; fails unless every key is held
+  kAoPaintForget = 18,  // AoPaintIn (count 0) -> nothing; frees the map of that gen
 };
 
 // Why a page is bad (AoStatus.reason, AoStatus.verifyReason). Text: AoReasonText.
@@ -91,4 +95,9 @@ struct AoTerStatus {
 
 static_assert(sizeof(AoKey) == 16 && sizeof(AoPage) == 16 + kAoPath * 2 && sizeof(AoFetchIn) == 24, "atlas oop: one layout for x86 and x64");
 static_assert(sizeof(AoVerifyIn) == sizeof(AoPage) + 24 && sizeof(AoStatus) == 40 && sizeof(AoDrain) == 80 && sizeof(AoHelloIn) == 24 + kAoPath * 2, "atlas oop: one layout for x86 and x64");
+// Paint store (docs/044 TP-6). One map at a time, keyed by the game's generation number.
+struct AoPaintIn { uint32_t gen, count; };
+static const uint32_t kAoPaintRec = 4 + 256;
+
+static_assert(sizeof(AoPaintIn) == 8, "atlas oop: one layout for x86 and x64");
 static_assert(sizeof(AoTerBegin) == 24 && sizeof(AoTerPut) == 16 && sizeof(AoTerThrIn) == 24 && sizeof(AoTerThr) == 32 && sizeof(AoTerStatus) == 64, "atlas oop: one layout for x86 and x64");

@@ -196,7 +196,7 @@ Wall-clock for Claude with agents and Rodney's help. Game jobs listed separately
 | TP-3 | game side: `[Terrain] TilePager=0` in `atlas.ini`, detours O1 / O9 / O10, load patches O4 / O5, tile cache, prefetch worker, sync miss with counter, stand-down to vanilla on host loss, drop everything on unload and quit, light-key log lines, shape checks (N, k, chunk box), install through main's install gate (`tools/atlas-oop-install.ts`); offline self-check: synthetic maps through the stub path vs the flat array | 1.5-2 h | 0 | TP-2 | |
 | TP-4 | queue on the s3 branch from `feature/atlas-main3-queues-1126`, dry-run only: 8192 m strip world and 2048 m world, pager on vs off, largest free block, misses, fetch latency, frame / tick p99, exactness compare (pick, routing, terrain height at fixed points, chunk triangle counts) | 30-45 min | 4-6 (when run) | TP-3 | |
 | TP-5 | height samples in tiles (H1-H5, H9) | 3-5 h | 2-3 | TP-4 result; s3 360 O1 | reserve |
-| TP-6 | paint tile pager (docs/015 §1.4) | 3-4 h | 2-3 | sidecar of resource 0x3D8632D0 | reserve, biggest in-play lever |
+| TP-6 | paint tile pager (docs/015 §1.4) | 3-4 h | 2-3 | sidecar of resource 0x3D8632D0 | **built** (§8.7), queue dry-run only |
 | TP-7 | water grid second height map (H7): build from the host or tiles | 1-2 h | 1-2 | TP-5 | reserve |
 
 **Handoff rule:** each package ends with a commit, a status line in §5 and the next package's first step. A new
@@ -355,6 +355,7 @@ Effort for TP-3: 1.5-2 h build plus the self-check; the TP-4 queue 30-45 min aft
   pinned build `game-copy/atlas-tp1126/` (atlas.asi `35a122ae...`, atlas-oop.dll protocol 3 `a6cbaa3e...`, which the
   chain must put into Bin state apex-oop-atlas instead of the atlas-main5 dll). Read: equal hash and count = exact;
   big= at `tp-edittown` / `tp-bulldozed` about 250 MB higher on the on arm = the copy left the process.
+- 2026-11-27: **TP-6 built** (paint pager, protocol 4, §8.7) and its queue pair added (§8.8). Next: TP-5 census (§9).
 
 ## 6. Claims
 
@@ -370,6 +371,9 @@ Effort for TP-3: 1.5-2 h build plus the self-check; the TP-4 queue 30-45 min aft
 | I-044-3 | The host build plus upload takes about as long as EA's in-process build | host build 879 ms and threshold 1,026 ms at N 8193 [measured, noisy]; upload about 0.1 s from 025 §9.1; EA's in-process time not measured | inferred, T-1 |
 | V-044-6 | Our copy, error pass and threshold search equal EA's bit for bit on 108 synthetic cases up to N 513 | TP-1 oracle (EA bytes in Unicorn) | verified offline; sizes above 513 inferred |
 | V-044-7 | Apex's channel lets any thread call; `Busy` only when all 8 slots are claimed; a timeout latches host loss | s3 Apex fork `oop_channel.h` `OopCall`, Atlas `oop.cpp` `Call` | verified (fork copy, not Apex `origin/main`) |
+| V-044-8 | P2's core `0xC23580` and the saver core `0xC22770` free an all-zero block with EA's delete and set its entry to 0 | `0xC23703..0xC23728`, `0xC2282D..0xC22862` | verified |
+| V-044-9 | The paint pager's footprints cover every block byte EA's P1-P4 read, and paged and resident maps give equal outputs | `paint_oracle.py`, 800 calls, EA bytes in Unicorn | verified offline (synthetic 512 m map) |
+| V-044-10 | EA's P3 reads at most about 1 m outside the triangle's bounding box | brute force over the oracle's P3 calls: at most 0.50 m | verified on that sample |
 
 ## 7. Open
 
@@ -378,6 +382,11 @@ Effort for TP-3: 1.5-2 h build plus the self-check; the TP-4 queue 30-45 min aft
 - G-487: value of the flag byte `[0x118454C]` in the game (the error pass's second phase); TP-1 covers both values.
 - G-488: closed by TP-1: chunk size 256 vertices (32 chunks per side at 8192 m; a chunk box spans 5 x 5 tiles of 64).
 - G-481 (docs/043): residency of the per-cell terrain resources.
+- G-489 (TP-6): does EA's paint loader `0xC238E0` run after the store's gate arms (world load start, sim thread)? If it
+  runs first, the map is loaded vanilla and nothing is paged that world (the on arm's `atlas:paint load gen` line
+  decides; no fix built until it is known).
+- G-490 (TP-6): how many P4 point reads the type map build `0xC2C0D0` makes at load (one per metre or per cell), and
+  so how much the read-ahead has to cover.
 
 ## 8. TP-6 paint pager: phase 0 census (2026-11-26)
 
@@ -389,7 +398,8 @@ Static, Steam 1.67 game copy (Capstone over the nine class functions of docs/015
 - A tile is 16 x 16 m. A layer is `{block table, count}`; entry `<= 0xFF` = uniform weight, else a pointer to a
   256-byte block (one byte per metre, row-major within the tile). Index `(z >> 4) * [obj+0x10] + (x >> 4)`
   (`0xC21AFE..0xC21B0E`). Paint vector `obj+0x1C`, world-builder (mask) `obj+0x2C`, brush `obj+0x3C`.
-- Block entries are dereferenced in exactly these places, all inside the class (xrefs over the whole `.text`):
+- Block entries are dereferenced in exactly these places, all inside the class (xrefs over the whole `.text`;
+  **corrected in 8.7**: P2 and the saver also write entries):
 
 | # | Entry (outside callers) | Core | Footprint, as the code computes it | Layers |
 |---|---|---|---|---|
@@ -462,3 +472,79 @@ object with three layers in the fake host; EA's P1 / P2 / P4 bytes run in the TP
 paged and the resident object, byte-equal outputs; P3 through the footprint function against a brute-force
 model of the scanline code over random triangles. Effort: about 3-4 h build plus 1 h self-check; one queue job
 pair on the strip world (TP-4 shape) with `PaintPager` on vs off and a chunk-texture hash.
+
+### 8.7 TP-6 built (2026-11-27)
+
+Branch `feature/terrain-tile-pager-1126`. `native/atlas/paintpager.cpp` in `atlas.asi` (install `paint-pager`, through
+the store's gate like TP-3), `native/atlas-oop/paint.inl` in `atlas-oop.dll`, protocol 4.
+
+**Census corrections, found while building [verified this pass, Steam 1.67]:**
+
+- P2's core is not read-only: when every byte of a block is zero and the rect covers the whole tile, it frees the
+  block with EA's delete and sets the entry to 0 (`0xC23703..0xC23728`).
+- The paint saver core `0xC22770` reads every block of a layer (a whole-layer reader) and drops all-zero blocks the
+  same way (`0xC2282D..0xC22862`). Callers: `0xC22A70` (paint, `0xC22B9F`) and `0xC22C30` (mask, `0xC22D27`); `0xC22A70`
+  only from `0xC2C7B2` in `0xC2C740` <- `0xC6B1B6` (in `0xC6B090`), the "Save World" tool [V-015-6].
+- P3's layer index is not bounds-checked (`0xC223E3..0xC223EF`). P3 arguments: a1 layer byte, a2 triangle (3 x vec4,
+  x at +0, z at +8), a3 threshold byte, a4 flag byte, a5 clip rect `{x0, z0, x1, z1}`, passed on by value.
+- The paint loader is `__thiscall` with one argument (`ret 4`); it reaches the block allocator only through the tile
+  reader `0xC21C70` (`0xC23C05`); the mask loader `0xC23CB0` reaches it through `0xC23F77`.
+
+**What was built (handoff 8.3 / 8.6, with these choices):**
+
+- Nine sites, bytes compared first, all or none: free `0xC21B60`, set `0xC21C20`, alloc `0xC21BC0` (first: our blocks
+  never reach EA's delete), readers P1 `0xC22360`, P2 `0xC23800`, P3 `0xC22EF0`, P4 `0xC21FF0`, saver `0xC22A70`, loader
+  `0xC238E0` (last). `[Terrain] PaintPager=2` hooks only the four readers (watch arm, nothing paged).
+- **Load:** the loader wrapper holds the lock for the load; the blocks of that load come from our 1 MB pieces. On
+  return: all-zero blocks become entry 0 (what P2 and the saver do to them anyway; the oracle shows every reader gives
+  the same result), every other block goes to the host (`PaintPut`, 1,008 blocks per call) and to the sidecar (a temp
+  file with `FILE_FLAG_DELETE_ON_CLOSE`), its entry becomes the sentinel, and the staging blocks are released.
+- **Readers:** one recursive critical section. Footprint as EA computes it (rect: `sar 4`, index `tz * tw + tx`
+  bounded by the table only; P2: every paint layer; P3: the triangle's box widened by 2 m, the whole layer when a
+  coordinate is not finite or past 32,767 m; P4: one tile plus a read-ahead of up to 255 following tiles, at most a
+  quarter of the cache). Misses are fetched with one `PaintGet` per 1,024 blocks into an 8 MB clock cache; blocks
+  touched in the current outermost call are never evicted; a footprint larger than the cache gets overflow blocks,
+  which go back to the sentinel when the call ends.
+- **Rollback / refill:** from the cache, then the sidecar, into our pieces (outside EA's heap); no entry stays the
+  sentinel (one left over would be set to 0 and logged `BUG`). A failed store call: refill, off for the session. A
+  reload of the map, another map loading, world quit and "Save World": refill, paged again at the next load.
+- **Free paths and leaks:** free and set put our entries to 0 before EA's code runs (cache slot dropped, held block
+  counted down; a piece is released when its count reaches zero); when the last layer of the paged map is freed, the
+  cache, the sidecar and the host's map go. World quit refills; the plugin's Forget-all also frees its paint map.
+- Not built: the prefetch worker (TP-3 style) and paging of the mask / brush layers (they stay in EA's heap, about
+  11 MB at 8192 m). The fill p99 in the queue decides whether prefetch is needed (kill criterion 2 ms).
+- Light key log `atlas:paint`: `on` / `watch` / `off` / `SKIP`; `load gen G: L layers, B blocks paged out (MB), Z
+  all-zero blocks dropped, upload + sidecar ms, cache MB`; `refill (why)`; `rollback (why)`; `SENTINEL FAULT ... eip`;
+  `fetch of gen ... failed`; `BUG`; and at every drop `summary (why): hits, misses (read-ahead), fills, calls, fill
+  p50 / p99 / worst us, evicted, overflow, commits, staged, EA allocs, rollbacks (refilled), sentinel faults`. With
+  `[Terrain] PaintHash=1` also `hash (why): P1 n h, P2 n h, P3 n h, P4 n h` (per reader: the call count and the sum
+  of per-call FNV-1a hashes over inputs and outputs, so call order does not matter; see 8.8).
+- Versions: protocol 4, `kAtlasOopPluginVersion` 3, `OOP_CLIENT_VERSION` 3, start line `oop=3 ... tiles=1 paint=1`.
+
+**Checks [verified offline]:**
+
+- `native/atlas/test-paint/` (x86; the real host store `paint.inl` behind a fake channel; fake EA functions with
+  EA's semantics; a 1000 x 760 m map with 3 layers and a 40-block cache): load and commit, 3,000 mixed reader calls
+  with eviction, overflow, P3 with a NaN vertex, a second reader thread, the sentinel fault, a set over a paged entry,
+  Save World, reload, world quit, teardown (every piece released), a failed fetch (rollback, off), store not armed,
+  hash order independence: **24 / 24 checks, 0 wrong bytes in about 254,000 tile reads**.
+- `tools/selftest/terrainopt/paint_oracle.py` (EA's own P1 / P2 / P3 / P4 bytes from the game copy in Unicorn; the
+  table state for each call comes from `paint.exe` case mode, so it is our commit, cache and footprint code; a 512 m
+  map, 3 layers, a 48-block cache): **800 / 800 calls give equal outputs on the paged and the resident map, no read of
+  an absent block, and every block byte EA read lies in a filled tile**. Brute force over the P3 calls: EA read at
+  most 0.50 m outside the triangle's box (14,704 block bytes; the pager widens by 2 m). Mutation (footprint one tile
+  row short): self-check 6 fails, oracle 62 / 200 calls fail.
+- `native/atlas-oop/test/unit.cpp`: the paint store (Put, Get bytes, replace, oversize, stale generation, missing key,
+  a new generation drops the old map, Forget, Forget-all, generation 0): **99 / 99 checks**. One stale check of the
+  plugin version from the TP-2 rebase was fixed (it now reads the constant).
+- TP-3's `test-tiles`: still 24 / 24. `atlas.asi` builds clean with `/W4 /WX`.
+- Not run in the game. Steam 1.67 only (EA 1.69 sites not mapped).
+
+### 8.8 TP-6 queue (dry-run) and what to read
+
+Two jobs on the TP-4 queue (§5): paint off (`PaintPager=2`, hashed) and paint on (`PaintPager=1`), the same strip
+repro and the same build. Read: the `atlas:paint load gen` line (G-489: absent means the map loaded before the gate);
+`big=` at `tp-loaded` / `tp-live` about 130 MB higher on the on arm means the blocks left; fill p99 under 2 ms; no
+rollback or sentinel fault. Hash: equal P4 count and hash means the load-time reads are exact (the type map build is
+deterministic). P1-P3 run from chunk builds whose call set depends on camera timing, so their counts can differ
+between runs: equal count and hash means exact; unequal counts are inconclusive, not a failure.
