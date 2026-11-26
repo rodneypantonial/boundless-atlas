@@ -67,6 +67,8 @@ static std::string Drain(AoDrain* d) {
   return lines;
 }
 
+#include "fdunit.inl"  // far description store (protocol 5)
+
 static void PageCore() {
   CHECK(Crc32((const BYTE*)"123456789", 9) == 0xCBF43926);
   // RefPack: the 2-byte command with 3 literals and a 6-byte overlapping copy, then the end
@@ -134,7 +136,7 @@ int wmain(int argc, wchar_t** argv) {
   AoDrain d{};
   std::string lines = Drain(&d);
   CHECK(lines.find("page root ") != std::string::npos && lines.find("is not usable") != std::string::npos);
-  CHECK(lines.find("atlas-oop plugin 1 loaded") != std::string::npos && lines.find("MISMATCH") != std::string::npos && lines.find(": match") != std::string::npos);
+  CHECK(lines.find("atlas-oop plugin " + std::to_string(kAtlasOopPluginVersion) + " loaded") != std::string::npos && lines.find("MISMATCH") != std::string::npos && lines.find(": match") != std::string::npos);
 
   // Prepare, Status, Fetch: decoded buffers equal what was written
   CHECK(Prepare(Page(L1, 1, path1)));
@@ -230,6 +232,7 @@ int wmain(int argc, wchar_t** argv) {
   CHECK(Op(kAoForget, 0, &k, sizeof k));
   printf("plugin counters: calls %u, errors %u, jobs %u, bad %u, verified %u, read %llu bytes, worst call %u us, worst job %u us, suppressed %u, erased %u\n",
          d.calls, d.errors, d.jobs, d.bad, d.verified, (unsigned long long)d.bytesRead, d.worstCallUs, d.worstJobUs, d.suppressed, d.erased);
+  FarDescStore(work);  // its own FdHello; after the page counters above (its refused ops count as errors)
   printf(g_fail ? "atlas-oop unit: FAIL (%d of %d checks)\n" : "atlas-oop unit: PASS (%d checks)\n", g_fail ? g_fail : g_checks, g_checks);
   return g_fail ? 1 : 0;
 }
