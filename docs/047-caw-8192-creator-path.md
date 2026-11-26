@@ -292,3 +292,27 @@ as "same 14-bit field and wrap in CAW" (§1.4); routing for an 8192 m world come
 | I-047-3 | CAW keeps and draws a distant-terrain stand-in placed by its object creator outside the square | inferred, open (CW-2) |
 | I-047-4 | Region graphs join into a block graph by chunk re-map alone | open (CW-4) |
 | I-047-5 | The package merge peaks at about the largest resource twice | inferred |
+
+## 7. As built: CW-1, CW-2, CW-6 (2026-11-27, branch `feature/caw-region-path-1126`)
+
+Built and self-checked offline only. No CAW run, no game run, no `caw-b7.ts check` (it refuses while TS3W runs; a game
+chain ran). Every CAW job below is dry-run only.
+
+| Package | Built | Checked | Not yet |
+|---|---|---|---|
+| CW-1 | caw-b7 0.3.0 `[CawB7] UndoLimit=N` (0 = off), `UndoAboveM=2048`: the entry of `SetUndoStackLimit` (RVA `0x995460`, 8 bytes `8B 44 24 04 85 C0 74 23` checked, link stamp `0x52334CBE`, size `0xCF9000`) jumps to a hook that passes at most N on worlds above 2048 m or of unreadable size; first 6 bytes in a trampoline; one log line per call. Host op `undo {undoLimit?, strokes?}`: limit through CAW's managed call, stroke backups, `limitNative` read back from `[[[native+0x64]+8]+0x3C]`, private memory around the strokes. Jobs `undo-memory-4096-stock` / `-cap3` | DLL builds (`/W4 /WX`); caw-b7 / caw-run self-checks (switch read-back, install line, clamp line, numeric validation); host compiles | the DLL self-check case 7 (calls the patched function in the mapped image on fake objects); both CAW jobs |
+| CW-2 | `tools/caw/region-chain.ts` `open` / `post-save` / `finish`; host ops `layer name=`, `packages`, `standin`, `standin-clear`; interactive jobs; `routing` refused above 4096 m (host and job validation); world-regions `standinTraces`, `restampRegion`, stand-in names | synthetic 2 x 2 set: open job, stand-in states (fresh, stale, missing), placement at `(-128, 128)` for the west neighbour, refusals (closed region, untaken save, creator lots or objects in our layer, busy process, moved seam rows on a routed save), strip + pack + install + edited + repair + routing job + finish | the CW-2 CAW job (`region-chain.ts open ... --test`); the stand-in bake (docs/041 tool on its own branch) |
+| CW-6 | `checkSet` creator rules: lot outside its square closes the region, a stand-in layer left in closes it, palette over 256 refuses a set with a block listed (a note otherwise), regions over 4096 m refuse the set, stale routing noted; creator guide in the README | world-stitch `check --self-check` cases for each rule | window cut / merge (CW-3) |
+
+Open, for the first CAW jobs [inferred until then]:
+
+- O-1: `[map+0x14]` / `[map+0x18]` hold the sample counts (4097 at 4096 m): from the allocation `0x10069BC0`; the cap3 job
+  expects `samples=4097x4097`.
+- O-2: `InitializeScene` runs on the open path too (run 2 of the cap3 job expects `limitNative=3` with no step call).
+- O-3: CAW finds an object in a package registered with `SharedInitialization.RegisterResourcePackages` and keeps it at a
+  position outside the square (I-047-3); a created object lands in the active layer; a layer node deletes through
+  `DeleteNodeTag` (its tag is an object manager).
+- O-4: a CAW save keeps one `.layer` file per layer under `<name>\Layers\` and nothing of the layer in `<name>.world`
+  (post-save refuses when the main file carries a trace, so a wrong guess stops the chain instead of shipping a stand-in).
+- O-5: the stand-in OBJK key is `fnv64("atlas:standin:<name>:objk")` as `standin-bake.ts ids()`; the self-check compares
+  when that tool is in the checkout.

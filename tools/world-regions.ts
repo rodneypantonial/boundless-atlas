@@ -557,8 +557,8 @@ export function repair(manifestFile: string, o: RepairOpts = {}): { manifest: Ma
 
 // ---- check (docs/022 §5.1): size and time, then hash, then edge hashes. Never refuses the main world.
 export type CheckResult = { x: number; z: number; file: string; result: 'ok' | 'drift-logged' | 'closed'; reasons: string[]; now?: { sha256: string; edges: Record<Side, Edge> } };
-export function checkSet(manifestFile: string, o: { gameWorlds?: string } = {}): { mainOnly: boolean; refused: boolean; setErrors: string[]; regions: CheckResult[]; note?: string } {
-  let m: Manifest; try { m = readManifest(manifestFile); } catch (err) { return { mainOnly: true, refused: false, setErrors: [], regions: [], note: `manifest missing or unreadable: ${(err as Error).message}` }; }
+export function checkSet(manifestFile: string, o: { gameWorlds?: string } = {}): { mainOnly: boolean; refused: boolean; setErrors: string[]; regions: CheckResult[]; note?: string; notes: string[] } {
+  let m: Manifest; try { m = readManifest(manifestFile); } catch (err) { return { mainOnly: true, refused: false, setErrors: [], regions: [], note: `manifest missing or unreadable: ${(err as Error).message}`, notes: [] }; }
   const key = (e: { x: number; z: number }) => `${e.x},${e.z}`;
   const out = new Map<string, CheckResult>(), now = new Map<string, { e: RegionEntry; d: RegionData }>();
   for (const e of m.regions) {
@@ -593,10 +593,24 @@ export function checkSet(manifestFile: string, o: { gameWorlds?: string } = {}):
     const ids = new Set([...cur(o).lotIds, ...cur(o).objectIds]), hit = [...c.lotIds, ...c.objectIds].find(i => ids.has(i));
     if (hit) close(isMainAt(c) ? key(o) : k, `id ${hit} also in ${isMainAt(c) ? c.file : o.file}`);
   }
+  // creator rules (docs/047 CW-6). Per region, on the files read above (changed since their stamp): no lot leaves the square
+  // (a lot never crosses a seam, docs/022 §4), no CAW stand-in layer left in (docs/047 §3.2). Set-wide: the paint palette fits
+  // one EA world's 1-byte layer index when a block is listed (H-6), region size fits CAW's routing build (H-3).
+  const notes: string[] = [], creatorErrors: string[] = [];
+  for (const [k, { d }] of now) {
+    const out = d.lots.find(l => lotPoints(l).some(([px, pz]) => px < 0 || pz < 0 || px > d.S || pz > d.S));
+    if (out) close(k, `lot "${out.name}" leaves the ${d.S} m square (a lot never crosses a seam, docs/022 §4)`);
+    const tr = standinTraces(d.w); if (tr.length) close(k, `CAW stand-in layer left in the region (${tr.join('; ')}): tools/caw/region-chain.ts post-save strips it`);
+  }
+  const keys = new Set([...m.palette.map(p => p.key), ...[...now.values()].flatMap(x => x.d.keys)]);
+  if (keys.size > RULES.maxLayers) (m.blocks.length ? creatorErrors : notes).push(`${keys.size} distinct paint textures across the set, over ${RULES.maxLayers}: no block (one EA world) of these regions can be built (1-byte layer index, docs/005; docs/047 H-6)`);
+  if (m.gridM > 4096) creatorErrors.push(`regions of ${m.gridM} m: CAW cannot rebuild their routing (the 14-bit portal chunk wraps past 4096 m, docs/047 §1.4)`);
+  const stale = m.regions.filter(e => e.routing === 'stale').map(e => e.file);
+  if (stale.length) notes.push(`routing stale in ${stale.join(', ')}: run the CAW routing job (tools/caw/region-chain.ts post-save writes it)`);
   // a set that breaks docs/027 is refused: every region closed (the main world still loads, it is never refused)
-  const setErrors = setRules(manifestFile, m, o.gameWorlds);
+  const setErrors = [...setRules(manifestFile, m, o.gameWorlds), ...creatorErrors];
   if (setErrors.length) for (const e of m.regions) { const r = out.get(key(e))!; if (isMainAt(e)) r.reasons.push('set refused (docs/027)'); else { r.result = 'closed'; r.reasons.push('set refused (docs/027)'); } }
-  return { mainOnly: false, refused: setErrors.length > 0, setErrors, regions: [...out.values()] };
+  return { mainOnly: false, refused: setErrors.length > 0, setErrors, regions: [...out.values()], notes };
 }
 
 // ---- self-checks: synthetic worlds only
@@ -853,6 +867,23 @@ export function selfCheckCheck() {
     mutate(s.f(0, 1), (_, d) => { d.hs[10 * 257 + 256] += 1; });
     assert.deepEqual(results(checkSet(s.mf)), { '0,0': 'ok', '1,0': 'ok', '0,1': 'drift-logged', '1,1': 'closed' });
     rmSync(s.f(1, 0)); assert.deepEqual(checkSet(s.mf).regions[1].reasons, ['file missing']);
+    // creator rules (docs/047 CW-6): a lot moved out of the square closes the region; a stand-in layer left in closes it;
+    // a palette over the cap refuses the set only when a block is listed; regions over 4096 m are refused
+    const s3 = freshSet(tmp, undefined, { layerName: 'AtlasStandIns' });
+    assert.deepEqual(results(checkSet(s3.mf)), { '0,0': 'ok', '1,0': 'ok', '0,1': 'ok', '1,1': 'ok' }, 'unchanged files are not read');
+    mutate(s3.f(1, 0), (_, d) => { d.hs[128 * 257 + 128] += 1; });
+    c = checkSet(s3.mf); assert.equal(results(c)['1,0'], 'closed'); assert.match(c.regions[1].reasons.join(), /CAW stand-in layer left in the region \(layer "AtlasStandIns"/);
+    mutate(s3.f(0, 0), (_, d) => { d.hs[128 * 257 + 128] += 1; }); assert.match(checkSet(s3.mf).regions[0].reasons.join(), /not closed \(main\): CAW stand-in layer/);
+    const s4 = freshSet(tmp);
+    mutate(s4.f(1, 1), w => { const r = w.res.find((x: any) => x.type === T_LOT); setBody(r, moveLot(w.body(r), -60, 0)); });
+    c = checkSet(s4.mf); assert.equal(results(c)['1,1'], 'closed'); assert.match(c.regions[3].reasons.join(), /lot "Near" leaves the 256 m square/);
+    assert.match(c.notes.join(), /routing stale in Syn\.world/);
+    RULES.maxLayers = 1;
+    c = checkSet(s4.mf); assert.ok(!c.refused && /2 distinct paint textures across the set, over 1/.test(c.notes.join()), 'switch mode: a note only');
+    let m4 = readManifest(s4.mf); m4.blocks = [{}]; writeManifest(s4.mf, m4);
+    c = checkSet(s4.mf); assert.ok(c.refused && /distinct paint textures/.test(c.setErrors.join()), 'a listed block: refused'); RULES.maxLayers = 256;
+    m4 = readManifest(s4.mf); m4.blocks = []; m4.gridM = 8192; writeManifest(s4.mf, m4);
+    assert.match(checkSet(s4.mf).setErrors.join(), /regions of 8192 m: CAW cannot rebuild their routing/);
     // a refused region stays closed even with matching files
     const m = readManifest(s.mf); m.regions[2].closed = 'test'; writeManifest(s.mf, m); assert.match(checkSet(s.mf).regions[2].reasons.join(), /repair refused: test/);
   } finally { rmSync(tmp, { recursive: true, force: true }); Object.assign(RULES, { mainM: 2048, maxEntries: 200000, maxBytes: 4 * 1024 ** 3, maxLayers: 256, maxTiles: 65536 }); TEST.processes = undefined; }
@@ -877,7 +908,7 @@ export function regionsMain(cmd: string, args: string[]) {
     if (pos.length !== 1) throw new Error('usage: check <set>.atlas.json [--json]');
     const c = checkSet(resolve(pos[0]), { gameWorlds: val('game-worlds') });
     if (flag('json')) console.log(JSON.stringify(c, null, 1));
-    else { if (c.mainOnly) console.log(`main world only: ${c.note}`); for (const b of c.setErrors) console.log(`SET REFUSED (docs/027): ${b}`); for (const r of c.regions) console.log(`${r.file}: ${r.result}${r.reasons.length ? ' (' + r.reasons.join('; ') + ')' : ''}`); }
+    else { if (c.mainOnly) console.log(`main world only: ${c.note}`); for (const b of c.setErrors) console.log(`SET REFUSED (docs/027, docs/047): ${b}`); for (const n of c.notes) console.log(`note: ${n}`); for (const r of c.regions) console.log(`${r.file}: ${r.result}${r.reasons.length ? ' (' + r.reasons.join('; ') + ')' : ''}`); }
     if (c.mainOnly || c.refused || c.regions.some(r => r.result === 'closed')) process.exitCode = 1;
   }
 }

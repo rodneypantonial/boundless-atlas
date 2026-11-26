@@ -22,6 +22,19 @@ Boundless Atlas builds on, and is always tested on top of:
 
 This repo adds only what is specific to larger worlds: the world-size patches, streaming, the CAW patch and fixes, the CAW test harness and the world generator.
 
+## Creator guide: a world set in CAW (draft, not tested in CAW yet)
+
+A large world is a **set** of 2048 m regions, each edited in stock Create a World, not one big CAW world (docs/047). Every step below is a tool in this repo; none has run against a live CAW yet.
+
+1. **Plan the set.** 2 x 2 regions = 4096 m, 4 x 4 = 8192 m. Split a block or generate regions: `node tools/world-stitch.ts split ...`. The main region `<Set>.world` stays 2048 m.
+2. **Open one region:** `node tools/caw/region-chain.ts open <Set>.atlas.json --region X,Z --run`. CAW opens a copy of the region with the neighbours shown as far stand-ins in the layer `AtlasStandIns`. The stand-ins are a view only: do not put anything in that layer.
+3. **Edit inside the 2048 m square.** CAW keeps lots inside it. Paint textures count set-wide: at most 256 different ones if the set is ever built as one EA world.
+4. **Save in CAW** (File > Save, same file) and close CAW.
+5. **After the save:** `node tools/caw/region-chain.ts post-save <Set>.atlas.json --region X,Z`. It takes the stand-in layer out, packs the region, installs it (the old file goes to `backup\`), matches the seams with the neighbours (`repair`) and writes the CAW routing job. Run that job (`node tools/caw/caw-run.ts <job>`), then `region-chain.ts finish <Set>.atlas.json --routed <job folder>`.
+6. **Check the set:** `node tools/world-stitch.ts check <Set>.atlas.json`. It closes a region with a lot outside its square or a stand-in layer left in, and refuses a set that cannot be built (paint over 256 textures with a block listed, regions over 4096 m).
+
+Never rebuild routing on a world above 4096 m in CAW: its routing build wraps there (docs/047 §1.4); the harness refuses it. On a whole 4096 m world, the optional patch switch `[CawB7] UndoLimit=3` cuts terrain undo memory (10 kept strokes x 2 heightmap copies = 671 MB at 4096 m).
+
 ## Rules
 
 - No EA game or tool files, decompiled code, saves or leaked source in this repo. Behaviour comes from reverse engineering our own installed copies.
