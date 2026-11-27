@@ -345,6 +345,38 @@ chunk from its low 14 bits.
 - **Lots only in the origin 4096 m.** The generator keeps the template in the origin corner; it does not move
   lots. A lot in each quarter (docs/008 P3) needs a CAW-made 8192 m world (docs/017 §4.3) or four moved quarters.
 
+### 9.5 The pond test world (2026-11-27, docs/030 G-625 / G-626, docs/059 D-039)
+
+`tools/world-ponds.ts` (self-check 23/23, synthetic worlds) writes `AtlasPond_8192.world`: the strip world of §9.3
+plus four copies of one EA pond (Bridgeport pond 3, 80 x 80 m rect, 192 vertices, 56 nodes), a coast basin and a
+lower sea. Staged at `game-copy/worlds/p0/AtlasPond_8192.world` in the mod checkout (outside git), 162,147,066 bytes,
+sha256 `a169797b50f32086c890eb9f3ecf3190d686ebb2492c32de6ed0543523896731`. Built in 3 s:
+
+`node tools/world-ponds.ts build <p0>/AtlasStrip_8192.world <worlds>/Bridgeport.world <p0>/AtlasPond_8192.world`
+
+| Pond (instance) | Rect x0, z0, x1, z1 (m) | Water x / z (m) | Case |
+|---|---|---|---|
+| 0 corner | 2096, 2112, 2176, 2192 | 2116..2156 / 2122..2172 | fully past 2048 m on both axes; in the window after slides (-256, 0) and (0, -256) |
+| 1 seam | 2008, 1100, 2088, 1180 | 2028..2068 / 1110..1160 | water across x = 2048 m: 256 m sea tile seam, 2048 m region seam, window edge at load |
+| 2 edge | 2243, 600, 2323, 680 | 2263..2303 / 610..660 | water ends 1 m before the tile edge x = 2304 m; the rect crosses it (edge ponds allowed, Rodney 2026-11-27) |
+| 3 far | 6000, 6000, 6080, 6080 | 6020..6060 / 6010..6060 | stays outside every window of the queue; inside the short range for a whole load |
+
+- Water height 14.378 m for all four (source 40.14 m minus 25.76 m); the terrain under each rect is the source terrain
+  minus the same 25.76 m (rim 42.01 m to the flat 16.25 m), with a 16 m ramp to the flat height around the rect.
+  Lowest pond terrain 9.84 m.
+- Sea level 10 -> 5 m, so no pond terrain is under the sea. Coast basin x 2112..2560, z 1408..1920: floor 2 m, 32 m
+  ramp, so sea tiles past 2048 m have vertices (the window after slide (-256, 0) holds x 2112..2304 of it).
+- Layer 0x90624C1B pond count (u32 at +18) = 4.
+- Checks on the written file: `world-ponds.ts check` (with `--source` the records are byte-equal to the source pond
+  moved, the terrain under each rect within 2 height steps of the moved source) OK; `world-empty.ts check --size 8192
+  --strip` rules OK (lots and waypoints of §9.3 untouched; no pond warning, the sea warning of G-681 as for every
+  8192 m world); the same check on `AtlasStrip_8192.world` fails as it must (0 ponds, sea 10 m, no basin).
+- Not decoded: the vertex field `a` and the three bytes after it are copied as they are (they move with a vertical
+  shift of water and terrain together [inferred: shading data, I-026-9]). The CAW template's waypoints under the
+  ponds and the basin stay (routing over water there is EA's business).
+- For the window job the set is split from this world (`AtlasPondSet`) and its strip pack built while the game is
+  closed (s3 queue `atlas-pond-world-1127`, branch `bugfix/atlas-pond-world-queue-1127`, dry run only).
+
 ## 10. Rule-review fixes, 0.2.1-w8192 (2026-11-26)
 
 | Finding | Fix |
@@ -361,3 +393,7 @@ Built 2026-11-26 19:23 PHT from this commit's sources, 212,992 bytes, sha256
 | V-026-14 | In `AtlasStrip_8192.world` two lots and 3,973 waypoints are above chunk 16,383, and the rebuild formula gives the true chunk for every waypoint within 100 m of each lot | §9.3 | verified (offline, file) |
 | I-026-6 | The game accepts the grown paint data: 768 added cell records with one layer and no block, and the base layer painted on every new tile | the shape CAW writes for a flat cell (docs/017 §2.3) | inferred, check: job 4 |
 | I-026-7 | A portal reader (R1-R7) runs in a world with lots but no Sim | not traced | inferred, check: job 4 counters |
+| V-026-15 | Pond record 0x707CA200 layout: u16 version, f32 water, s32 rect, (v >= 5) f32 seed; u32 geometry version; vertices (s16 x, z, a, w, 3 bytes; position = x / w); nodes (f32 rect, 3 bytes, u32, 4 u32); lookup rows (u32 n + n u32). All 7 EA ponds (Bridgeport 6, Isla Paradiso 1) parse to their last byte and write back byte-equal | loader 0xB63340 and readers 0xB62650 / 0xB62000 / 0xB5DA80 / 0x7D9760 (Ghidra, Steam 1.67), §9.5 | verified (static + file) |
+| V-026-16 | `AtlasPond_8192.world` holds 4 pond records at the §9.5 rects with water 14.378 m, layer pond count 4, sea level 5 m and a coast basin below it | `world-ponds.ts check`, §9.5 | verified (offline, file) |
+| I-026-8 | The layer 0x90624C1B u32 at +18 is the pond count the load loop 0xC6AEB0 runs to | Isla Paradiso 1, Sunset Valley 0, Bridgeport 6 (3 of 3); the loop's count comes from its caller, not traced | inferred-strong, check: the pond world loads 4 ponds |
+| I-026-9 | Pond vertex field `a` and its 3 bytes stay valid when water and terrain move by the same height | not decoded | inferred, check: surface drawn as in Bridgeport; EA's rebuild (G-625) gives the same look |
