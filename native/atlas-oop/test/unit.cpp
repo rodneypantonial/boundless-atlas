@@ -69,6 +69,8 @@ static std::string Drain(AoDrain* d) {
   return lines;
 }
 
+#include "fdunit.inl"  // far description store (protocol 5)
+
 static void PageCore() {
   CHECK(Crc32((const BYTE*)"123456789", 9) == 0xCBF43926);
   // RefPack: the 2-byte command with 3 literals and a 6-byte overlapping copy, then the end
@@ -352,6 +354,7 @@ int wmain(int argc, wchar_t** argv) {
     AoPaintIn zero{0, 0};
     CHECK(!Op(kAoPaintPut, 0, &zero, sizeof zero));  // generation 0 is never valid
   }
+  FarDescStore(work);  // its own FdHello; after the page counters above (its refused ops count as errors)
   printf(g_fail ? "atlas-oop unit: FAIL (%d of %d checks)\n" : "atlas-oop unit: PASS (%d checks)\n", g_fail ? g_fail : g_checks, g_checks);
   return g_fail ? 1 : 0;
 }

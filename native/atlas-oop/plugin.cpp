@@ -5,7 +5,8 @@
 // Work here (docs/025 §2): page file read, header and CRC check, package index parse, record decode (stored or
 // RefPack), the id pre-check against a live-id snapshot the game sends, and Verify of a freshly written page before
 // the game destroys the lot's objects. The checks are pagecore.h, the same source atlas.asi compiles; Hello compares
-// its hash. The host never writes a file, never touches game memory and keeps nothing past the session.
+// its hash. The page store never writes a file, never touches game memory and keeps nothing past the session. The far
+// description store (fdstore.inl) writes only below the fd root of its FdHello (...\ts3native\atlas\fd\).
 //
 // Threads: the handler runs on the host's two shared workers and only queues, looks up and copies (no file I/O, no
 // wait). One thread of our own reads and decodes. Cache cap 256 MB of decoded buffers, least recently used first.
@@ -29,6 +30,7 @@
 #include <condition_variable>
 #include <deque>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -267,6 +269,8 @@ int32_t IdHits(const Entry& e) {
   return n;
 }
 
+#include "fdstore.inl"  // far description store (protocol 5, docs/045 §3.8)
+
 bool Handle(uint32_t op, uint32_t arg, uint8_t* io, uint32_t inLen, uint32_t* outLen) {
   const uint32_t cap = g_api ? g_api->payloadBytes : (256u << 10);
   *outLen = 0;
@@ -298,6 +302,7 @@ bool Handle(uint32_t op, uint32_t arg, uint8_t* io, uint32_t inLen, uint32_t* ou
     *outLen = at;
     return true;
   }
+  if (op >= kAoFdHello && op <= kAoFdQuit) return FdHandle(op, arg, io, inLen, outLen, cap);  // its own FdHello, not the page Hello
   if (!g_hello) return false;  // every other op needs a matching Hello first
   if (op >= kAoTerBegin && op <= kAoTerEnd) return TerHandle(op, io, inLen, outLen, cap);
   if (op >= kAoPaintPut && op <= kAoPaintForget) return PaintHandle(op, io, inLen, outLen, cap);
@@ -411,6 +416,9 @@ extern "C" __declspec(dllexport) uint32_t ApexOopPluginInit(const ApexOopHostApi
   if (!t) return 0;
   CloseHandle(t);
   t = CreateThread(nullptr, 0, TerWorker, nullptr, 0, nullptr);  // terrain copy builds and threshold searches (docs/044)
+  if (!t) return 0;
+  CloseHandle(t);
+  t = CreateThread(nullptr, 0, FdWorker, nullptr, 0, nullptr);  // far description store: every file operation (docs/045 §3.8)
   if (!t) return 0;
   CloseHandle(t);
   {

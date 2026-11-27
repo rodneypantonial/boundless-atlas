@@ -19,7 +19,7 @@ namespace Atlas
     public static class AtlasNative
     {
         // group numbers, as atlas_icall.h
-        public const int kLog = 1, kP1 = 2, kOop = 3, kFreeze = 4, kRebase = 5, kRings = 6, kSeed = 7, kBorn = 8, kReader = 9, kPlace = 10, kStream = 12; // 11: far descriptions (feature/far-desc-store-1126)
+        public const int kLog = 1, kP1 = 2, kOop = 3, kFreeze = 4, kRebase = 5, kRings = 6, kSeed = 7, kBorn = 8, kReader = 9, kPlace = 10, kFarDesc = 11, kStream = 12; // 13: long route (feature/long-route-build-1127)
 
         // Registered by atlas.asi (mono_add_internal_call) as soon as the script domain exists, whatever the switches say.
         // Always-on script code (SaveBracket) logs through this; PagedLots.Native.Log stays for Probe=1 code.
@@ -164,7 +164,7 @@ namespace Atlas
             r["ready"] = ReadyBits(); // 3 = every group final (docs/031 §16.2)
             r["waiting"] = sWaiters.Count;
             r["p1"] = Has(kP1); r["oop"] = Has(kOop); r["freeze"] = Has(kFreeze);
-            r["rebase"] = Has(kRebase); r["rings"] = Has(kRings); r["seed"] = Has(kSeed); r["born"] = Has(kBorn); r["reader"] = Has(kReader); r["place"] = Has(kPlace); r["stream"] = Has(kStream);
+            r["rebase"] = Has(kRebase); r["rings"] = Has(kRings); r["seed"] = Has(kSeed); r["born"] = Has(kBorn); r["reader"] = Has(kReader); r["place"] = Has(kPlace); r["fd"] = Has(kFarDesc); r["stream"] = Has(kStream);
             return r;
         }
 

@@ -5,8 +5,9 @@
 #include <stdint.h>
 
 static const uint32_t kAtlsTag = 0x534C5441;       // 'ATLS'
-static const uint32_t kAtlasOopProto = 4;          // bump on any change below (2: Hello carries the page root, Forget all, erased; 3: terrain store ops 9-15; 4: paint ops 16-18)
-static const uint32_t kAtlasOopPluginVersion = 3;   // 2: terrain copy store (protocol 3, docs/044); 3: paint block store (protocol 4, docs/044 TP-6)
+static const uint32_t kAtlasOopProto = 5;          // bump on any change below (2: Hello carries the page root, Forget all, erased; 3-4: the
+                                                   // terrain and paint stores of feature/terrain-tile-pager-1126, ops 9-18; 5: far description store ops 19-27)
+static const uint32_t kAtlasOopPluginVersion = 4;  // 2-3: the tile pager's (protocol 3-4); 4: far description store (protocol 5, docs/045 §3.8)
 
 enum AtlasOp : uint32_t {
   kAoHello = 0,    // AoHelloIn -> AoHelloOut
@@ -30,8 +31,21 @@ enum AtlasOp : uint32_t {
   kAoPaintPut = 16,     // AoPaintIn + count x (uint32 key, 256 bytes) -> uint32 blocks held; a new gen drops the old map
   kAoPaintGet = 17,     // AoPaintIn + uint32 keys[count] -> count x 256 bytes; fails unless every key is held
   kAoPaintForget = 18,  // AoPaintIn (count 0) -> nothing; frees the map of that gen
-  // 19-27 reserved: far description store; 28-33 reserved: long-route tiles (see the registry below). Never reuse them.
-  kAoLastOp = kAoPaintForget,   // the highest op this header defines; a merge that adds ops moves it
+  // Far description store (docs/045 §3.8, fardesc.cpp): records of one game key in host memory, written behind to
+  // fd\<key16>\host\ on the plugin's fd thread. The host writes host\ folders only; the game side promotes
+  // host\ to save\ after Commit. Every op takes AoFdIn
+  // and needs FdHello first (not the page Hello); an op whose epoch is not the current Begin's fails.
+  kAoFdHello = 19,   // AoFdHelloIn -> AoFdHelloOut; ends a stand-down
+  kAoFdBegin = 20,   // AoFdIn (epoch, key) -> nothing; drops any other store, then on the fd thread: host\ = save\ (read only), load (poll FdStatus)
+  kAoFdStatus = 21,  // AoFdIn (epoch ignored) -> AoFdStatus + fd key log lines (NUL-terminated, back to back)
+  kAoFdPut = 22,     // AoFdIn (key, group, total, offset) + bytes -> AoFdAck; the record goes in on its last chunk (seq != 0)
+  kAoFdGet = 23,     // AoFdIn (key, group, offset) -> AoFdGetOut + up to one payload of the record
+  kAoFdDrop = 24,    // AoFdIn (key, group) -> AoFdAck
+  kAoFdList = 25,    // AoFdIn (key, offset = first row) -> AoFdListOut + rows AoFdRow[n]
+  kAoFdCommit = 26,  // AoFdIn (key = from, group = to) -> nothing; on the fd thread: flush to host\, Save As copy to the new key's host\ (poll FdStatus)
+  kAoFdQuit = 27,    // AoFdIn (arg 1: stand down until the next FdHello) -> nothing; drops the store from memory (world quit, fallback)
+  // 28-33 reserved: long-route tiles (see the registry below). Never reuse them.
+  kAoLastOp = kAoFdQuit,   // the highest op this header defines; a merge that adds ops moves it
 };
 
 // Protocol and op registry (F23, docs/030 G-639, docs/025 §4.3.1): one number per store, given out on main so branches
@@ -40,7 +54,7 @@ enum AtlasOp : uint32_t {
 //   store                 protocol  ops     plugin version
 //   region pages          1-2       0-8     1
 //   tile pager            3-4       9-18    2-3   (on main)
-//   far description       5         19-27   4     (feature/far-desc-host-1127)
+//   far description       5         19-27   4     (on main 0.3.18)
 //   long route            6         28-33   5     (feature/long-route-build-1127)
 static const uint32_t kAoProtoTilePager = 4, kAoProtoFarDesc = 5, kAoProtoLongRoute = 6;
 static const uint32_t kAoFarDescFirst = 19, kAoFarDescLast = 27, kAoLongRouteFirst = 28, kAoLongRouteLast = 33;
@@ -120,3 +134,30 @@ static const uint32_t kAoPaintRec = 4 + 256;
 
 static_assert(sizeof(AoPaintIn) == 8, "atlas oop: one layout for x86 and x64");
 static_assert(sizeof(AoTerBegin) == 24 && sizeof(AoTerPut) == 16 && sizeof(AoTerThrIn) == 24 && sizeof(AoTerThr) == 32 && sizeof(AoTerStatus) == 64, "atlas oop: one layout for x86 and x64");
+// Far description store (protocol 5). key: the game guid (the 16 hex digits of the folder name); group: the record id.
+enum AoFdState : uint32_t { kAoFdNone = 0, kAoFdLoading, kAoFdReady, kAoFdCommitting, kAoFdBad, kAoFdStoodDown };
+// fdRoot: ...\ts3native\atlas\fd\ with a trailing backslash; the plugin writes only below its final path
+struct AoFdHelloIn { uint32_t proto, verbose, reserved[2]; wchar_t fdRoot[kAoPath]; };
+// session: this host's folder under host\ ("<host pid 8 hex>-<its creation time 16 hex>-<start counter 8 hex>"); every
+// host process writes only its own session folder, so an old host still alive after Apex relaunched the game cannot
+// touch the new one. Begin removes the session folders of the key whose owner process is gone.
+static const uint32_t kAoFdSession = 40;
+struct AoFdHelloOut { uint32_t proto, pluginVersion, rootOk, reserved; wchar_t session[kAoFdSession]; };
+struct AoFdIn { uint32_t epoch, arg; uint64_t key, group; uint32_t total, offset; };
+struct AoFdAck { uint64_t seq, durable; };      // seq: this op's number (0: a Put chunk short of the end); durable: every op <= it is on disk
+struct AoFdGetOut { uint32_t found, total; uint64_t seq; };
+struct AoFdListOut { uint32_t total, n; uint64_t bytes; };
+struct AoFdRow { uint64_t group; uint32_t bytes, reserved; };
+struct AoFdStatus {
+  uint32_t state, epoch, records, commits;      // commits: finished Commit jobs since FdHello
+  uint64_t key, bytes, seq, durable;            // bytes: every record held; seq: the last op; durable: as AoFdAck
+  int32_t beginRc, commitRc;                    // Begin: records or -(step); Commit: 0 or the file store's step code
+  uint32_t writes, writeErrors, worstWriteUs, worstJobMs;
+  uint64_t largestGroup;
+  uint32_t largestBytes, lines, suppressed, dropped;
+  uint32_t busy, reserved;                      // busy: the fd thread is at work (a file may still be written)
+};
+static const uint32_t kAoFdMaxRecord = 8u << 20;  // FarDescCore.kMaxRecordBytes
+
+static_assert(sizeof(AoFdHelloIn) == 16 + kAoPath * 2 && sizeof(AoFdHelloOut) == 16 + kAoFdSession * 2 && sizeof(AoFdIn) == 32 && sizeof(AoFdAck) == 16, "atlas oop: one layout for x86 and x64");
+static_assert(sizeof(AoFdGetOut) == 16 && sizeof(AoFdListOut) == 16 && sizeof(AoFdRow) == 16 && sizeof(AoFdStatus) == 104, "atlas oop: one layout for x86 and x64");

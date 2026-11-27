@@ -13,7 +13,7 @@ const ROOT = resolve(import.meta.dirname, '..');
 const S3M = resolve(process.env.S3M_ROOT ?? join(ROOT, '..', 'sims-3-modernization'));
 const CSC = process.env.TS3_CSC ?? 'C:\\Windows\\Microsoft.NET\\Framework\\v4.0.30319\\csc.exe';
 const REF_DIR = process.env.TS3_REF_DIR ?? join(S3M, 'game-copy', 'assemblies');
-const REFS = ['mscorlib', 'System', 'ScriptCore', 'SimIFace', 'Sims3GameplaySystems', 'Sims3GameplayObjects', 'UI'];
+const REFS = ['mscorlib', 'System', 'ScriptCore', 'SimIFace', 'Sims3GameplaySystems', 'Sims3GameplayObjects', 'UI', 'Sims3StoreObjects'];
 const ASSEMBLY = 'AtlasMod', INSTANTIATOR = 'Atlas.Instantiator', TYPE_XML = 0x0333406c;
 
 const missing = REFS.filter(r => !existsSync(join(REF_DIR, `${r}.dll`)));
