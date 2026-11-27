@@ -62,7 +62,8 @@ session, and each start-up failure on the way was caught and named by the harnes
 | `jobs/create-4096.json` | flat 4096 m: create, layer, 4 lots, save, close, reopen, read back |
 | `jobs/stitched-4096.json` | docs/004 world: create from the stitched PNG at max height 300, save, close, reopen, sea level 29, quadrant and seam numbers, screenshots, save |
 
-Steps: `new {image, heightScale}`, `open {path}`, `save {path?}`, `info`, `layer`, `lot {x, z, w, h, rot, type}`,
+Steps: `new {image, heightScale}`, `open {path}`, `save {path?}`, `info`, `layer`, `lot {x, z, w, h, rot, type, flatten?, skipRefused?}`, `lots {csv, flatten?, status?}` (one lot step per
+kept row of a stitcher `lots.csv`, docs/004 §8.2),
 `sea {level}`, `camera {x, y, z, tx, ty, tz}`, `quadrants {step}`, `seam {axis, at, from, to, d}`,
 `call {target, method, a0..}` (any simple method of the world, terrain or form), `wait {s}`, `screenshot {path}` (the 3D viewport's own render target, §10),
 `close`. A run is one CAW start; a job may have several (reopen = second run). Each step has a time limit

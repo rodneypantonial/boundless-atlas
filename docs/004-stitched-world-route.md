@@ -9,7 +9,8 @@ the sims3-modernization checkout and only their size fields, heightmaps and lot 
 day:** Rodney chose the recommended four; step 1 of the stitcher is built (`tools/world-stitch.ts`) and was run on
 them (§3.6). The PNG went through CAW (§8). **Step 2 is built and run** (§3.7): paint map, mask, roads, bounds,
 cell keys, lot ids and layer object lists decode and carry across as files; the joined paint header and the object
-transforms are blocked on two blocks that are not decoded. No game run yet.
+transforms are blocked on two blocks that are not decoded. **11-27 (§8.2):** imposter keys carried; the 461-lot CAW job ran
+and stopped at lot 184 (CAW refused it); rerun, pack and the first game load are next. No game run yet.
 No creator or EA file is in this repo, and none may be committed or published.
 
 Tags: **[verified]** = read from the downloaded file or from our own decode / disassembly; **[page]** = stated on the
@@ -427,3 +428,38 @@ the visual readings stand. A later rerun folder (`stitched-4096-20261126-164503`
 another window and must not be used. The re-emitted PNG of step 2 was rerun (docs/009 §10.4, PASS): Setra 15.9%
 under water and still with channels, hill seams down to 24.5 m and 28.0 m largest step, the Setra / Isla Paradiso
 line 95.3% under water.
+
+### 8.2 Toward the 4096 m RC: lots, imposters, routing (2026-11-27)
+
+Rodney's call (11-27): the stitched world is the RC route. Built and run this pass:
+
+- **Imposter keys (G-069).** `world-stitch.ts` step 7 carries the eight imposter keys of each lot (three models
+  0x01661233, five images 0x00B2D882, docs/021 §2) with instance = lot id; lot ids stay unique across the stitch
+  (step 2), so no remap is needed in the stitched id space. On the four worlds: 3,046 keys for 463 lots, a lot model
+  for all 463, no clash [verified, run; output in the ignored `game-copy/worlds/stitched-imp/`, the same PNG and
+  `lots.csv` as `stitched/` byte for byte]. Not packed: CAW gives its lots new ids, and the RC lots are empty, so the
+  source imposters (pictures of the source buildings) would show houses that are not there. They go in when lot
+  contents are carried, through an id map from the save's lot records to `lots.csv` (not built).
+- **Lots job.** `tools/caw/jobs/stitched-4096-lots.json` now places all 461 kept rows of `lots.csv` through the new
+  `lots` op (corner, rotation, size; flattened at the lifted source height with CAW's own Flatten Lot command; type
+  Residential, the source type is not decoded), then reopens, sets sea level 29, runs `RebuildRoutingData` and saves.
+- **Run 1 (11-27 21:50, folder `probe-out/caw/stitched-4096-lots-20261127-215015/`): FAIL.** Create 6.4 s, then 183
+  lots placed and flattened (0.27-0.62 s each, flattened height read back equal), then lot 184 (Great Sunset Valley,
+  corner 2870.8, 1053.1, 30 x 20 m, rotation 0.3491) got `CreateNewLot returned null` and the job stopped there: no
+  save, no routing, no pack, no game load. CAW exited cleanly, peak private 822 MB, address space 1,462 MB, no dialog.
+- **Why lot 184 is refused: not found.** Ruled out statically [verified, computed from `lots.csv` and the source
+  heightmap]: overlap with any earlier lot under the record reading of docs/004 §3.1 (no pair of the 461 overlaps);
+  a spacing rule (its nearest lot, 156, is 1.00 m away; lots accepted before it sit 1.00 m from a neighbour, later
+  ones down to 0.52 m); slope (0.09 m height range under it); the world edge and the seams. Alternative readings of
+  position or rotation (centre instead of corner, opposite rotation sense, swapped sides) would make CAW refuse much
+  earlier lots (3 or 20), so they do not explain it either. The next run logs every refusal; compare the set then.
+- **Fix:** lot steps from the `lots` op carry `skipRefused=1`: a refused place is logged (`skipped=1`) and the run goes
+  on; the lot count is read back from the save, not expected exactly.
+- **Not decoded and not needed for the RC (§3.7):** the joined paint header block and the source lots' contents
+  (buildings, object transforms inside lots). The RC world has CAW's base paint, no roads, empty lots and no source
+  objects; layer objects are carried as files by step 6 but not put into the CAW save.
+
+Next (Rodney's CAW session): rerun `stitched-4096-lots`, pack to `AtlasCawStitchedL_4096.world`
+(`node tools/world-pack.ts pack`), install, then the game job `atlas-p0-cawstitched-4096` (sims3-modernization queue
+`atlas-cawstitched-4096-1127`, main20n, `[PagedLots] Probe=0`). By hand in CAW: a household for the RC, and a sculpt
+of Great Sunset Valley's edge hill at x 3871 (§8.1: 28.7 m step over 32 m, not buildable).
