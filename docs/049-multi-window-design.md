@@ -57,9 +57,11 @@ it; **[community]** = player or modder report. Claims V-049-n / I-049-n (§12); 
   end (budget ~260 MB) one or two windows fit. The floor is the deciding number and it is unmeasured.
 - **Sim-only tier (Rodney 2026-11-27, §2.5):** only the camera window gets full detail; every other location keeps
   only what the simulation reads (kept lots, objects, footprints, routing, Sims, script state) at about 3-10 MB at
-  rest (+5-12 MB on a trip) instead of 36-89 MB. Eight locations (one full) fit the middle budget at 193-510 MB; the
-  cap of 5 can rise to about 8-10 (Rodney's call), bound by slot area during trips, the live-set and go-live
-  budget, and the Mono heap high-water. A camera jump to a sim-only location waits about 0.5-2 s under a fade
+  rest (+5-12 MB on a trip) instead of 36-89 MB. Eight locations (one full) fit the middle budget at 193-510 MB.
+  **Decided (Rodney 2026-11-27): the cap is 8** (one camera window, the rest sim-only as memory allows); a 9th
+  takes merge-else-world-switch. Bound by slot area during trips, the live-set and go-live budget, and the Mono
+  heap high-water. Shared random stream accepted (vanilla odds, G-580); EA story progression in household slots,
+  far model elsewhere (G-579). A camera jump to a sim-only location waits about 0.5-2 s under a fade
   (up to ~10 s near dense lots).
 - **Confidence: medium** for the whole (was medium-low); medium for the slot geometry and tiers, medium-high for
   render isolation (scene, effects, fog, rays) and the tree step (verified sites, game check pending), medium for
@@ -232,7 +234,9 @@ corridor adds about 0.1 km² for a p90 trip (700-900 m x 128 m): **+5-12 MB**, t
 | 8 | 172-440 + 7 x 3-10 = 193-510; three on trips +15-36 | fits the middle; at 262 the camera window drops to 1536 | 144-193 |
 | 12 | 172-440 + 11 x 3-10 = 205-550 | middle yes; 262 no | 180-257 (at the 256-cell limit) |
 
-**Can the cap of 5 rise? Yes, to about 8-10** (the number is Rodney's call, G-584). What binds, in order:
+**Can the cap of 5 rise? Yes. Decided (Rodney 2026-11-27, G-584 closed): the cap is 8 household locations**, one
+full-detail camera window and the rest sim-only as memory allows; a 9th location takes the merge-else-world-switch
+rule of §6.5. What binds, in order:
 1. **Slot area** when several sim-only slots stretch for trips at once: a 900 m trip stretches a slot to about 4 x 6
    cells; 8 locations with three trips use about 170-200 of 256 cells; 12 do not fit with trips [inferred].
 2. **Sim-thread cost of the live sets and far-Sim churn:** each location runs EA's full simulation for its household
@@ -243,7 +247,7 @@ corridor adds about 0.1 km² for a p90 trip (700-900 m x 128 m): **+5-12 MB**, t
    corridors raises it over a session [inferred; G-572 stress run covers it].
 4. **Camera-jump wait** (below) gets longer for locations with dense surroundings.
 5. Not binding: the routing chunk cap (u16 chunk ids cover the whole 8192 m world, 65,536 chunks; Q uses 16,384)
-   [verified 037 HS-2 via fact 3]; the 6th-split policy moves to the cap + 1 location.
+   [verified 037 HS-2 via fact 3]. The split policy of §6.5 now applies at the 9th location.
 
 **Camera jump to a sim-only location (upgrade in stages, docs/050).** Stage 1, under a short fade: lots of the slot
 made reachable for the lot scoring, Sims' and world-lot objects' scene setup replayed, terrain meshes of the inner
@@ -466,7 +470,7 @@ unless tagged]:
 |---|---|---|---|---|---|
 | Q1 venue crowds | `Autonomy.GetDesiredNumSimsForMetaObject` (desired Sims x actors / total required), `MetaAutonomyManager.CalculateTotalDesiredNumSims` (hourly), `DecideTodaysHotSpotsAndDeadZones` (daily random N over all public lots) | Sims per venue, hot spots | ratio averaged over all slots; N spread over slots, fewer per window | yes (crowds where household Sims go) | (a) per slot: EA's own logic on each slot's venues and actors |
 | Q2 service pools | `Service.GetMaxNumNPCsInPool` and its gate, `FakeMetaAutonomy` (one filler, pool 20), firefighter under the pool cap | pool size per service type | other slots use up the pool; the household lot is served first but can wait | yes | (a) per-slot pool, or cap x requesting slots |
-| Q3 story progression | `Demographics.Collect` (all lots and households), `AllowMoreStoryProgressionMoveIns` (floor of 3 vacant houses, 10 %) | population, vacancy | loaded slots instead of the Atlas world | no: EA excludes the active household [verified gate] | (b) Atlas table, or EA's story progression only in household slots with the far model for the rest (G-579) |
+| Q3 story progression | `Demographics.Collect` (all lots and households), `AllowMoreStoryProgressionMoveIns` (floor of 3 vacant houses, 10 %) | population, vacancy | loaded slots instead of the Atlas world | no: EA excludes the active household [verified gate] | **decided (Rodney 2026-11-27, G-579 closed):** EA's story progression runs in the household's slots only (its counts from those slots); the far model computes the rest of the Atlas world |
 | Q4 exists in the world | three base functions in the dreams delegates (`RabbitHoleExistsInWorld`, `VenueExistsInWorld`, `VenueTypeExistsInWorld`; 31 wrappers, 60 uses), challenge and reward bases (9), `AgingManager.SchoolInWorld`, coupons, opportunity requirements, phone menu tests, genie, dragon, uncharted islands | a lot or object type exists | true from another slot, false for unloaded Atlas content | **yes** (household wishes, school, opportunities, mail) | (b) answer from an Atlas content index (lot type, rabbit-hole and object types per lot, every location, loaded or not); the destination pick then goes through `InSameSlot` |
 | Q4' travel destinations | subway, teleporter, routine machine, tablet, hover train | a destination exists, then the Sim moves there | true from another slot and a cross-slot jump | yes | (a) same slot only; trips between locations are docs/046 routes |
 | Q5 object caps | marine life spawner (world count vs cap, only with a selectable Sim on the lot), ghosts (15 in world) | spawn caps | fewer spawns near the household | yes | (a) count in the slot |
@@ -483,8 +487,9 @@ vanilla town with the same content would answer; per-slot counts are exact for w
 **Unfixable or open, flagged:**
 1. **One random stream.** All slots draw from EA's one `RandomUtil` stream, so once another slot draws, household
    results equal vanilla in distribution, never draw for draw. This corrects the first pass's "identical draws",
-   which holds only while other slots make no draws; single-location play is unaffected. Whether
-   distribution-equal is enough for the household rule is Rodney's call (G-580).
+   which holds only while other slots make no draws; single-location play is unaffected. **Decided (Rodney
+   2026-11-27, G-580 closed): the shared stream is accepted; household outcomes keep vanilla odds, not
+   draw-for-draw order.**
 2. In a large Atlas world most existence tests become always true; that matches "a vanilla town with the same
    content", but the wish then needs a trip to another window.
 3. Hot-spot and venue tuning assume one town per world; per slot is exact only at vanilla window sizes.
@@ -655,9 +660,10 @@ out of frustum. Churn: a Sim pacing at a content edge is held by the one-square 
 far-Sim dwell rule (docs/355). Long-route legs of household Sims cross windows only inside their own location's
 window (it follows them) or by a cut (§6.2).
 
-### 6.5 The 6th split
+### 6.5 The 6th split (with the sim-only tier: the 9th location, G-584)
 
-Options, applied when a 6th location would form or when the required tiers do not fit the budget:
+Options, applied when a location over the cap would form (6th in the first design; **9th** since the cap of 8,
+Rodney 2026-11-27) or when the required tiers do not fit the budget:
 
 | Option | Household rule | Cost | Verdict |
 |---|---|---|---|
@@ -828,7 +834,8 @@ T-MW5 save with three locations and reload, sidecar rebuild.
 - I-049-9 A 256 m step of the world-lot trees by pointer permute at depth levels - 9 is exact when no whole-cell
   entry sits above that depth (expected none on the world lot).
 - I-049-10 The `InSameSlot` filter gives vanilla-equal candidate lists when the vanilla town is in one window, so
-  it needs no household exemption (draw for draw only while other slots make no random draws, V-049-15).
+  it needs no household exemption; outcomes keep vanilla odds, draw for draw only while other slots make no random
+  draws (V-049-15; accepted by Rodney, G-580).
 - V-049-13 `0x686FD0` has 28 direct call sites in 19 functions (script line of sight and sky ICs, wall and floor
   picks, the camera pick dispatcher `0x97FE00`, camera rays of 1000 m at `0x964D70`, audio, build tools).
 - V-049-14 Effects are sim objects whose render side is a per-owner `Swarm/SceneModel` added through `0x6E84B0`;
@@ -855,10 +862,11 @@ scene cull (G-577); world-wide quotas and "exists in the world" tests (G-578).
 Closed by MW-0 (statically) or by Rodney on 2026-11-27: G-561, G-562, G-563, G-564, G-565, G-568 (decision),
 G-573 (decision), G-575, G-577; G-578 sized (build in MW-10). Narrowed: G-566 (native faded physics only). New:
 G-579 (story progression across slots: EA's in household slots vs the far model), G-580 (one random stream:
-distribution-equal household results, Rodney's call). Sim-only tier (§2.5): G-581 (in-process memory a dropped scene
+distribution-equal household results). Both decided by Rodney 2026-11-27 and closed with G-584 (cap 8). Sim-only
+tier (§2.5): G-581 (in-process memory a dropped scene
 model frees on the bridge baseline, and the jump wait, measured), G-582 (model bounds source for physics when no
 scene model exists; sim readers of the lot active flag), G-583 (effect callbacks and `HasEffectStarted` without a
-render model), G-584 (new location cap: 8-10 possible, Rodney's call).
+render model), G-584 (location cap: 8, decided).
 
 ## 14. Method
 
