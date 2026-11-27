@@ -54,6 +54,11 @@ export function rowsOf(dir: string): Row[] {
   return readdirSync(dir).filter((f) => /\.(cpp|inl)$/.test(f)).sort().flatMap((f) => parseRows(f, readFileSync(join(dir, f), 'utf8')));
 }
 
+// TS3W.exe 1.67 bytes [verified 2026-11-27 on game-copy/bin/TS3W.exe: 0x66F8E2 89 54 24 10 8d 6a 30 74 17;
+// 0x66F8ED 8d 49 00 39 48 10 ...; 0x66F8F0 39 48 10 72 07 8b e8 8b 40 04]
+const SHORE_ANCHOR = [0x89, 0x54, 0x24, 0x10, 0x8D, 0x6A, 0x30, 0x74, 0x17];
+const SHORE_LOOP = [0x39, 0x48, 0x10, 0x72, 0x07, 0x8B, 0xE8, 0x8B, 0x40, 0x04];
+
 function selfCheck(): number {
   let n = 0, bad = 0;
   const chk = (ok: boolean, what: string) => { n++; if (!ok) { bad++; console.log(`FAIL ${what}`); } };
@@ -82,6 +87,12 @@ function selfCheck(): number {
   chk(checkRow(img, rows[2]) === 'n 3 but 2 bytes listed', 'row whose count disagrees fails');
   // the two kShapeGrid rows as they stood before the fix must fail on this shape: anchor 2 bytes past, loop head 3 past
   chk(checkRow(img, row(0x401022, [0x89, 0x54, 0x24, 0x10])) !== null, 'old-style offset row fails');
+  // the source's two shoreline rows must name the bytes read from the 1.67 image (Steam and EA alike): anchor at 0x66F8E2,
+  // loop head at 0x66F8F0 starting 39 48 10, never the 8D 49 00 alignment nop that sits at 0x66F8ED
+  const shore = rowsOf(join(root, 'native', 'atlas')).filter((r) => r.what.startsWith('shoreline find'));
+  chk(shore.length === 2, 'source: two shoreline rows');
+  chk(shore.some((r) => r.a === 0x66F8E2 && Buffer.from(r.b).equals(Buffer.from(SHORE_ANCHOR))), 'source: anchor row 0x66F8E2 = 89 54 24 10 8D 6A 30 74 17');
+  chk(shore.some((r) => r.a === 0x66F8F0 && Buffer.from(r.b).equals(Buffer.from(SHORE_LOOP))), 'source: loop row 0x66F8F0 = 39 48 10 72 07 8B E8 8B 40 04');
   console.log(`shape-rows-check self-check: ${bad ? 'FAIL' : 'PASS'} (${n} checks, ${bad} failed)`);
   return bad ? 1 : 0;
 }
@@ -96,6 +107,8 @@ function main(): number {
   const rows = rowsOf(join(root, 'native', 'atlas'));
   let bad = 0;
   for (const r of rows) { const why = checkRow(img, r); if (why) { bad++; console.log(`OFF ${r.file}:${r.line} 0x${r.a.toString(16).toUpperCase()} "${r.what}": ${why}`); } }
+  // the pinned shoreline bytes against the real image (G map sites 5/5 depends on both)
+  for (const [a, b] of [[0x66F8E2, SHORE_ANCHOR], [0x66F8F0, SHORE_LOOP]] as const) if (!img.read(a, b.length)?.equals(Buffer.from(b))) { bad++; console.log(`OFF pinned shoreline 0x${a.toString(16).toUpperCase()}: image bytes differ`); }
   console.log(`shape-rows-check: ${bad ? 'FAIL' : 'PASS'} (${rows.length} rows, ${bad} off)`);
   return bad ? 1 : 0;
 }
