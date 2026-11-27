@@ -422,3 +422,141 @@ Coordinator go 2026-11-27: PS-0, PS-1..PS-6 and PS-8; PS-7 parked until M-2. Eve
 | PS-3 schedule feed | `SimDescription.Occupation.HoursUntilWork` (public virtual float), `Occupation.CareerLoc.Owner` (the `RabbitHole`, public readonly) -> `LotCurrent`; `SimDescription.CareerManager.School` (public) is an `Occupation` too. | verified |
 | G-645..G-647 atomic steps | not sized: their cost depends on cell, tile and lot content and none of the three is wired into a live path yet (R-9 data half, LR-3 and region shells). Left to M-4; the budget (PS-5) schedules them as atomic steps when they land. | open |
 | G-641 AsyncLoader | not needed by the build: PS-4 warms the world file in the OS file cache from our worker (plain `ReadFile`, no EA call); EA's own reads then hit the cache. The resource prefetch through `0x729E10` stays a later option. | n/a |
+
+### 12.2 What is built
+
+| Pkg | Where | What | Check |
+|---|---|---|---|
+| PS-1 | `mods/atlas/src/PredictCore.cs` | TTV (standing, on a route with the path factor, camera pan), view cone, planner with route epochs, cancellation, C1 / C2 / C3 order by weighted TTV inside the horizon, forgetting paged-in targets, a target cap per viewer | `node tools/selftest/predict/run.ts` (46 checks, with PS-5 / PS-6) |
+| PS-2 | `Predict.cs` `AddSim` | route goal and path metres from `FollowRouteAction.RouteToBeFollowed`, walk / car speed by `Sim.Parent is Vehicle`, route end lot via `LotManager.GetLotAtPoint` as a C1 target with ETA = metres / speed. The LR-4 tile route (op 31) is not on Atlas main: hops for out-of-window goals join when `feature/long-route-build-1127` merges | build |
+| PS-3 | `Predict.cs` `AddSim`, `Schedule` | head and queued interaction targets' lots (ETA = 60 s per entry ahead + walk), work / school start within one sim hour (`HoursUntilWork`, rabbit hole lot) | build |
+| PS-4 | `native/atlas/predict.inl`, `predictcore.h` | group 12 `stream`: switches, read-ahead worker (warms the world file's ranges of a born lot in the OS file cache, own handle, bytes dropped), per-minute cap, cancel, counters, largest free block; index and buffer freed at world quit | `native/atlas/test-predict/build.cmd` (26 checks) |
+| PS-5 | `PredictCore.Budget`, `Hurry`, `Retention` | one speculative start at a time, 1 s gap, frame-target gate (tick sampling not wired in game: loader A's `BudgetMs` already paces the slices), one atomic step per tick (no atomic step is live yet), household hurry after `HurryMs`, retention gate | selftest |
+| PS-6 | `Born.Tick`, `Predict.Plan` / `Next` | reactive reasons checked in the planner's order; with none, the planner's head lot as a speculative page-in; a lot still publishes in one step (loader A) | build; M-1 replay |
+| M-1 | `tools/predict-replay.ts`, `tools/selftest/predict/Replay.cs` | synthetic town and tracks (drive, dense-drive, walk-queue, camera-pan, camera-jump tour) or recorded track files; reactive vs predict; keep vs always-demote | `node tools/predict-replay.ts --check` |
+| PS-7 | - | parked until M-2 | - |
+| PS-8 | sims-3-modernization queue (dry run) | §12.5 | `queue.ts --dry-run` |
+
+Switches: `[Stream] Predict=0` (off), `ReadAhead=1`, `HorizonS=30`, `HurryMs=2000`, `WasteCapMB=16`, `Retain=1`,
+`TriggerMB=1200`, `ResumeMB=1400`, `Verbose=0`; everything below `Predict` acts only with `Predict=1`. Needs
+`[PagedLots] Probe=1` and `BornPaged=1` (born lots are the only lots that page in during play on Atlas main).
+
+Log lines (light): `atlas:stream start version 1 Predict=.. ReadAhead=.. HorizonS=.. HurryMs=.. WasteCapMB=.. Retain=..
+TriggerMB=.. ResumeMB=.. Verbose=.. born=..` (read-back), `atlas:stream script on version 1 native 1 ...`,
+`atlas:stream pick lot=0x.. predict C1|C2|C3 target|route|near|camera ttv=..` and `atlas:stream reactive lot=0x..
+why=..` (first five each), `atlas:stream hurry waited=.. ms why=..`, `atlas:stream retain pressure|clear
+largest-free=.. MB`, `atlas:stream warm-refused lot=0x.. code ..`, `atlas:stream index loaded entries=.. bytes=..`,
+`atlas:stream summary-script ...` once a minute and at world quit (sizes: viewers, ids, warmed, lots), `atlas:stream
+summary (world quit) ...` (native sizes: index entries and KB, ring, buffer KB). Born's own `atlas:born pagein
+lot=0x.. why=predict ..` line carries the reason of every speculative page-in.
+
+### 12.3 M-1 results (synthetic, `node tools/predict-replay.ts --check`, horizon 30 s)
+
+Lot-seconds: one per needed lot that is not live, per second. Ordinary lots 0.5 s, dense 3 s of loader time.
+
+| Scenario | Policy | Page-ins | Wasted | Household misses | Household wait | Camera misses | Imposter |
+|---|---|---|---|---|---|---|---|
+| drive (car, 96 m grid, 15% dense) | reactive | 115 | 15 | 0 | 0 | 99 | 193 |
+| | predict | 156 | 56 | 0 | 0 | 0 | 0 |
+| dense-drive (64 m grid, 60% dense) | reactive | 190 | 15 | 95 | 2,315 | 213 | 1,811 |
+| | predict | 215 | 28 | 48 | 279 | 147 | 1,187 |
+| walk-queue | reactive | 16 | 1 | 0 | 0 | 15 | 19 |
+| | predict | 22 | 7 | 0 | 0 | 0 | 0 |
+| camera-pan (25 m/s) | reactive | 84 | 10 | 0 | 0 | 72 | 477 |
+| | predict | 122 | 48 | 0 | 0 | 56 | 183 |
+
+Reading [inferred, synthetic]: on ordinary land the reactive rule (FarM 250 m against a 150 m need) already keeps
+household Sims served; prediction removes the imposter time and costs extra page-ins (+35-45%, wasted 7-56 lots per
+run). In a dense centre the reactive rule falls behind and prediction cuts the household wait by 88% (2,315 to 279
+lot-seconds) without removing it: the loader rate is the limit (HS-PS-1). Horizon 10 s halves the waste and keeps
+most of the gain (dense-drive 300 lot-seconds); 60 s adds waste for little. Default stays 30 s until real tracks.
+
+### 12.4 Not built, and why
+
+- AsyncLoader resource prefetch (G-641): the read-ahead warms the file cache without an EA call.
+- Tick sampling for the frame-target gate: no per-tick hook in the script half; loader A paces its own slices.
+- Hurry of a speculative page-in that a household Sim then needs: it finishes at loader A's pace (0.2-5 s); the next
+  Born tick sees the Sim's reason only after it.
+- Demotion actuators for the retention policy (§13): no live page-out of a born lot exists; the gate and its log lines
+  are live, the demotion order is in the core with its checks.
+
+### 12.5 PS-8 queue (dry run only)
+
+Queue and repro entries live in sims-3-modernization (Atlas game tests run from its harness); see the PS-8 line in
+PLAN.md for the branch. Dry run only until M-2 is approved.
+
+## 13. Keep, don't drop (Rodney 2026-11-27)
+
+Every household location stays at full detail, or as high as memory allows, and is demoted only when memory gets
+tight, least important first. This changes the docs/049 §5 controller from "size each window to the budget every
+cycle" to "fill, then hold, then shed by watermarks". **docs/049 §5 cross-reference (add when
+`research/multi-window-1127` merges):** "Shrinking follows docs/050 §13: watermarks on the largest free block,
+cost-weighted LRU demotion order, never sim-required data of a household location; promotion by predicted camera
+target."
+
+### 13.1 Watermarks
+
+| Mark | Default | Meaning |
+|---|---|---|
+| safety line | 800 MB | the s3 Error 12 line; never planned against |
+| reserve | +300 MB | spikes: Edit Town, CAS, saves, HS-1 transients [inferred sizes, docs/039, 044] |
+| margin | +100 MB | measurement noise and one slice of work |
+| **TriggerMB** | 1,200 MB | largest free block below it: demotion starts, in slices |
+| **ResumeMB** | 1,400 MB | demotion stops; when the candidates cannot reach it, demotion stops at TriggerMB (demoting what cannot reach the mark costs a later wait for nothing) |
+| promote | ResumeMB + 150 MB | promotion runs, never taking headroom under ResumeMB |
+
+Slices: at most `SliceMs` (4 ms) of main-thread work per tick, scheduled by the §1.4 budget like any main-thread
+step. Speculative page-ins (they create script objects, which never return address space) do not start while
+demoting or under TriggerMB + 150 MB.
+
+### 13.2 Demotion order (cost-weighted LRU)
+
+1. Outer content rings of locations not viewed for the longest.
+2. Render-only data of non-camera locations, down to sim-only (imposters, render state).
+3. Far stand-ins (docs/041).
+4. **Never:** sim-required data of a household location; anything of the location the camera is on; anything whose
+   demotion frees no address space in this process (§13.3).
+
+Within a rank: `score = address MB freed / main-thread ms to free x (1 + minutes since last viewed)`, highest first.
+Camera-jump likelihood enters through the age term (most recently viewed goes last) and, for promotion, through
+`Likely` (the planner's camera prediction; recency in this build).
+
+### 13.3 What actually frees 32-bit address space
+
+| Data | Lives in | Demotion returns to the 32-bit space | Tag |
+|---|---|---|---|
+| Script objects (Sim, object, lot script state) | Boehm heap of the Mono VM | **0 MB, ever**: the heap is a high-water mark, never returned; freed objects only make room inside it | verified (docs/045 §2) |
+| Native CPU copies in EA's heap (object and component blocks, lot cell lists, routing records, imposter cores) | EA allocator (or S3SS's mimalloc hook) | reusable inside that heap; address space comes back only when whole segments are released, which EA's allocator does not [inferred]. Headroom for regrowth, not a larger free block | inferred |
+| Our own separate allocations (terrain tile cache pieces, height pager bands, paint pager block cache) | `VirtualAlloc` / mapped views of ours | **all of it, at once**: the best MB per ms | verified design (docs/044) |
+| Scene models and textures | GPU and render copies in the Apex 64-bit bridge; CPU-side resources in EA's heap | bridge side 0 here; CPU side as EA's heap; in-process share unmeasured (G-567) | community (Apex) / inferred |
+| Data in the 64-bit host (long-route tiles, far descriptions, terrain copy, paint blocks, raw pages) | `atlas-oop.dll` in the restart host | **costs nothing here: never demote** | verified (docs/025, 044, 045, 046) |
+
+Consequences: (1) demote our own separate allocations first wherever the rank allows (only they grow the largest
+free block at once); (2) script objects are the last thing to create speculatively and never a demotion target for
+memory; (3) EA-heap demotions buy room for regrowth, so a later controller reads headroom as the largest free block
+plus the reusable share it tracks (this build reads the largest free block only: conservative); (4) retain-then-free
+fragments EA's heap into holes that never merge; the restart host stays the backstop when the largest free block
+falls under the safety line despite free memory inside the heaps.
+
+### 13.4 Camera-jump wait: keep vs always-demote
+
+M-1 camera-jump tour (`node tools/predict-replay.ts`): three household locations, camera jumps every 90 s, 20 jumps;
+each location has an outer ring (60 MB, 12 s to restore), render-only data (40 MB, 6 s), a stand-in (10 MB, 2 s) and
+sim-required data (80 MB, never demoted).
+
+| Headroom with nothing loaded | Keep, don't drop | Always demote on leave |
+|---|---|---|
+| 2,100 MB (all fits above the trigger) | **0.0 s** mean wait, 0 demotions | 15.3 s, 38 demotions |
+| 1,800 MB | **0.0 s**, 0 demotions | 15.3 s, 38 |
+| 1,650 MB (cannot reach ResumeMB) | **11.4 s**, 21 demotions | 15.3 s, 38 |
+
+[inferred, synthetic] Under always-demote a returned-to location waits for its whole non-sim content: for a 512 m
+tier that is 9-20 lots at 0.5-3 s each, 4.5-60 s with imposters standing in. Keep waits 0 while memory holds every
+location and, under pressure, only for the outer rings of the locations viewed longest ago.
+
+### 13.5 Built (PS-5 / PS-6, off with `[Stream] Predict=0`)
+
+`PredictCore.Retention` (watermarks, slices, order, never-list, promotion, speculative gate) with its self-checks;
+`[Stream] Retain=1`, `TriggerMB`, `ResumeMB`; the game reads the largest free block every 2 s (`StreamHeadroom`),
+logs `retain pressure` / `clear` crossings and holds speculative page-ins under pressure. Demotion actuators wait
+for something to demote: the docs/049 windows (MW packages), the terrain tile cache budget and the imposter pager.
