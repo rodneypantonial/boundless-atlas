@@ -842,3 +842,113 @@ Staged (s3): `game-copy/atlas-main18-1127/` (`atlas.asi` `8e16f75a...`, `atlas-o
 
 For s3 (not done here): every queue moved to these sets needs the read-backs above; the StripProve guard needs `[Kit]
 Release=1` in release and player-kit `atlas.ini` files, and nothing sets it yet.
+
+### 16.8 The atlas-main20 merge wave (0.3.20)
+
+Merged in the worktree branch `release/atlas-main20-1127` off main `1b90439` (0.3.20-pre: config probe, P1 task start,
+D2), then main fast-forwarded. Merge commits (first parent), in order:
+
+| merge | branch tip |
+|---|---|
+| 1c7ce73 | `feature/rebase-pond-surface-1127` b91a407 (G-625 / G-626 already in 0.3.18; new: G-656 pond range gate, G-680 `SeaWindow`, G-681 `SeaRange`, G-682 `SeaLocal`) |
+| 255c7a5 | `bugfix/lot-seam-1127` ff79817 (holds `research/lot-seam-1127` bbcd07e; G-661 `LotCornerAny`, G-662 `[Rebase] LotCells`, G-663 world-empty, G-666 `[PagedLots] LotRect`, audit lines) |
+| a8b0908 | `feature/houseboat-hb012-1127` 842dc7a (HB-0 `ShownPos`, HB-1 `HullGuard`, HB-2 `StripCheck`, HB-4 `FarDock` + resume; group 14) |
+| f660096 | `research/houseboat-crossing-1127` cc40fc9 (same patch as 6bd83be inside the houseboat branch; ours kept, no change) |
+
+The three feature branches were cut from 0.3.19 (`91f004e`). Conflicts and how each was resolved:
+- `docs/030` (all three merges): rows only. Main's G-657 (D2) kept; the pond branch's closed G-656 replaces main's
+  open row and the lot-seam branch's stale open copy; G-661..G-666, G-670..G-679 and G-680..G-682 slotted in, rows
+  sorted by id.
+- `tools/world-empty.ts` (lot seam): `pondWarnings` / `seaWarnings` (pond branch) and `lotRules` (G-663) both kept;
+  the self-check blocks merged clean. `world-empty --self-check` OK.
+- `mods/atlas/src/PagedLots.cs` (houseboat): main's P1 task-start rewrite (one `Step` per handler through
+  `ReadyCore.Guard`) wins; the branch's two plain handlers became `Step("load" / "quit", "houseboat", ...)` after the
+  task starts. `HouseboatGuard` is not in the `StartWatch` fallback list: it is the world-load log line plus the
+  `FarDock` start, not a task, and its guards read their switches when called. If another mod cuts load finished,
+  the `atlas:houseboat ...` line and FarDock are missing in that world (FarDock is default off). The
+  `HouseboatGuard.Near` calls in the paging tests merged clean next to the lot-seam `Dist` change.
+- `PLAN.md`, `docs/index.md`: both sides kept; the lot-seam branch's older copy of main's 4g line dropped; 057 before
+  058 in the index.
+- Code merged clean otherwise: `rebase.cpp` (sea boot, `LotCells`, lot footprint line), `rebase-strip*.inl`,
+  `atlas.ini` (`[Rebase]` sea and `LotCells` keys, `[PagedLots] LotRect`, `[Houseboat]`), `build.cmd` (houseboat.cpp).
+
+Renumbered ids: none. G-656 (pond, already moved in §16.7), G-657 (D2, main), G-661..G-666 (lot seam), G-670..G-679
+(houseboat), G-680..G-682 (sea) do not overlap. Docs 057 and 058 are new numbers. Claim ids V-022-125 / I-022-84,
+V-022-151..153 / I-022-95..97 (pond, sea), V-057-* / I-057-*, I-058-* are per-doc and do not clash.
+
+Internal-call groups: far desc 11, stream 12, long route 13, **houseboat 14** (`atlas_icall.h`, `AtlasNative.cs`).
+Internal calls per table: P1 **25** (`Atlas.Native::LotRect` added), born 10, reader 4, stream 6, rebase 11
+(no new call; `LotCells` is slot 9 of the existing switch read), houseboat 7, far desc 15, long route 3, seed 7.
+
+Versions: Atlas **0.3.20**, `RB_VERSION` **13** (one bump for the sea, pond-range and lot-seam rebase changes), houseboat
+native 2 (script `0.1.0-hb1`, FarDock `0.1.0-hb4`), born 4, seed 2, fd 2, lr 1, oop client 3; oop protocol 6, plugin 5.
+Start line: `atlas 0.3.20 p1=2 loadA=4 w8192=1 rings=2 fz=3 rebase=13 oop=3 seed=2 born=4 tiles=1 paint=1 heights=1
+fd=2 lr=1` (houseboat is not on it; its own line is `atlas:houseboat native 2 (...)`). Script half `pkg=f10b8c76`.
+
+Site counts: window restore `sites 23/23` (unchanged), gap sweep 25 sites over seven switches (unchanged), rebase shape
+92/92 (no shape row added), sea: `SeaWindow` 4 sites (`sea window: SeaWindow=1, sites 4/4`), `SeaRange` 1
+(`0xC0DD43`), `SeaLocal` 2 (`0xB60A11`, `0xB60B33`). All three sea switches need `[Rebase] Enable=1` (they boot in the
+rebase boot after the shape and self-check).
+
+Self-checks of the merged tree, all PASS: atlas.asi and atlas-oop.dll `/W4 /WX` clean (page core 0x8185382E both),
+atlas.package built (501,643 bytes); rundll32 P1 30, physics 14, loader A 20, born 30, reader 13, rings 41, **rebase
+704**, W8192 218, ready 12, scene box 13, config probe 15, oop D2 11, **houseboat 15**; node freeze 444, park 65, ready
+71, rebasewalk 27, savebracket 24, seedsims 54572, predict 57, fardesc 142 (pin rules PASS), **lotseam 26**, **houseboat
+95**, predict-replay `--check` PASS, world-empty self-check OK; readable 9; far-desc `store.cmd` 35, `fd.ps1` (atlas-oop
+unit 153, host client 42); test-tiles 24, test-paint 24, test-heights 96, test-predict 26, test-longroute 102;
+terrainopt oracle 108/108, paint oracle 800/800, heights oracle 1000/1000. Not run: the atlas-oop Apex-host round trip
+(`run.ps1`). Nothing ran in the game. EA 1.69 not looked at.
+
+Staged (s3): `game-copy/atlas-main20-1127/` (`atlas.asi` `7c972767b427ff84869df3386a59c7b61a68fa96e83f8765d5de1c7039b6f41f`,
+`atlas-oop.dll` `6afc79b5a60a2919907a73f6343d0bffd26b675dbfa622202e4c604f323e4062`) and
+`game-copy/mod-sets/atlas-main20-1127/` (`atlas.package` `d1b1ff7d68d25d19658f4ae6b9224f5a1fc62e13ff63feef4f6ad5e23358e90e`,
+`set.json`).
+
+#### 16.8.1 Repin facts for the s3 merger
+
+Read-backs that change from 0.3.19 / 0.3.20-pre:
+- `atlas 0\.3\.20 ` and `rebase=13` on the start line; rebase boot `on (Enable=1, ...), version 13, shape 92/92, 11 internal calls registered`.
+- P1: `paged lots: probe on \(Probe=1, FarM=\d+\), 25 internal calls registered` (was 24), new line
+  `paged lots: LotRect=[01] \(docs/058 G-666: distance to the lot rectangle\)`.
+- `atlas:script pkg=f10b8c76 (script half ...)` once per world.
+
+New or changed log lines:
+- `atlas:rebase LotCells=<0|1> (docs/058: script R-9 pre-page by the lot footprint; the one-way test always tests it)` at boot.
+- `atlas:rebase lot footprint native: leaving <n> (window), <n> (R-9 cells[, R-8 off]), origin test misses <n>, int
+  bounds inside the corner box <k>/<n>; world lot <listed, in the R-9 strip|listed, not in the strip|not listed>; first
+  3: 0x<id> int [x0 z0 x1 z1] corner box [..]` per slide check (always on).
+- `atlas:rebase lot footprint script: leaving <n>, corner-only <n>, over a 256 m line <n>; first 3: ...` (LotCells=1 only).
+- Sea: `sea window: SeaWindow=1, sites 4/4` (+ ` (acts only in the R-9 step: StripBuild=0, so never)`), `sea range:
+  SeaRange=1, 0xC0DD43 patched (sea tiles clamped to [-8192, 8191] m after EA's layout)`, `sea local: SeaLocal=1,
+  0xB60A11 and 0xB60B33 patched (pond and sea vertices at * 1, w = 1: range [-32768.5, 32767.5) m)`; per R-9 step
+  `sea step: <k> of <n> tiles rebuilt for the shift (dx, dz) in <ms> ms[: FAIL]`, `sea step: <n> tiles reach outside
+  the signed short range [...] (EA's layout, G-681)`, `sea rollback: <n> tiles rebuilt at the old place`, `sea range:
+  <k> of <n> tiles clamped ...`, counters `sea counters at <when>: ...` / `sea range counters at <when>: ...`;
+  refusals `sea <x>: ... differs: off`, `R-9 FAIL sea tiles not rebuilt (rollback)`; pond gate `R-9 re-entry: pond
+  <i> refused (r9-held-pond-range): ...`.
+- Houseboat: native `atlas:houseboat native 2 (ShownPos=1, HullGuard=1, StripCheck=<0|1>, FarDock=<0|1>, Verbose=<0|1>),
+  7 internal calls registered` (or `atlas:houseboat SKIP not-steam-1.67 ...`); script at world load `atlas:houseboat
+  0.1.0-hb1 ShownPos=1 HullGuard=1 StripCheck=<0|1> FarDock=<0|1>[; strip ... box x [..) z [..), houseboat lots <n>]`;
+  `atlas:fardock 0.1.0-hb4 on: save bracket <..>, sidecar trips <n>`; quit `atlas:houseboat world quit: last boat
+  points <n>, hbPosUnknown <n>, hbUnknownNear <n>` and `atlas:fardock world quit: parked now <n>, ...`; forbid
+  `atlas:fardock tick threw`, `atlas:fardock start threw`. A cut load-finished leaves the script line out (above).
+- D2: `atlas:oop D2 pass: restart host ready after <ms> ms (Off for <ms> ms while Apex started its features)` (wait up
+  to 60 s, G-657).
+
+Queue specs to add (s3):
+1. docs/058 §8: `atlas-lotseam-r9-cells-sv` and `atlas-lotseam-oneway-sv` (Baseline-SV, dry `rebase slidecheck 0 512`),
+   JSON in that section; asi `game-copy/atlas-main20-1127/atlas.asi` sha above, mod set `atlas-main20-1127`. Shared
+   repro `atlas-lotseam-check-sv` (shape of `atlas-rebase-r8-check-sv`): wait for groups rebase + p1 ready and
+   `RebaseNative.Version` > 0, then `Atlas.Rebase.Start ["rebase slidecheck 0 512"]`, poll `Atlas.Rebase.State` every
+   2 s up to 300 s.
+2. docs/057 §6.3: the Island Paradise houseboat jobs (scenarios 1-5, two arms `[Houseboat] FarDock=0 / 1`,
+   `StripCheck=1`, `Verbose=1`), read-backs as above.
+3. One 8192 m job proving G-682, two arms on the same world and camera path (shape of `atlas-8192-load-thing-8192` in
+   `atlas-8192-patches-p0fix-1127`): `[Rebase] Enable=1`, `SeaWindow=0`, `SeaRange=0`, arm A `SeaLocal=0`, arm B
+   `SeaLocal=1`. Require in B `^atlas:rebase sea local: SeaLocal=1, 0xB60A11 and 0xB60B33 patched`; forbid `sea local:
+   .* off`, `(FAULT|ERROR|DAMAGED)`. Evidence: horizon screenshots past x or z 8191 m (no world-wide water sheets in B)
+   and the frame-time comparison B against A (p50 / p99 / p99.9 / max over the same camera minutes, quiet machine) for
+   the G-681 hypothesis that the wrapped sheets load the bridge's ray tracing.
+
+For s3 (not done here): repin every Atlas queue moved to these sets with the read-backs above; the StripProve rule of
+§16.7 (`[Kit] Release=1`) is unchanged.
