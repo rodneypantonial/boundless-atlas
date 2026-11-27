@@ -79,6 +79,7 @@ namespace Atlas
     {
         static RebaseTask sInstance;
         bool mRunning = true;
+        public static bool Running { get { return sInstance != null; } }  // the fallback start asks (docs/052 §4.1)
 
         public static void Start()
         {

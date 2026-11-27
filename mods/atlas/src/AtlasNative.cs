@@ -160,6 +160,7 @@ namespace Atlas
         {
             Dictionary<string, object> r = new Dictionary<string, object>();
             r["log"] = Has(kLog);
+            r["pkg"] = BuildId.Pkg;  // script half build id (tools/build-mod.ts)
             r["probe"] = sProbe > 0; // Registered itself answered (atlas.asi on Steam 1.67)
             r["ready"] = ReadyBits(); // 3 = every group final (docs/031 §16.2)
             r["waiting"] = sWaiters.Count;

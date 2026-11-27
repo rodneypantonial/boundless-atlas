@@ -66,6 +66,7 @@ namespace Atlas
         const int kPagerEvery = 30;   // sim ticks between pager updates
         static RingsTask sInstance;
         bool mRunning = true;
+        public static bool Running { get { return sInstance != null; } }  // the fallback start asks (docs/052 §4.1)
 
         public static void Start()
         {

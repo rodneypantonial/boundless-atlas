@@ -111,6 +111,9 @@ namespace Atlas
             FarDesc.Boot();  // [FarDesc] Enable (FarDesc.cs, docs/045): by-id swaps go in here, before the game compiles the methods
             World.OnStartupAppEventHandler += delegate { Freeze.BootLate(); FarDesc.BootLate(); };
             World.OnStartupAppEventHandler += delegate { try { AtlasNative.Pump("startup-app"); } catch (Exception) { } }; // boots waiting for registration (docs/031 §16.2)
+            // second start path (docs/052 §4.1): armed from other events than load finished, and by the harness's State read
+            World.OnStartupAppEventHandler += delegate { Step("startup", "start watch", delegate { StartWatch.Arm(false); }); Step("startup", "pkg line", SayPkg); };
+            World.OnWorldLoadStartedEventHandler += delegate { sLoadRan = false; Step("load start", "start watch", delegate { StartWatch.Arm(true); }); };
             World.OnWorldLoadStartedEventHandler += delegate { try { Oop.Report(true); } catch (Exception) { } }; // first: with Oop=1 the held boots run here
             // after Oop.Report: with Oop=1 loader A installs at the release, and OwnReader(5) stays 0 until then
             World.OnWorldLoadStartedEventHandler += delegate { try { OwnReader.Install("world-load-started"); } catch (Exception) { } };
@@ -118,8 +121,8 @@ namespace Atlas
             World.OnWorldLoadStartedEventHandler += delegate { try { AtlasNative.Pump("world-load-started"); } catch (Exception) { } };
             // Each step in its own delegate and try (ReadyCore.Guard, docs/052 §4.1): a step that throws or fails to compile
             // stops only itself and says so; the task starts come before every other load-finished handler of ours.
-            World.OnWorldLoadFinishedEventHandler += delegate { Step("load", "ready wait", delegate { AtlasNative.WorldLoaded(); }); }; // in-world wait task and timeout
-            World.OnWorldQuitEventHandler += delegate { Step("quit", "ready wait", delegate { AtlasNative.WorldQuit(); }); };
+            World.OnWorldLoadFinishedEventHandler += delegate { sLoadRan = true; Step("load", "pkg line", SayPkg); Step("load", "ready wait", delegate { AtlasNative.WorldLoaded(); }); }; // in-world wait task and timeout
+            World.OnWorldQuitEventHandler += delegate { sLoadRan = false; Step("quit", "ready wait", delegate { AtlasNative.WorldQuit(); }); };
             World.OnWorldLoadFinishedEventHandler += delegate
             {
                 Step("load", "oop notice", delegate { Oop.NoticeIfNeeded(); });
@@ -144,6 +147,85 @@ namespace Atlas
         {
             string e = ReadyCore.Guard(what, step);
             if (e != null) try { AtlasNative.Say("atlas: world " + when + ": " + e); } catch (Exception) { }
+        }
+
+        // Script half build id (tools/build-mod.ts hashes the sources): one line once the log call is registered.
+        static bool sPkgSaid;
+        static void SayPkg()
+        {
+            if (sPkgSaid || !AtlasNative.Has(AtlasNative.kLog)) return;
+            sPkgSaid = true;
+            AtlasNative.Say("atlas:script pkg=" + BuildId.Pkg + " (script half " + PagedLots.kScriptBuild + ")");
+        }
+
+        internal static bool sLoadRan;  // our load-finished handler ran in this world
+
+        // Run by StartWatch once the world is live: starts each task the load-finished handler should have started.
+        internal static void Fallback()
+        {
+            string why = sLoadRan ? "load finished ran, a task was not running" : "load finished never reached our handler: a handler ahead of ours threw";
+            if (!sLoadRan) { sLoadRan = true; Step("fallback", "pkg line", SayPkg); Step("fallback", "ready wait", delegate { AtlasNative.WorldLoaded(); }); }
+            string errs;
+            string started = ReadyCore.StartMissing(
+                new string[] { "p1 task", "rings task", "rebase task", "long route task" },
+                new ReadyCore.Check[] { delegate { return PollTask.Running; }, delegate { return RingsTask.Running; }, delegate { return RebaseTask.Running; }, delegate { return LongRouteTask.Running; } },
+                new ReadyCore.Step[] { delegate { PollTask.Start(); }, delegate { RingsTask.Start(); }, delegate { RebaseTask.Start(); }, delegate { LongRouteTask.Start(); } },
+                out errs);
+            if (errs != null) AtlasNative.Say("atlas: world load: fallback: " + errs);
+            if (started.Length == 0) return;
+            string line = "started by fallback (" + why + "): " + started;
+            if (started.IndexOf("p1 task") >= 0) PollTask.Why = line;
+            AtlasNative.Say("atlas: world load: " + line);
+        }
+    }
+
+    // Second start path (docs/052 §4.1). EA's load-finished multicast can be cut by a handler of another mod ahead of
+    // ours. This task is added at app start, at world load start and by PagedLots.State (none of them load finished).
+    // Once the world has been live and unpaused for kLiveMs (never in CAS, build, Edit Town, menus, travel or a pause)
+    // it runs Instantiator.Fallback once per world and ends; Fallback starts only tasks that are not running.
+    public class StartWatch : Task
+    {
+        public const int kLiveMs = 15000;
+        static StartWatch sInstance;
+        static int sBeat;  // TickCount of the watch's last pass: a watch the simulator dropped stops counting
+
+        // replace: a new watch takes over (world load start: one per world); else only when none is alive
+        public static void Arm(bool replace)
+        {
+            if (!replace && sInstance != null && unchecked(System.Environment.TickCount - sBeat) < 5000) return;
+            sInstance = new StartWatch();
+            sBeat = System.Environment.TickCount;
+            Simulator.AddObject(sInstance);
+        }
+
+        static bool Live()
+        {
+            try
+            {
+                return Sims3.Gameplay.GameStates.IsLiveState && !Sims3.Gameplay.GameStates.IsTravelling && !Sims3.Gameplay.GameStates.IsGameShuttingDown
+                    && Household.ActiveHousehold != null && Sims3.Gameplay.Gameflow.CurrentGameSpeed != Sims3.SimIFace.Gameflow.GameSpeed.Pause;
+            }
+            catch (Exception) { return false; }
+        }
+
+        public override void Simulate()
+        {
+            int liveSince = 0;
+            while (sInstance == this)
+            {
+                int now = System.Environment.TickCount;
+                sBeat = now;
+                if (!Live()) liveSince = 0;
+                else if (liveSince == 0) liveSince = now == 0 ? 1 : now;
+                else if (unchecked(now - liveSince) >= kLiveMs)
+                {
+                    try { Instantiator.Fallback(); } catch (Exception e) { AtlasNative.Say("atlas: world load: fallback threw " + e.GetType().Name + ": " + e.Message); }
+                    break;
+                }
+                Simulator.Sleep(30);
+            }
+            if (sInstance == this) sInstance = null;
+            Simulator.DestroyObject(ObjectId);
         }
     }
 
@@ -345,7 +427,9 @@ namespace Atlas
             r["result"] = sResult ?? ""; r["command"] = sCommand ?? ""; r["stage"] = sStage; r["damaged"] = sDamaged;
             r["native"] = AtlasNative.Has(AtlasNative.kP1); // the harness waits for true before its first Start (never calls a missing call)
             r["task"] = PollTask.Running; // false: Start only queues; nothing runs the command until the poll task starts (docs/052 §4)
-            r["taskWhy"] = PollTask.Why ?? ""; // why not, "" once it runs (docs/052 §4.1)
+            r["taskWhy"] = PollTask.Why ?? ""; // why not, "" once it runs, "started by fallback (...)" (docs/052 §4.1)
+            r["pkg"] = BuildId.Pkg;
+            if (!PollTask.Running) try { StartWatch.Arm(false); } catch (Exception) { } // a third arm point for the second start path
             return r;
         }
 

@@ -47,6 +47,20 @@ static class ReadyTest
         multi += delegate { ReadyCore.Guard("p1 task", delegate { ran++; }); };
         try { multi(null, EventArgs.Empty); } catch (Exception) { ran = -100; }
         Check(ran == 2, "an earlier guarded handler that throws does not skip the p1 task start after it");
+
+        // StartMissing (docs/052 §4.1 fallback): only tasks that are not running get a Start; only those that then run are named.
+        bool p1 = false, rings = true, rebase = false, lr = false; int ringsStarts = 0, lrStarts = 0; string errs;
+        string started = ReadyCore.StartMissing(new string[] { "p1 task", "rings task", "rebase task", "long route task" },
+            new ReadyCore.Check[] { delegate { return p1; }, delegate { return rings; }, delegate { return rebase; }, delegate { return lr; } },
+            new ReadyCore.Step[] { delegate { p1 = true; }, delegate { ringsStarts++; }, delegate { throw new TypeLoadException("x"); }, delegate { lrStarts++; } },
+            out errs);
+        Check(started == "p1 task", "fallback names only the task it started (" + started + ")");
+        Check(ringsStarts == 0, "a running task is never restarted");
+        Check(lrStarts == 1 && !lr, "an off task gets one Start and is not named");
+        Check(errs == "rebase task threw TypeLoadException: x", "a Start that throws is reported, the others still run (" + errs + ")");
+        started = ReadyCore.StartMissing(new string[] { "p1 task" }, new ReadyCore.Check[] { delegate { return p1; } },
+            new ReadyCore.Step[] { delegate { p1 = false; } }, out errs);
+        Check(started == "" && errs == null && p1, "idempotent: a second pass with the task running does nothing");
         Console.WriteLine("ready selftest: " + (sFails == 0 ? "PASS" : "FAIL") + " (" + sChecks + " checks, " + sFails + " failed)");
         return sFails == 0 ? 0 : 1;
     }

@@ -164,11 +164,32 @@ itself. [Inferred: the handler did not run to its first try.]
     `script half ready` line.
   - `PagedLots.State()` gains `"taskWhy"`: `"not asked yet ..."` means the handler never ran `Start`, which points to
     a handler of another mod ahead of ours. It is `""` once the task runs.
-- **Not covered.** A handler of another mod that throws before ours still skips ours. `taskWhy` = `not asked yet` shows
-  that case, and the next step would be to start the task from a second event.
-- **Self-check.** `tools/selftest/ready` (66 checks) gains Guard checks: a step that returns, a throwing step named with
-  its exception, a null step, and EA's multicast shape, where a guarded throwing handler ahead of the p1 start no longer
-  skips it.
+- **Second start path, for a handler of another mod that throws ahead of ours.** A task, `StartWatch`, does not depend
+  on the load-finished multicast.
+  - It is armed in three places: at app start, at world load start (replacing any earlier watch, so one per world), and
+    from `PagedLots.State` while the P1 task is not running.
+  - Once the world has been live and unpaused for 15 s it runs `Instantiator.Fallback` once, then ends. "Live" means
+    not CAS, build, Edit Town, menus, travel, shutdown or a pause.
+  - If our load handler never ran in this world, `Fallback` first runs the ready wait (`AtlasNative.WorldLoaded`).
+  - `Fallback` then calls `Start` only for each task (p1, rings, rebase, long route) that is not running, through
+    `ReadyCore.StartMissing`. Running tasks are never restarted.
+  - It names the tasks that run afterwards:
+    `atlas: world load: started by fallback (<why>): p1 task, ...`. The same text goes into `taskWhy` when the p1
+    task was one of them.
+  - `<why>` is either "load finished never reached our handler: a handler ahead of ours threw" or "load finished
+    ran, a task was not running".
+  - [Inferred] Simulator tasks added in the menu may not survive a world load. The world-load-start and `State` arm
+    points cover that case.
+- **Script half build id.** `tools/build-mod.ts` hashes the sources (sha256, first 8 hex) into `Atlas.BuildId.Pkg`.
+  - The script half logs `atlas:script pkg=<id> (script half loadA-4)` once the log call is registered, at app start
+    or at world load.
+  - `PagedLots.State()` and `AtlasNative.Groups()` return it as `"pkg"`.
+  - atlas.asi's own start line is written in DllMain, before any package loads, so it cannot carry the id.
+- **Self-check.** `tools/selftest/ready` (71 checks).
+  - Guard: a step that returns, a throwing step named with its exception, a null step, and EA's multicast shape (a
+    guarded throwing handler ahead of the p1 start no longer skips it).
+  - StartMissing: only a task that is not running gets a Start, a running task is never restarted, an off task is not
+    named, a Start that throws is reported while the others still run, and a second pass does nothing.
 
 ## 5. Strip world: the wide paint reader is not on its load path
 
@@ -200,5 +221,5 @@ fails 0` in 2 min of poses. The thin grow-paint job of the same queue (`atlas-81
 | I-052-1 | The game's config registry did not hold a parsable `SceneQuadTree` | default tree logged | inferred; check: ConfigProbe line |
 | I-052-2 | Rebase driver check failed from a late fake main thread at startup; the driver's pre-write rule now tells a late first slice (`FirstSliceMs`) from a frozen thread | timing path, offline pass, driver self-checks k3/k4 | inferred; check: smoke rerun |
 | I-052-3 | `inspect` hung because PollTask never started (startup race) | no "script half ready" line | refuted by the p0fix rerun (groups registered, waiting 0, task false); see §4.1 |
-| I-052-4 | The load-finished handler that starts PollTask and RebaseTask did not run to its start (a subscriber ahead of it threw, or the handler failed to compile) | EA multicast without try; no task line of any kind; Groups p1/born true | inferred; check: next smoke shows `p1: script half ready`, an `atlas: world load:` line, or `taskWhy` |
+| I-052-4 | The load-finished handler that starts PollTask and RebaseTask did not run to its start (a subscriber ahead of it threw, or the handler failed to compile) | EA multicast without try; no task line of any kind; Groups p1/born true | inferred; check: next smoke shows `p1: script half ready`, an `atlas: world load:` line (incl. `started by fallback`), or `taskWhy` |
 | V-052-4 | v11+ worlds with the 4 m grid skip the legacy paint reader at load | `0xC2EF4A`, `0xC2C4D0`, strip/thinG files and logs | verified |

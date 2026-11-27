@@ -45,5 +45,27 @@ namespace Atlas
             try { step(); return null; }
             catch (System.Exception e) { return what + " threw " + e.GetType().Name + ": " + e.Message; }
         }
+
+        // The fallback start (docs/052 §4.1): for each task that is not running, its Start runs (guarded); a Start that
+        // leaves its task off (switch off, group missing) is not listed. Returns the names now running ("" none) and
+        // the Guard texts of the Starts that threw (null none). Running tasks are never restarted.
+        public delegate bool Check();
+        public static string StartMissing(string[] names, Check[] running, Step[] start, out string errors)
+        {
+            string started = "", errs = null;
+            for (int i = 0; i < names.Length; i++)
+            {
+                bool was;
+                try { was = running[i](); } catch (System.Exception) { was = false; }
+                if (was) continue;
+                string e = Guard(names[i], start[i]);
+                if (e != null) { errs = errs == null ? e : errs + "; " + e; continue; }
+                bool now;
+                try { now = running[i](); } catch (System.Exception) { now = false; }
+                if (now) started = started.Length == 0 ? names[i] : started + ", " + names[i];
+            }
+            errors = errs;
+            return started;
+        }
     }
 }

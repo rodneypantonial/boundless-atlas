@@ -34,6 +34,7 @@ namespace Atlas
         const int kPushMs = 500;
         static LongRouteTask sInstance;
         bool mRunning = true;
+        public static bool Running { get { return sInstance != null; } }  // the fallback start asks (docs/052 §4.1)
         ulong mSig;
         int mPushedAt, mFaults;
         ulong[] mIds = new ulong[64];
