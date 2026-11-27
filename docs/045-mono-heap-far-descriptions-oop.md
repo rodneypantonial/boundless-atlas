@@ -373,6 +373,11 @@ A logic review of `feature/far-desc-host-1127`; each finding checked in the code
     `TransmorgrifierAppDialog.mSimId` (an `ObjectGuid`).
   - Pet pools: `TownieMaker` and `WildHorsePool` walk `Household.PetHousehold` members; the pet household is special
     (`FarDesc.Special`) and never far.
+  - Sites read (column `sites_read`, 2026-11-27): every site of all 86 find fields. Three declaring classes have
+    more than 22 uses, each read at its site: `ActiveNodeBase.NodeSubject.mSimDescriptionId` (43),
+    `MiniRelationship.SimDescriptionId` (35, plus 31 callers of `GetOtherSimDescriptionId`) and
+    `PetPool.mSimDescriptionIds` (28). All are `Find`, `GetIMiniSimDescription`, compares, dictionary keys or stores;
+    the pet pool walks are `Household.PetHousehold` member lookups (never far). No site is unread.
   No bypass, so no hook or pin added. (3) [verified] `Enable=1` checked no soak: it stands down with
   `FarDescCore.Enable1Refusal()`; the census part is dropped, the soak part stays (`enable-1-refused: no soak with
   mhEvictLeft 0`). G-653.
