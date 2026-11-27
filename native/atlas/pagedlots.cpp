@@ -100,6 +100,7 @@ static bool g_sawObjects;
 static void SeeObjects(DWORD type, DWORD, u64 inst, DWORD size) { if (type == kTypeObjects && inst == 0x1122334455667788ull && size == 5) g_sawObjects = true; }
 
 // Format self-check: no game needed (run at start with Probe=1, and by: rundll32 atlas.asi,AtlasSelfCheck).
+static bool LotTreeCheck(); // the world tree walk, below
 static bool SelfCheck() {
   g_checks = g_fails = 0;
   Chk(Crc32((const BYTE*)"123456789", 9) == 0xCBF43926, "crc-32 vector");
@@ -150,6 +151,7 @@ static bool SelfCheck() {
   Chk(ParseCmd("loadA same", &a) == 9 && a == ~0ull, "command: loadA same");
   Chk(ParseCmd("format c:", &a) == 0 && ParseCmd("out 12x", &a) == 0 && ParseCmd("", &a) == 0, "command: junk refused");
   { IoSetBuf t; Chk(__alignof(IoSetBuf) == 16 && ((DWORD_PTR)t & 15) == 0, "io set buffer 16-byte aligned (movaps in 0x936EB0)"); }
+  Chk(LotTreeCheck(), "lots found under layer nodes of the world tree (0xC66700 walk), not only top-level ones");
   Log("p1 self-check: %s (%d checks, %d failed), page format version 1, header %d bytes", g_fails ? "FAIL" : "PASS", g_checks, g_fails, (int)sizeof(PageHeader));
   return !g_fails;
 }
@@ -245,18 +247,58 @@ static void Str(const void* ms, char* out, size_t cap) {
 
 static DWORD World() { return Readable(kWorldMgrPP, 4) ? RD(kWorldMgrPP) : 0; }
 
-// A plain lot in the world manager's list (lot vtable, id match). Lots inside group nodes are not searched: not
-// found = refused.
+// EA's world list WM+0x9C..+0xA0 is a tree, not a list of lots [verified 1.67]: the factory 0xC64420 builds type 1 (lot,
+// vtable 0x1065268, "Lot/ObjMgr - Lot") and type 2 (layer, vtable 0x10641B0, "Lot/ObjMgr - Layer"); a layer's children are
+// the pointer vector +0xA0..+0xA4 (child count 0xAA93C0, child i 0xAA9190), and EA's own lot list rebuild 0xC68680 walks
+// every top node through 0xC66700: type 1 = a lot, else recurse into the children. Sunset Valley's 32 top nodes are all
+// layers (2026-11-27 diag: their ids are no lot's). Collects every type-1 lot under [b, e); returns how many (<= cap).
+static const DWORD kLayerVtable = 0x010641B0;
+static int CollectLots(DWORD b, DWORD e, DWORD* out, int cap, int* layers, int depth = 0) {
+  if (!b || e < b || (e - b) > 0x40000 || depth > 16 || !Readable(b, e - b)) return 0;
+  int n = 0;
+  for (DWORD p = b; p < e && n < cap; p += 4) {
+    DWORD node = RD(p);
+    if (!node || !Readable(node, 4)) continue;
+    if (RD(node) == kLotVtable) { if (Readable(node, 0x3C0)) out[n++] = node; }
+    else if (RD(node) == kLayerVtable && Readable(node, 0xB8)) {
+      if (layers) (*layers)++;
+      n += CollectLots(RD(node + 0xA0), RD(node + 0xA4), out + n, cap - n, layers, depth + 1);
+    }
+  }
+  return n;
+}
+static const int kMaxLots = 4096;
+
+// A lot of the world tree by id; not found = refused.
+static DWORD FindLotIn(DWORD b, DWORD e, u64 id) {
+  static DWORD lots[kMaxLots]; // sim thread only, like every caller
+  int n = CollectLots(b, e, lots, kMaxLots, NULL);
+  for (int i = 0; i < n; i++) if (RD(lots[i] + 0x48) == (DWORD)id && RD(lots[i] + 0x4C) == (DWORD)(id >> 32)) return lots[i];
+  return 0;
+}
 static DWORD FindLot(u64 id) {
   DWORD wm = World();
   if (!wm || !Readable(wm, 0xB4)) return 0;
-  DWORD b = RD(wm + 0x9C), e = RD(wm + 0xA0);
-  if (!b || e < b || (e - b) > 0x40000 || !Readable(b, e - b)) return 0;
-  for (DWORD p = b; p < e; p += 4) {
-    DWORD lot = RD(p);
-    if (lot && Readable(lot, 0x3C0) && RD(lot) == kLotVtable && RD(lot + 0x48) == (DWORD)id && RD(lot + 0x4C) == (DWORD)(id >> 32)) return lot;
-  }
-  return 0;
+  return FindLotIn(RD(wm + 0x9C), RD(wm + 0xA0), id);
+}
+
+// self-check: a fake tree (top lot, layer with a lot and a nested layer with a lot, an unknown node, an empty layer)
+static bool LotTreeCheck() {
+  static __declspec(align(16)) BYTE mem[6][0x400]; memset(mem, 0, sizeof mem);
+  DWORD lotA = (DWORD)(DWORD_PTR)mem[0], lotB = (DWORD)(DWORD_PTR)mem[1], lotC = (DWORD)(DWORD_PTR)mem[2];
+  DWORD lay1 = (DWORD)(DWORD_PTR)mem[3], lay2 = (DWORD)(DWORD_PTR)mem[4], other = (DWORD)(DWORD_PTR)mem[5];
+  static DWORD top[4], kids1[2], kids2[1];
+  RD(lotA) = RD(lotB) = RD(lotC) = kLotVtable; RD(lay1) = RD(lay2) = kLayerVtable; RD(other) = 0x01079D68;
+  RD(lotA + 0x48) = 0xA; RD(lotB + 0x48) = 0xB; RD(lotC + 0x48) = 0xC; RD(lotC + 0x4C) = 0x6C11001C;
+  kids2[0] = lotC; kids1[0] = lotB; kids1[1] = lay2;
+  RD(lay1 + 0xA0) = (DWORD)(DWORD_PTR)kids1; RD(lay1 + 0xA4) = (DWORD)(DWORD_PTR)(kids1 + 2);
+  RD(lay2 + 0xA0) = (DWORD)(DWORD_PTR)kids2; RD(lay2 + 0xA4) = (DWORD)(DWORD_PTR)(kids2 + 1);
+  top[0] = lay1; top[1] = lotA; top[2] = other; top[3] = 0;
+  const DWORD b = (DWORD)(DWORD_PTR)top, e = b + sizeof top;
+  DWORD got[8]; int layers = 0;
+  const int n = CollectLots(b, e, got, 8, &layers);
+  return n == 3 && layers == 2 && FindLotIn(b, e, 0xA) == lotA && FindLotIn(b, e, 0xB) == lotB
+      && FindLotIn(b, e, 0x6C11001C0000000Cull) == lotC && FindLotIn(b, e, 0xC) == 0 && FindLotIn(b, e, 0xD) == 0;
 }
 
 static int LotObjects(DWORD lot, DWORD* begin) {
@@ -671,25 +713,15 @@ static int Inspect() {
   const char* busy = Busy();
   if (busy) { Log("p1 inspect: %s, set not probed", busy); return 1; }
   DWORD b = RD(wm + 0x9C), e = RD(wm + 0xA0);
-  int nodes = (int)((e - b) / 4), lots = 0, hooked = 0, groups = 0, layers = 0;
-  DWORD vts[4] = {}; int vtN[4] = {}, nVt = 0;
-  for (DWORD p = b; p < e; p += 4) {
-    DWORD lot = RD(p);
-    if (lot && RD(lot) != kLotVtable) { // the other node kinds by vtable: says where the plain lots went when none match
-      int k = 0; while (k < nVt && vts[k] != RD(lot)) k++;
-      if (k < nVt) vtN[k]++; else if (nVt < 4) { vts[nVt] = RD(lot); vtN[nVt++] = 1; }
-      // 0x10641B0 is EA's type-2 node ("Lot/ObjMgr - Layer", 0xB8 bytes, ctor 0xAA9370; type 1 = 0x1065268 "Lot/ObjMgr -
-      // Lot", 0x4C0 bytes), both built by 0xC64420 on the shared base 0xC71980 (+0x14/+0x18 objects, +0x48 id, +0x75):
-      // whether these carry the lot ids the script half asks for decides the lookup fix [diag, docs/020]
-      if (Readable(lot, 0xB8)) Log("p1 inspect: node 0x%08X vtable 0x%08X id 0x%08X%08X objects %d, +0x75 %d", lot, RD(lot), RD(lot + 0x4C), RD(lot + 0x48),
-                                   Readable(lot, 0x1C) && RD(lot + 0x18) >= RD(lot + 0x14) ? (int)((RD(lot + 0x18) - RD(lot + 0x14)) / 4) : -1, RB(lot + 0x75));
-    }
-    if (!lot || RD(lot) != kLotVtable) continue;
-    lots++; groups += RB(lot + 0x75); layers += RD(lot + 0x2D0) != 0;
+  static DWORD all[kMaxLots];
+  int layerNodes = 0, hooked = 0, groups = 0, layers = 0;
+  const int nodes = (int)((e - b) / 4), lots = CollectLots(b, e, all, kMaxLots, &layerNodes);
+  for (int i = 0; i < lots; i++) {
+    DWORD lot = all[i];
+    groups += RB(lot + 0x75); layers += RD(lot + 0x2D0) != 0;
     if ((VT(lot, 0x24) != aLotLoad && VT(lot, 0x24) != (DWORD)(DWORD_PTR)BornThunk) || VT(lot, 0x28) != aLotSave) hooked++;
   }
-  Log("p1 inspect: %d nodes in the world list, %d plain lots, %d with a script object group (lot+0x75), %d with an object layer, %d with a foreign load/save slot", nodes, lots, groups, layers, hooked);
-  for (int k = 0; k < nVt; k++) Log("p1 inspect: world list node vtable 0x%08X x%d (lot vtable 0x%08X)", vts[k], vtN[k], (DWORD)kLotVtable);
+  Log("p1 inspect: %d nodes in the world list, %d layer nodes in the tree, %d lots, %d with a script object group (lot+0x75), %d with an object layer, %d with a foreign load/save slot", nodes, layerNodes, lots, groups, layers, hooked);
   g_step = "inspect io set";
   IoSetBuf set; memset(set, 0, sizeof set);
   T0(aSetInit, set); T2(aSetFill, set, 0, 0);
