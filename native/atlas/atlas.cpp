@@ -146,7 +146,7 @@ static bool PutBytes(BYTE* at, const BYTE* b, int n) {
   FlushInstructionCache(GetCurrentProcess(), at, n);
   return memcmp(at, b, n) == 0;
 }
-static int BoxDepthFor(int m) { int d = 6; for (int s = 2048; s < m; s <<= 1) d++; return d; }
+static int BoxDepthFor(int m) { int d = 6; for (int s = 2048; s < m && d < 10; s <<= 1) d++; return d; }  // capped at 10 (65536 m: 10, not 11)
 // 0 written, 1 off, -1 refused (why says it; nothing written). Addresses as parameters so the self-check uses buffers.
 static int SceneBoxPatch(BYTE* movss, BYTE* depthAt, float* cell, int m, int depth, bool made, const char** why) {
   if (!m && !depth) return 1;
@@ -176,6 +176,9 @@ static bool SceneBoxSelfCheck() {
   reset(); ck(SceneBoxPatch(mv, dp, &cell, 8192, 0, false, &why) == 0 && *(int*)(dp + 1) == 8, "8192: depth 8");
   reset(); ck(SceneBoxPatch(mv, dp, &cell, 8192, 9, false, &why) == 0 && *(int*)(dp + 1) == 9, "explicit depth wins");
   reset(); ck(SceneBoxPatch(mv, dp, &cell, 2048, 0, false, &why) == 0 && *(int*)(dp + 1) == 6, "2048: vanilla depth");
+  reset(); ck(SceneBoxPatch(mv, dp, &cell, 32768, 0, false, &why) == 0 && *(int*)(dp + 1) == 10, "32768: depth 10");
+  reset(); ck(SceneBoxPatch(mv, dp, &cell, 65536, 0, false, &why) == 0 && cell == 65536.0f && *(int*)(dp + 1) == 10, "65536: auto depth capped at 10, accepted");
+  reset(); ck(SceneBoxPatch(mv, dp, &cell, 131072, 0, false, &why) == -1 && !memcmp(mv, kBoxMovssWant, 8), "above 65536 refused");
   reset(); ck(SceneBoxPatch(mv, dp, &cell, 1024, 0, false, &why) == -1 && !memcmp(mv, kBoxMovssWant, 8), "below 2048 refused");
   reset(); ck(SceneBoxPatch(mv, dp, &cell, 4096, 11, false, &why) == -1 && !memcmp(dp, kBoxDepthWant, 5), "depth 11 refused");
   reset(); ck(SceneBoxPatch(mv, dp, &cell, 4096, 0, true, &why) == -1 && !memcmp(mv, kBoxMovssWant, 8) && !memcmp(dp, kBoxDepthWant, 5), "scene manager made: refused");
