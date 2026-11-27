@@ -99,9 +99,9 @@ namespace Atlas
         }
 
         // Enable=1 (automatic eviction) stays refused while this is not null (F18, docs/045 §8, gap G-653): holders that
-        // keep a Sim by id resolve it through the three hooked Finds or an MH-1 walk (static census, docs/045 §3.6), but
-        // the census of the by-id fields is a heuristic pass not yet reviewed, and no soak with mhEvictLeft 0 has run.
-        public static string Enable1Refusal() { return "enable-1-refused: by-id holder census unreviewed and no soak with mhEvictLeft 0 (G-653): Enable=3 tests only"; }
+        // keep a Sim by id resolve it through the three hooked Finds or an MH-1 walk (per-field census reviewed, no bypass:
+        // docs/data/fd-byid-holders.csv), but no soak with mhEvictLeft 0 has run.
+        public static string Enable1Refusal() { return "enable-1-refused: no soak with mhEvictLeft 0 (G-653): Enable=3 tests only"; }
 
         // ---- facet row (64 bytes = 8 words, docs/045 §3.4 item 1) ----
         //   w0 Sim id            w1 home lot id        w2 traits 0-63       w3 traits 64-127

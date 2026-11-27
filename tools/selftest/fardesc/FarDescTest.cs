@@ -384,7 +384,7 @@ static class FarDescTest
         g = ok; g.Travel = true; g.Live = false; Check(FarDescCore.LookupGate(g) == FarDescCore.kOk, "lookup gate: travel loads inline (F18)");
         g = ok; g.Loading = true; g.StoodDown = true; Check(FarDescCore.LookupGate(g) == FarDescCore.kGStoodDown, "lookup gate: no store key during a load refuses");
         g = ok; g.Travel = true; Check(FarDescCore.MoveGate(g) == FarDescCore.kGTravel, "move gate: travel still refuses moving out");
-        Check(FarDescCore.Enable1Refusal() != null && FarDescCore.Enable1Refusal().StartsWith("enable-1-refused"), "Enable=1 refused until the by-id census and soak (F18)");
+        Check(FarDescCore.Enable1Refusal() != null && FarDescCore.Enable1Refusal().StartsWith("enable-1-refused") && FarDescCore.Enable1Refusal().Contains("soak") && !FarDescCore.Enable1Refusal().Contains("census"), "Enable=1 refused until the soak; census part dropped (F18)");
         g = ok; g.SimThread = false; Check(FarDescCore.LookupGate(g) == FarDescCore.kGNotSimThread, "lookup gate: another thread refuses");
     }
 

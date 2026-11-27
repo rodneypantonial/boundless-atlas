@@ -353,10 +353,29 @@ A logic review of `feature/far-desc-host-1127`; each finding checked in the code
   and the intro tutorial list only]. Opportunities: `TargetSimDescription` is the target Sim object or
   `mSuspendedSim`, an object field the holder scan reaches through the household's managers; the export target id goes
   through `MiniSimDescription.Find`. Phone: callee and caller lists are MH-1 class (a) walks, receivers go through
-  `SimDescription.Find`. A same-line pass over the 121 `ulong` Sim-id fields of the gameplay and store scripts: 67
-  resolve through a hooked `Find`, 39 only compare ids, 15 only store them [heuristic, not reviewed per field]. (3)
-  [verified] `Enable=1` checked no soak: it now stands down with `FarDescCore.Enable1Refusal()` (`enable-1-refused:
-  by-id holder census unreviewed and no soak with mhEvictLeft 0`). G-653.
+  `SimDescription.Find`. By-id census, reviewed per field [verified, static, 2026-11-27]: every use of the 121
+  `ulong` Sim-id field names of the gameplay and store scripts, read at its site (generic names such as
+  `SimDescriptionId`, `mSimDescriptionId` and `simDescriptionId` per declaring class). Table:
+  `docs/data/fd-byid-holders.csv` (field, first declaration, class, resolution path; names and line refs only).
+  - 86 **find**: `SimDescription.Find` / `MiniSimDescription.Find` (hooked, load inline) or a resolver built on them
+    (`GetCreatedSim`, `ValidateSim`, `GetIMiniSimDescription`, `ScavengerManager.GetSimFromDescriptionId`,
+    `OnlineDatingManager.ValidateSimDescriptionId`).
+  - 21 **compare-only**: equality, `Contains`, zero tests or dictionary keys against a live Sim's id. Two look like
+    resolves and are not bypasses: `Household.FindMember` on the Sim's own household (far groups move whole
+    households, household mates pin together) and `GameStates.IsEarlyDepartureSim` (walks instantiated Sims; a far Sim
+    has none).
+  - 8 **store-only**: written and read back only through a getter that is itself classed above (vampire drink/turn id
+    lists read as counts, the trend-setter planner id used as a purchase-count key, boat driver id through
+    `GetCreatedSim`, Kraken letter id never read). No later read resolves without `Find`.
+  - 6 **not Sim ids**, dropped: lot ids (`ActiveSimLotIds`), dream tree ids (`mNodeInstanceTreeOwnerId`,
+    `mOwnerTreeId`, `OwnerTreeId`), the challenge key `SimOrHouseholdId`, and the Turnstile `mOwnerHouseholdId`
+    (household id, `Household.Find`, hooked). Also not counted: `Sim.mActorId` (int counter) and one
+    `TransmorgrifierAppDialog.mSimId` (an `ObjectGuid`).
+  - Pet pools: `TownieMaker` and `WildHorsePool` walk `Household.PetHousehold` members; the pet household is special
+    (`FarDesc.Special`) and never far.
+  No bypass, so no hook or pin added. (3) [verified] `Enable=1` checked no soak: it stands down with
+  `FarDescCore.Enable1Refusal()`; the census part is dropped, the soak part stays (`enable-1-refused: no soak with
+  mhEvictLeft 0`). G-653.
 
 Self-checks: `tools/selftest/fardesc/store.cmd` (35 checks; a fake host: pending cap, quit reset, a busy host lost
 after ~2 s with both puts replayed) and `run.ts` (74 checks: lookup gate in travel and load, Enable=1 refusal).
