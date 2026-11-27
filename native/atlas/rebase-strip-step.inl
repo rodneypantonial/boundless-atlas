@@ -32,7 +32,7 @@ static int R9Check() {
     if (!ok && bad++ < 4) Log("R-9 check: slot %d at (%d, %d) source (%d, %d), want (%d, %d) source (%d, %d), shape 0x%08lX listed %d kd-tree %d", e.slot,
                               (int)RD(c + 4), (int)RD(c + 8), sx, sz, e.x, e.z, e.sx, e.sz, RD(c + 0x70), listed, kdOk);
   }
-  return bad;
+  return bad + GsR9Check();   // G-627: physics realm and clone user data (rebase-gaps.inl)
 }
 // The step itself (main thread, one slice): 1 built and checked.
 static int R9Step() {

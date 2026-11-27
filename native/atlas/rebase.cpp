@@ -591,6 +591,7 @@ static int PassAt(int dir, int step) { return dir == 0 ? step : PS_N - 1 - step;
 #include "rebase-tt.inl"
 #include "rebase-strip.inl"
 #include "rebase-uh.inl"
+#include "rebase-gaps.inl"
 
 // 0 = the routing lock world+0x918 was not taken by its deadline: nothing rotated; 2 = one-way: the seam scan found
 // references the flood or A* would decode into an empty chunk (nothing flooded, the rollback restores); 3 = out of memory
@@ -930,6 +931,7 @@ static void Chk(bool ok, const char* what) { g_checks++; if (!ok) { g_fails++; L
 #include "rebase-strip-check.inl"
 #include "rebase-strip-grid-check.inl"
 #include "rebase-uh-check.inl"
+#include "rebase-gaps-check.inl"
 static double g_fakeT;
 static double FakeNow() { return g_fakeT += 0.01; }   // 0.01 ms per read
 static int g_fakeReinserts, g_fakeLotMoves, g_fakeLocks;
@@ -1210,6 +1212,7 @@ static bool SelfCheck() {
     SelfCheckR9();
     SelfCheckR9Grid();
     SelfCheckUh();
+    SelfCheckGs();
     g_seamTaken = c0; g_seamRestored = c1; g_seamDropped = c2; g_seamUndone = c3; }
 
   free(objItems); free(shItems); free(lItems); free(g_snap); g_snap = NULL; g_capSnap = 0;
