@@ -10,7 +10,7 @@
 // the sim thread arms at world load start (OopGate with wait), where it puts every held atlas.asi patch in
 // (AtlasPatchesApply) when no world exists yet, else Atlas stands down (D8).
 //   D1 ApexRadiance.asi loaded, ApexOop_* exported, ABI major 1      D5 ts3native.asi loaded, ts3native_caps exported
-//   D2 restart host ready within 10 s                                 D6 script half: Atlas save bracket live (both swaps)
+//   D2 restart host ready within 60 s (kD2WaitMs)                     D6 script half: Atlas save bracket live (both swaps)
 //   D3 plugin 'ATLS' loaded (else its state: missing, wrong ABI ...)  D7 echo of 256 KB through the channel, compared
 //   D4 Hello: protocol, page format and page-core hash equal; the page root is sent for the plugin's path check
 //   D8 at world load start: it is the first world load of this process (the script half, loaded before the main menu,
@@ -184,6 +184,61 @@ static const char* PluginStateText(uint32_t s) {
   }
 }
 
+// ---- D2: ask the running Apex, long enough for Apex to start its features (docs/025 §6.1, G-657) ----
+// Apex creates the helper channel (OopClient::EnablePlugins) and starts ts3wrap.exe (RestartHost::Start) only after its
+// start-up settle (apex_main.cpp: the first Present plus a settle, at most 20 s, then GameAddr and LoadFeatures); until
+// then ApexOop_HostState answers Off. D2 used to wait 10 s from ApexRadiance.asi's load, which ended before Apex's
+// features started (the main18 smoke: "restart host is off" with restart_host = true). It now polls up to kD2WaitMs.
+static const DWORD kD2WaitMs = 60000, kD2StepMs = 50;
+// Polls fn until Ready or Gone or maxMs; *took = ms waited, *offMs = ms spent Off (Apex had no channel yet).
+static uint32_t D2Wait(HostStateFn fn, DWORD maxMs, DWORD stepMs, DWORD* took, DWORD* offMs) {
+  uint32_t hs = kApexOopHostOff; DWORD w = 0, off = 0;
+  for (;; w += stepMs) {
+    hs = fn();
+    if (hs == kApexOopHostReady || hs == kApexOopHostGone || w >= maxMs) break;
+    if (hs == kApexOopHostOff) off += stepMs;
+    Sleep(stepMs);
+  }
+  *took = w; *offMs = off;
+  return hs;
+}
+// [ui] restart_host in Apex's own file (Apex: ApexConfig::LoadSettings, (*ui)["restart_host"].value_or(false)): 1 true,
+// 0 false, -1 no such key (Apex's default: off). Only for the refusal text; the verdict is Apex's own answer.
+static int UiRestartHost(const char* t) {
+  bool ui = false; int v = -1;
+  for (const char* p = t; p && *p;) {
+    const char* e = p; while (*e && *e != '\n') e++;
+    const char* a = p; while (a < e && (*a == ' ' || *a == '\t')) a++;
+    if (a < e && *a == '[') {
+      const char* b = a + 1; while (b < e && *b == ' ') b++;
+      ui = e - b >= 2 && !strncmp(b, "ui", 2) && (b + 2 == e || b[2] == ']' || b[2] == ' ');
+      if (ui) { const char* q = b + 2; while (q < e && *q == ' ') q++; ui = q < e && *q == ']'; }
+    } else if (ui && e - a > 12 && !strncmp(a, "restart_host", 12)) {
+      const char* r = a + 12; while (r < e && (*r == ' ' || *r == '\t')) r++;
+      if (r < e && *r == '=') {
+        r++; while (r < e && (*r == ' ' || *r == '\t')) r++;
+        if (e - r >= 4 && !strncmp(r, "true", 4)) v = 1; else if (e - r >= 5 && !strncmp(r, "false", 5)) v = 0;
+      }
+    }
+    p = *e ? e + 1 : e;
+  }
+  return v;
+}
+// Apex's file: <Documents>\Electronic Arts\The Sims 3\Apex Radiance\ApexRadiance.toml (ApexPaths::ConfigFile).
+// shortcut: the English game folder only (Apex resolves a localised one), as the page root; upgrade with a localised root.
+static void D2Hint(char* out, int cap) {
+  const wchar_t* root = AtlasPageRoot();  // ...\The Sims 3\ts3native\lw\ (trailing backslash)
+  wchar_t path[MAX_PATH] = L"";
+  if (root) { wcsncpy(path, root, MAX_PATH - 1); path[MAX_PATH - 1] = 0; wchar_t* s = wcsstr(path, L"\\ts3native\\lw\\"); if (s) wcscpy(s + 1, L"Apex Radiance\\ApexRadiance.toml"); else path[0] = 0; }
+  if (!path[0]) { _snprintf(out, cap, "Apex's ApexRadiance.toml not looked at (no documents folder)"); out[cap - 1] = 0; return; }
+  HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+  if (f == INVALID_HANDLE_VALUE) { _snprintf(out, cap, "%ls not found (Apex's default: restart_host off)", path); out[cap - 1] = 0; return; }
+  static char buf[64 << 10]; DWORD got = 0;
+  ReadFile(f, buf, sizeof buf - 1, &got, NULL); CloseHandle(f); buf[got] = 0;
+  const int v = UiRestartHost(buf);
+  _snprintf(out, cap, "%ls has [ui] restart_host %s", path, v == 1 ? "= true" : v == 0 ? "= false" : "missing (off)"); out[cap - 1] = 0;
+}
+
 static bool Gate() {
   g_at = 1;
   HMODULE apex = NULL;
@@ -197,12 +252,14 @@ static bool Gate() {
   Log("D1 pass: ApexRadiance.asi, plugin ABI 0x%08X", abi);
 
   g_at = 2;
-  uint32_t hs = kApexOopHostOff;
-  for (int i = 0; i < 200 && (hs = pHostState()) != kApexOopHostReady && hs != kApexOopHostGone; i++) Sleep(50);
-  if (hs != kApexOopHostReady)
-    return StandDown(2, "the Apex restart host is %s: turn on [ui] restart_host in ApexRadiance.toml and keep ts3wrap.exe next to it",
-                     hs == kApexOopHostGone ? "gone" : hs == kApexOopHostStarting ? "not answering" : "off");
-  Log("D2 pass: restart host ready");
+  DWORD took = 0, offMs = 0;
+  const uint32_t hs = D2Wait(pHostState, kD2WaitMs, kD2StepMs, &took, &offMs);
+  if (hs != kApexOopHostReady) {
+    char hint[400]; D2Hint(hint, sizeof hint);
+    return StandDown(2, "the Apex restart host is %s after %lu s (Off %lu s; %s): turn on [ui] restart_host in ApexRadiance.toml and keep ts3wrap.exe next to ApexRadiance.asi",
+                     hs == kApexOopHostGone ? "gone" : hs == kApexOopHostStarting ? "not answering" : "off", took / 1000, offMs / 1000, hint);
+  }
+  Log("D2 pass: restart host ready after %lu ms (Off for %lu ms while Apex started its features)", took, offMs);
 
   g_at = 3;
   ApexOopServiceInfo info = {};
@@ -512,6 +569,7 @@ void AtlasOopBoot(const wchar_t* dir, DWORD linkStamp) {
 
 #ifdef ATLAS_OOP_TEST
 void AtlasOopTestScriptWait(DWORD ms) { g_scriptWaitMs = ms; }
+
 void AtlasOopTestGuards(const volatile DWORD* routingWorld, const volatile DWORD* worldManager) { g_routingWorld = routingWorld, g_worldManager = worldManager; }
 #else
 #include "atlas_icall.h"
@@ -561,3 +619,34 @@ static struct OopStarter {
   }
 } g_oopStarter;
 #endif
+
+// rundll32 atlas.asi,AtlasSelfCheckOopD2: the D2 wait against fake host states, and the toml key reader.
+static LONG g_fakeN, g_fakeOff, g_fakeStart;  // fake: Off for g_fakeOff calls, Starting for g_fakeStart, then Ready
+static uint32_t __cdecl FakeHost() { LONG n = InterlockedIncrement(&g_fakeN); return n <= g_fakeOff ? kApexOopHostOff : n <= g_fakeOff + g_fakeStart ? kApexOopHostStarting : kApexOopHostReady; }
+static uint32_t __cdecl FakeOff() { return kApexOopHostOff; }
+static uint32_t __cdecl FakeGone() { return kApexOopHostGone; }
+static void D2SelfCheck() {
+  int checks = 0, fails = 0;
+  if (!g_log[0]) {  // rundll32: the oop boot has not run, so name atlas.log next to the asi here
+    HMODULE m = NULL; GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)(void*)&D2Wait, &m);
+    DWORD n = GetModuleFileNameW(m, g_log, MAX_PATH); while (n && g_log[n - 1] != L'\\') n--; g_log[n] = 0; wcscat(g_log, L"atlas.log");
+  }
+  auto ck = [&](bool ok, const char* what) { checks++; if (!ok) { fails++; Log("oop D2 self-check: FAIL %s", what); } };
+  DWORD took = 0, off = 0;
+  g_fakeN = 0; g_fakeOff = 30; g_fakeStart = 5;
+  ck(D2Wait(FakeHost, 5000, 1, &took, &off) == kApexOopHostReady && off == 30 && took == 35, "Off for a while (Apex still starting its features), then Starting, then Ready: pass");
+  ck(D2Wait(FakeOff, 40, 1, &took, &off) == kApexOopHostOff && took == 40, "Off for the whole window: off, after the window");
+  ck(D2Wait(FakeGone, 5000, 1, &took, &off) == kApexOopHostGone && took == 0, "Gone: at once");
+  g_fakeN = 0; g_fakeOff = 0; g_fakeStart = 0;
+  ck(D2Wait(FakeHost, 5000, 1, &took, &off) == kApexOopHostReady && took == 0, "Ready at the first ask");
+  ck(kD2WaitMs >= 3 * 20000, "the window covers Apex's 20 s settle cap with room for ts3wrap's start");
+  ck(UiRestartHost("[ui]\nrestart_host = true\n") == 1, "toml: true");
+  ck(UiRestartHost("[ui]\r\nfont_scale = 1.0\r\nrestart_host=false\r\n") == 0, "toml: false, CRLF, no spaces");
+  ck(UiRestartHost("[oop]\nrestart_host = true\n[ui]\nlanguage = 1\n") == -1, "toml: the key in another section does not count");
+  ck(UiRestartHost("[ui]\n  restart_host = true # on\n[oop]\nplugins = [\"atlas-oop.dll\"]\n") == 1, "toml: indented, comment after");
+  ck(UiRestartHost("[ui_extra]\nrestart_host = true\n") == -1, "toml: [ui_extra] is not [ui]");
+  ck(UiRestartHost("") == -1, "toml: empty file: missing");
+  Log("oop D2 self-check: %s (%d checks, %d failed)", fails ? "FAIL" : "PASS", checks, fails);
+}
+#pragma comment(linker, "/EXPORT:AtlasSelfCheckOopD2=_AtlasSelfCheckOopD2@16")
+extern "C" void CALLBACK AtlasSelfCheckOopD2(HWND, HINSTANCE, LPSTR, int) { D2SelfCheck(); }

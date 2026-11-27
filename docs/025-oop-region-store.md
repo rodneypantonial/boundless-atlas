@@ -290,7 +290,7 @@ per game start, before the first world load, and nothing in Atlas installs a hoo
 | # | Check | Where | Fails when |
 |---|---|---|---|
 | D1 | `ApexRadiance.asi` is loaded and exports the client calls; `ApexOop_Abi()` in the supported range | `atlas.asi` | no Apex, or an Apex older than PR-B |
-| D2 | Restart host on and ready: `ApexOop_HostState()` = ready within 10 s of the first check | `atlas.asi` | `[ui] restart_host` off, `ts3wrap.exe` missing or blocked, host never answered |
+| D2 | Restart host on and ready: `ApexOop_HostState()` = ready within 60 s of the first check (G-657: Apex makes its helper channel only after its start-up settle, up to 20 s, so 10 s was too short) | `atlas.asi` | `[ui] restart_host` off, `ts3wrap.exe` missing or blocked, host never answered |
 | D3 | The Atlas plugin is listed and loaded: `ApexOop_Service('ATLS')` state = loaded | `atlas.asi` | not in `[oop] plugins`, DLL missing, wrong plugin ABI |
 | D4 | `Hello` answers with equal protocol, page format and page-core hash | `atlas.asi` worker | mixed versions of `atlas.asi` and the plugin |
 | D5 | `ts3native.asi` loaded, version in the supported range | `atlas.asi` | missing or too old / too new. How the version is read (an export or the version resource) is to be fixed with s3 [inferred, not checked] |
@@ -447,7 +447,7 @@ Branch `feature/oop-plugin-1126`, against Apex PR #158 (`loinyx/Sims3-ApexRadian
 | Checks | `native/atlas-oop/test/run.ps1 -ApexDir <PR #158 checkout>` | x64 unit checks; x86 round trip through Apex's own `features/oop_client.cpp` (in a test `ApexRadiance.asi` with stub config and log) and its own test host (`check.cpp` + `oop_host.cpp`) with the plugin loaded from `[oop] plugins` |
 
 **Gate as built.** D1 waits up to 10 s for `ApexRadiance.asi` (ASI load order), needs the four exports and ABI major
-1. D2 host ready within 10 s. D3 `ApexOop_Service('ATLS')`. D7 the 256 KB echo, compared. D4 `Hello`. D5
+1. D2 host ready within 60 s (G-657). D3 `ApexOop_Service('ATLS')`. D7 the 256 KB echo, compared. D4 `Hello`. D5
 `ts3native.asi` loaded and exporting `ts3native_caps` (version >= 1; the real version range stays open, §11 item 1).
 D6 waits up to 600 s for the script half's report through the new internal call `Atlas.Native::OopGate(int)`
 (registered by `oop.cpp` on Steam 1.67 once the script host is up). Order D1, D2, D3, D7, D4, D5, D6: the channel is

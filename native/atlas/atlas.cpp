@@ -46,7 +46,7 @@
 
 // 0.<minor>.<patch>, no feature tag (docs/031 §5.2): main bumps <patch> once per merged branch. Each feature keeps
 // its own integer, all printed on the start line; queues read back the feature integer plus "atlas 0\.3\.\d+".
-#define ATLAS_VERSION "0.3.19"
+#define ATLAS_VERSION "0.3.20-pre"
 extern const int g_verP1, g_verLoadA, g_verW8192, g_verRings, g_verFz, g_verRb, g_verOop, g_verSeed, g_verBorn, g_verTp, g_verPp, g_verHp, g_verFd, g_verLr;  // pagedlots.cpp, loadera.inl,
                                                                     // world8192.cpp, rings.cpp, freeze.cpp, rebase.cpp, oop.cpp,
                                                                     // seedsims.cpp, fardesc.cpp
