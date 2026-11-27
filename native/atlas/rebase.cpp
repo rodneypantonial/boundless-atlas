@@ -2115,6 +2115,7 @@ static DWORD WINAPI Boot(LPVOID) {
   g_terrainSlide = (int)GetPrivateProfileIntW(L"Rebase", L"TerrainSlide", 0, ini) == 1;
   g_stripBuild = (int)GetPrivateProfileIntW(L"Rebase", L"StripBuild", 0, ini) == 1;
   GetPrivateProfileStringW(L"Rebase", L"StripPack", L"", g_r9Pack, MAX_PATH, ini);
+  R9PackPath();   // a bare set name: the pack under the user's game folder (rebase-strip.inl)
   g_r9Proven = (int)GetPrivateProfileIntW(L"Rebase", L"StripProve", 0, ini) == 1;   // test only (the live comparison job)
   if (g_sliceMs < 0) g_sliceMs = 0; if (g_sliceMs > 50) g_sliceMs = 50;
   if (g_fallbackMs < 50) g_fallbackMs = 50;

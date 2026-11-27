@@ -152,6 +152,17 @@ static void R9DbDrop(const char* why) {
   g_r9Db = 0; g_r9DbDrops++;
   Log("R-9 strip pack: removed at %s", why);
 }
+// [Rebase] StripPack: a full path, or a bare set name resolved under the user's game folder (as freeze.cpp FzRoot finds it)
+static void R9PackPath() {
+  if (!g_r9Pack[0] || wcschr(g_r9Pack, L'\\') || wcschr(g_r9Pack, L'/') || wcschr(g_r9Pack, L':') || wcslen(g_r9Pack) >= 64) return;
+  wchar_t set[64]; wcscpy(set, g_r9Pack);
+  wchar_t doc[MAX_PATH] = L""; DWORD cb = sizeof doc;
+  if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders", L"Personal",
+                   RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ, NULL, doc, &cb) != ERROR_SUCCESS || !doc[0])
+    if (!ExpandEnvironmentStringsW(L"%USERPROFILE%\\Documents", doc, MAX_PATH)) { g_r9Pack[0] = 0; return; }
+  _snwprintf(g_r9Pack, MAX_PATH, L"%s\\Electronic Arts\\The Sims 3\\ts3native\\atlas\\sets\\%s\\%s.strip.package", doc, set, set);
+  g_r9Pack[MAX_PATH - 1] = 0;
+}
 // World load entry: the previous world's pack goes, this world's comes (only with StripBuild=1 and a pack file).
 static void R9DbLoad() {
   R9DbDrop("world load");
