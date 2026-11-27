@@ -1583,7 +1583,7 @@ Self-check: `rundll32 atlas.asi,AtlasRebaseSelfCheck` gives PASS, 420 checks (36
 | UH-4 FrameDatabase | 3-slot ring of sim frames (type-B pose blobs, so no in-place shift) | publish `0x593600` on the sim thread; consume `0x693780` every render frame | EA's own consume switch +0xF8 (`0x593550`, guard `0xD0A080`) | set +0xF8 = 1 at the gate (xchg, old value kept); round trip or FAIL restores at once; one-way PASS: a watcher restores after three publishes (built, `FrameBlock`) | consume skip verified; three-publish bound inferred, G-603 |
 | UH-5 scene maps | fog centres SOM+0x1188 (world); 6 maps of ids; SceneModelArrayMap keyed by 256 m cell | fog: writer `0x701EA0`, sampler `0x6FE8C0` (main thread, no lock); arrays: `0x6FA430` -> `0x6E4130` | array map: EA re-keys at the next draw flush after the virtual writer | fog S in pass V (main thread), rollback by key; SceneModelArray (vt `0xFF99D8`) left out of V (built, `SceneMaps`) | verified; SpeedTree per-tree data cluster-local is inferred, G-604 |
 | UH-6 effects | effect source / copies / world point, Particles live particles, emitter, bbox, held point; Ribbon points, head, bbox; restart for MetaParticles, FastParticles, Distribute, Decal | `EffectsWorld_Update 0x91BAB0` every frame, main thread, no lock | recompute `0x92E0C0` (dirty bit +0x44 bit 2) re-sends component transforms; comp Stop / Start | in-place S at the start of pass V (main thread) + EA's dirty bit; component restart for the four unmapped types on one-way (built, `Effects`) | walk and Particles / Ribbon verified; restarted types G-610 |
-| window restore at load | sidecar shift vs world-file holders loaded at the origin | load chain `0xC6CF80` | none | partial slide at load (A) or save bracket (B); both need a census | hard stop, G-606 |
+| window restore at load | sidecar shift vs world-file holders loaded at the origin | load chain `0xC6CF80` | none | design A picked: one-way slide of the world-file subset at load (hook sites below); not built here | blocked on R-8 / R-9 and the sidecar slot map, G-606 |
 
 **UH-1 detail.**
 - Planner P = [routing world +0x95C].
@@ -1659,11 +1659,33 @@ Self-check: `rundll32 atlas.asi,AtlasRebaseSelfCheck` gives PASS, 420 checks (36
 - EA keeps no list of footprints. UH-8 keeps one: entry hooks on the base ctor `0x80EED0` (insert; the only writer of the base vtable `0x1020AE8` besides the destructors), on `0x80F2F0` (the cache free, called by both destructors and the reset `0x80F3F0`: a planned footprint marks the run dead) and on `0x807AA0` (the base destructor body both destructors reach: erase). The hooks go in at Boot only before the first world load; otherwise the part stays off.
 - The gate plans every valid level of every count-0 polygon footprint (the nine vtables) whose points lie in the window; some in and some out refuses a one-way slide. The writes hold the registry lock shared, so no destructor runs meanwhile; a footprint freed since the gate aborts the run (`uh8-fp-destroyed`) and its values are not written back.
 
-**Window restore: hard stop.**
-- Docs/038 §7.1: EA saves the chunk table permuted and positions in window coordinates, while world-file holders load at the origin.
-- Design A: after LoadLots, a partial slide of the world-file holders by the sidecar shift. Needs a holder-by-source census and the load order from `0xC6CF80`.
-- Design B: the save bracket slides back before EA's save and forward after it. Needs every holder mapped first, and fails past 8192 m.
-- Neither can be built statically now.
+**Window restore: design A picked, not built on this branch (G-606).**
+- Census by source, on a load of a slid save [verified unless marked]:
+  - From the world file, origin frame: terrain tables, cells and cell keys, roads, ponds, and R on old saves. The world-lot tree origin follows the world box [inferred].
+  - From the save, window frame, or derived after load: objects, scene models and physics [inferred], lot records and lot planner entries, R on saves whose header carries the routing byte (`0xAAD1F0` / `0xAAD1F6`), script positions, the camera, effects [inferred].
+  - Built after load from its inputs: the G map (`0x82A030` at step 14).
+  - Open: where the fog map message `0x099B63B3` comes from.
+- Load order of `WorldManager_LoadWorld 0xC6CF80` on a save load:
+  1. CreateLotsFromLayer `0xC6D105` reads the lot records from the save, before world init.
+  2. World init `0xC622D0` (pushed at `0xC6D16E`, run on the main thread while the sim waits) reads only WM+0x80, the world file: terrain, roads, cells, the world box, and R only when routing world +0x981 is set.
+  3. LoadLots `0xC6D24E` / `0xC6D264` loads objects, footprints, lot entries and script state from the save.
+  4. PostLoadInit `0xC6AEB0` (main thread) applies each lot's terrain and loads ponds from WM+0x80 at `0xC6AFCD`.
+  5. The G build follows at `0xC6D33A`, then world events 0x0A / 9 (`0xC6D3E4` / `0xC6D402`).
+- Design A: at load, a one-way slide of the world-file subset by the sidecar shift S, then the column load of the entered slots, the same loader as a live slide. It is exact for any whole-chunk S (base values in [4096, 8192) on the 2^-11 grid). With |S| >= 4096 nothing is kept and the restore is a pure column load.
+  - H1, the end of world init on the main thread: redirect the push imm32 at `0xC6D16E` (`68 D0 22 C6 00`) to a thunk that calls `0xC622D0` and then runs the terrain (R-8), cell key (R-7), road and world-lot tree origin (UH-1) steps. This is before LoadLots and before PostLoadInit's per-lot terrain.
+  - H1b: wrap the pond load call `0xC6AFCD` (`E8 6E 83 EF FF` to `0xB63340`) and shift each pond before it is stored, before the G build.
+  - H2, the world event 0x0A call `0xC6D3E4`: the vacated-range scan and WindowCheck. A failure marks the save damaged, as today.
+  - Old saves that take R from the world file are refused; such a save was never slid.
+- Design B (the save bracket) is rejected:
+  - It must keep every holder that a save writes or reads consistent in the middle of the save.
+  - Travel saves cannot be refused, and two save writers (EditTown BuildRoutingData, SaveWorld) bypass the bracket.
+  - It still needs the column load plus a full forward slide of every holder at load.
+  - Its 8192 m limit is real: the origin frame is EA's 8192 m box, and window content outside it has no chunk slots.
+- Not built here, because A cannot run without pieces that are not on this branch or on main:
+  - the R-8 terrain step and the R-9 entered-strip loader (`feature/rebase-terrain-slide-1127`, not touched here);
+  - a sidecar map from slot to region (today the sidecar holds the shift, epoch, seam stash and R-6 state);
+  - the road and pond semantics for content that drops out of the box at load.
+- Built here: nothing of A. Entry 5 stays on the unmapped list. Next step: after the R-8 / R-9 merge, build H1 / H1b / H2 on main behind `[Rebase] WindowRestore`, with self-checks on fakes.
 
 **The unmapped list.**
 - Entry 2 is left out with `FrameBlock=1`.
