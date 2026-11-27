@@ -321,8 +321,10 @@ namespace Atlas
         static string SlideRefusal(int dx, int dz, bool page)
         {
             int pv = 0;
-            try { pv = Native.Version(); } catch (Exception) { pv = 0; }
-            if (pv <= 0) { Say("hub: slide check: paging off ([PagedLots] Probe=0 or the probe absent)"); return "paging-off"; }
+            // P1's internal calls are missing at Probe=0: a second call of a missing one jumps to address 0, no catch helps
+            // (AtlasNative.cs, docs/031 §12), so ask Has(kP1) first (EIP 0 crash on 'rebase slidecheck' at Probe=0, 2026-11-27)
+            if (AtlasNative.Has(AtlasNative.kP1)) { try { pv = Native.Version(); } catch (Exception) { pv = 0; } }
+            if (pv <= 0) { Say("hub: slide check: paging off ([PagedLots] Probe=0 or the probe absent; p1 group " + (AtlasNative.Has(AtlasNative.kP1) ? "registered" : "not registered") + ")"); return "paging-off"; }
             float[] b = Box();
             int simsIn = 0, hhIn = 0, posUnknown = 0; string first = null;
             foreach (Sim s in Sims3.Gameplay.Queries.GetObjects<Sim>())
