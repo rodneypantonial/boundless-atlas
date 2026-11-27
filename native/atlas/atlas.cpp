@@ -204,32 +204,156 @@ static bool InstallSceneBox() {
   return true;
 }
 
-// ---- [Diag] ConfigProbe: what EA's own config lookup returns (docs/052 §3) ----
+// ---- [Diag] ConfigProbe: what EA's own config lookup returns (docs/052 §3, §3.1) ----
 // 0x58C380: thiscall(registry [0x11CDD00], section, key, const wchar_t** value), ret 0xC, al = found [verified]. The
 // registry holds the local ini path (Default.local.ini, written there by 0x58BC00) as a string at +0x2C [verified].
+// [0x11CDD00] lifetime [verified, docs/052 §3.1]: only the getter 0x58B880 and the setter 0x58B890 touch it. Set non-zero
+// once, at 0x58B597 in the config init 0x58B440 (app init 0xECB600, call 0xECB83D, before the scene box site 0xEC9D23);
+// cleared only at 0x58B3F6 in the teardown 0x58B310, which runs at shutdown (0xEC9B40 / app dtor 0xECA300). So it is
+// live when this probe runs (after the scene quadtree exists); a null still gets its own SKIP line after a 30 s wait.
+// The registry merges Default.ini, Default.local.ini, Sims3.ini, Sims3.local.ini (that order, 0x58D890) and then the
+// command line (0x58CD70 "Config" [inferred]); it keeps no record of which file a value came from, so the source line
+// re-reads those files and names the ones whose value matches what the registry returned.
 typedef bool (__fastcall* CfgGetFn)(void* self, void* edx, const wchar_t* sec, const wchar_t* key, const wchar_t** out);
 static const DWORD kCfgReg = 0x011CDD00, kCfgGet = 0x0058C380;
 static const BYTE kCfgGetWant[8] = { 0x83, 0xEC, 0x2C, 0x8B, 0x44, 0x24, 0x30, 0x53 };
-static void CfgValue(DWORD reg, const wchar_t* key, char* out, int cap) {
+// 0 = EA's getter, 1 = a jmp hook at its entry (called through: that is what the game sees), -1 image, -2 registry
+// global unreadable, -3 registry null. why gets the SKIP text. Bytes as parameters so the self-check feeds buffers.
+static int CfgProbeWhy(bool codeRead, const BYTE* code, bool regRead, DWORD reg, char* why, int cap) {
+  why[0] = 0;
+  if (!codeRead) { _snprintf(why, cap, "image: getter 0x%08lX not mapped", kCfgGet); why[cap - 1] = 0; return -1; }
+  const bool ours = !memcmp(code, kCfgGetWant, 8), hook = !ours && code[0] == 0xE9;
+  if (!ours && !hook) {
+    _snprintf(why, cap, "image: bytes at 0x%08lX are %02X %02X %02X %02X %02X %02X %02X %02X, not EA's getter (other game version, or another patch)",
+              kCfgGet, code[0], code[1], code[2], code[3], code[4], code[5], code[6], code[7]);
+    why[cap - 1] = 0; return -1;
+  }
+  if (!regRead) { _snprintf(why, cap, "registry global 0x%08lX not readable", kCfgReg); why[cap - 1] = 0; return -2; }
+  if (!reg) { _snprintf(why, cap, "null registry: [0x%08lX] is 0 (set at app init 0x0058B597, cleared at shutdown 0x0058B3F6)", kCfgReg); why[cap - 1] = 0; return -3; }
+  return hook ? 1 : 0;
+}
+// Raw value into out (text for the line) and val (the string itself, empty when missing). Returns found.
+static bool CfgValue(DWORD reg, const wchar_t* key, char* out, int cap, wchar_t* val = NULL, int vcap = 0) {
   const wchar_t* v = NULL; bool found = false;
+  if (val) val[0] = 0;
   __try { found = ((CfgGetFn)(DWORD_PTR)kCfgGet)((void*)(DWORD_PTR)reg, NULL, L"Config", key, &v); }
-  __except (EXCEPTION_EXECUTE_HANDLER) { _snprintf(out, cap, "fault"); out[cap - 1] = 0; return; }
+  __except (EXCEPTION_EXECUTE_HANDLER) { _snprintf(out, cap, "fault"); out[cap - 1] = 0; return false; }
   if (!found) _snprintf(out, cap, "missing");
   else if (!v || !Readable((DWORD)(DWORD_PTR)v, 2)) _snprintf(out, cap, "found, value unreadable");
-  else _snprintf(out, cap, "\"%.60ls\"", v);
+  else {
+    _snprintf(out, cap, "\"%.60ls\"", v);
+    if (val) { int i = 0; for (; i < vcap - 1 && Readable((DWORD)(DWORD_PTR)(v + i), 2) && v[i]; i++) val[i] = v[i]; val[i] = 0; }
+  }
+  out[cap - 1] = 0;
+  return found;
+}
+static void CfgTrim(wchar_t* s) {
+  wchar_t* a = s; while (*a == L' ' || *a == L'\t' || *a == L'"') a++;
+  size_t n = wcslen(a); while (n && (a[n - 1] == L' ' || a[n - 1] == L'\t' || a[n - 1] == L'"' || a[n - 1] == L'\r')) n--;
+  memmove(s, a, n * sizeof(wchar_t)); s[n] = 0;
+}
+// Which of files[] hold key, in which section, and which of them match regVal (NULL = the registry has no key). One
+// text, appended to out. Win32's ini reader, not EA's: a value match is how the supplier is named [inferred per run].
+static void CfgSource(const wchar_t* const* files, int n, const wchar_t* key, const wchar_t* regVal, char* out, int cap) {
+  char sup[512] = "", list[1400] = ""; int supN = 0;
+  wchar_t want[256] = L""; if (regVal) { wcsncpy(want, regVal, 255); want[255] = 0; CfgTrim(want); }
+  for (int f = 0; f < n; f++) {
+    char one[300]; size_t at = strlen(list);
+    if (!files[f] || !files[f][0]) continue;
+    if (GetFileAttributesW(files[f]) == INVALID_FILE_ATTRIBUTES) { _snprintf(one, sizeof one, "%s%ls not found", at ? " | " : "", files[f]); }
+    else {
+      static wchar_t secs[8192]; DWORD got = GetPrivateProfileSectionNamesW(secs, 8192, files[f]); int hits = 0;
+      _snprintf(one, sizeof one, "%s%ls", at ? " | " : "", files[f]); one[sizeof one - 1] = 0;
+      for (const wchar_t* s = secs; got && *s; s += wcslen(s) + 1) {
+        wchar_t v[256]; v[0] = 0;
+        GetPrivateProfileStringW(s, key, L"\x1", v, 256, files[f]);
+        if (v[0] == 1) continue;  // key not in this section
+        CfgTrim(v); hits++;
+        size_t o = strlen(one); _snprintf(one + o, sizeof one - o, " [%ls]=\"%.40ls\"", s, v); one[sizeof one - 1] = 0;
+        if (regVal && !_wcsicmp(s, L"Config") && !wcscmp(v, want)) {
+          size_t so = strlen(sup); _snprintf(sup + so, sizeof sup - so, "%s%ls [Config]", supN ? " and " : "", files[f]); sup[sizeof sup - 1] = 0; supN++;
+        }
+      }
+      if (!hits) { size_t o = strlen(one); _snprintf(one + o, sizeof one - o, " no key"); }
+    }
+    one[sizeof one - 1] = 0;
+    strncat(list, one, sizeof list - strlen(list) - 1);
+  }
+  if (!regVal) _snprintf(out, cap, "source none (the registry has no [Config] %ls); files: %s", key, list);
+  else if (!supN) _snprintf(out, cap, "source not one of these ini files (no [Config] value matches \"%.40ls\": command line, or a patch?); files: %s", want, list);
+  else _snprintf(out, cap, "source %s (value match%s); files: %s", sup, supN > 1 ? ", the later one in load order wins" : "", list);
   out[cap - 1] = 0;
 }
 static void ConfigProbe() {
-  DWORD reg = 0;
-  if (!Rd(kCfgReg, &reg) || !reg || !Readable(kCfgGet, 8) || memcmp((const void*)(DWORD_PTR)kCfgGet, kCfgGetWant, 8)) { Log("config probe: SKIP not the expected game image"); return; }
+  DWORD reg = 0; char why[200]; BYTE code[8] = { 0 };
+  const bool codeRead = Readable(kCfgGet, 8);
+  if (codeRead) memcpy(code, (const void*)(DWORD_PTR)kCfgGet, 8);
+  int r = CfgProbeWhy(codeRead, code, Rd(kCfgReg, &reg), reg, why, sizeof why);
+  for (int i = 0; r == -3 && i < 60; i++) { Sleep(500); r = CfgProbeWhy(codeRead, code, Rd(kCfgReg, &reg), reg, why, sizeof why); }
+  if (r < 0) { Log("config probe: SKIP %s", why); return; }
   wchar_t local[MAX_PATH] = L"?"; DWORD b = 0;
   if (Rd(reg + 0x2C, &b) && b && Readable(b, 2)) { int i = 0; for (; i < MAX_PATH - 1 && Readable(b + i * 2, 2) && ((const wchar_t*)(DWORD_PTR)b)[i]; i++) local[i] = ((const wchar_t*)(DWORD_PTR)b)[i]; local[i] = 0; }
-  char q[96], d[96], s[96];
-  CfgValue(reg, L"SceneQuadTree", q, sizeof q);
+  char q[96], d[96], s[96]; wchar_t qv[256];
+  const bool qFound = CfgValue(reg, L"SceneQuadTree", q, sizeof q, qv, 256);
   CfgValue(reg, L"InstalledWorldsSubdirName", d, sizeof d);   // Default.ini [Config] only
   CfgValue(reg, L"Stroller_MinimumPathLength", s, sizeof s);  // Sims3.ini [Config] only
-  Log("config probe: [Config] SceneQuadTree %s; Default.ini key InstalledWorldsSubdirName %s; Sims3.ini key Stroller_MinimumPathLength %s; local ini %ls", q, d, s, local);
+  char via[40] = "";
+  if (r == 1) { DWORD to = kCfgGet + 5 + *(const LONG*)(code + 1); _snprintf(via, sizeof via, "; via a hook (jmp 0x%08lX)", to); via[sizeof via - 1] = 0; }
+  Log("config probe: [Config] SceneQuadTree %s; Default.ini key InstalledWorldsSubdirName %s; Sims3.ini key Stroller_MinimumPathLength %s; local ini %ls%s", q, d, s, local, via);
+  if (!qFound) Log("config probe: SKIP missing key: the registry has no [Config] SceneQuadTree (EA keeps its default box)");
+  // The four files 0x58B440 loads: install dir (Bin, the exe's folder [inferred]) and the local ini's folder.
+  wchar_t bin[MAX_PATH] = L"", loc[MAX_PATH] = L"", f[4][MAX_PATH];
+  DWORD n = GetModuleFileNameW(NULL, bin, MAX_PATH); wchar_t* sl = n ? wcsrchr(bin, L'\\') : NULL; if (sl) sl[1] = 0; else bin[0] = 0;
+  if (local[0] != L'?') { wcscpy(loc, local); sl = wcsrchr(loc, L'\\'); if (sl) sl[1] = 0; else loc[0] = 0; }
+  _snwprintf(f[0], MAX_PATH, L"%lsDefault.ini", bin); _snwprintf(f[1], MAX_PATH, L"%ls%ls", loc[0] ? loc : L"", loc[0] ? L"Default.local.ini" : L"");
+  _snwprintf(f[2], MAX_PATH, L"%lsSims3.ini", bin); _snwprintf(f[3], MAX_PATH, L"%ls%ls", loc[0] ? loc : L"", loc[0] ? L"Sims3.local.ini" : L"");
+  for (int i = 0; i < 4; i++) f[i][MAX_PATH - 1] = 0;
+  const wchar_t* files[4] = { f[0], f[1], f[2], f[3] };
+  static char src[2200];
+  CfgSource(files, 4, L"SceneQuadTree", qFound && qv[0] ? qv : NULL, src, sizeof src);
+  Log("config probe: SceneQuadTree %s", src);
 }
+static bool ConfigProbeSelfCheck() {
+  int checks = 0, fails = 0; char why[200], out[2200];
+  auto ck = [&](bool ok, const char* what) { checks++; if (!ok) { fails++; Log("config probe self-check: FAIL %s (%s)", what, out); } };
+  BYTE c[8]; memcpy(c, kCfgGetWant, 8); out[0] = 0;
+  ck(CfgProbeWhy(true, c, true, 0x1000, why, sizeof why) == 0 && !why[0], "EA's bytes, live registry: call");
+  ck(CfgProbeWhy(false, c, true, 0x1000, why, sizeof why) == -1 && strstr(why, "not mapped"), "getter unmapped: image SKIP");
+  c[2] = 0x30; ck(CfgProbeWhy(true, c, true, 0x1000, why, sizeof why) == -1 && strstr(why, "83 EC 30 8B") && strstr(why, "not EA's getter"), "other bytes: image SKIP names them");
+  c[0] = 0xE9; ck(CfgProbeWhy(true, c, true, 0x1000, why, sizeof why) == 1, "jmp hook: called through");
+  ck(CfgProbeWhy(true, c, true, 0, why, sizeof why) == -3 && strstr(why, "null registry"), "hooked, null registry: null SKIP");
+  memcpy(c, kCfgGetWant, 8);
+  ck(CfgProbeWhy(true, c, true, 0, why, sizeof why) == -3 && strstr(why, "null registry") && !strstr(why, "image"), "null registry: own SKIP, not image");
+  ck(CfgProbeWhy(true, c, false, 0, why, sizeof why) == -2 && strstr(why, "not readable"), "registry global unreadable: own SKIP");
+  // Source: four temp ini files in the load order.
+  wchar_t dir[MAX_PATH], f[4][MAX_PATH]; GetTempPathW(MAX_PATH, dir);
+  const wchar_t* nm[4] = { L"atlas-cp-Default.ini", L"atlas-cp-Default.local.ini", L"atlas-cp-Sims3.ini", L"atlas-cp-missing.ini" };
+  for (int i = 0; i < 4; i++) { _snwprintf(f[i], MAX_PATH, L"%ls%ls", dir, nm[i]); f[i][MAX_PATH - 1] = 0; DeleteFileW(f[i]); }
+  WritePrivateProfileStringW(L"Config", L"InstalledWorldsSubdirName", L"InstalledWorlds", f[0]);
+  WritePrivateProfileStringW(L"Options", L"SceneQuadTree", L"1024,512,5", f[1]);
+  WritePrivateProfileStringW(L"Config", L"SceneQuadTree", L"4096,512,7", f[2]);
+  const wchar_t* files[4] = { f[0], f[1], f[2], f[3] };
+  CfgSource(files, 4, L"SceneQuadTree", L"4096,512,7", out, sizeof out);
+  ck(strstr(out, "source ") == out && strstr(out, "atlas-cp-Sims3.ini [Config] (value match)") && !strstr(out, "and "), "value in Sims3.ini [Config]: named as the source");
+  ck(strstr(out, "atlas-cp-Default.ini no key") != NULL, "file without the key: no key");
+  ck(strstr(out, "[Options]=\"1024,512,5\"") != NULL, "key in another section: listed with its section");
+  ck(strstr(out, "atlas-cp-missing.ini not found") != NULL, "missing file: not found");
+  CfgSource(files, 4, L"SceneQuadTree", L"\"4096,512,7\" ", out, sizeof out);
+  ck(strstr(out, "atlas-cp-Sims3.ini [Config] (value match)") != NULL, "quotes and spaces trimmed before the match");
+  CfgSource(files, 4, L"SceneQuadTree", L"8192,512,8", out, sizeof out);
+  ck(strstr(out, "source not one of these ini files") == out, "no file matches the registry value: says so");
+  CfgSource(files, 4, L"SceneQuadTree", NULL, out, sizeof out);
+  ck(strstr(out, "source none (the registry has no [Config] SceneQuadTree)") == out, "registry has no key: source none");
+  WritePrivateProfileStringW(L"Config", L"SceneQuadTree", L"4096,512,7", f[0]);
+  CfgSource(files, 4, L"SceneQuadTree", L"4096,512,7", out, sizeof out);
+  ck(strstr(out, "atlas-cp-Default.ini [Config] and ") && strstr(out, "atlas-cp-Sims3.ini [Config]") && strstr(out, "later one in load order wins"), "two files match: both named");
+  for (int i = 0; i < 4; i++) DeleteFileW(f[i]);
+  out[0] = 0;
+  Log("config probe self-check: %s (%d checks, %d failed)", fails ? "FAIL" : "PASS", checks, fails);
+  return !fails;
+}
+#pragma comment(linker, "/EXPORT:AtlasSelfCheckConfigProbe=_AtlasSelfCheckConfigProbe@16")
+extern "C" void CALLBACK AtlasSelfCheckConfigProbe(HWND, HINSTANCE, LPSTR, int) { ConfigProbeSelfCheck(); }
 
 // Always-on script log: Atlas.AtlasNative::Log (mods/atlas/src/AtlasNative.cs) is registered whenever atlas.asi loads on
 // Steam 1.67, whatever the switches say, so always-on script code (the save bracket) reaches atlas.log with every

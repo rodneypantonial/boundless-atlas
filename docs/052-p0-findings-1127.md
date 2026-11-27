@@ -69,6 +69,34 @@ shows where the registry looks); both found and SceneQuadTree `"4096,512,7"` = t
 (then a hook or the locale is next); SceneQuadTree missing but the Default.ini key found = the job's line did not reach
 the file the game read (write-back or timing). Off by default, test use.
 
+### 3.1 The probe's SKIP on the 8192 rerun (bugfix/atlas-config-probe-1127)
+
+The 8192 rerun logged `scene box: ... 8192 m depth 8, read back ok` and then `config probe: SKIP not the expected game
+image`. That one message covered three different checks, so it could not tell an image mismatch from a null registry.
+
+- **The registry's lifetime [verified, static, dumpbin on the Steam 1.67 copy].**
+  - Only two pieces of code touch `0x11CDD00`: the getter `0x58B880` and the setter `0x58B890`. The setter returns the old value.
+  - The setter is called from two places:
+    - `0x58B597` passes the new registry (0x3C bytes, ctor `0x58D800`). This is in the config init `0x58B440`, which `0xECB600` (app init) calls at `0xECB83D`. That call comes before the scene box site `0xEC9D23` (in `0xEC9CD0`, called at `0xECBC0D` in the same function).
+    - `0x58B3F6` passes 0 and then destroys the old registry. This is in the teardown `0x58B310`, which is reached only from the shutdown `0xEC9B40` (main, `0xECBE0A`) and the app destructor `0xECA300` (`0xECBE13`).
+  - So the registry is live when the probe runs, after the scene quadtree exists. The coordinator's "null registry" reading does not match the code, and the probe needs no setter hook.
+  - What is left: a different prologue at run time (another plugin hooking `0x58C380`, which an on-disk compare cannot see), or a page that cannot be read. Not confirmed until the next run shows which line fires.
+- **Load order [verified].** `0x58B440` loads `<install>Default.ini`, `<local>Default.local.ini`, `<install>Sims3.ini` and `<local>Sims3.local.ini` through `0x58D890`, in that order. Then `0x58CD70(this, "Config", arg)` merges more values (the command line [inferred]). The registry is a hash of sections, and each section is a hash of keys (`0x58BB60` / `0x58BAC0`, value at node `+0x10`). It does not record which file a value came from.
+- **Probe changes.**
+  - Each failure gets its own SKIP line:
+    - `SKIP image: bytes at 0x0058C380 are ..., not EA's getter` (the live bytes are printed);
+    - `SKIP image: getter ... not mapped`;
+    - `SKIP registry global ... not readable`;
+    - `SKIP null registry: [0x011CDD00] is 0 ...`. This one comes only after the probe has waited 30 s for the registry to be set.
+  - A `jmp` hook at the getter's entry is called through, since that is what the game sees. The main line then ends with `; via a hook (jmp 0x...)`.
+  - The main line still starts `config probe: [Config] SceneQuadTree `. After it, when the key is absent, comes `config probe: SKIP missing key: the registry has no [Config] SceneQuadTree`.
+  - Then one new line, `config probe: SceneQuadTree source <file> [Config] (value match); files: <each file> [<section>]="<value>" | no key | not found`.
+    - The probe reads the four files with Win32's ini reader and names the one whose `[Config]` value equals the registry's value. This is a match by value, so it is [inferred per run].
+    - The install directory is taken to be the exe's folder [inferred]. The local folder comes from the registry's `+0x2C` path.
+    - If no file matches, the line says `source not one of these ini files` (the command line, or a patch).
+- **Self-check.** rundll32 `atlas.asi,AtlasSelfCheckConfigProbe`, 15 checks: each SKIP reason, the hook case, and the source naming on temp ini files (key in another section, missing file, quotes trimmed, no match, no key, two matches).
+- **s3 queues.** The regex `^config probe: \[Config\] SceneQuadTree ` still matches the main line. The old `SKIP not the expected game image` noMatch case can stay, or be replaced by the new SKIP texts. A new `^config probe: SceneQuadTree source ` line would let a queue check the supplier. This is for the s3 merger.
+
 ## 4. Rebase self-check: driver test failed in the game, passes offline
 
 `atlas:rebase self-check: FAIL driver: frozen frame with give-backs falls back to the sim thread and ends` in both
