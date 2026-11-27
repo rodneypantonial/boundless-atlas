@@ -34,5 +34,16 @@ namespace Atlas
         {
             return worldMs != 0 && unchecked(nowMs - worldMs) >= kTimeoutMs;
         }
+
+        // One step of a world event handler (docs/052 §4.1). EA calls a world event as one multicast delegate with no try
+        // (SimIFace World.OnWorldLoadFinished), so a handler that throws, or whose method fails to compile, skips every
+        // handler after it. Each step runs through its own delegate inside its own try, so it stops only itself.
+        // Returns null, or the text naming the step and the exception.
+        public delegate void Step();
+        public static string Guard(string what, Step step)
+        {
+            try { step(); return null; }
+            catch (System.Exception e) { return what + " threw " + e.GetType().Name + ": " + e.Message; }
+        }
     }
 }

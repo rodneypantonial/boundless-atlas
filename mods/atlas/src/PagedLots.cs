@@ -108,7 +108,6 @@ namespace Atlas
             World.OnStartupAppEventHandler += delegate { try { OwnReader.Install("startup-app"); } catch (Exception) { } };
             Freeze.Boot();  // [Regions] FreezeLeftBehind (Freeze.cs): swaps go in here, before the game compiles the methods
             try { Oop.Report(false); } catch (Exception) { } // docs/025 D6 (Oop.cs): idle unless [PagedLots] Oop=1; script load reports a pass only
-            SeedSims.Boot();  // [Regions] SeedSims (SeedSims.cs): event handlers only; the switch is read at world load
             FarDesc.Boot();  // [FarDesc] Enable (FarDesc.cs, docs/045): by-id swaps go in here, before the game compiles the methods
             World.OnStartupAppEventHandler += delegate { Freeze.BootLate(); FarDesc.BootLate(); };
             World.OnStartupAppEventHandler += delegate { try { AtlasNative.Pump("startup-app"); } catch (Exception) { } }; // boots waiting for registration (docs/031 §16.2)
@@ -117,10 +116,34 @@ namespace Atlas
             World.OnWorldLoadStartedEventHandler += delegate { try { OwnReader.Install("world-load-started"); } catch (Exception) { } };
             World.OnWorldLoadStartedEventHandler += delegate { Freeze.BootLate(); };
             World.OnWorldLoadStartedEventHandler += delegate { try { AtlasNative.Pump("world-load-started"); } catch (Exception) { } };
-            World.OnWorldLoadFinishedEventHandler += delegate { try { AtlasNative.WorldLoaded(); } catch (Exception) { } }; // in-world wait task and timeout
-            World.OnWorldQuitEventHandler += delegate { try { AtlasNative.WorldQuit(); } catch (Exception) { } };
-            World.OnWorldLoadFinishedEventHandler += delegate { try { Oop.NoticeIfNeeded(); } catch (Exception) { } try { PollTask.Start(); } catch (Exception) { } try { RingsTask.Start(); } catch (Exception) { } try { RebaseTask.Start(); } catch (Exception) { } try { LongRouteTask.Start(); } catch (Exception) { } };
-            World.OnWorldQuitEventHandler += delegate { try { PollTask.Halt(); } catch (Exception) { } try { PagedLots.WorldQuit(); } catch (Exception) { } try { Oop.WorldQuit(); } catch (Exception) { } try { RingsTask.Quit(); } catch (Exception) { } try { RebaseTask.Halt(); } catch (Exception) { } try { LongRouteTask.Halt(); } catch (Exception) { } }; // each runs even if one throws
+            // Each step in its own delegate and try (ReadyCore.Guard, docs/052 §4.1): a step that throws or fails to compile
+            // stops only itself and says so; the task starts come before every other load-finished handler of ours.
+            World.OnWorldLoadFinishedEventHandler += delegate { Step("load", "ready wait", delegate { AtlasNative.WorldLoaded(); }); }; // in-world wait task and timeout
+            World.OnWorldQuitEventHandler += delegate { Step("quit", "ready wait", delegate { AtlasNative.WorldQuit(); }); };
+            World.OnWorldLoadFinishedEventHandler += delegate
+            {
+                Step("load", "oop notice", delegate { Oop.NoticeIfNeeded(); });
+                Step("load", "p1 task", delegate { PollTask.Start(); });
+                Step("load", "rings task", delegate { RingsTask.Start(); });
+                Step("load", "rebase task", delegate { RebaseTask.Start(); });
+                Step("load", "long route task", delegate { LongRouteTask.Start(); });
+            };
+            World.OnWorldQuitEventHandler += delegate
+            {
+                Step("quit", "p1 task", delegate { PollTask.Halt(); });
+                Step("quit", "p1", delegate { PagedLots.WorldQuit(); });
+                Step("quit", "oop", delegate { Oop.WorldQuit(); });
+                Step("quit", "rings task", delegate { RingsTask.Quit(); });
+                Step("quit", "rebase task", delegate { RebaseTask.Halt(); });
+                Step("quit", "long route task", delegate { LongRouteTask.Halt(); });
+            };
+            SeedSims.Boot();  // [Regions] SeedSims (SeedSims.cs): event handlers only; the switch is read at world load. After the task starts above
+        }
+
+        static void Step(string when, string what, ReadyCore.Step step)
+        {
+            string e = ReadyCore.Guard(what, step);
+            if (e != null) try { AtlasNative.Say("atlas: world " + when + ": " + e); } catch (Exception) { }
         }
     }
 
@@ -131,16 +154,25 @@ namespace Atlas
         static PollTask sInstance;
         bool mRunning = true;
 
+        // Why the last Start did not start the task, null once it runs: read back by the harness (PagedLots.State "taskWhy").
+        public static string Why = "not asked yet (world load finished has not run Start)";
+
         public static void Start()
         {
             Halt();
+            Why = "waiting for groups p1 and born (docs/031 §16.2)";
             if (!AtlasNative.Decided("p1", AtlasNative.kP1, Start) || !AtlasNative.Decided("born", AtlasNative.kBorn, Start)) return; // not known yet (docs/031 §16.2)
+            Why = "p1 off: " + AtlasNative.Missing(AtlasNative.kP1);
             if (!AtlasNative.Has(AtlasNative.kP1)) return; // never call a missing internal call (AtlasNative.cs)
-            try { if (Native.Version() <= 0) return; } catch (Exception) { return; }
+            string v = null;
+            try { if (Native.Version() <= 0) v = "native probe version " + Native.Version(); } catch (Exception e) { v = "Native.Version threw " + e.GetType().Name; }
+            if (v != null) { Why = v; AtlasNative.Say("p1: poll task not started: " + v); return; }
             sInstance = new PollTask();
             Simulator.AddObject(sInstance);
-            PagedLots.HookSave();
-            Born.WorldLoaded();
+            Why = null;
+            string e1 = ReadyCore.Guard("HookSave", delegate { PagedLots.HookSave(); }), e2 = ReadyCore.Guard("Born.WorldLoaded", delegate { Born.WorldLoaded(); });
+            if (e1 != null) PagedLots.Say("p1: " + e1);
+            if (e2 != null) PagedLots.Say("p1: " + e2);
             PagedLots.Say("p1: script half ready (" + PagedLots.kScriptBuild + "), native probe version " + Native.Version());
         }
 
@@ -313,6 +345,7 @@ namespace Atlas
             r["result"] = sResult ?? ""; r["command"] = sCommand ?? ""; r["stage"] = sStage; r["damaged"] = sDamaged;
             r["native"] = AtlasNative.Has(AtlasNative.kP1); // the harness waits for true before its first Start (never calls a missing call)
             r["task"] = PollTask.Running; // false: Start only queues; nothing runs the command until the poll task starts (docs/052 §4)
+            r["taskWhy"] = PollTask.Why ?? ""; // why not, "" once it runs (docs/052 §4.1)
             return r;
         }
 

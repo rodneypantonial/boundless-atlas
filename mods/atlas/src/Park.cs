@@ -158,8 +158,8 @@ namespace Atlas
             // without both a park would reach a .sims3
             if (sOn && sBracket != "ok") { sOn = false; Say("atlas:park off: save bracket " + sBracket + ", park commands refused"); }
             Placement.Boot(place);
-            World.OnWorldLoadFinishedEventHandler += delegate { OnLoadFinished(); };
-            World.OnWorldQuitEventHandler += delegate { OnQuit(); };
+            World.OnWorldLoadFinishedEventHandler += delegate { string e = ReadyCore.Guard("park load", delegate { OnLoadFinished(); }); if (e != null) AtlasNative.Say("atlas:park " + e); }; // in a try: docs/052 §4.1
+            World.OnWorldQuitEventHandler += delegate { string e = ReadyCore.Guard("park quit", delegate { OnQuit(); }); if (e != null) AtlasNative.Say("atlas:park " + e); };
             Say("atlas:park " + (sOn ? "on" : "placement only") + " " + kVersion + " (FrozenPark=" + on + ", ParkWaitMin=" + sWaitMin + ", Placement=" + place + ", Verbose=" + verbose + "), hooks " + sHooksOk + "/" + sHooksAll
                 + ", save bracket " + sBracket + " (gate 5, order 15), self-check PASS (" + checks + " checks)");
         }

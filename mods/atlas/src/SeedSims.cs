@@ -71,8 +71,9 @@ namespace Atlas
         // hook-in point (Instantiator): event handlers only, no internal call yet (no race with the native registration)
         public static void Boot()
         {
-            World.OnWorldLoadFinishedEventHandler += delegate { OnLoad(); };
-            World.OnWorldQuitEventHandler += delegate { OnQuit(); };
+            // in a try (ReadyCore.Guard, docs/052 §4.1): a throw here would skip every load-finished handler after it
+            World.OnWorldLoadFinishedEventHandler += delegate { string e = ReadyCore.Guard("seed load", delegate { OnLoad(); }); if (e != null) Say("atlas:seed " + e); };
+            World.OnWorldQuitEventHandler += delegate { string e = ReadyCore.Guard("seed quit", delegate { OnQuit(); }); if (e != null) Say("atlas:seed " + e); };
         }
 
         public static void Say(string line) { if (AtlasNative.Has(AtlasNative.kSeed)) { try { SeedNative.Log(line); } catch (Exception) { } } }

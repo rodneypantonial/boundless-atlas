@@ -128,8 +128,8 @@ namespace Atlas
                 sBracket = SaveBracket.Register("freeze", 20, delegate(string kind, bool travelling) { return Freeze.SaveBeginBoxed(kind); },
                     delegate(object t, string kind, uint r) { Freeze.SaveEndBoxed(t, kind, r); }) ?? "ok";
             }
-            World.OnWorldLoadFinishedEventHandler += delegate { OnLoadFinished(); };
-            World.OnWorldQuitEventHandler += delegate { OnQuit(); };
+            World.OnWorldLoadFinishedEventHandler += delegate { string e = ReadyCore.Guard("freeze load", delegate { OnLoadFinished(); }); if (e != null) AtlasNative.Say("atlas:freeze " + e); }; // in a try: docs/052 §4.1
+            World.OnWorldQuitEventHandler += delegate { string e = ReadyCore.Guard("freeze quit", delegate { OnQuit(); }); if (e != null) AtlasNative.Say("atlas:freeze " + e); };
             Say("atlas:freeze on " + kVersion + " (FreezeLeftBehind=1, Verbose=" + verbose + "), hooks " + sHooksOk + "/" + sHooksAll + ", save bracket " + sBracket
                 + ", self-check " + (checks > 0 ? "PASS (" + checks + " checks)" : "FAIL") + ", fields " + Rows().Count + ", pair fields " + FreezeCore.kPairFields.Length
                 + ", hour-of-day callbacks " + FreezeCore.kHourOfDayCallbacks.Length + ", nraas storyprogression " + (nraas ? "loaded (stand down, no swaps)" : "absent"));

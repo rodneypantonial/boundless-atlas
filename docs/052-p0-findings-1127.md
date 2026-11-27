@@ -127,6 +127,49 @@ passes 5 of 5 on main 0.3.16 (495 checks).
   [inferred: same cause; check: the rerun's `p1: script half ready` line]. Added: `PagedLots.State()["task"]` (poll task
   running), so a job can wait for it instead of timing out on a queued command.
 
+### 4.1 The p0fix rerun: still no poll task, and not the race (bugfix/atlas-p1-task-start-1127)
+
+The p0fix main smoke (asi `7efc781f`, 0.3.16, on-sv, Sunset Valley) refutes I-052-3. `AtlasNative.Groups` read `p1`,
+`born` and `rebase` true with `waiting` 0. So `Decided` had no reason to hold `PollTask.Start`, and with `p1` registered
+`Start` reaches `sInstance` unless `Native.Version()` fails. Even so, `PagedLots.State` read `"native":true,"task":false`
+for 120 s.
+
+`RebaseTask.Start` sits in the same handler and never logged `script half ready (rebase-4)` either. In fact no 11-26/27
+atlas.log has a script half ready line for any task. The one thing those starts share is the load-finished handler
+itself. [Inferred: the handler did not run to its first try.]
+
+- **How EA raises the event [verified, `SimIFace World.OnWorldLoadFinished`].** It calls
+  `sOnWorldLoadFinishedEventHandler(...)` once, as a multicast delegate with no try. A subscriber that throws, or whose
+  anonymous method fails to compile (a `TypeLoadException` or `MissingMethodException` at its JIT), therefore skips
+  every subscriber after it.
+- **The subscribers ahead of ours.**
+  - EA's own handlers, and handlers of mods whose tuning loaded first (NRaas, Ts3Fixes, Ts3Agent, ...).
+  - Ours that were added earlier in `Instantiator`'s static constructor: `SeedSims.Boot`'s `delegate { OnLoad(); }`,
+    and `Freeze.Boot`, `Park.Boot` and `FarDesc.Boot` when on. None of them had a try.
+- **Which one threw is not known.** The game log has no exception line for it. This is why the fix also names every
+  failure from now on.
+- **0.3.19 has the same path.** The `PagedLots.cs` handler, `SeedSims.Boot` and the unguarded `OnLoadFinished`
+  subscriptions are unchanged on main `91f004e`.
+- **Fix (script half only; atlas.asi unchanged).**
+  - New `ReadyCore.Guard(what, step)` runs each step through its own delegate inside its own try. It returns the step's
+    name and the exception, so a step that throws or fails to compile stops only itself.
+  - In `Instantiator`, the load-finished and quit handlers run each step through `Guard`: the ready wait, the oop
+    notice, and the p1, rings, rebase and long route tasks. A failure logs
+    `atlas: world load: <step> threw <type>: <message>`.
+  - `SeedSims.Boot` now subscribes after those handlers. Its handlers, and the `OnLoadFinished` / `OnQuit` handlers of
+    Freeze, Park and FarDesc, run through `Guard`, so ours can no longer skip the task starts.
+  - `PollTask.Start` records why it did not start: waiting for groups, p1 off with `Missing`, or the native version.
+    The native-version case also logs `p1: poll task not started: ...`.
+  - `HookSave` and `Born.WorldLoaded` run under `Guard` after the task is added, so a throw there no longer hides the
+    `script half ready` line.
+  - `PagedLots.State()` gains `"taskWhy"`: `"not asked yet ..."` means the handler never ran `Start`, which points to
+    a handler of another mod ahead of ours. It is `""` once the task runs.
+- **Not covered.** A handler of another mod that throws before ours still skips ours. `taskWhy` = `not asked yet` shows
+  that case, and the next step would be to start the task from a second event.
+- **Self-check.** `tools/selftest/ready` (66 checks) gains Guard checks: a step that returns, a throwing step named with
+  its exception, a null step, and EA's multicast shape, where a guarded throwing handler ahead of the p1 start no longer
+  skips it.
+
 ## 5. Strip world: the wide paint reader is not on its load path
 
 `atlas-8192-load-strip-8192`: all 7 PaintIndex sites installed, then `paint wide tiles read 0 (largest index 0), read
@@ -156,5 +199,6 @@ fails 0` in 2 min of poses. The thin grow-paint job of the same queue (`atlas-81
 | V-052-3 | Config files: Default.ini, Default.local.ini, Sims3.ini, Sims3.local.ini, then the command line | `0x58B440` | verified |
 | I-052-1 | The game's config registry did not hold a parsable `SceneQuadTree` | default tree logged | inferred; check: ConfigProbe line |
 | I-052-2 | Rebase driver check failed from a late fake main thread at startup; the driver's pre-write rule now tells a late first slice (`FirstSliceMs`) from a frozen thread | timing path, offline pass, driver self-checks k3/k4 | inferred; check: smoke rerun |
-| I-052-3 | `inspect` hung because PollTask never started (startup race) | no "script half ready" line | inferred; check: smoke rerun |
+| I-052-3 | `inspect` hung because PollTask never started (startup race) | no "script half ready" line | refuted by the p0fix rerun (groups registered, waiting 0, task false); see §4.1 |
+| I-052-4 | The load-finished handler that starts PollTask and RebaseTask did not run to its start (a subscriber ahead of it threw, or the handler failed to compile) | EA multicast without try; no task line of any kind; Groups p1/born true | inferred; check: next smoke shows `p1: script half ready`, an `atlas: world load:` line, or `taskWhy` |
 | V-052-4 | v11+ worlds with the 4 m grid skip the legacy paint reader at load | `0xC2EF4A`, `0xC2C4D0`, strip/thinG files and logs | verified |

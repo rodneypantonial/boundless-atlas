@@ -165,8 +165,8 @@ namespace Atlas
             // a load without a quit: the old world's index and key go first, so an inline load (LookupGate lets a load
             // through) never brings a group of the last world into this one (the store stays closed until Begin)
             World.OnWorldLoadStartedEventHandler += delegate { sLoading = true; IndexReset(); sKey = null; };
-            World.OnWorldLoadFinishedEventHandler += delegate { OnLoadFinished(); };
-            World.OnWorldQuitEventHandler += delegate { OnQuit(); };
+            World.OnWorldLoadFinishedEventHandler += delegate { string e = ReadyCore.Guard("fd load", delegate { OnLoadFinished(); }); if (e != null) AtlasNative.Say("atlas:fd " + e); }; // in a try: docs/052 §4.1
+            World.OnWorldQuitEventHandler += delegate { string e = ReadyCore.Guard("fd quit", delegate { OnQuit(); }); if (e != null) AtlasNative.Say("atlas:fd " + e); };
             Say("atlas:fd on " + kVersion + " (Enable=" + sEnable + " " + Mode() + ", Verbose=" + sVerbose + ", MaxGroupSims=" + sMaxGroup + ", MovesPerTick=" + sPerTick
                 + "), native " + SafeSwitch("Version") + ", self-check " + (sSelfCheck > 0 ? "PASS (" + sSelfCheck + " checks)" : "FAIL") + ", hooks " + sHooksOk + "/" + sHooksAll
                 + ", pick sites " + (kPickSites.Length - Unhooked()) + "/" + kPickSites.Length + " hooked, save bracket " + sBracket

@@ -35,6 +35,18 @@ static class ReadyTest
         Check(!ReadyCore.TimedOut(1000, 1000 + ReadyCore.kTimeoutMs - 1), "in world, before the timeout");
         Check(ReadyCore.TimedOut(1000, 1000 + ReadyCore.kTimeoutMs), "in world, at the timeout");
         Check(ReadyCore.TimedOut(int.MaxValue - 10, unchecked(int.MaxValue - 10 + ReadyCore.kTimeoutMs)), "timeout across the TickCount wrap");
+
+        // Guard (docs/052 §4.1): world event steps run one by one; a throwing step stops only itself and is named.
+        int ran = 0;
+        Check(ReadyCore.Guard("ok", delegate { ran++; }) == null && ran == 1, "a step that returns: null, ran once");
+        string gs = ReadyCore.Guard("seed load", delegate { throw new InvalidOperationException("boom"); });
+        Check(gs == "seed load threw InvalidOperationException: boom", "a throwing step: named with the exception (" + gs + ")");
+        Check(ReadyCore.Guard("null step", null) != null, "a null step is caught too");
+        EventHandler multi = null; // EA's shape: one multicast, no try (World.OnWorldLoadFinished)
+        multi += delegate { ReadyCore.Guard("early", delegate { throw new TypeLoadException("missing"); }); };
+        multi += delegate { ReadyCore.Guard("p1 task", delegate { ran++; }); };
+        try { multi(null, EventArgs.Empty); } catch (Exception) { ran = -100; }
+        Check(ran == 2, "an earlier guarded handler that throws does not skip the p1 task start after it");
         Console.WriteLine("ready selftest: " + (sFails == 0 ? "PASS" : "FAIL") + " (" + sChecks + " checks, " + sFails + " failed)");
         return sFails == 0 ? 0 : 1;
     }
