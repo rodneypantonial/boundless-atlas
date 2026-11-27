@@ -306,6 +306,12 @@ namespace Atlas
         static bool InBox(float[] b, float x, float z) { return x >= b[0] && x < b[1] && z >= b[2] && z < b[3]; }
         // the dropped column: in the window now, out of it after the slide
         static bool Dropped(float[] b, Vector3 p, int dx, int dz) { return InBox(b, p.x, p.z) && !InBox(b, p.x + dx, p.z + dz); }
+        // HB-4 (docs/057): a point is live when no rebase window is set or it lies in the window; unreadable = not live
+        internal static bool LivePoint(float x, float z)
+        {
+            if (!AtlasNative.Has(AtlasNative.kRebase)) return true;   // no rebase: no window, every point live
+            try { float[] b = Box(); if (!(b[1] > b[0]) || !(b[3] > b[2])) return true; return InBox(b, x, z); } catch (Exception) { return false; }
+        }
 
         // household, selected and unknown-scope Sims count as household (sims3-modernization PlayerSims.cs rule, no lift)
         internal static bool HouseholdScope(Sim s) { return Scope.HouseholdExempt(s); }   // the shared predicate (AtlasNative.cs); LongRoute.cs too (G-654)
@@ -318,18 +324,31 @@ namespace Atlas
             try { pv = Native.Version(); } catch (Exception) { pv = 0; }
             if (pv <= 0) { Say("hub: slide check: paging off ([PagedLots] Probe=0 or the probe absent)"); return "paging-off"; }
             float[] b = Box();
-            int simsIn = 0, hhIn = 0; string first = null;
+            int simsIn = 0, hhIn = 0, posUnknown = 0; string first = null;
             foreach (Sim s in Sims3.Gameplay.Queries.GetObjects<Sim>())
             {
                 if (s == null) continue;
-                Vector3 p;
-                try { p = s.Position; } catch (Exception) { continue; }
-                if (!Dropped(b, p, dx, dz)) continue;
+                Vector3 p = Vector3.Zero; bool ok = true, d = false;
+                try
+                {
+                    p = s.Position;
+                    // HB-0 (docs/057): a Sim on a houseboat stands in EA's strip; its boat may be in the column
+                    d = Dropped(b, p, dx, dz) || HouseboatGuard.Any(s, delegate(float x, float z) { return Dropped(b, new Vector3(x, 0f, z), dx, dz); });
+                }
+                catch (Exception) { ok = false; }
+                int k = HouseboatCore.SlideSim(ok, d && HouseholdScope(s), d);   // a throw is unknown scope: never skipped
+                if (k == HouseboatCore.kUnknown) { posUnknown++; HouseboatGuard.CountPosUnknown(); continue; }
+                if (k == HouseboatCore.kSkip) continue;
                 simsIn++;
-                if (HouseholdScope(s)) { hhIn++; if (first == null) first = SafeName(s) + " at (" + p.x + ", " + p.z + ")"; }
+                if (k == HouseboatCore.kHouseholdIn) { hhIn++; if (first == null) first = SafeName(s) + " at (" + p.x + ", " + p.z + ")"; }
             }
-            Say("hub: slide check: window x [" + b[0] + ", " + b[1] + ") z [" + b[2] + ", " + b[3] + "), Sims in the dropped column " + simsIn + " (household scope " + hhIn + "), paging on");
-            if (hhIn > 0) return "household-in-dropped-column: " + hhIn + " household, selected or unknown-scope Sims, first " + first;
+            Say("hub: slide check: window x [" + b[0] + ", " + b[1] + ") z [" + b[2] + ", " + b[3] + "), Sims in the dropped column " + simsIn + " (household scope " + hhIn + "), position unreadable " + posUnknown + ", paging on");
+            string simWhy = HouseboatCore.SlideSims(hhIn, posUnknown, first);
+            if (simWhy != null) return simWhy;
+            int hulls, hullsIn;   // HB-1 (docs/057): hulls are objects, not Sims; scope from their lot, driver and Sims on board
+            string boat = HouseboatGuard.HullRefusal(delegate(float x, float z) { return Dropped(b, new Vector3(x, 0f, z), dx, dz); }, out hulls, out hullsIn);
+            if (hulls > 0) Say("hub: slide check: houseboat hulls " + hulls + ", in the dropped column " + hullsIn);
+            if (boat != null) return boat;
             return RebaseNative.Window(8) != 0.0f ? LeavingLots(b, dx, dz, page) : null;
         }
 
@@ -636,7 +655,7 @@ namespace Atlas
                     if (s == null || !HouseholdScope(s)) continue;
                     roots.Add(s);
                     Vector3 p; try { p = s.Position; } catch (Exception) { hh++; continue; }
-                    if (Dropped(b, p, dx, dz)) hh++;
+                    if (Dropped(b, p, dx, dz) || HouseboatGuard.Any(s, delegate(float x, float z) { return Dropped(b, new Vector3(x, 0f, z), dx, dz); })) hh++;  // HB-0
                 }
                 RebaseWalk w = new RebaseWalk();
                 w.X0 = b[0]; w.X1 = b[1]; w.Z0 = b[2]; w.Z1 = b[3]; w.Dx = dx; w.Dz = dz; w.Mode = 0; w.MaxDepth = 3;

@@ -132,6 +132,9 @@ namespace Atlas
             PredictCore.Viewer v = new PredictCore.Viewer();
             v.Id = ViewerId(sim.ObjectId.Value); v.Kind = kind;
             Vector3 p = sim.Position; v.X = p.x; v.Z = p.z;
+            List<Vector3> shown = new List<Vector3>();   // HB-0 (docs/057): a Sim on a houseboat views from its boat, not EA's strip
+            HouseboatGuard.AddShown(sim, shown);
+            if (shown.Count > 0) { v.X = shown[0].x; v.Z = shown[0].z; }
             float speed = sim.Parent is Vehicle ? PredictCore.kCar : PredictCore.kWalk;
             ulong routeEnd = 0;
             try
@@ -209,7 +212,7 @@ namespace Atlas
                              : sim.Household == hh ? PredictCore.kHousehold : -1;
                     if (kind < 0) continue;
                     seen[sim.ObjectId.Value] = true;
-                    AddSim(sim, kind, born);
+                    try { AddSim(sim, kind, born); } catch (Exception) { HouseboatGuard.CountPosUnknown(); }  // one unreadable viewer no longer drops the tick; the reactive path (Born) still pages in on a throw
                 }
                 List<ulong> gone = new List<ulong>();
                 foreach (ulong oid in sViewerIds.Keys()) if (!seen.ContainsKey(oid)) gone.Add(oid);

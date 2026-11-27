@@ -133,6 +133,8 @@ namespace Atlas
                 Step("load", "rebase task", delegate { RebaseTask.Start(); });
                 Step("load", "long route task", delegate { LongRouteTask.Start(); });
             };
+            World.OnWorldLoadFinishedEventHandler += delegate { Step("load", "houseboat", delegate { HouseboatGuard.OnLoadFinished(); }); };  // docs/057 HB-0..HB-2 switch and strip line
+            World.OnWorldQuitEventHandler += delegate { Step("quit", "houseboat", delegate { HouseboatGuard.WorldQuit(); }); };  // docs/057: drop the last boat points
             World.OnWorldQuitEventHandler += delegate
             {
                 Step("quit", "p1 task", delegate { PollTask.Halt(); });
@@ -649,7 +651,7 @@ namespace Atlas
                 if (lot.GetSimsCount() != 0) return "a Sim is on the lot";
                 if (!s.HouseComplete) return "household reference walk incomplete (unknown scope)";
                 if (s.HouseLots.ContainsKey(lot)) return "the household refers to an object on the lot";
-                foreach (Sim sim in s.Hh.AllActors) if (sim != null && Dist(sim.Position, lot) < s.Far) return "nearer than " + s.Far + " m to a household Sim";
+                foreach (Sim sim in s.Hh.AllActors) if (sim != null && (Dist(sim.Position, lot) < s.Far || HouseboatGuard.Near(sim, lot, s.Far))) return "nearer than " + s.Far + " m to a household Sim";
                 if (Dist(CameraController.GetTarget(), lot) < s.Far) return "nearer than " + s.Far + " m to the camera";
                 foreach (Sim sim in s.Sims)
                 {
@@ -658,7 +660,7 @@ namespace Atlas
                 }
                 // routing: only Sims going to or through this lot block it
                 if (s.RouteLots.ContainsKey(lot)) return "a routing Sim refers to the lot";
-                foreach (Sim sim in s.Routing) if (Dist(sim.Position, lot) < s.Far) return "a Sim is routing within " + s.Far + " m";
+                foreach (Sim sim in s.Routing) if (Dist(sim.Position, lot) < s.Far || HouseboatGuard.Near(sim, lot, s.Far)) return "a Sim is routing within " + s.Far + " m";
                 if (!s.RouteComplete && s.Routing.Count > 0) return "routing reference walk incomplete (unknown scope)";
                 List<ulong> ids = new List<ulong>();
                 int n = Native.LotCount(lot.LotId);
@@ -1154,7 +1156,7 @@ namespace Atlas
                 if (sim == null || sim.HasBeenDestroyed) continue;
                 bool watched = sim == selected || sim.SimDescription == null || sim.Household == null || sim.Household == hh;
                 if (!watched) continue;
-                if (Dist(sim.Position, lot) < far) return "household or unknown Sim 0x" + sim.ObjectId.Value.ToString("X16") + " within " + far + " m";
+                if (Dist(sim.Position, lot) < far || HouseboatGuard.Near(sim, lot, far)) return "household or unknown Sim 0x" + sim.ObjectId.Value.ToString("X16") + " within " + far + " m";
                 string why = SimRefers(sim, lot);
                 if (why != null) return "household or unknown Sim 0x" + sim.ObjectId.Value.ToString("X16") + ": " + why;
             }
