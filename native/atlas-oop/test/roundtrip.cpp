@@ -35,6 +35,10 @@ bool AtlasOopPagingStopped(bool out);
 void AtlasOopWorldQuit();
 void AtlasOopLotDropped(u64 lot);
 void AtlasOopLotLive(u64 lot);
+// oop.cpp's world quit also tells the pagers (terrainpager.cpp, paintpager.cpp, heightpager.cpp); not linked here
+void AtlasTilePagerWorldQuit() {}
+void AtlasPaintPagerWorldQuit() {}
+void AtlasHeightPagerWorldQuit() {}
 void AtlasOopTestGuards(const volatile DWORD* routingWorld, const volatile DWORD* worldManager);
 int AtlasOopSaveOk(int needsPageCopies);
 int AtlasOopStatus();
@@ -135,7 +139,7 @@ int wmain(int argc, wchar_t** argv) {
 
   if (mode == L"off") {
     CHECK(AtlasOopState() == 0 && g_patches == 0 && AtlasOopWaitVerdict(100) == 0 && AtlasOopPageGate(1, 1) == 0 && !AtlasOopPagingStopped(true) && !AtlasOopPagingStopped(false) && AtlasOopSaveOk(1) == 0);
-    CHECK(Has(ReadLog(logPath), "atlas:oop start: client 1, Oop=0 OopVerbose=0"));
+    CHECK(Has(ReadLog(logPath), "atlas:oop start: client 3, Oop=0 OopVerbose=0"));
   } else if (mode != L"full") {
     const int want = mode == L"noapex" ? 1 : mode == L"noplugin" ? 3 : mode == L"badhash" ? 4 : mode == L"nots3native" ? 5 : 6;
     const int st = WaitState(1, 30000);
@@ -244,12 +248,12 @@ int wmain(int argc, wchar_t** argv) {
     CHECK(strstr(AtlasOopNotice(), "Region streaming stopped") == AtlasOopNotice());
     Sleep(200);  // the host-loss lines follow the state change
     const std::string log = ReadLog(logPath);
-    CHECK(Has(log, "atlas:oop start: client 1, Oop=1 OopVerbose=1") && Has(log, "D1 pass") && Has(log, "D2 pass") && Has(log, "D3 pass: plugin ATLS service 16"));
+    CHECK(Has(log, "atlas:oop start: client 3, Oop=1 OopVerbose=1") && Has(log, "D1 pass") && Has(log, "D2 pass") && Has(log, "D3 pass: plugin ATLS service 16"));
     CHECK(Has(log, "verdict: D1-D7 pass, service 16") && Has(log, "armed: service 16, D1-D8 pass on the sim thread (world load start 1, world quits 0; routing world 0x0BADF00D, world manager 0x12345678); patches now"));
     CHECK(Has(log, "world quit: 3 verify slots reset") && Has(log, "world quit: the store's cache was cleared") && Has(log, "page-out refused: gate"));
     CHECK(Has(log, "(lot releases 1 forgets 2 queue full 0)"));
     CHECK(Has(log, "D1 pass") && Has(log, "D7 pass") && Has(log, "D4 pass: Hello match") && Has(log, "D5 pass") && Has(log, "D6 pass") && Has(log, "atlas:oop armed"));
-    CHECK(Has(log, "atlas:oop-host atlas-oop plugin 1 loaded") && Has(log, "atlas:oop-host hello: ") && Has(log, ": match, link stamp 0x52DEC247, verbose 1"));
+    CHECK(Has(log, "atlas:oop-host atlas-oop plugin 3 loaded") && Has(log, "atlas:oop-host hello: ") && Has(log, ": match, link stamp 0x52DEC247, verbose 1"));
     CHECK(Has(log, "atlas:oop verify bad: lot 0x00000000000B0002 gen 1: length or crc") && Has(log, "atlas:oop-host verify bad: lot 0x00000000000B0002"));
     CHECK(Has(log, "atlas:oop verify good: lot 0x00000000000B0001") && Has(log, "gen 1: verify pending")); // the B0009 line may be rate-limited (first 5 refusals per key, poll count varies)
     CHECK(Has(log, "summary (status)") && Has(log, "atlas:oop host lost: ended") && Has(log, "summary (host lost)"));
