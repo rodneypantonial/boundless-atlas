@@ -3282,3 +3282,11 @@ RB-2 static pass (§8.7.8): capstone on `0x6646F0`, `0x80E0E0`, `0x80E570`, `0x8
 pond, camera, effect, body and floor-manager reads by capstone over the linear disassembly (two helper agents),
 with the local script decompile for `VisualEffect` and `PondInfo`. Claim ids that were used twice in §13 were
 renumbered in this pass, the later row of each pair: the RB-1 rows V-022-10..12 are now V-022-27..29; the RB-0 rows V-022-8..14 are now V-022-30..36; the RB-0 rows I-022-10 / 11 are now I-022-24 / 25. No hook site is proposed.
+
+**§7.4 G shape fix (2026-11-27, branch `bugfix/gridkeys-shape-1127`).** The two shoreline rows of `kShapeGrid` named
+`0x66F8E4` and `0x66F8F0` but held the bytes that start at `0x66F8E2` (`mov [esp+0x10], edx; lea ebp, [edx+0x30]; je`)
+and `0x66F8ED` (a 3-byte `lea ecx, [ecx]` alignment nop, then the loop head `cmp [eax+0x10], ecx` at `0x66F8F0`), so the
+G check read 3/5 and `GridKeys=1` never took effect on Steam [verified: capstone on the 1.67 image; `G map sites 3/5` in
+the 11-27 main smoke atlas.log]. Rows now: `0x66F8E2` (9 bytes, unchanged) and `0x66F8F0` (10 bytes, from the loop head).
+`node tools/shape-rows-check.ts` checks every Steam shape row of native/atlas against TS3W.exe (173 rows, 0 off; the old
+rows fail it). Every queue run with `GridKeys=1` before this fix ran with G off (`R-8 off ... (G shape bad)`).
