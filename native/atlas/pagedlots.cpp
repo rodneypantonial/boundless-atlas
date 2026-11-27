@@ -769,6 +769,8 @@ bool AtlasBornBusy() { return g_bornReq != 0; }
 
 static int __cdecl IcVersion() { return P1_VERSION; }
 static int __cdecl IcFarM() { return g_farM; }
+static int g_lotRect;   // [PagedLots] LotRect (docs/058 G-666): the script's PagedLots.Dist measures to the lot rectangle
+static int __cdecl IcLotRect() { return g_lotRect; }
 static void __cdecl IcLog(const void* line) { char s[1024]; Str(line, s, sizeof s); Log("%s", s); }
 static u64 g_pollArg;
 static int __cdecl IcPoll() {
@@ -829,7 +831,8 @@ static DWORD WINAPI Boot(LPVOID) {
   wchar_t ini[MAX_PATH]; _snwprintf(ini, MAX_PATH, L"%satlas.ini", g_dir); ini[MAX_PATH - 1] = 0;
   int probe = (int)GetPrivateProfileIntW(L"PagedLots", L"Probe", 0, ini);
   g_farM = (int)GetPrivateProfileIntW(L"PagedLots", L"FarM", 250, ini);
-  if (g_farM < 150) g_farM = 150;                            // measured to the lot centre: stays well past a lot's half diagonal
+  if (g_farM < 150) g_farM = 150;                            // measured to the lot corner (or rectangle, LotRect=1): stays well past a lot's diagonal
+  g_lotRect = (int)GetPrivateProfileIntW(L"PagedLots", L"LotRect", 0, ini) == 1;
   if (probe != 1) { Log("paged lots: off (Probe=%d)", probe); return 0; }
   const BYTE* img = (const BYTE*)GetModuleHandleA(NULL);
   const BYTE* nt = img + *(const LONG*)(img + 0x3C);
@@ -843,7 +846,7 @@ static DWORD WINAPI Boot(LPVOID) {
     { "Atlas.Native::PollArg", (const void*)IcPollArg }, { "Atlas.Native::LotCount", (const void*)IcLotCount }, { "Atlas.Native::LotObject", (const void*)IcLotObject },
     { "Atlas.Native::Inspect", (const void*)IcInspect }, { "Atlas.Native::OutBegin", (const void*)IcOutBegin }, { "Atlas.Native::OutWrite", (const void*)IcOutWrite },
     { "Atlas.Native::PageOk", (const void*)IcPageOk }, { "Atlas.Native::In", (const void*)IcIn }, { "Atlas.Native::Last", (const void*)IcLast },
-    { "Atlas.Native::FarM", (const void*)IcFarM }, { "Atlas.Native::Clean", (const void*)IcClean },
+    { "Atlas.Native::FarM", (const void*)IcFarM }, { "Atlas.Native::Clean", (const void*)IcClean }, { "Atlas.Native::LotRect", (const void*)IcLotRect },
     { "Atlas.Native::Imposter", (const void*)IcImposter }, { "Atlas.Native::Mem", (const void*)IcMem },
     { "Atlas.Native::Micros", (const void*)IcMicros },
     { "Atlas.Native::LoadABegin", (const void*)IcLoadABegin }, { "Atlas.Native::LoadAStep", (const void*)IcLoadAStep },
@@ -874,6 +877,7 @@ static DWORD WINAPI Boot(LPVOID) {
     { "Atlas.Native::StreamQuit", (const void*)IcStreamQuit }, { "Atlas.Native::StreamHeadroom", (const void*)IcStreamHeadroom } };
   AtlasIcallsAdd(kIcGroupStream, "stream", kStreamIcs, (int)(sizeof kStreamIcs / sizeof kStreamIcs[0]));  // false: its line says why; P1 stays on
   Log("paged lots: probe on (Probe=1, FarM=%d), %d internal calls registered, command file atlas-cmd.txt next to the asi", g_farM, (int)(sizeof kIcs / sizeof kIcs[0]));
+  Log("paged lots: LotRect=%d (docs/058 G-666: distance to the lot rectangle)", g_lotRect);
   wcscpy(g_laIni, ini);
   AtlasPatchRegister("loader-a", LoaderAInstall);
   AtlasPatchRegister("born", BornInstall);

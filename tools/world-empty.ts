@@ -23,7 +23,7 @@
 // can be named, docs/008 B2), the road resource and every other resource byte for byte.
 // --thin: the fallback world when an empty one cannot be loaded (docs/010): the template keeps its lots, its terrain and its
 //   waypoints in the origin quadrant; the grown area is flat and empty. Rules checked: sizes, origin, waypoints only in
-//   chunks up to index 16,383.
+//   chunks up to index 16,383. No lot footprint may cross a 2048 m region seam (G-663, the split's lotRegion rule).
 // --grow-paint: the paint data grows with the world (without it the output is what this tool always wrote):
 //   0x9063660D gets one cell record per new 256 m cell (docs/017 §2.4), so the game's terrain cell table has no null entry;
 //   0x3D8632D0 / 0x05DA8AF6 are re-written at the world size, template tiles in the origin corner, the new cells' layer
@@ -32,6 +32,7 @@
 //   Reads paint headers of version 11 (EA worlds) and 12 (CAW worlds).
 // --strip: the routing test world of docs/010 J3 = --thin --uniform-grid --grow-paint, checked with the strip rules: a lot
 //   and waypoints above chunk 16,383 (the 14-bit portal reference, atlas.asi [World8192] Routing=1), none in chunk 65,535.
+//   A lot counts by its rotated footprint box (lotBox), not its corner (G-663).
 //   The template must already have a lot past z = 2048 m, so a 4096 m CAW world grown to 8192 m.
 // --strip-lots: removes every resource whose instance is the id of a lot record (0xD063545B) first.
 // Refuses: a template with lot records (without --strip-lots), a template whose origin is not (0, 0), sizes over 8192 m
@@ -46,7 +47,8 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { checkWtxt, growBlend, growWtxt, parseBlend, parseLot, tagWide, writeBlend } from './world-stitch.ts';
+import { checkWtxt, growBlend, growWtxt, parseBlend, parseLot, tagWide, writeBlend, type Lot } from './world-stitch.ts';
+import { GRID_M, lotBox, lotRegion } from './world-regions.ts';
 
 const S3M = resolve(process.env.S3M_ROOT ?? join(import.meta.dirname, '..', '..', 'sims-3-modernization'));
 const load = (f: string) => import(pathToFileURL(join(S3M, 'tools', f)).href);
@@ -133,11 +135,10 @@ export function check(pkg: Buffer, size: number, thin = false, o: { paint?: bool
   if (o.strip) {
     if (top <= 16383) bad.push(`R has no waypoint above chunk 16,383 (top ${top})`);
     if (d.chunks[65535]?.length) bad.push('R has waypoints in chunk 65,535 (the 0xFFFF marker)');
-    const high = w.res.filter((x: any) => x.type === LOT).filter((x: any) => { try { const l = parseLot(w.body(x)); return Math.floor(l.z / CHUNK) * d.w + Math.floor(l.x / CHUNK) > 16383; } catch { return false; } }).length;
-    if (!high) bad.push('no lot above chunk 16,383');
   } else if (thin ? top > 16383 : wps) bad.push(thin ? `R has waypoints in chunk ${top}, above 16,383` : `R has ${wps} waypoints, want 0`);
   const lots = w.res.filter((x: any) => x.type === LOT).length;
   if (lots && !thin) bad.push(`${lots} lot records`);
+  if (thin) bad.push(...lotRules(w.res.filter((x: any) => x.type === LOT).flatMap((x: any) => { try { return [parseLot(w.body(x))]; } catch { return []; } }), d.w, !!o.strip));
   if (o.paint || o.strip) {
     try { bad.push(...checkWtxt(wt)); } catch (e) { bad.push((e as Error).message); }
     const bm = b(T.blend), T2 = size / 16;
@@ -179,6 +180,21 @@ export function seaWarnings(pkg: Buffer): string[] {
   const layer = w.get(T.layer), b = layer && (w.body(layer) as Buffer); if (!b) return [];
   const size = Math.max(b.readUInt32LE(10), b.readUInt32LE(14)), top = size + 4000;
   return top >= 8191.5 ? [`sea outside short range: world ${size} m, ${size >= 8191.5 ? 'main tiles reach ' + size + ' m and ' : ''}horizon tiles reach ${top} m (4000 m past the edge), past 8191.5 m their surface vertices wrap (G-681)`] : [];
+}
+
+// G-663 (docs/058 §1 row 27): lots by their rotated footprint box (lotBox), not by the corner they grow from. A lot counts
+// as above chunk 16,383 when the highest routing chunk its footprint touches is (strip rule), and no lot may cross a
+// region seam (GRID_M, the split's lotRegion rule). Unreadable lot records are skipped, as before.
+export function lotRules(lots: Lot[], chunksW: number, strip: boolean, grid = GRID_M): string[] {
+  const bad: string[] = [], E = 1e-3;
+  let high = 0;
+  for (const l of lots) {
+    const [, x1, , z1] = lotBox(l);
+    if (Math.floor((z1 - E) / CHUNK) * chunksW + Math.floor((x1 - E) / CHUNK) > 16383) high++;
+    try { lotRegion(l, grid); } catch (e) { bad.push(`${(e as Error).message} (region seam at ${grid} m)`); }
+  }
+  if (strip && !high) bad.push('no lot above chunk 16,383');
+  return bad;
 }
 
 function selfCheck() {
@@ -247,6 +263,17 @@ function selfCheck() {
     assert.deepEqual([pk.w, [...pk.layers[0]]], [1024, [[5, 128]]], 'mask grown, not filled');
     assert.deepEqual(check(build(tpl2, 1024, 75, [], false, false, false, true).out, 1024, false, { strip: true }).filter(l => /16,383/.test(l)).length, 2, 'strip rules: a small world has no waypoint and no lot above chunk 16,383');
     assert.throws(() => build(tpl, 1024, 75, [], false, false, false, true), /paint header/, 'a template without a version 12 paint header is refused'); }
+  { // G-663: lots by the footprint box. lot(x, z, rot, sx, sz); the corner is the point the rectangle grows from
+    const lot = (name: string, x: number, z: number, rot: number, sx: number, sz: number): Lot => ({ name, x, y: 0, z, rot, sx, sz });
+    const up = lot('up', 100, 2040, 0, 20, 64);   // corner in chunk row 63 (index <= 16,383), far edge z 2104 in row 65
+    assert.ok(!lotRules([up], 256, true, 8192).some(l => /16,383/.test(l)), 'footprint reaching above chunk 16,383 counts (the corner alone does not)');
+    assert.ok(lotRules([lot('low', 100, 100, 0, 20, 20)], 256, true, 8192).some(l => /no lot above chunk 16,383/.test(l)), 'a low lot does not count');
+    assert.ok(lotRules([up], 256, true).some(l => /crosses a seam/.test(l)), 'the same lot crosses the 2048 m region seam');
+    assert.deepEqual(lotRules([lot('touch', 2008, 100, 0, 40, 20)], 64, false), [], 'touching a region seam is allowed');
+    assert.ok(lotRules([lot('over', 2030, 100, 0, 40, 20)], 64, false).some(l => /"over".*crosses a seam/.test(l)), 'a lot over x 2048 is refused');
+    assert.ok(lotRules([lot('turned', 2000, 500, Math.PI / 4, 64, 64)], 64, false).some(l => /"turned".*crosses a seam/.test(l)), 'a turned lot whose corner is inside but whose footprint is over the seam is refused');
+    assert.deepEqual(lotRules([lot('flip', 2047, 100, Math.PI, 20, 20)], 64, false), [], 'rotation pi: the corner is the max point, footprint x 2027..2047 stays');
+    assert.ok(lotRules([lot('flipz', 100, 2050, Math.PI / 2, 10, 20)], 64, false).some(l => /"flipz".*crosses a seam/.test(l)), 'rotation pi/2: footprint z 2040..2050 from a corner past the seam is refused'); }
   const stripped = wg.readWorld(build(withLot, 512, 75, [], true).out);
   assert.deepEqual(stripped.res.filter((r: any) => r.type === 0x77 || r.type === LOT).map((r: any) => r.instance), [6n], 'lot 5 and its resource gone, instance 6 kept');
   { const pond = (x1: number, z1: number, inst: bigint) => { const b = Buffer.alloc(0x1e); b.writeUInt16LE(5, 0); [100, 100, x1, z1].forEach((v, i) => b.writeInt32LE(v, 6 + 4 * i)); b.writeFloatLE(150, 0x16); b.writeFloatLE(150, 0x1a); return { type: T_POND, group: 0, instance: inst, data: b }; };
