@@ -1,0 +1,123 @@
+# 052. P0 findings of 2026-11-27: scene quadtree box, rebase driver self-check, strip-world paint (2026-11-27)
+
+Three bugs from the game runs of 2026-11-27 (s3 queues `atlas-p0-load-rerun3-1127`, `atlas-8192-patches-rerun2-1127`,
+`atlas-main-smoke-1126`). Static RE with capstone on the Steam 1.67 copy (`game-copy/bin/TS3W.exe`, sha256
+`10b2423e...`, the same bytes as the installed exe), log reads and world file parses. No game run by this pass. Branch
+`bugfix/atlas-p0-findings-1127` on main `34e43b6` (0.3.16). Tags: [verified] = read in the disassembly, a file or a log;
+[inferred] = follows from that, not yet confirmed by a run.
+
+## 1. Scene quadtree: what EA builds and what atlas.asi reads
+
+Every job logged `scene quadtree: root 2048 x 1024 x 2048 m, depth 6` although Bin/Default.ini held
+`[Config] SceneQuadTree=4096,512,7` (or `8192,512,8`), read back by queue.ts before the launch.
+
+- **Read-back chain [verified].** The only builder path is app init `0xECB600` -> `0xEC9CD0` (at `0xECBC0D`) ->
+  `0x6E8360` (scene = `[mgr+8]`, false when null) -> `0x6E4770` (frees the old tree, allocates 0xA0 bytes, stores it at
+  `[scene+0x2C]`) -> `0x7057B0(box, depth)`, which writes `max - min` at `+0x30`, `min` at `+0x50` and the depth at
+  `+0x60`. No other call, jump or pointer reaches `0x6E4770`, `0x7057B0` or the ctor `0x705380`. atlas.asi's chain
+  `[0x11D1860] -> +8 -> +0x2C`, fields `+0x30/+0x34/+0x38` and `+0x60`, is right: the logged tree is the tree EA built.
+- **The box [verified].** `0xEC9CD0`: default size `x` = f32 `[0x10795A8]` (2048.0, read at `0xEC9D23`), half height `y`
+  = f32 `[0x1063524]` (512.0), depth 6 (`mov edi, 6` at `0xEC9D49`). Then `0x58B160("SceneQuadTree", &v)`; on true the
+  three parsed floats are `x`, `y` and the depth (`fistp`). Box = (0, -y, 0) .. (x, y, x), so the log reads `x, 2y, x`:
+  2048 x 1024 x 2048 is the default box, and `4096,512,7` would log 4096 x 1024 x 4096, depth 7.
+- **Correction of the "malformed value skips the build" claim.** `0x58B160` -> `0x58ACC0(section, key, out)`:
+  config service `[0x11CDD00]` (`0x58B880`), lookup `0x58C380(L"Config", key, &str)` (section = global pointer
+  `[0x114FAB0]` = `L"Config"`), then `swscanf(str, L"%f,%f,%f")` must return 3. A missing key **and** a value that does
+  not parse as three numbers both return false: both give the default box [verified]. Only a parsed value with depth
+  <= 0, x <= 0 or y <= 0 skips the build (`0xEC9D97..0xEC9DA1` -> `0xEC9E0E`).
+- **So the lookup returned false in the game.** The tree is the default one, and the only way to it is a false
+  `0x58B160`. Why is not settled statically:
+  - Files [verified]: `0x58B440` (called at `0xECB83D`, before `0xEC9CD0` in the same app init) loads
+    `%lsDefault.ini`, `%lsDefault.local.ini`, `%ls%ls.ini`, `%ls%ls.local.ini` with name `L"Sims3"`, each merged key
+    by key (`0x58D890` -> `0x58D870` -> per key `0x58D7D0` -> `0x58C9D0`), then the command line into `[Config]`
+    (`0x58CD70`). The directory comes from `0x7D0880` / `0x7D0AF0` (`GetModuleFileNameW`, then the
+    `HKLM\...\Sims` entries) or the caller's fallback; which one wins on this machine was not traced [inferred: Game\Bin].
+  - Bin has no `*.local.ini`; Sims3.ini has its own `[Config]` (DynamicAvoidance and Stroller keys) [verified, file].
+  - No module in Bin refers to `0x58ACC0`, `0x58C380`, `0x58B160`, `0xEC9CD0` or `0x10795A8` by address
+    (ts3native refers to `0x6E4770` and `0x11CDD00` only, in its address tables) [verified, byte scan]; S3SS, S3PP and
+    Apex use signatures, so a hook by pattern is not ruled out.
+  - The Default.ini `[Config]` route was never proven before (s3 docs/27 §1.2 `SimulatorRandomSeed`: inferred).
+- **Live check (§3)** settles which file and key the game really holds.
+
+## 2. Fix 1: atlas.asi sets the default box itself
+
+`[WorldSize] SceneQuadTreeM=<m>` (2048-65536, 0 = off) and `SceneQuadTreeDepth=<d>` (1-10, 0 = 6 + log2(m / 2048)):
+install `scene-box` in the patch registry. It points the movss at `0xEC9D23` (8 bytes, `F3 0F 10 05 A8 95 07 01`) at a
+float in atlas.asi and writes the depth immediate at `0xEC9D49` (5 bytes, `BF 06 00 00 00`). `0x10795A8` itself is not
+written: it has a second code reader. Guards: both byte runs as expected, scene manager `[0x11D1860]` still null (the
+tree is built once in app init, so later is too late), values in range; a failed write rolls back. One line:
+`scene box: default 2048 m depth 6 -> 4096 m depth 7 at 0x00EC9D23 / 0x00EC9D49, read back ok (...)`, or
+`scene box: SKIP <why>`. A parsed `SceneQuadTree` ini line still wins over the box (EA's own order).
+
+- With `[PagedLots] Oop=1` the registry holds installs until world load: the box logs `SKIP scene manager already
+  made`. P0 jobs run with Oop=0.
+- Household Sims: not affected; the renderer's culling tree size changes, no Sim behaviour.
+- Self-check (rundll32 `atlas.asi,AtlasSelfCheckSceneBox`, and at install): 10 checks on buffers (off, 4096 -> depth 7,
+  8192 -> 8, explicit depth, 2048 -> 6, ranges, scene manager made, other bytes, second install).
+- Read-back: the existing `scene quadtree: root ...` line shows what EA built.
+
+## 3. Live check: `[Diag] ConfigProbe=1`
+
+After the scene quadtree line, one line from EA's own lookup (`0x58C380` on the registry `[0x11CDD00]`, prologue
+bytes checked, on the read-back thread, inside `__try`):
+
+`config probe: [Config] SceneQuadTree "<raw>"|missing; Default.ini key InstalledWorldsSubdirName ...; Sims3.ini key
+Stroller_MinimumPathLength ...; local ini <path>`
+
+Reading it: SceneQuadTree missing and the Default.ini-only key missing = Default.ini is not read from Bin (path line
+shows where the registry looks); both found and SceneQuadTree `"4096,512,7"` = the value is there and the parse failed
+(then a hook or the locale is next); SceneQuadTree missing but the Default.ini key found = the job's line did not reach
+the file the game read (write-back or timing). Off by default, test use.
+
+## 4. Rebase self-check: driver test failed in the game, passes offline
+
+`atlas:rebase self-check: FAIL driver: frozen frame with give-backs falls back to the sim thread and ends` in both
+`atlas-main-smoke-on-sv` runs (0.3.10), then `atlas:rebase SKIP self-check failed`. Offline (rundll32) the same check
+passes 5 of 5 on main 0.3.16 (495 checks).
+
+- **Cause [inferred].** The test's fake main thread is a new thread and the fake frame counter stood still from the
+  start. `Drive()` refuses (returns 1) when the frame stands still for `FallbackMs` (50 ms in the test) before the
+  first write. In the game the self-check runs on a boot thread at process start: a new thread waits for the loader
+  lock (other modules still loading) and the CPU is busy, so a first slice later than 50 ms looked like a frozen main
+  thread: refuse, check FAIL. Offline nothing delays the thread.
+- **Fix.** The test waits until the fake main thread runs (10 s cap, its own check) and the fake frame moves with each
+  job that thread runs until the first write, then stands still, as the game's frame counter does on its own. The fake
+  main thread now always starts 100 ms late (2 x FallbackMs), the case that failed before. Driver code unchanged.
+- **`PagedLots inspect` busy for 180 s.** No `p1: script half ready` line in any of the 17 atlas.logs of 11-26/27: the
+  poll task (`PollTask`), the only caller of `RunQueued`, never started, so `Start("inspect")` stayed queued. 0.3.10's
+  `PollTask.Start` asked `AtlasNative.Has(kP1)` once at world load finished and returned silently when it was false
+  [verified, `d0be788`]. That is the startup race of docs/031 §16.2, fixed on main by `Decided` + retry (`02a535f`)
+  [inferred: same cause; check: the rerun's `p1: script half ready` line]. Added: `PagedLots.State()["task"]` (poll task
+  running), so a job can wait for it instead of timing out on a queued command.
+
+## 5. Strip world: the wide paint reader is not on its load path
+
+`atlas-8192-load-strip-8192`: all 7 PaintIndex sites installed, then `paint wide tiles read 0 (largest index 0), read
+fails 0` in 2 min of poses. The thin grow-paint job of the same queue (`atlas-8192-load-thing-8192`) read
+**319,103 wide tiles, largest index 262,143, 0 fails** [verified, log]: the reader stub works in the game.
+
+- **Cause [verified, disassembly + file].** The world terrain load `0xC2EDxx`: paint header version (`0x9063660D`)
+  below 11 -> legacy reader `0xC29DB0` -> `0xC238E0` (paint map `0x3D8632D0`, our reader 1). Version 11 or more ->
+  `0xC2C4D0`, which first loads the 4 m id grid `{0x06DC847E, group 0, instance 1}` through `0xC2BE80`; when that
+  loads, it returns without the paint map, and `0xC29DB0` runs only as the fallback when no grid could be had. The
+  strip world has header version 12 and carries the grid (`--strip` includes `--uniform-grid`, 20,971,536 bytes); the
+  thinG world has version 11 and no grid. So on the strip world nothing reads `0x3D8632D0` at load; the remaining
+  caller of `0xC29DB0` is the job callback `0xC62AC0` (registered at `0xC63893`), trigger not traced.
+- **Fix: the repro, not the patch.** The paint fact belongs to the thinG job (it already passes it); the strip job's
+  rule `paint wide tiles read [1-9]\d* (largest index 262143)` cannot be met on that world and is dropped there.
+  Added for diagnosis: the counters line ends with `; paint v3 tiles read <n>` (reader ran on a narrow map), so
+  "reader not reached" (both 0) and "narrow map" (v3 > 0) can be told apart. Self-check: one more check per stub.
+- **Open (gap):** a CAW-made v12 world with the grid shows paint from another path; whether an 8192 m CAW world needs
+  the wide index anywhere at load is not known (docs/030 G-614).
+
+## 6. Claims
+
+| ID | Claim | Evidence | Status |
+|---|---|---|---|
+| V-052-1 | atlas.asi's quadtree chain reads the tree EA built (`+0x30` extent, `+0x60` depth) | `0x6E4770`, `0x7057B0`, single call path | verified |
+| V-052-2 | A missing key and an unparsable value both give the default box | `0x58ACC0` returns false on either | verified |
+| V-052-3 | Config files: Default.ini, Default.local.ini, Sims3.ini, Sims3.local.ini, then the command line | `0x58B440` | verified |
+| I-052-1 | The game's config registry did not hold a parsable `SceneQuadTree` | default tree logged | inferred; check: ConfigProbe line |
+| I-052-2 | Rebase driver check failed from a late fake main thread at startup | timing path, offline pass | inferred; check: smoke rerun |
+| I-052-3 | `inspect` hung because PollTask never started (startup race) | no "script half ready" line | inferred; check: smoke rerun |
+| V-052-4 | v11+ worlds with the 4 m grid skip the legacy paint reader at load | `0xC2EF4A`, `0xC2C4D0`, strip/thinG files and logs | verified |
