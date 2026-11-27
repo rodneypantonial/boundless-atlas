@@ -165,6 +165,14 @@ static void SelfCheckWr() {
     Chk(g_damaged == 0 && g_wrFkSurf == 1 && g_wrFkSurfX == 44.0f, "wr H1b: a kept pond's surface is rebuilt EA's way after the shift (seed already moved), not damaged (G-625)");
     { RF(p + 0x230) = 300.0f; RF(p + 0x524) = 280.0f; RD(p + 0x21C) = 280; RD(p + 0x224) = 320; g_wrFkSurfOk = 0;
       Chk(WrPondLoaded(p, 7) == 1 && g_damaged == 1 && g_wrFkSurf == 2, "wr H1b: a surface rebuild that yields nothing marks damaged (G-625)"); g_wrFkSurfOk = 1; g_damaged = 0; }
+    { const int sh = g_wr.nHeld; const LONG r0 = g_wrPondRange; RF(p + 0x230) = 300.0f; RF(p + 0x524) = 280.0f; RD(p + 0x21C) = 280; RD(p + 0x224) = 8448; g_wrFkRefs = g_wrFkUnrefs = 0;
+      Chk(WrPondLoaded(p, 7) == 0 && g_damaged == 1 && g_wrPondRange == r0 + 1 && g_wr.nHeld == sh + 1 && RF(p + 0x230) == 300.0f && g_wrFkSurf == 2,
+          "wr H1b: a pond whose shifted rect reaches 8192 m (8448 - 256) is held, not shifted, and marks damaged (G-656)");
+      RD(p + 0x224) = 8447; RF(p + 0x52C) = 320.0f; RF(p + 0x528) = RF(p + 0x530) = 0.0f; Chk(WrPondFits(NULL, 0, 0, 0) == 1, "wr range: nothing to check fits");
+      { Item one; memset(&one, 0, sizeof one); one.p = p; one.holder = H_POND;
+        Chk(WrPondFits(&one, 1, -256, 0) == 1 && WrPondFits(&one, 1, -255, 0) == 0 && WrPondFits(&one, 1, -8472.5f, 0) == 1 && WrPondFits(&one, 1, -8473, 0) == 0,
+            "wr range: 8191 fits, 8192 does not; -8192.5 fits, -8193 does not (writer floor(v + 0.5) * 4 in a short; lowest x 280)"); }
+      g_wr.nHeld = sh; g_damaged = 0; RD(p + 0x224) = 320; }
     { const int sh = g_wr.nHeld; g_wr.nHeld = kWrHeldCap; RF(p + 0x230) = 100.0f; g_wrFkRefs = g_wrFkUnrefs = 0;
       Chk(WrPondLoaded(p, 7) == 1 && !g_wrFkRefs && !g_wrFkUnrefs && g_damaged == 1 && RF(p + 0x230) == 100.0f, "wr H1b: a full held list keeps the leaving pond (not destroyed) and marks damaged (F14)");
       g_wr.nHeld = sh; g_damaged = 0; }
@@ -201,6 +209,10 @@ static void SelfCheckWr() {
       Chk(g_damaged == 1 && g_wr.nHeld == 2 && RD(A32(wm) + 0x104) == A32(pvec), "r9 re-entry rollback: pond out again; a grid not rebuilt after it marks damaged"); g_damaged = sd; g_wrFkBuildOk = 1;
       g_wrGridBuild = FkGridBuildFault; Chk(WrReenterPlan(c, 1, 256, 0, &why) == 0 && WrReenter() == 0, "r9 re-entry: a fault in the grid build is caught and fails the step");
       g_damaged = 0; WrReenterUndo(); g_damaged = sd; g_wrGridBuild = FkGridBuild; Chk(WrReenterPlan(c, 1, 256, 0, &why) == 0 && g_wr.nPlan == 2, "r9 re-entry: planned again after the grid failures"); }
+    { const LONG r0 = g_wrPondRange; const float sT = g_wr.reT[0]; g_wr.reT[0] = 8100.0f; const int u0 = g_wrFkUnrefs, s0 = g_wrFkSurf;
+      Chk(WrReenter() == 0 && g_wrPondRange == r0 + 1 && g_wrFkUnrefs == u0 + 1 && g_wrFkSurf == s0 && RD(A32(wm) + 0x104) == A32(pvec),
+          "r9 re-entry: a pond that would leave the signed short range is refused before any write (r9-held-pond-range, G-656)");
+      g_wr.reT[0] = sT; WrReenterUndo(); Chk(WrReenterPlan(c, 1, 256, 0, &why) == 0 && g_wr.nPlan == 2, "r9 re-entry: planned again after the range refusal"); }
     g_wrFkSurf = g_wrFkPosts = g_wrFkBuilds = 0; g_wrFkRefs = g_wrFkUnrefs = 0;
     Chk(WrReenter() == 1 && g_wr.nHeld == 0 && g_wr.nRe == 2, "r9 re-entry: both came back, nothing held");
     Chk(g_wrFkSurf == 1 && g_wrFkSurfX == 356.0f && g_wrFkPosts == 1 && g_wrFkRect[0] == 336 && g_wrFkRect[2] == 376 && g_wrFkBuilds == 1,
@@ -311,5 +323,5 @@ static void SelfCheckWr() {
   g_r9Gates = g_r9Ready = g_r9Refused = g_r9Built = g_r9Undone = 0; g_r9GridTest = 0; g_r9Shell = sShell;
   g_stripBuild = sSb; g_terrainSlide = sTs; g_r9ShapeOk = sOk; g_inferred = sInf; g_quiet = sq; g_wrOn = sOn; g_r7On = sR7;
   g_modelWrite = sMw; g_elemFix = sEf; g_wrRef = EaWrRef; g_wrUnref = EaWrUnref; g_wrSurface = EaWrSurface; g_wrGridDirty = EaWrGridDirty; g_wrGridBuild = EaWrGridBuild;
-  g_wrSurfaces = g_wrSurfaceBad = g_wrGridPosts = g_wrGridBuilds = g_wrGridBad = 0;
+  g_wrSurfaces = g_wrSurfaceBad = g_wrGridPosts = g_wrGridBuilds = g_wrGridBad = g_wrPondRange = 0;
 }

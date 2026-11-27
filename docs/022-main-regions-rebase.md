@@ -2196,6 +2196,12 @@ Claims:
 - I-022-82 Running `0xB61E50` and `0x82A030` on the main thread in the R-9 step (sim thread parked at the gate, route
   workers drained, routing lock held for the grid build) is as safe as EA's own sim-thread and load-thread calls
   (G-625, G-626).
+- V-022-125 `0xB60970` writes pond surface x / z as floor(v + 0.5) * 4 into 16-bit stores with no clamp, and is the
+  only writer of them; the pond draw `0xB5F300` / `0xB5D610` binds no world matrix (G-656).
+- I-022-84 Pond surface vertices lie on the pond's nodes and rects, so `WrPondFits` on those positions covers every
+  vertex (G-656).
+- I-022-85 Pond record offsets in type 0x707CA200: version +0, water height +2, rect +6..+0x15, seed +0x16 / +0x1A
+  (version >= 5) (G-656).
 - I-022-83 A rebuilt surface (terrain heights and normals at the new place) draws the same as the world-file pond moved
   (G-625).
 - I-022-79 No EA code needs a road element to be in a list between H1 and world quit other than the world-file save `0xB88650` (reached through `0xC6CC40` / `0xC6B090`; whether an ordinary game save reaches it is open) and the RN clear `0xB7DC30` (G-618).
@@ -2212,13 +2218,31 @@ Claims:
   slide's black layer; the log line `R-9 re-entry: routing water grid rebuilt in N ms` measures it.
 - Counters: `window restore counters ...: pond surfaces rebuilt, failed, water grid posts, builds, failed`.
 - New sites in `kWrSite` (checked, not patched): `0xB61E50`, `0x6FAC70`, `0xC61FE0`, `0x82A030`, `0x8352E4`.
-- New gap G-656: x and z are signed shorts in quarter metres, so a pond past 8191 m does not fit [inferred wrap]; this
-  is EA's format, hit by any pond there (an 8192 m Atlas world's far edge), not only by moved ones.
+- G-656 (pond x / z range): the writer `0xB60970` stores floor(v + 0.5) * 4 through `mov word` (`0xB60A5E` /
+  `0xB60A68`) with no clamp; only depth is clamped (+-32700) [verified]. So a vertex outside [-8192.5, 8191.5) m wraps.
+  It is the only writer (from the flood fill `0xB614F0` and the per-node rebuild `0xB61110`); the load `0xB62650`
+  uploads the file's shorts unchanged; the only CPU reader is the World Builder save `0xB5E500` (a copy); water and
+  routing queries use nodes and rects [verified]. No world matrix or per-pond offset is bound at draw (`0xB5D610`
+  binds 14 pond parameters, never `ObjectToWorldSpaceMatrix`), so the shorts are absolute world positions [verified].
+  Sea tiles (WM+0x60) use the same class and writer [inferred-strong].
+- Rebase keeps ponds window-local: the restore shifts world-file ponds into the window frame (H1b), re-entry puts
+  them at their world-file place plus the terrain shift, and a live one-way slide with ponds stays refused
+  (Unmapped). The new gate `WrPondFits` checks every shifted pond position (seed, lookup rect, int rect, nodes)
+  against [-8192.5, 8191.5) before any write: at H1b a pond that would leave it is held, not shifted, and marks
+  damaged (`wr-pond-range`); in re-entry it is refused before any write (`r9-held-pond-range`, step fails, rollback).
+  Counter `out of range`. (The coordinator's -8192..+8191.75 is the stored short range; the gate uses the writer's
+  rounding, so 8191.5 m and up already rounds to 8192 m = 32768.)
+- Whole-loaded worlds: edge ponds are allowed (Rodney 2026-11-27). `tools/world-empty.ts` (build and check) prints one
+  `pond outside short range` warning per pond record (type 0x707CA200) whose rect or seed passes 8191.5 m, and does
+  not refuse it. Record layout (u16 version, f32 water height, s32 rect, from version 5 f32 seed) is read from the
+  loader `0xB63340` [inferred offsets, not checked on a real file]. No widening fix (coordinator).
 - Household Sims: nothing of a Sim changes; the grid rebuild gives every Sim the same water EA's next build/buy exit
   would.
 
 Self-check: 594 checks, 0 failed. Six mutations were each caught: no H1b rebuild, rebuild before the shift, no rect
-post, no grid rebuild, no rollback rebuild, a failed build counted as built.
+post, no grid rebuild, no rollback rebuild, a failed build counted as built. With the G-656 gate: 599 checks, 0 failed;
+four more mutations caught (no H1b gate, no re-entry gate, upper bound 8192.5, lower bound -8193.5); the
+world-empty warning threshold mutation (8192) was caught by its self-check.
 
 #### 8.8.19 Gap sweep: R-9 readers, restart messages, held routes and paths, loose caches (branch `feature/rebase-gap-sweep-1127`, 2026-11-27)
 

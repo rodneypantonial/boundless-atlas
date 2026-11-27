@@ -84,7 +84,7 @@ static void WrPlantSaved(int rc);   // below WrPlant
 static int (*g_wrSurface)(DWORD pond);          // 1 rebuilt, 0 no vertices (fakes in the self-check)
 static void (*g_wrGridDirty)(DWORD wm, const int* rect);
 static int (*g_wrGridBuild)(DWORD rw);          // 1 built
-static LONG g_wrSurfaces, g_wrSurfaceBad, g_wrGridPosts, g_wrGridBuilds, g_wrGridBad;
+static LONG g_wrSurfaces, g_wrSurfaceBad, g_wrGridPosts, g_wrGridBuilds, g_wrGridBad, g_wrPondRange;
 static void (*g_wrRef)(DWORD obj);     // EA's AddRef / Release through the pond vtable (fakes in the self-check)
 static void (*g_wrUnref)(DWORD obj);
 static void EaWrRef(DWORD o) { ((void(__fastcall*)(P, P))(DWORD_PTR)RD(RD(o)))((P)(DWORD_PTR)o, 0); }
@@ -291,7 +291,7 @@ static int WrPlant(int dx, int dz) {
 static void WrCounters(const char* when) {
   if (g_wrOn) Log("window restore counters at %s: loads %ld, restored %ld, plain %ld, refused %ld, failed %ld, ponds shifted %ld dropped %ld, roads held %ld back %ld, scans %ld bad %ld",
                   when, g_wrLoads, g_wrRestored, g_wrPlain, g_wrRefused, g_wrFailed, g_wrPondsShifted, g_wrPondsDropped, g_wrRoadsHeld, g_wrRoadsBack, g_wrScans, g_wrScanBad);
-  if (g_wrOn && (g_wrSurfaces || g_wrSurfaceBad || g_wrGridPosts || g_wrGridBad)) Log("window restore counters at %s: pond surfaces rebuilt %ld, failed %ld, water grid posts %ld, builds %ld failed %ld", when, g_wrSurfaces, g_wrSurfaceBad, g_wrGridPosts, g_wrGridBuilds, g_wrGridBad);
+  if (g_wrOn && (g_wrSurfaces || g_wrSurfaceBad || g_wrGridPosts || g_wrGridBad || g_wrPondRange)) Log("window restore counters at %s: pond surfaces rebuilt %ld, failed %ld, water grid posts %ld, builds %ld failed %ld, out of range %ld", when, g_wrSurfaces, g_wrSurfaceBad, g_wrGridPosts, g_wrGridBuilds, g_wrGridBad, g_wrPondRange);
 }
 
 // ---- held roads: out of their RN list while held, back before EA's teardown ----
@@ -516,7 +516,7 @@ static DWORD __fastcall WrInitThunk(DWORD self, DWORD, DWORD a, DWORD b) {
 // Run where EA runs it: the load thread inside PostLoadInit (H1b) or the main thread (R-9 strip step, between frames,
 // the sim thread parked at the gate, so the lot guard the terrain height 0xC6A250 writes is not raced [inferred]); the
 // device is not multithreaded. Heights and normals are EA's at the new place (as a pond built there) [inferred equal].
-// Not covered: SHORT4 x, z overflow past 8192 m (G-656).
+// Range: WrPondFits keeps every shifted pond inside the signed short surface range (G-656).
 static int EaWrSurface(DWORD pd) {
   const DWORD G = pd + 0x480;
   if (!RD(G + 0xA0)) return 0;   // the node grid is not set up (0xB614F0 needs it)
@@ -556,6 +556,16 @@ static int WrWaterRebuild(const char* when) {
   Log("R-9 %s: routing water grid %s in %llu ms", when, ok ? "rebuilt" : "NOT rebuilt", GetTickCount64() - t0);
   return ok;
 }
+// G-656: the surface writer 0xB60970 stores floor(v + 0.5) * 4 with `mov word` (0xB60A5E / 0xB60A68), no clamp
+// [verified], so x or z outside [-8192.5, 8191.5) wraps. Every shifted pond position (seed, lookup rect, int rect,
+// nodes; the vertices lie on the nodes [inferred]) must stay in that range: 0 = a shift would put the pond outside.
+static int WrPondFits(const Item* it, int n, float dx, float dz) {
+  for (int i = 0; i < n; i++) {
+    SlotRef s[kMaxSlots]; const int k = Slots(it[i], s);
+    for (int j = 0; j < k; j++) { const float v = KeyF(s[j]) + (s[j].axis ? dz : dx); if (!(v >= -8192.5f && v < 8191.5f)) return 0; }
+  }
+  return 1;
+}
 // H1b: one pond, right after EA loaded it from the world file and before EA stores it. 1 keep, 0 not instantiated
 static int __cdecl WrPondLoaded(DWORD pond, DWORD idx) {
   if (!g_wr.done) return 1;
@@ -566,7 +576,9 @@ static int __cdecl WrPondLoaded(DWORD pond, DWORD idx) {
     if (n <= 0) { free(it); SetDamaged("wr-pond-shape: a pond of unknown shape stays at the origin frame"); return 1; }
     SlotRef s[kMaxSlots]; Slots(it[0], s);
     const float kx = KeyF(s[0]), kz = KeyF(s[1]), dx = (float)g_wr.S[0], dz = (float)g_wr.S[1];
-    if (!In(g_wr.box, Sh(kx, dx), Sh(kz, dz))) {
+    const bool fits = WrPondFits(it, n, dx, dz) != 0;
+    if (!fits) { g_wrPondRange++; SetDamaged("wr-pond-range: a pond would leave the signed short range of its surface (G-656); held, not shifted"); }
+    if (!fits || !In(g_wr.box, Sh(kx, dx), Sh(kz, dz))) {
       if (RD(pond) != kWrPondVt && g_wrRef == EaWrRef) { free(it); SetDamaged("wr-pond-shape: pond vtable"); return 1; }
       if (!WrHeldAdd('p', 0, 0, kx, kz, 0, idx)) { free(it); SetDamaged("wr-held-full: a pond leaving the box could not be held; kept at the origin frame"); return 1; }
       g_wrRef(pond); g_wrUnref(pond);   // EA's own count: 0 -> 1 -> 0 runs the pond's destructor (vt +8)
@@ -783,6 +795,9 @@ static int WrReenter() {
       const int cnt = PondItems(pd, e.idx, NULL, 0, 0);
       Item* it = cnt > 0 ? (Item*)calloc(cnt, sizeof(Item)) : NULL;
       if (!it || PondItems(pd, e.idx, it, cnt, 0) != cnt) { free(it); g_wrRef(pd); g_wrUnref(pd); ok = 0; break; }
+      if (!WrPondFits(it, cnt, g_wr.reT[0], g_wr.reT[1])) {   // G-656: refused before any write to the pond
+        g_wrPondRange++; Log("R-9 re-entry: pond %lu refused (r9-held-pond-range): outside the signed short surface range at shift (%g, %g)", e.idx, g_wr.reT[0], g_wr.reT[1]);
+        free(it); g_wrRef(pd); g_wrUnref(pd); ok = 0; break; }
       for (int i = 0; i < cnt; i++) Apply(it[i], kWrAll, g_wr.reT[0], g_wr.reT[1]);
       free(it);
       if (!WrPondSurface(pd)) { g_wrRef(pd); g_wrUnref(pd); ok = 0; break; }   // G-625 (main thread: the strip step)

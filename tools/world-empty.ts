@@ -152,6 +152,23 @@ export function check(pkg: Buffer, size: number, thin = false, o: { paint?: bool
   return bad;
 }
 
+// Pond records (type 0x707CA200, instance = pond index; layout read from the loader 0xB63340 [inferred offsets]): u16
+// version, f32 water height, s32 rect x0 z0 x1 z1 (world metres), from version 5 f32 seed x z. The surface writer
+// 0xB60970 stores x and z as floor(v + 0.5) * 4 in a signed short [verified], so past 8191.5 m a vertex wraps (G-656).
+// A whole-loaded world gets one warning per such pond and is not refused (Rodney 2026-11-27: edge ponds allowed; in
+// window mode rebase keeps them in range).
+export const T_POND = 0x707ca200;
+export function pondWarnings(pkg: Buffer): string[] {
+  const w = wg.readWorld(pkg), out: string[] = [];
+  for (const r of w.res.filter((x: any) => x.type === T_POND)) {
+    const b = w.body(r) as Buffer; if (b.length < 0x16) { out.push(`pond ${r.instance}: record of ${b.length} bytes not read`); continue; }
+    const v = b.readUInt16LE(0), rect = [6, 10, 14, 18].map(o => b.readInt32LE(o)), seed = v >= 5 && b.length >= 0x1e ? [b.readFloatLE(0x16), b.readFloatLE(0x1a)] : [];
+    const top = Math.max(...rect, ...seed);
+    if (top > 8191.5) out.push(`pond outside short range: pond ${r.instance} rect (${rect[0]}, ${rect[1]})..(${rect[2]}, ${rect[3]}) reaches ${top} m, past 8191.5 m its surface vertices wrap (G-656)`);
+  }
+  return out;
+}
+
 function selfCheck() {
   const S = 512, res: any[] = [], add = (type: number, data: Buffer, instance = 1n) => res.push({ type, group: 0, instance, data });
   const layer = Buffer.alloc(39); layer.writeUInt16LE(14, 0); layer.writeUInt32LE(S, 10); layer.writeUInt32LE(S, 14); add(T.layer, layer);
@@ -220,6 +237,10 @@ function selfCheck() {
     assert.throws(() => build(tpl, 1024, 75, [], false, false, false, true), /paint header/, 'a template without a version 12 paint header is refused'); }
   const stripped = wg.readWorld(build(withLot, 512, 75, [], true).out);
   assert.deepEqual(stripped.res.filter((r: any) => r.type === 0x77 || r.type === LOT).map((r: any) => r.instance), [6n], 'lot 5 and its resource gone, instance 6 kept');
+  { const pond = (x1: number, z1: number, inst: bigint) => { const b = Buffer.alloc(0x1e); b.writeUInt16LE(5, 0); [100, 100, x1, z1].forEach((v, i) => b.writeInt32LE(v, 6 + 4 * i)); b.writeFloatLE(150, 0x16); b.writeFloatLE(150, 0x1a); return { type: T_POND, group: 0, instance: inst, data: b }; };
+    const pk = dbpf.writePackage([pond(8191, 200, 0n), pond(8192, 200, 1n), pond(300, 8200, 2n)]), wn = pondWarnings(pk);
+    assert.equal(wn.length, 2, 'one warning per pond past 8191.5 m'); assert.match(wn[0], /^pond outside short range: pond 1 .*8192 m/); assert.match(wn[1], /pond 2 .*8200 m/);
+    assert.deepEqual(pondWarnings(dbpf.writePackage([pond(8191, 8191, 0n)])), [], 'a pond reaching 8191 m: no warning'); }
   console.log('world-empty self-check OK');
 }
 
@@ -231,10 +252,11 @@ if (process.argv[1]?.endsWith('world-empty.ts')) {
     const r = build(readFileSync(a), Number(values.size), Number(values['height-pct']), values.keep ? values.keep.split(',') : [], values['strip-lots'], thin, values['uniform-grid'] || strip, values['grow-paint'] || strip);
     writeFileSync(b, r.out);
     const bad = values.keep ? [] : check(r.out, Number(values.size), thin, rules);
-    for (const l of [...r.log, `wrote ${b} (${(r.out.length / 1048576).toFixed(1)} MB)`, ...wg.check(r.out), bad.length ? `RULES FAIL: ${bad.join('; ')}` : 'rules OK']) console.log(l);
+    for (const l of [...r.log, `wrote ${b} (${(r.out.length / 1048576).toFixed(1)} MB)`, ...wg.check(r.out), ...pondWarnings(r.out), bad.length ? `RULES FAIL: ${bad.join('; ')}` : 'rules OK']) console.log(l);
     if (bad.length) process.exit(1);
   } else if (cmd === 'check' && a && values.size) {
-    const bad = check(readFileSync(a), Number(values.size), thin, rules);
+    const pk = readFileSync(a), bad = check(pk, Number(values.size), thin, rules);
+    for (const l of pondWarnings(pk)) console.log(l);
     console.log(bad.length ? `RULES FAIL: ${bad.join('; ')}` : 'rules OK'); if (bad.length) process.exit(1);
   } else { console.error('usage: build <template.world> <out.world> --size N [--height-pct 75] [--strip-lots] [--thin] [--uniform-grid] [--grow-paint] [--strip] | check <file.world> --size N [--thin] [--grow-paint] [--strip] | --self-check'); process.exit(2); }
 }
