@@ -1726,6 +1726,86 @@ Claims:
 - I-022-55 `0xF7EB40` is `_allmul`, so the geometry instance carries the LOD-1 flag at bit 48.
 - I-022-56 Cell bodies moved between regions are exact only with one height quantisation across the set.
 
+#### 8.8.16 R-9 sources, grid half and live wiring (branch `feature/rebase-terrain-slide-1127`, 2026-11-27)
+
+Builds on §8.8.15. All off by default (`[Rebase] StripBuild=0`, `StripPack=`, `StripProve=0`); static reading of Steam
+1.67 and offline self-checks only, no game run. Commits `7c86be2`, `5396ad1`, `931c1d9`, `000cede`; s3 queue
+`atlas-rebase-strip-compare-1127` (s3 branch `feature/atlas-rebase-terrain-slide-1127` `285e0b4fa`, dry run validated).
+
+**1 Strip pack** (`tools/strip-pack.ts pack <Set>.atlas.json`). The cell resources of every region but the main one
+(`0x033B2B66`, `0xAE39399F`, `0xE1BC019F`), re-keyed from region-local instances to the set's global frame (low 32 bits
+`(z << 16) + x` in metres from the main world's origin, LOD flag above kept, the key copy at `0x033B2B66` body +20
+rewritten) into one package `<root>\ts3native\atlas\sets\<Set>\<Set>.strip.package`. Refuses when the height
+quantisation differs across the set (height scale +8 and paint header max height), on a duplicate key, a key past
+0xFF00 m, a region not in `InstalledWorlds`, or while the game or CAW runs. The grid half is not packed (below). The
+native side opens it read-only and registers it with EA's resource manager (`[0x11C78D8]` slot +0x34 `0x4B2D00`,
+thiscall (add, db, priority), ret 0xC) at the world-load entry, priority -2000, below every EA database (world 0,
+-1000..-1200); removed at the next load and at world quit, with our own reference kept so EA's remove never closes it.
+`StripPack` takes a full path or a bare set name.
+
+**2 Grid half.** EA's readers take the first key of a type in the database they are given (header `0xC2DC70` through
+db vt+0x30 `0x7D9060`, type map instance 1), so a registered region would shadow the main world: each source region's
+own world file is opened unregistered and read into a scratch TerrainData, EA's way: `0x4E3FB0(0xD4, 4, 0, tag, 0, 0,
+0, 0)`, ctor `0xC2CCD0`, +0x1C = 1, header `0xC2DC70(db, flag, 1, &ver)`, reader context `0x7D76F0(db, flag)`, then
+ver < 0xB old blend `0xC29DB0` else type map `0xC2C4D0` and +0x1F = 1, blend `0xC29CE0(&ctx)`, context dtor `0x7D7760`
+(the `0xC2ECA0` order without its descriptor loop). Released at run end as EA releases a TD (+4 = 1, vt[0](1)
+`0xC2D700`). Shape checks against the live TD before anything moves: +0x34 / +0x38 / +0x10 equal (`r9-grid-quant`),
+cell grid = region size (`r9-grid-shape`), palette TD+0x44 bytes (`r9-grid-palette`), type map stride and counts
+(`r9-grid-type-map`), blend tiles and layer counts per vector (`r9-grid-blend`, `-blend-layers`). Moves, in the strip
+step before the cells: descriptor layer-id vector +0x3C..+0x4F and lot-pass table +0x50..+0x6F by swap, header floats
++0x10 / +0x14 by value (region frame to slot, whole metres); type map uniform bytes and dwords by value, each detail
+block into a detail slot the strip's old content held (each referenced once in the whole table, else
+`r9-grid-type-map-shared`; too few, `r9-grid-type-map-detail`), so the live +0x84 vector never grows or moves; blend
+tile entries of every layer by swap. The undo restores the saved type map and swaps back; the scratch TD frees what it
+ends up holding. The gate (sim thread) checks only that every source region file exists (`r9-grid-source`).
+
+**3 Live wiring.** After Verify, before the commit, one main-thread slice (`stripStep`) runs grid prep, the cell builds
+(§8.8.15) and `R9Check` (every entered cell at its slot place, a shape pass P lists, R-7 source as planned). Each cell
+rebuild re-points pass P items and snapshot slots from the freed shape to the new one (`R9Remap`) and R-8's model list
+(`R9ModelSwap`). A failed step is `r9-strip-build` / `r9-strip-ceiling`: the rollback rebuilds the cells that wrapped
+in, undoes the grid half, then R-8 and the snapshot go back (main thread). `StripProve=1` (test only) takes the entered
+strip off the unmapped list; without it one-way slides stay refused.
+
+**4 Leaving-strip lots.** The script half (`Rebase.SlideRefusal`, real slides only) walks lots in the dropped column:
+household, active, home, property, Sims on it, near and unknown scope refuse (`lot-in-leaving-strip: ...`, the P1
+`PagedLots.Refusal`); one other lot is paged out and dropped through P1 (more than one: `leaving-strip-lots-over-pager`,
+P1 holds one page). The native gate counts empty shells (P1 drop, born paged) as `paged shells` and refuses any live lot.
+
+**5 Live comparison.** After a passing step the window logs `R-9 hash strip <structure> cells <n>` for cells,
+descriptors, shapes, keys, paint, type-map, blend (positions in the window frame; type map detail and blend tiles by
+content). `rebase striphash x0 z0 x1 z1 ox oz` (icall `StripHash`, read-only) logs the same as `ref` for a loaded
+world, positions minus (ox, oz). `tools/strip-compare.ts <window log> <ref log>` passes when every structure is equal
+with cells > 0. Job 1: set AtlasStripSet (AtlasStrip_8192 split into 2048 m regions, strip pack), slidecheck and real
+slide -256 0 (entered x 1792, source x 2048 = region (1, 0)); job 2: AtlasStrip_8192.world, `rebase striphash 2048 0
+2304 2048 256 0`.
+
+Self-check PASS 432/432 (25 since §8.8.15): shell gate, snapshot and P-list remap, R9Check, undo shapes; grid half on
+fake TDs (shape refusals, type map refusals before any write, the move equals a TD built at the shifted origin on paint,
+type map, blend and descriptor floats, detail slots reused in place, undo bit for bit on both TDs). Mutations of the
+blend source index and of the detail restore each fail it.
+
+Claims:
+
+- V-022-81 `0x4B2D00` (manager slot +0x34) is RegisterDatabase(add, db, priority): AddRef, db vt+0x04, attach hook
+  vt+0x48; EA registers the world database at `0xC6CC40` with priority 0 and removes it via `0x7D8E50` in `0xC6B780`.
+- V-022-82 The grid readers `0xC2DC70`, `0xC2C4D0`, `0xC29DB0`, `0xC29CE0` open the database they are given directly
+  (`0x733DA0`), so the region file needs no registration; `0xC2C4D0`'s fallback (`0xC2C5AB`) searches every database
+  when {1, 0x06DC847E} is absent.
+- V-022-83 Type map dwords TD+0x94: bit 31 = uniform (byte TD+0x74), else the index of a 16-byte detail block in TD+0x84
+  (`0xC2A1F0`).
+- V-022-84 Blend layers are {u32* tiles, count}; a tile <= 0xFF is a weight, else an owned 0x100-byte block; TD,
+  vectors, layers and blocks share the global heap `[0x11CB864]` (packages use `0x4E41F0`).
+- V-022-85 Descriptor record: +0x3C..+0x48 the chunk's blend layer-id vector (`0xC2B580`), +0x50..+0x6F the lot-pass
+  hashtable (filled only for header version >= 0xB), no field points back to the TD.
+- I-022-57 Mid-game registration races EA's unlocked GetKeyList walk (`0x4B1AE0`) as EA's own mid-load adds do; ours
+  is at the load entry.
+- I-022-58 What fills blend +0x1C (the play layers read by `0xC21FF0`) is not traced; the swap moves whatever both TDs
+  hold, with equal counts checked.
+- I-022-59 After R-8's rotation the live tables are indexed by window-frame position, so the strip's table rows are
+  the entered cells' slot places.
+- I-022-60 A detail block is referenced by one type-map dword (checked live; refuses otherwise).
+- I-022-61 The scratch TD's release frees the swapped-out live blocks safely at run end (nothing else holds them).
+
 ### 8.9 Routing tiles beyond the live window (design, Rodney 2026-11-26; not built)
 
 Framing: the 16-bit routing chunk id (shorelineMap key `chunk << 16 | wp`, §8.8.12; the lot portal's 14 stored bits,
