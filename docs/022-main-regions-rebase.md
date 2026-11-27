@@ -1779,7 +1779,7 @@ with cells > 0. Job 1: set AtlasStripSet (AtlasStrip_8192 split into 2048 m regi
 slide -256 0 (entered x 1792, source x 2048 = region (1, 0)); job 2: AtlasStrip_8192.world, `rebase striphash 2048 0
 2304 2048 256 0`.
 
-Self-check PASS 432/432 (25 since §8.8.15): shell gate, snapshot and P-list remap, R9Check, undo shapes; grid half on
+Self-check PASS 435/435 (28 since §8.8.15, kd-tree check included): shell gate, snapshot and P-list remap, R9Check, undo shapes; grid half on
 fake TDs (shape refusals, type map refusals before any write, the move equals a TD built at the shifted origin on paint,
 type map, blend and descriptor floats, detail slots reused in place, undo bit for bit on both TDs). Mutations of the
 blend source index and of the detail restore each fail it.
@@ -1799,8 +1799,17 @@ Claims:
   hashtable (filled only for header version >= 0xB), no field points back to the TD.
 - I-022-57 Mid-game registration races EA's unlocked GetKeyList walk (`0x4B1AE0`) as EA's own mid-load adds do; ours
   is at the load entry.
-- I-022-58 What fills blend +0x1C (the play layers read by `0xC21FF0`) is not traced; the swap moves whatever both TDs
-  hold, with equal counts checked.
+- V-022-86 Blend +0x1C play layers are created only by the old-format reader (`0xC234B0`, from `0xC238E0` via
+  `0xC29DB0`); the new-format reader fills +0x2C index 0 (`0xC22DD0` from `0xC23EE9`); nothing copies +0x2C into +0x1C;
+  `0xC2B580` reads the type map when TD+0xA8 = 1 (`0xC2B59C..0xC2B5D2`).
+- V-022-87 `0xC2A840` releases the old descriptor shape (`0x682760`) and swaps the kd-trees with AddRef / Release
+  (`0xC2A88A..0xC2A8F6`); the cell's physics clone is a new KDTreeShape holding its own kd-tree reference at +0x60
+  (`0x67E5B0`, `0x682950`); height raycasts `0xC2A570` / `0xC2A6D0` and the road builder `0xB7E9F0` use descriptor
+  pointers within one call; the cell stores no descriptor pointer (layer ids copied by value into cell+0x120).
+  `R9Check` now also requires the new shape and the clone to hold the descriptor's current kd-tree.
+- I-022-58 On new-format worlds blend +0x1C stays empty and every play-time reader of it sits behind TD+0xA8; the swap
+  moves whatever both TDs hold, with equal counts checked (mixed formats refuse on the layer counts). Not checked:
+  routing / footprint code, the physics world's use of the clone, clone +0x40 / +0x44.
 - I-022-59 After R-8's rotation the live tables are indexed by window-frame position, so the strip's table rows are
   the entered cells' slot places.
 - I-022-60 A detail block is referenced by one type-map dword (checked live; refuses otherwise).

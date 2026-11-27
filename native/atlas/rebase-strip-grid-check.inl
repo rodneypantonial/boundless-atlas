@@ -105,6 +105,14 @@ static void SelfCheckR9Grid() {
   R9GridUndo(g_r9);
   Chk(GTables(live.td) == l0, "r9 grid: undo gives back the live tables bit for bit");
   Chk(GTables(src.td) == s0, "r9 grid: undo gives back the scratch tables bit for bit");
+  {   // kd-tree census check: the new shape and the cell's clone must both hold the descriptor's current kd-tree
+    BYTE* kb = (BYTE*)TtZ(0x200); const DWORD d = A32(kb), kd = d + 0x80, ds = d + 0x100, cs = d + 0x180;
+    RD(d + 0x30) = kd; RD(d + 0x38) = ds; RD(ds + 0x60) = kd; RD(cs + 0x60) = kd;
+    Chk(R9KdOk(d, cs), "r9 kd: shape and clone hold the descriptor's kd-tree");
+    RD(cs + 0x60) = kd + 4; Chk(!R9KdOk(d, cs), "r9 kd: a clone of the old kd-tree fails the check"); RD(cs + 0x60) = kd;
+    RD(d + 0x38) = 0; Chk(!R9KdOk(d, cs), "r9 kd: no descriptor shape fails the check");
+    _aligned_free(kb);
+  }
   R9TablesFree(); R9GridFree();
   Chk(g_r9gN == 0 && !g_r9tm, "r9 grid: freed");
   g_r9gTest = 0;
