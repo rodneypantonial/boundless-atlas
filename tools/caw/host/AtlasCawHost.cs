@@ -132,10 +132,12 @@ static class AtlasCawHost
         sStepStart = DateTime.Now;
         sBusy = true;
         Log("step", "begin", "n", sStepNo, "op", op);
+        MemSample();
         string detail = "";
         bool ok;
         try { ok = RunStep(op, a, out detail); }
         catch (Exception ex) { ok = false; detail = Short(ex is TargetInvocationException && ex.InnerException != null ? ex.InnerException : ex); }
+        MemSample();
         Log("step", "end", "n", sStepNo, "op", op, "ok", ok ? 1 : 0, "ms", (long)(DateTime.Now - sStepStart).TotalMilliseconds, "detail", detail);
         sBusy = false;
         if (!ok && op != "close")
@@ -741,6 +743,30 @@ static class AtlasCawHost
 
     // ---- log ----
 
+
+    // One mem line: private/working set from the process counters, commit/reserve/largest free block from a VirtualQuery walk
+    // of this process (the host runs inside CAW.exe). commitMB = committed address space, freeMaxMB = fragmentation signal.
+    static void MemSample()
+    {
+        try
+        {
+            Process me = Process.GetCurrentProcess();
+            long commit = 0, reserve = 0, freeMax = 0, a = 0;
+            MEMORY_BASIC_INFORMATION mbi;
+            while (a < 0x80000000L && VirtualQuery((IntPtr)(uint)a, out mbi, (UIntPtr)Marshal.SizeOf(typeof(MEMORY_BASIC_INFORMATION))) != UIntPtr.Zero)
+            {
+                long sz = (long)(uint)mbi.RegionSize;
+                if (mbi.State == 0x1000) commit += sz; else if (mbi.State == 0x2000) reserve += sz; else if (mbi.State == 0x10000 && sz > freeMax) freeMax = sz;
+                a = (long)(uint)mbi.BaseAddress + sz;
+            }
+            Log("mem", "sample", "privMB", me.PrivateMemorySize64 >> 20, "virtMB", me.VirtualMemorySize64 >> 20,
+                "peakVirtMB", me.PeakVirtualMemorySize64 >> 20, "wsMB", me.WorkingSet64 >> 20, "commitMB", commit >> 20, "reserveMB", reserve >> 20,
+                "freeMaxMB", freeMax >> 20, "step", sBusy ? (int)sStepNo : 0);
+        }
+        catch { }
+    }
+    [StructLayout(LayoutKind.Sequential)] struct MEMORY_BASIC_INFORMATION { public IntPtr BaseAddress, AllocationBase; public uint AllocationProtect; public IntPtr RegionSize; public uint State, Protect, Type; }
+    [DllImport("kernel32.dll")] static extern UIntPtr VirtualQuery(IntPtr addr, out MEMORY_BASIC_INFORMATION mbi, UIntPtr len);
     static void Log(string kind, string what, params object[] kv)
     {
         StringBuilder sb = new StringBuilder();
@@ -782,12 +808,7 @@ static class AtlasCawHost
                             sTimer.Start();
                         });
                 }
-                if (tick % 2 == 0)
-                {
-                    me.Refresh();
-                    Log("mem", "sample", "privMB", me.PrivateMemorySize64 >> 20, "virtMB", me.VirtualMemorySize64 >> 20,
-                        "peakVirtMB", me.PeakVirtualMemorySize64 >> 20, "wsMB", me.WorkingSet64 >> 20, "step", sBusy ? (int)sStepNo : 0);
-                }
+                if (tick % 4 == 0) MemSample();
                 List<IntPtr> found = new List<IntPtr>();
                 EnumThreadWindows(sUiThread, delegate(IntPtr h, IntPtr l)
                 {

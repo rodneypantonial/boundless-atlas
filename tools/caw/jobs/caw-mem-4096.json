@@ -1,0 +1,105 @@
+{
+  "id": "caw-mem-4096",
+  "note": "Address-space profile of CAW on the stitched 4096 m world: host mem lines carry commitMB (VirtualQuery committed), reserveMB, freeMaxMB (largest free block), privMB, wsMB at step begin/end and every 1 s; result.json mem.perStep has the peak per step, mem.verdict PASS/WARN/FAIL (docs: PASS <3.0 GB and free block >=256 MB, WARN 3.0-3.5 GB, FAIL above or OOM). A close that takes over 60 s is dumped and ended by the host (closeHang). No export step: CAW has no export op (tools/world-pack.ts packs the saved .world outside CAW).",
+  "readyTimeoutS": 300,
+  "timeoutMin": 120,
+  "runs": [
+    {
+      "steps": [
+        {
+          "op": "new",
+          "image": "${modernization}/game-copy/worlds/stitched/stitched-4096.png",
+          "heightScale": 300,
+          "timeoutS": 1800
+        },
+        {
+          "op": "info",
+          "expect": {
+            "sizeX": 4096,
+            "sizeZ": 4096,
+            "lots": 0
+          }
+        },
+        {
+          "op": "layer"
+        },
+        {
+          "op": "lots",
+          "csv": "${modernization}/game-copy/worlds/stitched/lots.csv",
+          "flatten": 1
+        },
+        {
+          "op": "info",
+          "expect": {
+            "sizeX": 4096,
+            "sizeZ": 4096
+          }
+        },
+        {
+          "op": "wait",
+          "s": 5
+        },
+        {
+          "op": "screenshot",
+          "path": "${out}/created.png"
+        },
+        {
+          "op": "save",
+          "path": "${out}/Stitched4096L.world",
+          "timeoutS": 1800
+        },
+        {
+          "op": "close"
+        }
+      ]
+    },
+    {
+      "steps": [
+        {
+          "op": "open",
+          "path": "${out}/Stitched4096L.world",
+          "timeoutS": 1800
+        },
+        {
+          "op": "info",
+          "expect": {
+            "sizeX": 4096,
+            "sizeZ": 4096
+          }
+        },
+        {
+          "op": "sea",
+          "level": 29,
+          "timeoutS": 1200,
+          "expect": {
+            "seaLevel": 29
+          }
+        },
+        {
+          "op": "routing",
+          "timeoutS": 5400
+        },
+        {
+          "op": "save",
+          "timeoutS": 1800
+        },
+        {
+          "op": "info"
+        },
+        {
+          "op": "close"
+        }
+      ]
+    }
+  ],
+  "expect": {
+    "files": [
+      {
+        "path": "${out}/Stitched4096L.world",
+        "minBytes": 1000000
+      }
+    ]
+  },
+  "memVerdict": true,
+  "closeTimeoutS": 60
+}
