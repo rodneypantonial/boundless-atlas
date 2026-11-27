@@ -23,7 +23,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -354,6 +354,17 @@ function cropRoads(r: Roads, c: number, rr: number, g: number, pieceHome: Map<nu
 export type SplitOpts = { grid?: number; sea?: number; gameWorlds?: string; processes?: string[]; staging?: boolean; liveRoot?: string };
 // The game's own user folder (Documents\Electronic Arts\The Sims 3, or TS3_USER as the s3 harness): a staging split never writes there.
 export const liveUserRoot = () => resolve(process.env.TS3_USER ?? join(homedir(), 'Documents', 'Electronic Arts', 'The Sims 3'));
+// real path of p, or of its deepest existing ancestor plus the rest (junctions and symlinks followed)
+const realish = (p: string): string => { const a = resolve(p); if (existsSync(a)) return realpathSync.native(a); const d = dirname(a); return d === a ? a : join(realish(d), basename(a)); };
+// why a staging root is refused, or '' (review F1-F3: the live folder, anything under it, any "Electronic Arts\The Sims 3"
+// path, which also catches a redirected Documents folder, and a game worlds folder the split would also write)
+export function stagingProblem(root: string, live: string, gameWorlds?: string): string {
+  if (gameWorlds) return '--staging writes only into its root: drop --game-worlds';
+  const r = realish(root), l = realish(live), rel = relative(l.toLowerCase(), r.toLowerCase());
+  if (!rel || (!rel.startsWith('..') && !isAbsolute(rel))) return `${root} is the game's user folder or inside it`;
+  if (/[\\/]electronic arts[\\/]the sims 3([\\/]|$)/i.test(r)) return `${root} is under an "Electronic Arts\\The Sims 3" folder`;
+  return '';
+}
 export function split(src: string, set: string, root: string, o: SplitOpts = {}): { manifest: Manifest; log: string[] } {
   const g = o.grid ?? GRID_M, log: string[] = [];
   if (!NAMES.setRe.test(set)) throw new Error(`set name "${set}" must match ${NAMES.setRe}`);
@@ -362,7 +373,7 @@ export function split(src: string, set: string, root: string, o: SplitOpts = {})
   const worldsDir = NAMES.worldsDir(root), setDir = NAMES.setDir(root, set), manifestFile = join(setDir, NAMES.manifest(set));
   const pre = pathRules(manifestFile, set); if (pre.length) throw new Error(pre.join('; '));
   // staging: a root the game never reads (the s3 harness installs it later with the game closed), so a running game is no reason to refuse
-  if (o.staging) { if (resolve(root).toLowerCase() === resolve(o.liveRoot ?? liveUserRoot()).toLowerCase()) throw new Error(`--staging: ${root} is the game's user folder; stage elsewhere`); }
+  if (o.staging) { const why = stagingProblem(root, o.liveRoot ?? liveUserRoot(), o.gameWorlds); if (why) throw new Error(`--staging: ${why}; stage elsewhere`); }
   else refuseIfBusy(o.processes ?? TEST.processes);
   const d = readRegion(readFileSync(src)), S = d.S, N = S / g, w = d.w;
   if (S % g) throw new Error(`world ${S} m is not a multiple of the ${g} m grid`);
@@ -706,6 +717,12 @@ export function selfCheckSplit() {
     { const busy = TEST.processes; TEST.processes = ['TS3W.exe'];
       assert.throws(() => split(src, 'Syn', join(tmp, 'stage-no'), { grid: g }), /refusing while TS3W\.exe runs/);
       assert.throws(() => split(src, 'Syn', join(tmp, 'live'), { grid: g, staging: true, liveRoot: join(tmp, 'live') }), /--staging: .* is the game's user folder/);
+      assert.throws(() => split(src, 'Syn', join(tmp, 'live', 'stage'), { grid: g, staging: true, liveRoot: join(tmp, 'live') }), /user folder or inside it/);
+      assert.throws(() => split(src, 'Syn', join(tmp, 'x'), { grid: g, staging: true, liveRoot: join(tmp, 'live'), gameWorlds: join(tmp, 'gw') }), /drop --game-worlds/);
+      assert.throws(() => split(src, 'Syn', join(tmp, 'OneDrive', 'Electronic Arts', 'The Sims 3'), { grid: g, staging: true, liveRoot: join(tmp, 'live') }), /Electronic Arts\\The Sims 3/);
+      mkdirSync(join(tmp, 'live'), { recursive: true }); let linked = true;
+      try { symlinkSync(join(tmp, 'live'), join(tmp, 'jn'), 'junction'); } catch { linked = false; }   // no junction rights: case skipped
+      if (linked) assert.throws(() => split(src, 'Syn', join(tmp, 'jn', 'sub'), { grid: g, staging: true, liveRoot: join(tmp, 'live') }), /user folder or inside it/);
       const st = split(src, 'Syn', join(tmp, 'stage'), { grid: g, staging: true, liveRoot: join(tmp, 'live') });
       assert.equal(st.manifest.regions.length, 4, 'staging: split while TS3W runs, into a root that is not the user folder');
       TEST.processes = busy; }
