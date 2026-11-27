@@ -37,7 +37,12 @@ import { LAYER_TYPES, T_OBJLIST, T_REFS, shiftObjectList, synthObjectList, parse
 const T_LAYER = 0x90624c1b, T_HEIGHT = 0x2ad195f2, T_LOT = 0xd063545b;
 const T_BOUNDS2 = 0x06ce4804, T_BLEND = 0x3d8632d0, T_MASK = 0x05da8af6, T_WTXT = 0x9063660d, T_ROAD = 0x9063660e;
 const T_CELL = 0x033b2b66, T_CELL2 = 0xae39399f, T_LAYERHDR = 0x03d86ea4, T_LAYEROBJ = 0x04a4d951;
-const STEP2_TYPES = [T_BOUNDS2, T_BLEND, T_MASK, T_WTXT, T_ROAD, T_CELL, T_CELL2, T_LAYERHDR, T_LAYEROBJ, T_OBJLIST, T_REFS];
+// A lot's stored imposter: eight keys with instance = lot id (docs/021 §2, `Lot/ImpostorKeyList`): three models 0x01661233
+// (lot, ponds, holiday lights) and five images 0x00B2D882. Without them the game retries the imposter every frame.
+const T_IMPMODEL = 0x01661233, T_IMPIMAGE = 0x00b2d882;
+export const IMPOSTER_KEYS: [number, number][] = [[T_IMPMODEL, 0x00b0c507], [T_IMPMODEL, 0x001da7e9], [T_IMPMODEL, 0x001064ca],
+  [T_IMPIMAGE, 0x00b0c507], [T_IMPIMAGE, 0x007e7555], [T_IMPIMAGE, 0x001da7e9], [T_IMPIMAGE, 0x00bc1e4c], [T_IMPIMAGE, 0x00bc1e54]];
+const STEP2_TYPES = [T_BOUNDS2, T_BLEND, T_MASK, T_WTXT, T_ROAD, T_CELL, T_CELL2, T_LAYERHDR, T_LAYEROBJ, T_OBJLIST, T_REFS, T_IMPMODEL, T_IMPIMAGE];
 const hex = (n: number | bigint, w = 8) => '0x' + n.toString(16).toUpperCase().padStart(w, '0');
 const PART_RE = /<PackagedFile>[\s\S]*?<Length>(\d+)<\/Length>\s*<Offset>(\d+)<\/Offset>[\s\S]*?<\/PackagedFile>/g;
 
@@ -636,6 +641,24 @@ export function carry(worlds: World[], layout: number[], shifts: number[] = [0, 
     files['objects.csv'] = csv(rows);
     report.push(`6 layer objects: ${layers} layers, ${rows.length - 1} objects listed, ${lots} lot entries; object ids shared by two worlds: ${dup}; transforms carried: ${moved} placed roots moved, ${children} children kept local, ${notPlaced} not placed; layer instances re-keyed: ${rekeyed.length}${rekeyed.length ? ' (' + rekeyed.slice(0, 4).join('; ') + ')' : ''}`);
   });
+  // Lot ids are kept across the stitch (step 2 checks they are unique), so the instance stays the lot id; a key a later
+  // world repeats is skipped and counted. Written as res/<type>-<group>-<lot id>.bin like the layer files.
+  step('7 imposters', () => {
+    const want = new Set(IMPOSTER_KEYS.map(([t, g]) => `${t}:${g}`)), seen = new Set<string>();
+    let lots = 0, withModel = 0, keys = 0, clash = 0;
+    for (const { w } of order) {
+      const ids = new Set(w.lots.map(l => l.id).filter(i => i !== undefined));
+      lots += ids.size;
+      for (const x of w.res) {
+        if (!want.has(`${x.type}:${x.group}`) || !ids.has(x.instance)) continue;
+        const name = `res/${hex(x.type).slice(2)}-${hex(x.group).slice(2)}-${hex(x.instance, 16).slice(2)}.bin`;
+        if (seen.has(name)) { clash++; continue; }
+        seen.add(name); files[name] = x.body; keys++;
+        if (x.type === T_IMPMODEL && x.group === 0x00b0c507) withModel++;
+      }
+    }
+    report.push(`7 imposters: ${keys} keys for ${lots} lots (instance = lot id), lot model present for ${withModel}; keys a later world repeats, skipped: ${clash}`);
+  });
   report.push('routing: not merged; Create a World rebuilds it');
   return { files, report };
 }
@@ -845,8 +868,13 @@ function selfCheck() {
     res(T_LAYER, bnd(256)), res(T_BOUNDS2, snd(256)), res(T_WTXT, wtxt(i % 2 ? [[0, 5n], [0, 9n]] : [[0, 5n]])),
     res(T_BLEND, writeBlend({ w: 256, h: 256, layers: [new Map<number, Tile>([[0, 255], [255, rawT]]), ...(i % 2 ? [new Map<number, Tile>([[3, 9]])] : [])] }, T_BLEND)), res(T_MASK, maskFix),
     ...(i === 2 ? [] : [res(T_ROAD, rb)]), res(T_CELL, cellBody, 0n), res(T_CELL2, Buffer.alloc(4), 0n), res(T_CELL2, Buffer.alloc(4), 0x0001000000000000n),
-    res(T_LAYERHDR, lh, 50n), res(T_LAYEROBJ, lo, 50n), res(T_OBJLIST, synthObjectList([{ id: 0x4646n + BigInt(i), pos: [10, 5, 20] }, { id: 0x4700n, pos: [0, 0, 1], parent: 0x4646n + BigInt(i) }]), 50n), res(T_REFS, Buffer.from('refs' + i), 50n)] });
+    res(T_LAYERHDR, lh, 50n), res(T_LAYEROBJ, lo, 50n), res(T_OBJLIST, synthObjectList([{ id: 0x4646n + BigInt(i), pos: [10, 5, 20] }, { id: 0x4700n, pos: [0, 0, 1], parent: 0x4646n + BigInt(i) }]), 50n), res(T_REFS, Buffer.from('refs' + i), 50n),
+    { type: T_IMPMODEL, group: 0x00b0c507, instance: BigInt(100 + (i === 3 ? 0 : i)), body: Buffer.from('lm' + i) }, { type: T_IMPIMAGE, group: 0x00bc1e4c, instance: BigInt(100 + (i === 3 ? 0 : i)), body: Buffer.from('im' + i) },
+    { type: T_IMPIMAGE, group: 1, instance: 100n, body: Buffer.from('not imposter') }, { type: T_IMPMODEL, group: 0x00b0c507, instance: 999n, body: Buffer.from('no lot') }] });
   const cws = id4.map(cw), cr = carry(cws, id4), rep = cr.report.join('\n');
+  assert.ok(rep.includes('7 imposters: 6 keys for 4 lots (instance = lot id), lot model present for 3; keys a later world repeats, skipped: 2'), rep);
+  assert.equal((cr.files['res/01661233-00B0C507-0000000000000065.bin'] as Buffer).toString(), 'lm1');
+  assert.equal(Object.keys(cr.files).filter(k => /^res\/(01661233|00B2D882)-/.test(k)).length, 6, 'only imposter groups on lot instances');
   const jb = parseBlend(cr.files['res/3D8632D0.bin'] as Buffer, T_BLEND);
   assert.deepEqual([jb.w, jb.layers.length, jb.layers[0].size, jb.layers[1].size], [512, 2, 8, 2]);
   assert.ok(Buffer.isBuffer(jb.layers[0].get(1023)) && jb.layers[1].get(3 + 16) === 9 && jb.layers[1].get(16 * 32 + 3 + 16) === 9);
