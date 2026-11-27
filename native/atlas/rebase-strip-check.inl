@@ -60,6 +60,8 @@ static void SelfCheckR9() {
   // plan and gate refusals (nothing written, no resource held)
   Chk(TtGateW(a, -256, 0, w, sh, n) == 0 && g_ttActive, "r9 gate: R-8 active for -256");
   Chk(R9Gate(&li, 1, -256, 0, 0) == 0 && g_r9.n == 0, "r9 gate: a round trip needs no strip");
+  { const int r0 = g_tt.rows; g_tt.rows = r0 + 1;   // F16 (G-637): the grid half is square only
+    Chk(R9Gate(&li, 1, -256, 0, 1) == -1 && !strcmp(g_r9Why, "r9-grid-not-square") && g_r9.n == 0, "r9 gate: cols != rows refuses before any plan"); g_tt.rows = r0; }
   Chk(R9Gate(&li, 1, -256, 0, 1) == 1 && g_r9.n == kFr && g_r9.c[0].slot == kFc - 1 && g_r9.c[0].x == 768 && g_r9.c[0].sx == 1024 && g_r9.c[0].osx == 0 && g_r9.c[0].ox == -256 && g_r9.found == 3 * kFr,
       "r9 plan: west step enters column 3 (source x 1024), the cell from column 0 wraps in, 12 keys found");
   R9Free();
