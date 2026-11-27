@@ -500,7 +500,8 @@ static bool Install(Hook* h, const char* sw) {
 
 // ---- self-check (no game needed): rundll32 atlas.asi,AtlasSelfCheckRings, and at start before any hook is written ----
 static int g_checks, g_fails;
-static void Chk(bool ok, const char* what) { g_checks++; if (!ok) { g_fails++; Log("atlas:rings self-check FAIL %s", what); } }
+static const char* g_firstFail;  // the first failed check of the last self-check: named on the stand-down line
+static void Chk(bool ok, const char* what) { g_checks++; if (!ok) { g_fails++; if (!g_firstFail) g_firstFail = what; Log("atlas:rings self-check FAIL %s", what); } }
 static int g_fakeFrees; static void __fastcall FakeFree(BYTE* imp) { g_fakeFrees++; *(DWORD*)(imp + 8) = 0; *(DWORD*)(imp + 0xC) = 0; *(DWORD*)(imp + 0x10) = 0; }
 static DWORD g_fakeSaveCalls; static BYTE* g_fakeLot;
 static BYTE g_seenBA;
@@ -508,7 +509,7 @@ static DWORD __cdecl FakeSave(DWORD, DWORD, DWORD) { g_fakeSaveCalls++; g_seenBA
 
 static void __cdecl IcWorldStart(); static int __cdecl IcRefused();
 static bool SelfCheck() {
-  g_checks = g_fails = 0; g_selfTest = true;
+  g_checks = g_fails = 0; g_firstFail = NULL; g_selfTest = true;
   int sq = g_squareM, d1 = g_d1Rings; g_squareM = 512; g_d1Rings = 4;
   // fog vectors and the FogParams decode
   float v[8]; FogWant(1536, 2048, v);
@@ -753,7 +754,7 @@ static DWORD WINAPI Boot(LPVOID) {
   const BYTE* nt = img + *(const LONG*)(img + 0x3C);
   DWORD stamp = *(const DWORD*)(nt + 8), size = *(const DWORD*)(nt + 0x50);
   if (stamp != kHostStamp || size != kHostSize) { Log("%s: SKIP not TS3W.exe Steam 1.67 (link stamp 0x%08lX, image size 0x%08lX)", head, stamp, size); return 0; }
-  if (!SelfCheck()) { Log("%s: SKIP self-check failed", head); return 0; }
+  if (!SelfCheck()) { Log("%s: SKIP self-check failed (first: %s)", head, g_firstFail); return 0; }
   bool fogShape = g_fogOn == 1 && ShapesMatch(kFogShape, sizeof kFogShape / sizeof kFogShape[0], "Fog");
   bool impShape = g_impOn == 1 && ShapesMatch(kImpShape, sizeof kImpShape / sizeof kImpShape[0], "ImposterPager");
   bool guardShape = g_guardOn == 1 && ShapesMatch(kGuardShape, sizeof kGuardShape / sizeof kGuardShape[0], "SaveGuard");

@@ -408,7 +408,8 @@ static int InstallGroup(const char* group, Site* s, int n, const char* const* st
 // ---- self-check ----
 
 static int g_checks, g_fails;
-static void Chk(bool ok, const char* what) { g_checks++; if (!ok) { g_fails++; Log("w8192 self-check: FAIL %s", what); } }
+static const char* g_firstFail;  // the first failed check of the last self-check: named on the stand-down line
+static void Chk(bool ok, const char* what) { g_checks++; if (!ok) { g_fails++; if (!g_firstFail) g_firstFail = what; Log("w8192 self-check: FAIL %s", what); } }
 
 // Register harness: loads eax, ecx, edx, ebx, ebp, esi, edi from s_in, calls s_fn, stores the same seven to s_out. Around
 // the call: xmm0-7 from s_xin, three x87 values from s_fin, a game-like x87 control word (24-bit precision, as D3D9
@@ -537,7 +538,7 @@ static BYTE s_written[8]; static int s_writtenN; static void* s_writtenTo;
 static DWORD __cdecl FakeWrite(void* stream, DWORD value) { s_writtenTo = stream; s_written[s_writtenN++ & 7] = (BYTE)value; return 1; }
 
 static bool SelfCheck() {
-  g_checks = g_fails = 0;
+  g_checks = g_fails = 0; g_firstFail = NULL;
   int how = 0;
   // 1. formula, docs/010 J1: every chunk of a 256 x 256 graph, portal in the same chunk and in each of its 8 neighbours
   long wrong = 0, notRebuilt = 0;
@@ -743,7 +744,7 @@ void World8192Install(const char* ini, DWORD stamp) {
     Log("w8192: SKIP not TS3W.exe Steam 1.67 (link stamp 0x%08lX, image size 0x%08lX); Routing=%d and PaintIndex=%d not installed, EA 1.69 is not mapped", stamp, size, routing, paint);
     return;
   }
-  if (!SelfCheck()) { Log("w8192: SKIP self-check failed; Routing=%d and PaintIndex=%d not installed", routing, paint); return; }
+  if (!SelfCheck()) { Log("w8192: SKIP self-check failed (first: %s); Routing=%d and PaintIndex=%d not installed", g_firstFail, routing, paint); return; }
   int done = 0;
   if (routing) {
     // R7: sims3-modernization's PortalFlagRefs replaces 11 bytes at 0x82A1CF, which cover R7. Read its switch from its
@@ -793,7 +794,7 @@ int World8192InstallCaw(const char* ini, BYTE* s3c) {
     Log("caw PaintIndex: SKIP read helper 0x%08lX: bytes differ", B + kCawReadRva);
     return 0;
   }
-  if (!SelfCheck()) { Log("caw PaintIndex: SKIP self-check failed"); return 0; }
+  if (!SelfCheck()) { Log("caw PaintIndex: SKIP self-check failed (first: %s)", g_firstFail); return 0; }
   for (int i = 0; i < 7; i++) { g_cawPaint[i] = g_paint[i]; g_cawPaint[i].addr = B + kCawSiteRva[i]; }
   for (int i = 5; i < 7; i++) Rel32(g_cawPaint[i].want + 4, g_cawPaint[i].addr, (DWORD_PTR)(B + kCawWriteRva));
   g_readByte = (ReadByteFn)(DWORD_PTR)(B + kCawReadRva);

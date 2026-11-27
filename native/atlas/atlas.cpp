@@ -174,9 +174,10 @@ static int SceneBoxPatch(BYTE* movss, BYTE* depthAt, float* cell, int m, int dep
   if (!PutBytes(movss, a, 8)) { PutBytes(movss, kBoxMovssWant, 8); PutBytes(depthAt, kBoxDepthWant, 5); *why = "box write failed (rolled back)"; return -1; }
   return 0;
 }
+static const char* g_boxFirstFail;  // named on the stand-down line
 static bool SceneBoxSelfCheck() {
-  int checks = 0, fails = 0;
-  auto ck = [&](bool ok, const char* what) { checks++; if (!ok) { fails++; Log("scene box self-check: FAIL %s", what); } };
+  int checks = 0, fails = 0; g_boxFirstFail = NULL;
+  auto ck = [&](bool ok, const char* what) { checks++; if (!ok) { fails++; if (!g_boxFirstFail) g_boxFirstFail = what; Log("scene box self-check: FAIL %s", what); } };
   BYTE mv[8], dp[5]; float cell = 0; const char* why = NULL;
   auto reset = [&]() { memcpy(mv, kBoxMovssWant, 8); memcpy(dp, kBoxDepthWant, 5); cell = 0; why = NULL; };
   reset(); ck(SceneBoxPatch(mv, dp, &cell, 0, 0, false, &why) == 1 && !memcmp(mv, kBoxMovssWant, 8), "off: nothing written");
@@ -202,7 +203,7 @@ extern "C" void CALLBACK AtlasSelfCheckSceneBox(HWND, HINSTANCE, LPSTR, int) { S
 static bool InstallSceneBox() {
   const int m = (int)GetPrivateProfileIntA("WorldSize", "SceneQuadTreeM", 0, g_ini), depth = (int)GetPrivateProfileIntA("WorldSize", "SceneQuadTreeDepth", 0, g_ini);
   if (!m && !depth) { Log("scene box: off (SceneQuadTreeM=0)"); return false; }
-  if (!SceneBoxSelfCheck()) { Log("scene box: SKIP self-check failed"); return false; }
+  if (!SceneBoxSelfCheck()) { Log("scene box: SKIP self-check failed (first: %s)", g_boxFirstFail); return false; }
   DWORD ref = 0, mgr = 0;
   if (!Rd(kSceneMgrSetter + 5, &ref) || ref != kSceneMgrPtr || !Rd(kSceneMgrPtr, &mgr)) { Log("scene box: SKIP not the expected game image"); return false; }
   const char* why = NULL;
