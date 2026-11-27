@@ -2043,7 +2043,7 @@ If something fails after a write, the result is `RESULT FAIL`, the rollback runs
 behind sets damaged. Counters (loads, restored, plain, refused, failed, ponds shifted / dropped, roads held / back,
 scans / bad) are logged at the end of each load and at world quit.
 
-**Rule (Rodney confirmed 2026-11-27, G-620 closed):** roads and ponds whose world-file key point falls outside the box after the
+**Rule (Rodney confirmed 2026-11-27, G-622 closed):** roads and ponds whose world-file key point falls outside the box after the
 shift are content of a leaving strip:
 - not instantiated: the pond is destroyed EA's way; the road element is taken out of its RN list and put back at world
   quit, so EA's teardown frees it;
@@ -2061,14 +2061,14 @@ EA's way: PostLoadInit's own create path (heap alloc `0x4E3F90` with size 0x550 
 on WM, load `0xB63340` with the pond's world-file index, WM+0x80 and WM+0x43 == 0, AddRef, the WM+0x100 store), then
 `PondItems` + `Apply`. The held pond records carry that index (sidecar `p:x:z:idx`). A failed step undoes the re-entry
 before R9Undo (`WrReenterUndo`: roads out of their list again at their world-file place, rebuilt ponds released, all
-held again). Not repeated: EA's terrain water registration of a pond (G-617). 8 offline checks "r9 re-entry"; one
+held again). Not repeated: EA's terrain water registration of a pond (G-619). 8 offline checks "r9 re-entry"; one
 mutation caught.
 
 Road detach rests on the inferred road element layout, so with InferredSlots=0 such a road refuses the restore. A live
 slide cannot write such a save today, because a live one-way slide refuses when the dropped column is occupied (below),
 so the rule is defensive for now.
 
-**G-619 fixed (same branch, offline only):** a live one-way slide with R-8 / R-9 was unreachable: `Precheck` counted
+**G-621 fixed (same branch, offline only):** a live one-way slide with R-8 / R-9 was unreachable: `Precheck` counted
 the H_CELL items and cell shapes in the leaving column as `dropped`, and terrain cells always occupy it, so such a slide
 refused -9 `dropped-column-occupied`, and shapes pushed out of the physics root would refuse -5. Now, when `R9Gate`
 returns ready, those cells belong to R-9 (its teardown `0x6E84C0` / `0x686F50` / `0xC85F10`, then the build):
@@ -2076,7 +2076,7 @@ returns ready, those cells belong to R-9 (its teardown `0x6E84C0` / `0x686F50` /
 them back for `R9Remap` / `R9Check` at the strip step), the snapshot is taken again, and the precheck and the physics
 root count run again with `g_preR9Own` (cells not counted as dropped). Every other item in the leaving column (objects,
 their shapes, lots, roads, ponds, G keys) still refuses as before. With R-9 off or refused nothing changes (6 checks
-"G-619", one source mutation caught). A live one-way slide still refuses -10 `one-way-unmapped`: effects (UH-6 leaves
+"G-621", one source mutation caught). A live one-way slide still refuses -10 `one-way-unmapped`: effects (UH-6 leaves
 `UhLeft(3)` listed) and window restore (entry 5) stay hard stops, and InferredSlots=0 lists the G footprint entry.
 
 **World-lot tree (UH-1):** at H1 no save content is pinned, so the tree's vanilla origin covers the box and answers as
@@ -2098,9 +2098,9 @@ Claims:
 - V-022-114 H1b `0xC6AFCD` calls the pond load `0xB63340` on edi (`mov ecx, edi` before it); on false the jump at `0xC6AFD4` skips the WM+0x100 store and `0xC6B032` frees edi through `0x4E5920` / `0x4E51B0`, which returns on null.
 - V-022-115 The pond vtable `0x106DDF0` holds AddRef `0x5044C0` and Release `0x692720` (refcount +4, at 0 the deleting dtor vt +8 `0xB606D0`); the ctor `0xB605E0` leaves the count at 0.
 - V-022-116 H2 `0xC6D3E4` calls `0x78F2B0` (cdecl, 4 args) with event 0x0A, after the G build `0xC6D33A`.
-- I-022-76 `GetCurrentGameGuid_Impl` `0x742D00` returns the loading save's guid at H1 (G-614).
-- I-022-77 The routing world-lot tree has no root at H1 (G-615).
-- I-022-78 A road element taken out of its RN list at H1 and put back at world quit is read by nothing in between that needs it (connections, bridges, lot roads) (G-616).
+- I-022-76 `GetCurrentGameGuid_Impl` `0x742D00` returns the loading save's guid at H1 (G-616).
+- I-022-77 The routing world-lot tree has no root at H1 (G-617).
+- I-022-78 A road element taken out of its RN list at H1 and put back at world quit is read by nothing in between that needs it (connections, bridges, lot roads) (G-618).
 
 ### 8.9 Routing tiles beyond the live window (design, Rodney 2026-11-26; not built)
 

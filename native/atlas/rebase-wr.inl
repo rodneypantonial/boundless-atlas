@@ -560,16 +560,16 @@ static void WrBoot(const wchar_t* ini) {
   Log("window restore: WindowRestore=1, sites %d/%d, H1 0xC6D16E H1b 0xC6AFCD H2 0xC6D3E4 patched; held roads %s", ok, kWrSiteN, g_inferred ? "detached (InferredSlots=1)" : "refuse the restore (InferredSlots=0)");
 }
 
-// ---- R-9 re-entry of held roads and ponds (G-620, Rodney 2026-11-27: held outside the window, rebuilt on re-entry) ----
+// ---- R-9 re-entry of held roads and ponds (G-622, Rodney 2026-11-27: held outside the window, rebuilt on re-entry) ----
 // A held entry whose world-file key point lies in the source rect of an entered cell comes back in R-9's strip step
 // (main thread, after the cells are built), at its world-file place plus the terrain shift after the step:
 //   road: the element is still allocated (only out of its RN list since H1), so it goes back into its list and is
 //     shifted with the slide's own Apply (EA's recompute through g_elemFix). Its connections are pointers into
-//     elements that were never freed, so the graph is the one EA built [inferred, G-616].
+//     elements that were never freed, so the graph is the one EA built [inferred, G-618].
 //   pond: EA's own create path of PostLoadInit (0xC6AF8A..0xC6B032): heap alloc 0x4E3F90 (0x550, tag 0x1079974),
 //     ctor 0xB605E0 (WM), load 0xB63340 (world-file index, WM+0x80, WM+0x43 == 0), AddRef, then the WM+0x100 store;
 //     shifted with PondItems + Apply. The terrain water registration EA does later in PostLoadInit is not repeated
-//     (unmapped as for a live slide, G-617).
+//     (unmapped as for a live slide, G-619).
 // The gate plans (exact step, room in the lists); a failed step rolls the re-entry back first (WrReenterUndo).
 static DWORD EaWrPondNew(DWORD wm, DWORD idx) {
   const DWORD mem = ((DWORD(__cdecl*)(DWORD, DWORD, DWORD, DWORD, DWORD, DWORD))(DWORD_PTR)0x004E3F90)(0x550, 0x01079974, 0, 0, 0, 0);

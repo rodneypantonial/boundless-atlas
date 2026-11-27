@@ -139,7 +139,7 @@ static void SelfCheckWr() {
     const LONG sh1 = g_wrPondsShifted;
     Chk(WrFkPondCall(p, 300, 40, 0, &edi) == 0 && edi == p && g_wrPondsShifted == sh1, "wr H1b thunk: EA's failed load passes through untouched");
     g_wrPondCallee = sPond; g_wr.nHeld = 1; _aligned_free(pd); }
-  // ---- R-9 re-entry of held content (G-620): the held road and a held pond come back when their source enters ----
+  // ---- R-9 re-entry of held content (G-622): the held road and a held pond come back when their source enters ----
   { BYTE* pvec = (BYTE*)TtZ(16); RD(A32(wm) + 0x100) = A32(pvec); RD(A32(wm) + 0x104) = A32(pvec); RD(A32(wm) + 0x108) = A32(pvec) + 16;
     WrHeldAdd('p', 0, 0, 100.0f, 40.0f, 0, 7);
     { char t[64]; Chk(WrHeldText(t, sizeof t) > 0 && !strcmp(t, "r:100:40 p:100:40:7"), "wr map: a held pond keeps its world-file index"); }
@@ -185,7 +185,7 @@ static void SelfCheckWr() {
     Chk(*(const DWORD*)(kWrSite[1].b + 1) + 0xC6AFD2 == 0xB63340 && *(const DWORD*)(kWrSite[2].b + 1) + 0xC6D3E9 == 0x78F2B0 && *(const DWORD*)(kWrSite[0].b + 1) == 0xC622D0,
         "wr sites: the bytes checked name EA's callees (pond load, world event, world init)"); }
 
-  // ---- G-619: a live one-way slide with R-9 ready: the full leaving column is R-9's, other content still refuses ----
+  // ---- G-621: a live one-way slide with R-9 ready: the full leaving column is R-9's, other content still refuses ----
   { const Win w = { 0.0f, 1024.0f, 0.0f, 1024.0f }; const float dx = -256.0f;
     Item T[kFc * kFr + 4]; const int nT = EnumCells(A32(b.owner), T, kFc * kFr + 4);
     Item P[kFc * kFr + 1]; int nP = 0; DWORD keep70[kFc * kFr + 4];
@@ -195,18 +195,18 @@ static void SelfCheckWr() {
     memset(&P[nP], 0, sizeof P[nP]); P[nP].p = other; P[nP].holder = H_SHAPE; nP++;
     ResetRun(); g_r.oneWay = 1; g_r.items[PS_T] = T; g_r.n[PS_T] = nT; g_r.items[PS_P] = P; g_r.n[PS_P] = nP;
     Pre pr; memset(&pr, 0, sizeof pr); g_preR9Own = 0; Precheck(T, nT, w, dx, 0.0f, -1, &pr);
-    Chk(nT == 16 && pr.dropped == 4, "G-619: R-9 off, the 4 leaving cells count as dropped (dropped-column-occupied, as before)");
+    Chk(nT == 16 && pr.dropped == 4, "G-621: R-9 off, the 4 leaving cells count as dropped (dropped-column-occupied, as before)");
     memset(&pr, 0, sizeof pr); g_preR9Own = 1; Precheck(T, nT, w, dx, 0.0f, -1, &pr); g_preR9Own = 0;
-    Chk(pr.dropped == 0 && pr.inexact == 0, "G-619: R-9 ready, the full leaving column of cells is R-9's (not dropped)");
+    Chk(pr.dropped == 0 && pr.inexact == 0, "G-621: R-9 ready, the full leaving column of cells is R-9's (not dropped)");
     const int own = R9SplitShapes(g_r, w, dx, 0.0f);
     bool tail = true; for (int i = g_r.n[PS_P]; i < g_r.nPFull; i++) { const DWORD sh = P[i].p; tail &= sh != other && RF(sh + 0x10) < 256.0f; }
-    Chk(own == 4 && g_r.n[PS_P] == nP - 4 && g_r.nPFull == nP && tail, "G-619: the 4 leaving cells' shapes go after the slice (kept for R9Remap), the rest stays");
+    Chk(own == 4 && g_r.n[PS_P] == nP - 4 && g_r.nPFull == nP && tail, "G-621: the 4 leaving cells' shapes go after the slice (kept for R9Remap), the rest stays");
     memset(&pr, 0, sizeof pr); g_preR9Own = 1; Precheck(P, g_r.n[PS_P], w, dx, 0.0f, -1, &pr); g_preR9Own = 0;
-    Chk(pr.dropped == 1 && pr.firstDrop && pr.firstDrop->p == other, "G-619: content R-9 does not own (an object's shape) still refuses dropped-column-occupied");
+    Chk(pr.dropped == 1 && pr.firstDrop && pr.firstDrop->p == other, "G-621: content R-9 does not own (an object's shape) still refuses dropped-column-occupied");
     int rootOut = 0; for (int i = 0; i < g_r.n[PS_P]; i++) { const float x = RF(P[i].p + 0x10); rootOut += P[i].p != other && x + dx < 0; }
-    Chk(rootOut == 0, "G-619: no kept cell shape leaves the physics root (no -5)");
+    Chk(rootOut == 0, "G-621: no kept cell shape leaves the physics root (no -5)");
     { int moved = 0; for (int i = 0; i < nT; i++) moved += RF(RD(T[i].p + 0x70) + 0x10) < 256.0f; g_stripBuild = 0;
-      Chk(R9Gate(NULL, 0, -256, 0, 1) == 0 && moved == 4, "G-619: R-9 off, the gate is off, so nothing is split (the slide refuses as before)"); g_stripBuild = 1; }
+      Chk(R9Gate(NULL, 0, -256, 0, 1) == 0 && moved == 4, "G-621: R-9 off, the gate is off, so nothing is split (the slide refuses as before)"); g_stripBuild = 1; }
     for (int i = 0; i < nT; i++) RD(T[i].p + 0x70) = keep70[i];
     ResetRun(); }
   TtFakeFree(a); TtFakeFree(b); _aligned_free(flags); _aligned_free(g_r9Pool); g_r9Pool = NULL; _aligned_free(rn); _aligned_free(wm); _aligned_free(rlist); _aligned_free(e1); _aligned_free(e2); _aligned_free(rw);

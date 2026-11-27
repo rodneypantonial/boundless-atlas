@@ -587,7 +587,7 @@ struct RunState {
   // P3: seam compaction (one-way), bounds scan before / after, records restored; G re-key per direction; T5 hashes
   int seamRecs, seamRefs, seamBad0, seamBad, seamAlias, seamBack; DWORD G; int gridDone[2], gridShore, gridBlocked; volatile LONG rbDone, rbOk, rbFault;
   int stripStep, stripOk;   // R-9: the strip step after Verify is the job of the next Drive (main thread only)
-  int nPFull;               // R-9 (G-619): pass P with the leaving cells' shapes, which wait after the slice for the strip step
+  int nPFull;               // R-9 (G-621): pass P with the leaving cells' shapes, which wait after the slice for the strip step
   int load;                 // window restore at load (rebase-wr.inl): world-file holders only; no effects, fog or camera hooks
 };
 static RunState g_r;
@@ -768,7 +768,7 @@ static void SnapReread(int holder) {
 }
 
 struct Pre { int exact, inexact, caught, outside, dropped; const Item* first; DWORD firstOff; float firstV; const Item* firstDrop; };
-static int g_preR9Own;   // G-619: R-9's gate is ready, so its teardown (0x6E84C0 / 0x686F50 / 0xC85F10) owns the leaving column's cells
+static int g_preR9Own;   // G-621: R-9's gate is ready, so its teardown (0x6E84C0 / 0x686F50 / 0xC85F10) owns the leaving column's cells
 // round-trip proof before any write: shifted items come back bit-exact; unshifted ones are not caught by the way back
 static void Precheck(const Item* it, int n, const Win& w, float dx, float dz, int only, Pre* pr) {
   Win back = Moved(w, dx, dz);
@@ -1816,11 +1816,11 @@ static void FreeRun() {
   UhFree();
 }
 
-static int R9SplitShapes(RunState& r, const Win& win, float dx, float dz);   // G-619, below
+static int R9SplitShapes(RunState& r, const Win& win, float dx, float dz);   // G-621, below
 #include "rebase-wr.inl"
 #include "rebase-wr-check.inl"
 
-// G-619: with R-9 ready the leaving cells' physics shapes are freed by R-9's teardown and replaced by the build, so
+// G-621: with R-9 ready the leaving cells' physics shapes are freed by R-9's teardown and replaced by the build, so
 // they are not shifted (a shift would push them out of the physics root, a drop). They go to the end of pass P, out of
 // the slice and the snapshot, and come back into the list (nPFull) for R9Remap / R9Check at the strip step. Count moved.
 static int R9SplitShapes(RunState& r, const Win& win, float dx, float dz) {
@@ -1942,7 +1942,7 @@ static int Session(int dx, int dz, int oneWay) {
     int stickers = 0; for (int i = 0; i < r.n[PS_T]; i++) stickers += r.items[PS_T][i].holder == H_ROAD && r.items[PS_T][i].a == 2;
     // R-9: plan and refusal logged; read-only (the strip stays unmapped unless proved)
     if (R9Gate(r.items[PS_L], r.n[PS_L], dx, dz, oneWay) == 1) {
-      // G-619: the leaving column's cells and shapes are R-9's (teardown, then the build): proof again without them
+      // G-621: the leaving column's cells and shapes are R-9's (teardown, then the build): proof again without them
       const int own = R9SplitShapes(r, win, (float)dx, (float)dz);
       g_nSnap = 0; int full2 = 0;
       for (int i = 0; i < 6; i++) full2 |= SnapTake(r.items[kSnapOrder[i]], r.n[kSnapOrder[i]], -1) < 0;
@@ -2025,7 +2025,7 @@ static int Session(int dx, int dz, int oneWay) {
   const char* mode = oneWay ? "slide" : r.nDirs == 2 ? "roundtrip" : "identity";
   // R-9: the entered strip, one main-thread step after Verify; any failure is a FAIL with the rollback below
   if (ran && !mis && drops == drops0 && !r.workerWoke && oneWay && g_r9.n > 0) {
-    if (r.nPFull) r.n[PS_P] = r.nPFull;   // G-619: the leaving shapes back in the list for R9Remap / R9Check
+    if (r.nPFull) r.n[PS_P] = r.nPFull;   // G-621: the leaving shapes back in the list for R9Remap / R9Check
     r.stripStep = 1; r.done = 0; r.stripOk = 0;
     const int ds = Drive();
     r.stripStep = 0;

@@ -235,7 +235,7 @@ static int R9Gate(const Item* L, int nL, int dx, int dz, int oneWay) {
   }
   if (s.lots) R9_NO("r9-lot-in-leaving-strip");
   for (int i = 0; i < s.n; i++) if (s.c[i].sx < 0 || s.c[i].sz < 0 || s.c[i].sx > 0xFF00 || s.c[i].sz > 0xFF00) R9_NO("r9-source-range");
-  { const char* hw = NULL; if (WrReenterPlan(s.c, s.n, dx, dz, &hw) < 0) R9_NO(hw); }   // window restore: held roads and ponds in an entered source come back (G-620)
+  { const char* hw = NULL; if (WrReenterPlan(s.c, s.n, dx, dz, &hw) < 0) R9_NO(hw); }   // window restore: held roads and ponds in an entered source come back (G-622)
   for (int i = 0; i < s.n; i++) {   // the keys EA will ask for: descriptor 0x033B2B66, geometry for both LOD flags
     const DWORD lo = (DWORD)((s.c[i].sz << 16) + s.c[i].sx);
     s.need += 3;
