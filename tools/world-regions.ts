@@ -1,6 +1,7 @@
 // Region files of an Atlas world set (docs/022 §3-§5): split a block into 2048 m region world files plus the set
 // manifest, repair seams before load, and the modded-load check. Run through tools/world-stitch.ts:
 //   node tools/world-stitch.ts split <block.world> --set <Set> --root <root> [--sea 0] [--game-worlds <dir>]   root = Documents\Electronic Arts\The Sims 3
+//     --staging: root is a staging folder of the same layout that the game never reads (not its user folder): written while the game runs
 // split and repair refuse while TS3W / TS3 / CAW / AtlasCawHost runs. repair finds save use by scanning Saves\*.sims3 for
 // <world>_0x<hex>.nhd; when it cannot tell, it does not re-key lot ids unless --no-save-uses-set.
 //   node tools/world-stitch.ts repair <manifest> [--band 96] [--slope 0.5] [--save-uses-set | --no-save-uses-set] [--game-worlds <dir>]
@@ -23,7 +24,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseObjectList, rootsXZ, shiftObjectList } from './world-objects.ts';
@@ -350,7 +351,9 @@ function cropRoads(r: Roads, c: number, rr: number, g: number, pieceHome: Map<nu
 }
 
 // ---- split (docs/022 §3.4 step 2)
-export type SplitOpts = { grid?: number; sea?: number; gameWorlds?: string; processes?: string[] };
+export type SplitOpts = { grid?: number; sea?: number; gameWorlds?: string; processes?: string[]; staging?: boolean; liveRoot?: string };
+// The game's own user folder (Documents\Electronic Arts\The Sims 3, or TS3_USER as the s3 harness): a staging split never writes there.
+export const liveUserRoot = () => resolve(process.env.TS3_USER ?? join(homedir(), 'Documents', 'Electronic Arts', 'The Sims 3'));
 export function split(src: string, set: string, root: string, o: SplitOpts = {}): { manifest: Manifest; log: string[] } {
   const g = o.grid ?? GRID_M, log: string[] = [];
   if (!NAMES.setRe.test(set)) throw new Error(`set name "${set}" must match ${NAMES.setRe}`);
@@ -358,7 +361,9 @@ export function split(src: string, set: string, root: string, o: SplitOpts = {})
   if (g !== RULES.mainM) throw new Error(`grid ${g} m: the main world must stay ${RULES.mainM} m (docs/027 rule 10)`);
   const worldsDir = NAMES.worldsDir(root), setDir = NAMES.setDir(root, set), manifestFile = join(setDir, NAMES.manifest(set));
   const pre = pathRules(manifestFile, set); if (pre.length) throw new Error(pre.join('; '));
-  refuseIfBusy(o.processes ?? TEST.processes);
+  // staging: a root the game never reads (the s3 harness installs it later with the game closed), so a running game is no reason to refuse
+  if (o.staging) { if (resolve(root).toLowerCase() === resolve(o.liveRoot ?? liveUserRoot()).toLowerCase()) throw new Error(`--staging: ${root} is the game's user folder; stage elsewhere`); }
+  else refuseIfBusy(o.processes ?? TEST.processes);
   const d = readRegion(readFileSync(src)), S = d.S, N = S / g, w = d.w;
   if (S % g) throw new Error(`world ${S} m is not a multiple of the ${g} m grid`);
   if (d.origin[0] !== 0 || d.origin[1] !== 0) throw new Error(`world origin ${d.origin}: must be 0, 0`);
@@ -698,6 +703,12 @@ export function selfCheckSplit() {
     const S = 512, g = 256, src = join(tmp, 'block.world');
     const lots: SynthLot[] = [{ name: 'A', x: 20, z: 20, sx: 30, sz: 30, id: 0x100n }, { name: 'B', x: 256, z: 40, sx: 20, sz: 20, id: 0x200n }, { name: 'C', x: 300, z: 300, sx: 64, sz: 64, id: 0x300n }, { name: 'D', x: 236, z: 300, sx: 20, sz: 20, id: 0x400n }];
     writeFileSync(src, synthWorld({ size: S, h: (x, z) => 10 + x / 100 + z / 50, lots, roads: seamRoad(S, 100) }));
+    { const busy = TEST.processes; TEST.processes = ['TS3W.exe'];
+      assert.throws(() => split(src, 'Syn', join(tmp, 'stage-no'), { grid: g }), /refusing while TS3W\.exe runs/);
+      assert.throws(() => split(src, 'Syn', join(tmp, 'live'), { grid: g, staging: true, liveRoot: join(tmp, 'live') }), /--staging: .* is the game's user folder/);
+      const st = split(src, 'Syn', join(tmp, 'stage'), { grid: g, staging: true, liveRoot: join(tmp, 'live') });
+      assert.equal(st.manifest.regions.length, 4, 'staging: split while TS3W runs, into a root that is not the user folder');
+      TEST.processes = busy; }
     const { manifest: m, log } = split(src, 'Syn', tmp, { grid: g, sea: 3 }), wd = NAMES.worldsDir(tmp), mf = join(NAMES.setDir(tmp, 'Syn'), 'Syn.atlas.json');
     assert.equal(m.regions.length, 4); assert.deepEqual(m.regions.map(r => r.file), ['Syn.world', 'Syn_r01_00.world', 'Syn_r00_01.world', 'Syn_r01_01.world']);
     assert.deepEqual([m.gridM, m.heightScale, m.maxHeightM, m.seaLevelM, m.palette.length], [256, SCALE, 300, 3, 2]);
@@ -901,8 +912,8 @@ export function regionsMain(cmd: string, args: string[]) {
   if (flag('self-check')) { selfCheckNames(); ({ split: selfCheckSplit, repair: selfCheckRepair, check: selfCheckCheck } as Record<string, () => void>)[cmd](); return; }
   const num = (n: string, def: number) => { const v = val(n) === undefined ? def : Number(val(n)); if (!Number.isFinite(v)) throw new Error(`--${n} needs a number`); return v; };
   if (cmd === 'split') {
-    if (pos.length !== 1 || !val('set') || !val('root')) throw new Error('usage: split <block.world> --set <name> --root <Documents\\Electronic Arts\\The Sims 3> [--sea 0]');
-    const { log } = split(resolve(pos[0]), val('set')!, resolve(val('root')!), { grid: num('grid', GRID_M), sea: num('sea', 0), gameWorlds: val('game-worlds') }); log.forEach(l => console.log(l));
+    if (pos.length !== 1 || !val('set') || !val('root')) throw new Error('usage: split <block.world> --set <name> --root <Documents\\Electronic Arts\\The Sims 3> [--sea 0] [--staging]');
+    const { log } = split(resolve(pos[0]), val('set')!, resolve(val('root')!), { grid: num('grid', GRID_M), sea: num('sea', 0), gameWorlds: val('game-worlds'), staging: flag('staging') }); log.forEach(l => console.log(l));
   } else if (cmd === 'repair') {
     if (pos.length !== 1) throw new Error('usage: repair <set>.atlas.json [--band 96] [--slope 0.5] [--save-uses-set]');
     if (flag('save-uses-set') && flag('no-save-uses-set')) throw new Error('--save-uses-set and --no-save-uses-set exclude each other');

@@ -77,7 +77,7 @@ Resume point after a context reset. Standards: sims3-modernization (see AGENTS.m
 
 ## Next tasks
 
-0p. Pond test world (docs/026 §9.5, built 2026-11-27, no game run): with the game closed, split `AtlasPond_8192.world` into the set `AtlasPondSet` and build its strip pack, then the s3 queue `atlas-pond-world-1127` (G-625 pond surface, G-626 water grid in the moved window, SeaWindow / SeaRange / SeaLocal on).
+0p. Pond test world (docs/026 §9.5, built 2026-11-27, no game run; set `AtlasPondSet` staged offline with `split --staging`): the s3 queue `atlas-pond-world-1127` (G-625 pond surface, G-626 water grid in the moved window, SeaWindow / SeaRange / SeaLocal on).
 0. WS-0 stage A (docs/003 accepted): the heightmap generator (docs/003 §5 item 1), then his CAW build (WS-0c), then the world file check and ring report.
 1. CAW static analysis, pass 3 (docs/005 §8): ~~the 4096 m proof run~~ (done by the harness, docs/009 §4-5), file trace of a failing layer save, PNG loader and routing rebuild size tables, headless use of `Sims3.CSHost.World`. Passes 1 and 2 are done.
 2. CAW agent and test harness: first slice done (docs/009). Next (docs/009 §8): paint step and read-back, lots from a lot table (docs/004 `lots.csv`), routing rebuild at 4096 m, export step, the proxy DLL, a job queue; then world file checks and the game load job on the sims3-modernization + Apex baseline.

@@ -374,8 +374,13 @@ sha256 `a169797b50f32086c890eb9f3ecf3190d686ebb2492c32de6ed0543523896731`. Built
 - Not decoded: the vertex field `a` and the three bytes after it are copied as they are (they move with a vertical
   shift of water and terrain together [inferred: shading data, I-026-9]). The CAW template's waypoints under the
   ponds and the basin stay (routing over water there is EA's business).
-- For the window job the set is split from this world (`AtlasPondSet`) and its strip pack built while the game is
-  closed (s3 queue `atlas-pond-world-1127`, branch `bugfix/atlas-pond-world-queue-1127`, dry run only).
+- The window set `AtlasPondSet` is staged offline: `world-stitch.ts split <world> --set AtlasPondSet --root <stage> --sea 5
+  --staging` (new flag: a root of the same layout that the game never reads, refused when it is the game's user folder,
+  so it runs while a game job runs) plus `strip-pack.ts pack`. Stage in the mod checkout:
+  `game-copy/worlds/p0/sets/AtlasPondSet` (16 regions, 24 seams, 4 lots; every region carries the 4 pond records and the
+  layer count; strip pack 2,880 resources, sha256 `cb55d207212f8531...`; `world-stitch.ts check`: 16 ok). The s3 queue
+  `atlas-pond-world-1127` (branch `bugfix/atlas-pond-world-queue-1127`, job key `atlasSet`, dry run only) stages it when
+  missing and installs it with the game closed, so no manual step.
 
 ## 10. Rule-review fixes, 0.2.1-w8192 (2026-11-26)
 
