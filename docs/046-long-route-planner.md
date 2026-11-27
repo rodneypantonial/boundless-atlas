@@ -557,10 +557,10 @@ R's box (origin `WM+0xB4` / `+0xB8`, w x h chunks) or in a slot marked not live 
 16-bit chunk id limit), the plan is not searched. `Guard` returns 0 with the list empty, so `Route_PlanCommon` takes
 EA's own early-out (mType 2 Failed, no blocker). Each refusal counts `lrUnrouted`; the first 5 are logged with the
 follower id. **Deviation from §3.2:** EA's early-out is `Failed`, not `FailedBecauseNoDestinationSpecified`; both reach
-the script as a failed plan (§2.1). Household Sims are not exempt, on purpose: a household cross-window trip belongs
-to the leg driver (LR-6) and must never reach this point, and the alternative is EA's straight leg into unloaded land
-(§1), which is never a vanilla result. In-window plans pass with one bounds test per goal (no slot test while every
-slot is live). Mixed plans pass to EA and count `lrMixed` (G-521). World quit marks every slot live again.
+the script as a failed plan (§2.1). **Household rule (F5, §4.9):** only a follower the script half named an NPC
+(`AtlasLrNpcSet`) is refused; household, selected and unknown-scope Sims get EA's plan unchanged (`lrFarPassed`).
+Nothing names NPCs before LR-6, so until then the guard refuses nothing. In-window plans pass with one bounds test per
+goal (no slot test while every slot is live). Mixed plans pass to EA and count `lrMixed` (G-521). World quit marks every slot live again.
 
 Checks: `native/atlas/test-longroute/build.cmd` runs x86 with the host .inl behind a fake channel and a fake EA-layout R
 of 64 x 64 chunks (a wall with one gap, roads on every fourth row): PASS 68 checks (pack, hash, pieces, damaged and
@@ -594,6 +594,28 @@ imports it).
 
 Queues: none written. Nothing here can be measured before LR-3 marks a slot not live. With every slot live, the guard
 only meets goals that EA's own bounds test already rejects, and T-L1 needs a window smaller than the world.
+
+### 4.9 Review fixes (2026-11-27, F5 F20)
+
+- **F5, household rule [verified].** With `Guard=1` the guard refused every follower with only far goals, household
+  and selected Sims included, while LR-6 (their leg driver) is not built: a selected Sim got `Failed` where vanilla
+  gives the snapped route. Fix: the follower ObjectGuid is `Route_PlanLocked`'s arguments 9-10; the call site pushes
+  `[esi+0x44]` then `[esi+0x40]` at `0x760D9F` / `0x760DA2` with `esi` = the route (`lea edi, [esi+0xE0]` is argument
+  1 at `0x760DCA`) [verified bytes, capstone on Steam 1.67]; route+0x40 is the follower id (s3 docs/15, compare in
+  `0x752620` verified, meaning inferred). The guard refuses only ids in `AtlasLrNpcSet`'s set (sorted, replaced as a
+  whole, SRW lock; cleared at world quit); every other follower passes to EA unchanged (`lrFarPassed`). Atlas has no
+  native household scope, so unknown counts as household until LR-6 feeds the set. G-654.
+- **F20, tiles in host memory [verified, partly].** No game-side read-back existed, so `AoLrGetOut.epoch` was never
+  checked: `AtlasLrEnterRead(sx, sz)` (LR-3's enter) now reads a held tile back in pieces and checks every reply's
+  epoch, size and hash against what was sent (per-slot record set by `AtlasLrLeave`), then the bytes against the hash.
+  A mismatch, a missing tile or a host loss (oop.cpp latches it for the process; there is no host restart reconnect, so
+  nothing to re-send to) drops the record (`lrTileLost`). Not done as asked: `g_notLive` is not cleared and nothing is
+  re-sent. A compacted slot's R is gone from the game, so it must stay not live (the guard keeps its goals far), and the
+  game keeps no copy to re-send. The lasting fix is host write-behind to disk (as the far description store). G-655.
+
+Checks: `native/atlas/test-longroute/build.cmd` PASS 81 checks (13 new: unknown and unnamed followers pass, a named NPC
+is refused, world quit clears the set and the records; read-back whole, never sent, short buffer, another epoch, host
+lost, no pack after a loss, tile dropped by the host). `atlas.asi` builds clean (`/W4 /WX`).
 
 ## 5. Hard stops
 

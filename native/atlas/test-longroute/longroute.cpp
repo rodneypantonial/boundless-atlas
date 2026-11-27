@@ -305,6 +305,27 @@ int main(int argc, char** argv) {
       host::LrFree();
     }
   }
+  // 5b. F20: the read-back of a held tile checks every reply (epoch, size, hash); a host loss drops every record
+  {
+    CHECK(AtlasLrSend(t.data(), n));
+    LrHold(2, 3, t.data(), n);
+    std::vector<BYTE> back(n);
+    CHECK(AtlasLrEnterRead(2, 3, back.data(), n) == n && back == t && c_tileLost == 0);  // held: read back whole
+    CHECK(AtlasLrEnterRead(4, 4, back.data(), n) == 0 && c_tileLost == 0);                // never sent: nothing lost
+    CHECK(AtlasLrEnterRead(2, 3, back.data(), n - 1) == 0 && g_held[3 * 16 + 2].held);    // short buffer: kept
+    for (auto& kv : host::g_lr.tiles) kv.second.epoch = 10;                               // the host holds another epoch
+    CHECK(AtlasLrEnterRead(2, 3, back.data(), n) == 0 && c_tileLost == 1 && !g_held[3 * 16 + 2].held);
+    CHECK(AtlasLrSend(t.data(), n));
+    LrHold(2, 3, t.data(), n), LrHold(5, 0, t.data(), n);
+    g_armed = 0;                                                                          // host lost
+    CHECK(AtlasLrEnterRead(2, 3, back.data(), n) == 0 && c_tileLost == 3 && !g_held[2].held && !g_held[5].held);
+    CHECK(AtlasLrLeave(0, 0, 0, 0, 0) == 0);                                              // no pack after a loss
+    g_armed = 1;
+    CHECK(AtlasLrSend(t.data(), n));
+    LrHold(2, 3, t.data(), n);
+    AtlasOopTerCall(kAoLrDrop, 1, NULL, 0, NULL, 0, NULL, "drop all");                  // the host no longer has it
+    CHECK(AtlasLrEnterRead(2, 3, back.data(), n) == 0 && c_tileLost == 4);
+  }
   // 6. guard: a fake routing world (R at +0x54: 48 x 48 chunks, its own numbers) and world manager (origin +0xB4 / +0xB8)
   g_planLocked = FakePlanLocked;
   g_worldMgr = FakeWorldMgr;
@@ -323,16 +344,23 @@ int main(int argc, char** argv) {
   CHECK(Guard(world, NULL, list, 0, (DWORD)(DWORD_PTR)v, 0, 0, 0, 0, 0, 0, 0) && g_planCalls == 1);  // both live: pass
   AtlasLrSlotLive(0, 0, false);
   vec(0, 1, v);
-  CHECK(!Guard(world, NULL, list, 0, (DWORD)(DWORD_PTR)v, 0, 0, 0, 0, 0, 0, 0) && g_planCalls == 1 && c_unrouted == 1);  // all far: refused
+  // F5: no NPC named (before LR-6 nothing names one): unknown scope counts as household, EA's own plan
+  CHECK(Guard(world, NULL, list, 0, (DWORD)(DWORD_PTR)v, 0, 0, 0, 0, 0, 7, 5) && g_planCalls == 2 && c_unrouted == 0 && c_farPassed == 1);
+  const uint64_t npcs[2] = {0x0000000900000001ull, 0x0000000500000007ull};
+  AtlasLrNpcSet(npcs, 2);
+  CHECK(Guard(world, NULL, list, 0, (DWORD)(DWORD_PTR)v, 0, 0, 0, 0, 0, 8, 5) && g_planCalls == 3 && c_farPassed == 2);   // not named: passes
+  g_planCalls = 1;
+  CHECK(!Guard(world, NULL, list, 0, (DWORD)(DWORD_PTR)v, 0, 0, 0, 0, 0, 7, 5) && g_planCalls == 1 && c_unrouted == 1);  // named NPC, all far: refused
   vec(0, 2, v);
   CHECK(Guard(world, NULL, list, 0, (DWORD)(DWORD_PTR)v, 0, 0, 0, 0, 0, 0, 0) && g_planCalls == 2 && c_mixed == 1);    // mixed: pass, counted
   vec(2, 3, v);
-  CHECK(!Guard(world, NULL, list, 0, (DWORD)(DWORD_PTR)v, 0, 0, 0, 0, 0, 0, 0) && c_unrouted == 2);                     // outside the box
+  CHECK(!Guard(world, NULL, list, 0, (DWORD)(DWORD_PTR)v, 0, 0, 0, 0, 0, 7, 5) && c_unrouted == 2);                     // outside the box
   pts64[2][0] = NAN;
-  CHECK(!Guard(world, NULL, list, 0, (DWORD)(DWORD_PTR)v, 0, 0, 0, 0, 0, 0, 0) && c_unrouted == 3);                     // NaN is far
+  CHECK(!Guard(world, NULL, list, 0, (DWORD)(DWORD_PTR)v, 0, 0, 0, 0, 0, 7, 5) && c_unrouted == 3);                     // NaN is far
   vec(0, 0, v);
   CHECK(Guard(world, NULL, list, 0, (DWORD)(DWORD_PTR)v, 0, 0, 0, 0, 0, 0, 0) && g_planCalls == 3);                     // no goal: EA's own early-out
   AtlasLongRouteWorldQuit();
+  CHECK(!Npc(0x0000000500000007ull) && !g_held[3 * 16 + 2].held);  // world quit: NPC set and held records cleared
   vec(0, 1, v);
   CHECK(Guard(world, NULL, list, 0, (DWORD)(DWORD_PTR)v, 0, 0, 0, 0, 0, 0, 0) && g_planCalls == 4 && !g_anyNotLive);  // world quit: every slot live
   AtlasLrSlotLive(16, 0, false);

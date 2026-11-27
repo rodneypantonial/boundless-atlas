@@ -19,9 +19,12 @@
 // every goal point of the plan is far, Route_PlanLocked is not called and Guard returns 0 with the path list empty:
 // Route_PlanCommon then takes EA's own early-out (mType 2 Failed, no blocker, s3 docs/15 §2), the same result EA gives
 // a plan with no goal. Counted (lrUnrouted), the first 5 logged with the follower's id. Without the guard EA would snap
-// the goal to the window edge and add a straight leg into unloaded land (docs/046 §1). This applies to household Sims
-// too: their cross-window trips are the script leg driver's (LR-6) and must never reach this point; a refusal here is
-// EA's own failure result, never a fake or a teleport, and in-window plans pass untouched (one bounds test per goal).
+// the goal to the window edge and add a straight leg into unloaded land (docs/046 §1). Household rule (F5): only a
+// follower the script half named an NPC (AtlasLrNpcSet: not household, not selected, scope known) is refused; every
+// other follower, unknown scope included, gets EA's own plan unchanged (lrFarPassed). The follower is Route_PlanLocked's
+// arguments 9-10, pushed from route+0x40 / +0x44 at 0x760D9F (the follower ObjectGuid, s3 docs/15) [verified bytes].
+// Nothing calls AtlasLrNpcSet before LR-6 (the leg driver), so until then no plan is refused. A refusal is EA's own
+// failure result, never a fake or a teleport, and in-window plans pass untouched (one bounds test per goal).
 // Mixed plans (some goals far, some not) pass to EA unchanged and are counted (lrMixed).
 // shortcut: mixed plans are not filtered; drop the far goals from the vector if LR-6 runs show lrMixed above 0.
 #define WIN32_LEAN_AND_MEAN
@@ -49,7 +52,7 @@ static volatile LONG g_keys[4];
 enum { kKeyRefuse, kKeyPack, kKeySend };
 #define LOGKEY(k, ...) do { if (InterlockedIncrement(&g_keys[k]) <= 5) Log(__VA_ARGS__); } while (0)
 
-static volatile LONG c_packs, c_packBad, c_sent, c_sendBad, c_unrouted, c_mixed;
+static volatile LONG c_packs, c_packBad, c_sent, c_sendBad, c_unrouted, c_mixed, c_farPassed, c_tileLost;
 static int g_pack, g_guard;
 
 static uint32_t Fnv(const BYTE* b, size_t n) {
@@ -172,13 +175,64 @@ bool AtlasLrSend(const BYTE* t, uint32_t n) {
   return true;
 }
 
+// ---- F20: what the host holds ----
+// Tiles live in host memory only (nothing on disk). Per window slot the game keeps which tile it sent (world tile,
+// window epoch, size, hash); LR-3's enter reads it back through AtlasLrEnterRead, which checks every reply against that
+// record. A host loss (oop.cpp latches it for the process: no restart reconnect) or a reply of another epoch, size or
+// hash drops the record (lrTileLost): that tile is gone. g_notLive stays: the slot's R was compacted, so the guard keeps
+// its goals far. shortcut: no re-send after a host loss (the game keeps no copy of a compacted slot); upgrade = the host
+// writes tiles behind to disk as the far description store does.
+struct LrHeld { int32_t tx, tz; uint32_t epoch, size, hash; bool held; };
+static LrHeld g_held[256];  // slot sz * 16 + sx of the live window
+static void LrHold(int sx, int sz, const BYTE* t, uint32_t n) {
+  if (sx < 0 || sz < 0 || sx >= 16 || sz >= 16 || n < kLrHead) return;
+  LrHeld& h = g_held[sz * 16 + sx];
+  memcpy(&h.tx, t + 8, 4), memcpy(&h.tz, t + 12, 4), memcpy(&h.epoch, t + 16, 4), memcpy(&h.hash, t + 28, 4);
+  h.size = n, h.held = true;
+}
+static void LrDropHeld(int b, const char* why) {
+  if (!g_held[b].held) return;
+  g_held[b].held = false;
+  InterlockedIncrement(&c_tileLost);
+  LOGKEY(kKeySend, "tile %d,%d of slot %d,%d lost (%s): lrTileLost %ld; the slot stays not live", g_held[b].tx, g_held[b].tz, b % 16, b / 16, why, c_tileLost);
+}
+static bool LrHostOk() {  // false after a host loss; every held record is dropped then
+  if (AtlasOopArmed()) return true;
+  for (int b = 0; b < 256; b++) LrDropHeld(b, "host lost");
+  return false;
+}
+
+// LR-3's enter: the tile of slot (sx, sz) read back into out; its size, 0 = not held (never sent, host lost, a reply of
+// another epoch, size or hash, bytes off the hash) or a failed call (the record stays for a retry).
+uint32_t AtlasLrEnterRead(int sx, int sz, BYTE* out, uint32_t cap) {
+  if (sx < 0 || sz < 0 || sx >= 16 || sz >= 16 || !g_io || !LrHostOk()) return 0;
+  const int b = sz * 16 + sx;
+  const LrHeld h = g_held[b];
+  if (!h.held || h.size > cap) return 0;
+  for (uint32_t off = 0; off < h.size;) {
+    const AoLrGetIn g{h.tx, h.tz, off, 0};
+    AoLrGetOut o{};
+    uint32_t got = 0;
+    if (!AtlasOopTerCall(kAoLrGet, 0, &g, sizeof g, g_io, kIo, &got, "lrget") || got < sizeof o) { LrHostOk(); return 0; }
+    memcpy(&o, g_io, sizeof o);
+    if (o.total != h.size || o.epoch != h.epoch || o.hash != h.hash || !o.count || got != sizeof o + o.count || o.count > h.size - off) {
+      LrDropHeld(b, !o.total ? "the host no longer has it" : o.epoch != h.epoch ? "another epoch" : "another size or hash");
+      return 0;
+    }
+    memcpy(out + off, g_io + sizeof o, o.count);
+    off += o.count;
+  }
+  if (Fnv(out + kLrHead, h.size - kLrHead) != h.hash) { LrDropHeld(b, "bytes off the hash"); return 0; }
+  return h.size;
+}
+
 // The slide's call for a tile in the dropped column (LR-3): pack from the live R, send, verify. 1 = the host holds it
 // (the slot may now be compacted), 0 = keep the slot live. Routing lock held, sim thread parked (header).
 static const DWORD kRoutingWorldPP = 0x011D9128;
 static BYTE* g_tile;
 static uint32_t g_tileCap;
 int AtlasLrLeave(int cx0, int cz0, int32_t tx, int32_t tz, uint32_t epoch) {
-  if (!g_pack || !AtlasOopArmed()) return 0;
+  if (!g_pack || !LrHostOk()) return 0;
   const DWORD rw = *(const DWORD*)(DWORD_PTR)kRoutingWorldPP;
   if (!rw) return 0;
   const BYTE* R = (const BYTE*)(DWORD_PTR)(rw + 0x54);
@@ -195,7 +249,9 @@ int AtlasLrLeave(int cx0, int cz0, int32_t tx, int32_t tz, uint32_t epoch) {
     return 0;
   }
   InterlockedIncrement(&c_packs);
-  return AtlasLrSend(g_tile, n) ? 1 : 0;
+  if (!AtlasLrSend(g_tile, n)) return 0;
+  LrHold(cx0 / kLrSide, cz0 / kLrSide, g_tile, n);  // cx0, cz0: chunks of the live window
+  return 1;
 }
 
 // ---- LR-5: guard ----
@@ -234,6 +290,28 @@ static int GoalsFar(const DWORD* goals, float ox, float oz, uint32_t w, uint32_t
   return nf == 0 ? 0 : nf == n ? 1 : 2;
 }
 
+// Followers the script half named NPCs (F5): sorted ObjectGuids, replaced as a whole; read by Guard on any thread.
+static SRWLOCK g_npcLock = SRWLOCK_INIT;
+static uint64_t* g_npc;
+static int g_npcN;
+static int CmpU64(const void* a, const void* b) { const uint64_t x = *(const uint64_t*)a, y = *(const uint64_t*)b; return x < y ? -1 : x > y; }
+// ids of Sims that are not household, not selected and of known scope; n 0 clears (every follower passes again)
+void AtlasLrNpcSet(const uint64_t* ids, int n) {
+  uint64_t* c = n > 0 ? (uint64_t*)malloc(sizeof(uint64_t) * (size_t)n) : NULL;
+  if (c) { memcpy(c, ids, sizeof(uint64_t) * (size_t)n); qsort(c, (size_t)n, sizeof *c, CmpU64); }
+  AcquireSRWLockExclusive(&g_npcLock);
+  uint64_t* old = g_npc;
+  g_npc = c, g_npcN = c ? n : 0;
+  ReleaseSRWLockExclusive(&g_npcLock);
+  free(old);
+}
+static bool Npc(uint64_t id) {
+  AcquireSRWLockShared(&g_npcLock);
+  const bool hit = g_npcN && bsearch(&id, g_npc, (size_t)g_npcN, sizeof id, CmpU64) != NULL;
+  ReleaseSRWLockShared(&g_npcLock);
+  return hit;
+}
+
 typedef bool(__fastcall* PlanLockedFn)(void* world, void* edx, DWORD list, DWORD starts, DWORD goals, DWORD a4, DWORD a5, DWORD a6, DWORD a7, DWORD a8, DWORD a9, DWORD a10);
 static PlanLockedFn g_planLocked = (PlanLockedFn)(DWORD_PTR)0x0082C6E0;
 static DWORD WINAPI WorldMgr() { return *(const DWORD*)(DWORD_PTR)kWorldMgrPP; }
@@ -246,12 +324,13 @@ static bool __fastcall Guard(void* world, void* edx, DWORD list, DWORD starts, D
   if (world && wm && goals) {
     const BYTE* R = (const BYTE*)world + 0x54;
     const int f = GoalsFar((const DWORD*)(DWORD_PTR)goals, *(const float*)(DWORD_PTR)(wm + 0xB4), *(const float*)(DWORD_PTR)(wm + 0xB8), *(const uint32_t*)R, *(const uint32_t*)(R + 4));
-    if (f == 1) {
+    const uint64_t follower = (uint64_t)a10 << 32 | a9;  // route+0x44 : route+0x40, pushed at 0x760D9F
+    if (f == 1 && !Npc(follower)) InterlockedIncrement(&c_farPassed);  // household, selected or unknown scope: EA's own plan
+    else if (f == 1) {
       InterlockedIncrement(&c_unrouted);
-      const BYTE* route = (const BYTE*)(DWORD_PTR)(list - 0xE0);  // list = route + 0xE0 at the 0x760DE1 call
       const float* g0 = (const float*)(DWORD_PTR)((const DWORD*)(DWORD_PTR)goals)[0];
-      LOGKEY(kKeyRefuse, "far goal refused (lrUnrouted %ld): follower 0x%08lX%08lX, goal %.1f, %.1f: EA's no-path result", c_unrouted,
-             (unsigned long)*(const DWORD*)(route + 0x44), (unsigned long)*(const DWORD*)(route + 0x40), g0[0], g0[2]);
+      LOGKEY(kKeyRefuse, "far goal refused (lrUnrouted %ld): NPC follower 0x%016llX, goal %.1f, %.1f: EA's no-path result", c_unrouted,
+             (unsigned long long)follower, g0[0], g0[2]);
       return false;
     }
     if (f == 2) InterlockedIncrement(&c_mixed);
@@ -301,6 +380,9 @@ void AtlasLongRouteWorldQuit() {
   if (!g_pack && !g_guard) return;
   for (int i = 0; i < 8; i++) InterlockedExchange(&g_notLive[i], 0);
   InterlockedExchange(&g_anyNotLive, 0);
-  Log("world quit: lrUnrouted %ld, lrMixed %ld, packs %ld (refused %ld), sent %ld (refused %ld)", c_unrouted, c_mixed, c_packs, c_packBad, c_sent, c_sendBad);
+  memset(g_held, 0, sizeof g_held);  // the host drops its tiles through Forget all
+  AtlasLrNpcSet(NULL, 0);
+  Log("world quit: lrUnrouted %ld, lrFarPassed %ld, lrMixed %ld, packs %ld (refused %ld), sent %ld (refused %ld), lrTileLost %ld", c_unrouted, c_farPassed,
+      c_mixed, c_packs, c_packBad, c_sent, c_sendBad, c_tileLost);
   free(g_tile), g_tile = NULL, g_tileCap = 0;
 }
