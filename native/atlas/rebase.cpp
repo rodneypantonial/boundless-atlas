@@ -911,6 +911,7 @@ static int g_checks, g_fails;
 static void Chk(bool ok, const char* what) { g_checks++; if (!ok) { g_fails++; Log("self-check: FAIL %s", what); } }
 #include "rebase-tt-check.inl"
 #include "rebase-strip-check.inl"
+#include "rebase-strip-grid-check.inl"
 static double g_fakeT;
 static double FakeNow() { return g_fakeT += 0.01; }   // 0.01 ms per read
 static int g_fakeReinserts, g_fakeLotMoves, g_fakeLocks;
@@ -1189,6 +1190,7 @@ static bool SelfCheck() {
     SelfCheckR7();
     SelfCheckTt();
     SelfCheckR9();
+    SelfCheckR9Grid();
     g_seamTaken = c0; g_seamRestored = c1; g_seamDropped = c2; g_seamUndone = c3; }
 
   free(objItems); free(shItems); free(lItems); free(g_snap); g_snap = NULL; g_capSnap = 0;
@@ -1745,6 +1747,7 @@ static int DrainImpl(int op) {
     if (g_r7On) { R7Counters("world quit"); R7Reset("world quit"); }
     TtCounters("world quit");
     R9Counters("world quit");
+    R9DbDrop("world quit");
     TtReset("world quit");
     return live;
   }
@@ -2080,6 +2083,12 @@ static float __cdecl IcWindow(int i) {
 static int __cdecl IcDamaged() { return (int)g_damaged; }
 // window in the sidecar (P3): after an EA save (result 0) and after a world load; key = the game guid, 16 hex digits
 static int __cdecl IcWindowSave(const void* key) { char k[32]; Str(key, k, sizeof k); int r = 9; __try { r = WindowSaveImpl(k); } __except (OurFault(GetExceptionInformation()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) { r = -99; } return r; }
+// R-9 reference half of the live comparison: read-only hashes of the loaded world's cells (rebase-strip-move.inl)
+static int __cdecl IcStripHash(int x0, int z0, int x1, int z1, int ox, int oz) {
+  int r = -9; __try { r = R9HashRef(g_r7Owner, x0, z0, x1, z1, ox, oz); } __except (OurFault(GetExceptionInformation()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) { r = -99; }
+  Log("R-9 striphash [%d, %d) x [%d, %d) minus (%d, %d): %d", x0, x1, z0, z1, ox, oz, r);
+  return r;
+}
 static int __cdecl IcWindowCheck(const void* key) { char k[32]; Str(key, k, sizeof k); int r = 9; __try { r = WindowCheckImpl(k); } __except (OurFault(GetExceptionInformation()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) { r = -99; } return r; }
 
 // camera: read again right before L of direction 0, compared right after L of the last direction, both in one slice
@@ -2105,6 +2114,8 @@ static DWORD WINAPI Boot(LPVOID) {
   g_cellKeys = (int)GetPrivateProfileIntW(L"Rebase", L"CellKeys", 0, ini) == 1;
   g_terrainSlide = (int)GetPrivateProfileIntW(L"Rebase", L"TerrainSlide", 0, ini) == 1;
   g_stripBuild = (int)GetPrivateProfileIntW(L"Rebase", L"StripBuild", 0, ini) == 1;
+  GetPrivateProfileStringW(L"Rebase", L"StripPack", L"", g_r9Pack, MAX_PATH, ini);
+  g_r9Proven = (int)GetPrivateProfileIntW(L"Rebase", L"StripProve", 0, ini) == 1;   // test only (the live comparison job)
   if (g_sliceMs < 0) g_sliceMs = 0; if (g_sliceMs > 50) g_sliceMs = 50;
   if (g_fallbackMs < 50) g_fallbackMs = 50;
   if (en != 1) { Log("off (Enable=%d)", en); return 0; }
@@ -2146,7 +2157,7 @@ static DWORD WINAPI Boot(LPVOID) {
     { "Atlas.RebaseNative::Drain", (const void*)IcDrain }, { "Atlas.RebaseNative::Run", (const void*)IcRun },
     { "Atlas.RebaseNative::Damaged", (const void*)IcDamaged }, { "Atlas.RebaseNative::Slide", (const void*)IcSlide },
     { "Atlas.RebaseNative::Window", (const void*)IcWindow }, { "Atlas.RebaseNative::WindowSave", (const void*)IcWindowSave },
-    { "Atlas.RebaseNative::WindowCheck", (const void*)IcWindowCheck } };
+    { "Atlas.RebaseNative::WindowCheck", (const void*)IcWindowCheck }, { "Atlas.RebaseNative::StripHash", (const void*)IcStripHash } };
   const int nIc = (int)(sizeof kIcs / sizeof kIcs[0]);
   if (!AtlasIcallsAdd(kIcGroupRebase, "rebase", kIcs, nIc)) { Log("SKIP internal calls not registered"); return 0; }
   g_enabled = 1;

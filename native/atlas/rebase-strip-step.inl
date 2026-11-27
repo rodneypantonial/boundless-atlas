@@ -30,5 +30,6 @@ static int R9Check() {
 static int R9Step() {
   const int built = R9Build(), bad = R9Check();
   Log("R-9 step: %d cells built, %d differ from the plan%s", g_r9.built, bad, built && !bad ? "" : ": FAIL (rollback rebuilds the cells that wrapped in)");
+  if (built && !bad && g_r9gN) R9HashStrip();   // the window half of the live comparison (tools/strip-compare.ts)
   return built && !bad;
 }

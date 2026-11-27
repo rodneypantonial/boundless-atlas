@@ -35,9 +35,8 @@
 
 static int g_stripBuild;            // [Rebase] StripBuild
 static int g_r9ShapeOk;             // every EA builder matched at start
-static const int kR9GridHalf = 0;   // 1 when the grid half has a source (not built)
-static int g_r9GridTest;            // self-check only: pretend the grid half is there
-static int g_r9Proven;              // 0: the strip leaves the unmapped list only after the live comparison job passes
+static int g_r9GridTest;            // self-check only: pretend the grid half is there (no region files, no grid moves)
+static int g_r9Proven;              // [Rebase] StripProve=1 (test only, the live comparison job): the strip leaves the unmapped list
 static LONG g_r9Gates, g_r9Ready, g_r9Refused, g_r9Built, g_r9Undone;
 
 struct R9Fn { DWORD a; BYTE n; BYTE b[12]; const char* what; };
@@ -112,6 +111,59 @@ static void EaR9ShapeAdd(DWORD s) { DWORD pw = RD(0x11CF490); if (pw) R9T2(0x686
 static void EaR9ShapeRemove(DWORD s) { DWORD pw = RD(0x11CF490); if (pw) R9T1(0x686F50, pw, s); }
 static void EaR9ModelRemove(DWORD m) { DWORD r = RD(0x11D1860); if (r) R9T1(0x6E84C0, r, m); }
 
+// ---- the strip pack: re-keyed region cell resources registered with EA's resource manager ----
+// [Rebase] StripPack = <root>\ts3native\atlas\sets\<Set>\<Set>.strip.package (tools/strip-pack.ts). Opened read-only as
+// P1 opens a page (DBPF ctor 0x4A8F70, set path vt+0x2C, init vt+0x04, open vt+0x18(1, 6, 0)) and added with
+// RegisterDatabase (manager slot +0x34 = 0x4B2D00, thiscall (add, db, priority), ret 0xC) [verified, static]. Done at the
+// world load entry (OnLoadWorld), the moment EA registers its own world database (0xC6CC40), and removed at the next
+// load entry and at world quit; the array is walked unlocked by GetKeyList (0x4B1AE0), as for EA's own mid-load adds
+// [inferred race, EA's]. Priority -2000, below every EA database (world 0, -1000..-1200): the pack holds only global keys
+// of cells outside the main world, so it answers nothing else. We keep our own reference, so EA's remove never closes it.
+static wchar_t g_r9Pack[MAX_PATH];
+static DWORD g_r9Db;
+static LONG g_r9DbAdds, g_r9DbDrops, g_r9DbFails;
+static const int kR9Prio = -2000;
+static const DWORD kR9PkgVt = 0x00FB2600;
+#define R9V(o, off) RD(RD(o) + (off))
+static DWORD R9PkgOpen(const wchar_t* path) {   // read-only, as pagedlots.cpp OpenPackage(path, false)
+  DWORD mem = ((DWORD(__cdecl*)(DWORD))(DWORD_PTR)0x004E4170)(0x398);
+  if (!mem) return 0;
+  DWORD pkg = R9T2(0x004A8F70, mem, 0, 0);
+  if (!pkg || RD(pkg) != kR9PkgVt) return 0;
+  ((DWORD(__fastcall*)(P, P))(DWORD_PTR)R9V(pkg + 4, 0))((P)(DWORD_PTR)(pkg + 4), 0);   // AddRef
+  bool ok = (R9T1(R9V(pkg, 0x2C), pkg, (DWORD)(DWORD_PTR)path) & 0xFF) != 0;
+  ok = ok && (((DWORD(__fastcall*)(P, P))(DWORD_PTR)R9V(pkg, 0x04))((P)(DWORD_PTR)pkg, 0) & 0xFF);
+  ok = ok && (((DWORD(__fastcall*)(P, P, DWORD, DWORD, DWORD))(DWORD_PTR)R9V(pkg, 0x18))((P)(DWORD_PTR)pkg, 0, 1, 6, 0) & 0xFF);
+  if (!ok) { ((DWORD(__fastcall*)(P, P))(DWORD_PTR)R9V(pkg, 0x08))((P)(DWORD_PTR)pkg, 0); ((DWORD(__fastcall*)(P, P))(DWORD_PTR)R9V(pkg + 4, 4))((P)(DWORD_PTR)(pkg + 4), 0); return 0; }
+  return pkg;
+}
+static void R9PkgClose(DWORD pkg) {   // close, then our reference (as pagedlots.cpp ClosePackage without commit)
+  ((DWORD(__fastcall*)(P, P))(DWORD_PTR)R9V(pkg, 0x08))((P)(DWORD_PTR)pkg, 0);
+  ((DWORD(__fastcall*)(P, P))(DWORD_PTR)R9V(pkg + 4, 4))((P)(DWORD_PTR)(pkg + 4), 0);
+}
+static int R9Register(DWORD pkg, int add) {
+  DWORD m = R9ResMan(); if (!m) return 0;
+  typedef DWORD(__fastcall* R)(P, P, DWORD, DWORD, int);
+  return (BYTE)((R)(DWORD_PTR)R9V(m, 0x34))((P)(DWORD_PTR)m, 0, (DWORD)add, pkg, add ? kR9Prio : 0) != 0;
+}
+static void R9DbDrop(const char* why) {
+  if (!g_r9Db) return;
+  __try { R9Register(g_r9Db, 0); R9PkgClose(g_r9Db); } __except (EXCEPTION_EXECUTE_HANDLER) { g_r9DbFails++; }
+  g_r9Db = 0; g_r9DbDrops++;
+  Log("R-9 strip pack: removed at %s", why);
+}
+// World load entry: the previous world's pack goes, this world's comes (only with StripBuild=1 and a pack file).
+static void R9DbLoad() {
+  R9DbDrop("world load");
+  if (!g_stripBuild || !g_r9Pack[0]) return;
+  if (GetFileAttributesW(g_r9Pack) == INVALID_FILE_ATTRIBUTES) { Log("R-9 strip pack: %ls absent: entered strips refuse r9-no-source", g_r9Pack); return; }
+  DWORD pkg = 0; int reg = 0;
+  __try { pkg = R9PkgOpen(g_r9Pack); reg = pkg && R9Register(pkg, 1); } __except (EXCEPTION_EXECUTE_HANDLER) { pkg = 0; reg = 0; }
+  if (!reg) { g_r9DbFails++; if (pkg) { __try { R9PkgClose(pkg); } __except (EXCEPTION_EXECUTE_HANDLER) {} } Log("R-9 strip pack: %ls not registered (open %s): entered strips refuse r9-no-source", g_r9Pack, pkg ? "ok" : "failed"); return; }
+  g_r9Db = pkg; g_r9DbAdds++;
+  Log("R-9 strip pack: %ls registered, priority %d (adds %ld, drops %ld, failures %ld)", g_r9Pack, kR9Prio, g_r9DbAdds, g_r9DbDrops, g_r9DbFails);
+}
+
 // ---- plan ----
 struct R9Cell { int slot, x, z, sx, sz, ox, oz, osx, osz; DWORD res, ores, held; };   // held: the shape pass P's list points at
 static const int kR9Cap = 512;
@@ -144,6 +196,10 @@ static bool R9InLeaving(int cols, int rows, int dx, int dz, int x, int z) {
 }
 
 // Gate (sim thread, before any write, after R-8's gate): 1 ready, 0 off / not needed, -1 refused (logged).
+#include "rebase-strip-grid.inl"
+#include "rebase-strip-move.inl"
+static bool R9GridLive() { return !g_r9GridTest || g_r9gTest; }   // the grid half runs (live, or the grid self-check)
+
 static int R9Gate(const Item* L, int nL, int dx, int dz, int oneWay) {
   g_r9.n = 0; g_r9.built = 0; g_r9Why = NULL;
   if (!g_stripBuild || !oneWay || !g_ttActive) return 0;
@@ -172,7 +228,13 @@ static int R9Gate(const Item* L, int nL, int dx, int dz, int oneWay) {
     for (DWORD hi = 0; hi <= 0x10000; hi += 0x10000) s.found += g_r9Has(lo, hi, kTGeo) || g_r9Has(lo, hi, kTGeo2);
   }
   if (s.found != s.need) R9_NO("r9-no-source");
-  if (!kR9GridHalf && !g_r9GridTest) R9_NO("r9-grid-source");
+  if (!g_r9GridTest) {   // the grid half: every source region's own world file beside the pack (read at the step)
+    if (!g_r9Pack[0]) R9_NO("r9-grid-source");
+    for (int i = 0; i < s.n; i++) {
+      wchar_t f[MAX_PATH];
+      if (!R9RegionPath(s.c[i].sx / (s.cols * 256), s.c[i].sz / (s.cols * 256), f) || GetFileAttributesW(f) == INVALID_FILE_ATTRIBUTES) R9_NO("r9-grid-source");
+    }
+  }
   for (int i = 0; i < s.n; i++) {   // held before the first write, so no step after it can miss a resource
     s.c[i].res = g_r9GetRes(s.c[i].sx, s.c[i].sz); s.c[i].ores = g_r9GetRes(s.c[i].osx, s.c[i].osz);
     if (!s.c[i].res || !s.c[i].ores) { for (int k = 0; k <= i; k++) { g_r9Release(s.c[k].res); g_r9Release(s.c[k].ores); s.c[k].res = s.c[k].ores = 0; } R9_NO("r9-resource-load"); }
@@ -189,7 +251,7 @@ refused:
   return -1;
 #undef R9_NO
 }
-static void R9Free() { for (int i = 0; i < g_r9.n; i++) { if (g_r9Release) { g_r9Release(g_r9.c[i].res); g_r9Release(g_r9.c[i].ores); } g_r9.c[i].res = g_r9.c[i].ores = 0; } g_r9.n = 0; g_r9.built = 0; }
+static void R9Free() { R9GridFree(); R9TablesFree(); for (int i = 0; i < g_r9.n; i++) { if (g_r9Release) { g_r9Release(g_r9.c[i].res); g_r9Release(g_r9.c[i].ores); } g_r9.c[i].res = g_r9.c[i].ores = 0; } g_r9.n = 0; g_r9.built = 0; }
 
 // ---- build: one cell, EA's teardown then EA's load-time build at (x, z), source (sx, sz) ----
 static void R9ModelSwap(DWORD old, DWORD now) {
@@ -213,6 +275,7 @@ static int R9One(const R9State& s, R9Cell& e, int x, int z, int sx, int sz, DWOR
   RD(d) = (DWORD)x; RD(d + 4) = (DWORD)z;
   RF(d + 0x10) = Sh(RF(d + 0x10), (float)ddx); RF(d + 0x14) = Sh(RF(d + 0x14), (float)ddz);
   RF(d + 0x20) = Sh(RF(d + 0x20), (float)ddx); RF(d + 0x28) = Sh(RF(d + 0x28), (float)ddz);
+  R9GridDesc(s, e, d);   // the grid half: the source's paint header record (no-op without it)
   g_r9DescBuild(s.td, x, z, res);
   // cell: 0xC86170, then the 0xC815E0 loop body from the descriptor
   g_r9Ctor(c);
@@ -238,6 +301,10 @@ static int R9One(const R9State& s, R9Cell& e, int x, int z, int sx, int sz, DWOR
 // All entered cells; resources were held at the gate. 1 done.
 static int R9Build() {
   int noShape = 0;
+  if (R9GridLive()) {
+    const char* w = R9GridPrep(g_r9);
+    if (w) { Log("R-9 REFUSED %s: grid half not moved, no cell built (step FAIL, rollback)", w); return 0; }
+  }
   for (int i = 0; i < g_r9.n; i++) { R9Cell& e = g_r9.c[i]; noShape += !R9One(g_r9, e, e.x, e.z, e.sx, e.sz, e.res); g_r9.built = i + 1; }
   g_r9Built++;
   Log("R-9: entered strip built, %d cells (EA's teardown 0xC85F10 and load-time build 0xC86170 / 0xC83D00 / 0xC2A040 / 0xC2A840), without a shape %d", g_r9.n, noShape);
@@ -247,7 +314,10 @@ static int R9Build() {
 // 1 = every rebuilt cell has its shape again (0: the caller marks the session damaged).
 static int R9Undo() {
   int noShape = 0;
+  g_r9Back = 1;
   for (int i = g_r9.built - 1; i >= 0; i--) { R9Cell& e = g_r9.c[i]; noShape += !R9One(g_r9, e, e.ox, e.oz, e.osx, e.osz, e.ores); }
+  g_r9Back = 0;
+  R9GridUndo(g_r9);
   if (noShape) Log("R-9 ERROR undo: %d rebuilt cells without a physics shape (lists point at a freed shape)", noShape);
   if (g_r9.built) { g_r9Undone++; Log("R-9: entered strip undone, %d cells rebuilt as the cells that wrapped in", g_r9.built); }
   g_r9.built = 0;
@@ -263,6 +333,7 @@ static void R9Start() {
   for (int i = 0; i < kR9FnN; i++) { if (Readable(kR9Fn[i].a, kR9Fn[i].n) && !memcmp((const void*)(DWORD_PTR)kR9Fn[i].a, kR9Fn[i].b, kR9Fn[i].n)) ok++; else if (!first) first = kR9Fn[i].what; }
   g_r9ShapeOk = ok == kR9FnN;
   if (g_stripBuild && !g_terrainSlide) { Log("R-9 off: StripBuild=1 needs TerrainSlide=1"); g_stripBuild = 0; }
-  Log("R-9: StripBuild=%d, EA builders %d/%d match%s%s; grid half %s; entered strip stays unmapped until the live comparison passes", g_stripBuild, ok, kR9FnN,
-      first ? ", first mismatch: " : "", first ? first : "", kR9GridHalf ? "on" : "not built (r9-grid-source)");
+  Log("R-9: StripBuild=%d, EA builders %d/%d match%s%s; strip pack %ls; StripProve=%d (%s)", g_stripBuild, ok, kR9FnN,
+      first ? ", first mismatch: " : "", first ? first : "", g_r9Pack[0] ? g_r9Pack : L"(none: r9-no-source)", g_r9Proven,
+      g_r9Proven ? "test only: one-way slides with a ready strip pass the unmapped list" : "entered strip stays unmapped until the live comparison passes");
 }

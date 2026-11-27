@@ -71,7 +71,7 @@ static void SelfCheckR9() {
   RD(li.p + 0x154) = 300; RD(li.p + 0x15C) = 340;
   g_r9ShapeOk = 0; Chk(R9Gate(&li, 1, -256, 0, 1) == -1 && !strcmp(g_r9Why, "r9-shape"), "r9 gate: an EA builder that does not match refuses"); g_r9ShapeOk = 1;
   g_r9SrcMax = 1024; Chk(R9Gate(&li, 1, -256, 0, 1) == -1 && !strcmp(g_r9Why, "r9-no-source") && g_r9.found == 0, "r9 gate: entered keys with no database refuse (sources 0/12)"); g_r9SrcMax = 2048;
-  g_r9GridTest = 0; Chk(R9Gate(&li, 1, -256, 0, 1) == -1 && !strcmp(g_r9Why, "r9-grid-source"), "r9 gate: no grid-half source refuses (this build)"); g_r9GridTest = 1;
+  g_r9GridTest = 0; Chk(R9Gate(&li, 1, -256, 0, 1) == -1 && !strcmp(g_r9Why, "r9-grid-source"), "r9 gate: no strip pack, no region files: r9-grid-source"); g_r9GridTest = 1;
   Chk(TtGateW(a, 256, 0, w, sh, n) == 0 && R9Gate(&li, 1, 256, 0, 1) == -1 && !strcmp(g_r9Why, "r9-source-range"), "r9 gate: an east step needs source x -256: refused");
   { char list[1536]; TtGateW(a, -256, 0, w, sh, n); R9Gate(&li, 1, -256, 0, 1);
     Chk(Unmapped(0, 0, 0, list, sizeof list) > 0 && strstr(list, "terrain entered strip"), "r9 unmapped: the strip stays listed while the build is not proved live"); R9Free(); }

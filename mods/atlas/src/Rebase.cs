@@ -14,6 +14,9 @@
 //   "rebase slidecheck dx dz" R-8 dry run of a one-way slide: the hub rules (reported, not stopping) and the native
 //                         precheck (lists, R-8 terrain gate, unmapped list); nothing written, no black layer.
 //   "rebase hhwatch n dx dz" P3 T3: n ticks of household counts (Sims and household-held positions in the dropped column).
+//   "rebase striphash x0 z0 x1 z1 ox oz" R-9 reference half of the live comparison (docs/022 §8.8.16): hashes of the
+//                         terrain structures of the cells in [x0, x1) x [z0, z1) of the loaded world, positions minus
+//                         (ox, oz); read-only. The window world's half is "rebase slidecheck" with StripBuild=1.
 // The native half (native/atlas/rebase.cpp) owns the gate and every native pass.
 //
 // Rd, the lag shim (§8.5): script-held positions move after the native passes, in this same task, before it yields.
@@ -62,6 +65,8 @@ namespace Atlas
         // P3: the window shift beside the save (sidecar <key>.rebase.jsonl); 0 written, 2 = the save holds a shift (damaged)
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int WindowSave(string key);
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int WindowCheck(string key);
+        // R-9: hashes of the terrain structures of the cells in [x0, x1) x [z0, z1), positions minus (ox, oz); cells hashed, < 0 refused
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int StripHash(int x0, int z0, int x1, int z1, int ox, int oz);
     }
 
     public class RebaseTask : Task
@@ -183,6 +188,13 @@ namespace Atlas
             int ex, ez, en;
             if (w.Length == 4 && w[0] == "rebase" && w[1] == "walk" && int.TryParse(w[2], out ex) && int.TryParse(w[3], out ez)) return Said(WalkCommand(ex, ez));
             if (w.Length == 4 && w[0] == "rebase" && w[1] == "slidecheck" && int.TryParse(w[2], out ex) && int.TryParse(w[3], out ez)) return Said(SlideCheck(ex, ez));
+            int[] h6 = new int[6];
+            if (w.Length == 8 && w[0] == "rebase" && w[1] == "striphash")
+            {
+                for (int i = 0; i < 6; i++) if (!int.TryParse(w[2 + i], out h6[i])) return Refuse("command (use: rebase striphash x0 z0 x1 z1 ox oz)");
+                int c = RebaseNative.StripHash(h6[0], h6[1], h6[2], h6[3], h6[4], h6[5]);
+                return Said("RESULT CHECKED rebase striphash: " + (c >= 0 ? c + " cells hashed" : "refused " + c) + "; nothing written");
+            }
             if (w.Length == 5 && w[0] == "rebase" && w[1] == "hhwatch" && int.TryParse(w[2], out en) && int.TryParse(w[3], out ex) && int.TryParse(w[4], out ez)) return Said(HhWatch(Math.Max(1, Math.Min(en, 100000)), ex, ez));
             bool slide = w.Length == 4 && w[1] == "slide";
             int at = slide ? 2 : 1, dx, dz;
