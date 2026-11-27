@@ -21,6 +21,7 @@
 //        node tools/world-stitch.ts stitch --out <dir> --sea a,b,c,d [--layout i,j,k,l] [--seam 96] [--max-height 300]
 //          [--slope 0.5] [--smooth 16] [--no-carry] <w1> <w2> <w3> <w4>
 //        node tools/world-stitch.ts split|repair|check ...   region files of a world set (docs/022 §3-§5): tools/world-regions.ts
+//        node tools/world-stitch.ts window cut|merge ...    seam window of a set (docs/047 CW-3): tools/world-window.ts
 //        node tools/world-stitch.ts --self-check        synthetic fixtures, no game data (also runs the region self-checks)
 // --slope caps the slope the seam blend adds (m per m; the band widens where the mismatch is large), --smooth is the
 // radius in metres of the mean taken along the seam line. stitch also runs step 2 unless --no-carry is given.
@@ -30,11 +31,13 @@ import { readFileSync, writeFileSync, mkdirSync, renameSync } from 'node:fs';
 import { join, basename } from 'node:path';
 import { parseArgs } from 'node:util';
 import { deflateSync, inflateSync, crc32 } from 'node:zlib';
+import { createHash } from 'node:crypto';
+import { LAYER_TYPES, T_OBJLIST, T_REFS, shiftObjectList, synthObjectList, parseObjectList } from './world-objects.ts';
 
 const T_LAYER = 0x90624c1b, T_HEIGHT = 0x2ad195f2, T_LOT = 0xd063545b;
 const T_BOUNDS2 = 0x06ce4804, T_BLEND = 0x3d8632d0, T_MASK = 0x05da8af6, T_WTXT = 0x9063660d, T_ROAD = 0x9063660e;
 const T_CELL = 0x033b2b66, T_CELL2 = 0xae39399f, T_LAYERHDR = 0x03d86ea4, T_LAYEROBJ = 0x04a4d951;
-const STEP2_TYPES = [T_BOUNDS2, T_BLEND, T_MASK, T_WTXT, T_ROAD, T_CELL, T_CELL2, T_LAYERHDR, T_LAYEROBJ];
+const STEP2_TYPES = [T_BOUNDS2, T_BLEND, T_MASK, T_WTXT, T_ROAD, T_CELL, T_CELL2, T_LAYERHDR, T_LAYEROBJ, T_OBJLIST, T_REFS];
 const hex = (n: number | bigint, w = 8) => '0x' + n.toString(16).toUpperCase().padStart(w, '0');
 const PART_RE = /<PackagedFile>[\s\S]*?<Length>(\d+)<\/Length>\s*<Offset>(\d+)<\/Offset>[\s\S]*?<\/PackagedFile>/g;
 
@@ -536,8 +539,8 @@ export function mergeBounds(bodies: Buffer[], second: (Buffer | undefined)[]): {
 }
 
 // World layers [verified on 4 worlds]: 0x03D86EA4 = u16 4, string name, u32 n, n x (u64 lot id, u32); 0x04A4D951 under
-// the same instance = u32 n, n x (u64 object id, string name). The object data itself (0x4D1A5589, with the
-// transforms) is not decoded.
+// the same instance = u32 n, n x (u64 object id, string name). The object list itself (0x4D1A5589) and its key table
+// (0x05ED1226): tools/world-objects.ts (transforms decoded, docs/047 CW-5).
 export function parseLayerHeader(b: Buffer): { name: string; lots: bigint[] } {
   const r = new Rd(b); if (r.u16() !== 4) throw new Error('layer header version is not 4');
   const name = r.str(), n = r.u32(); if (n > 65536) throw new Error(`layer with ${n} lots`);
@@ -552,7 +555,7 @@ export function parseLayerObjects(b: Buffer): { id: bigint; name: string }[] {
 
 const csv = (rows: (string | number)[][]) => rows.map(r => r.map(v => `"${String(v).replace(/"/g, '""')}"`).join(',')).join('\n') + '\n';
 // Step 2 on four loaded worlds in a given layout. Each item is tried on its own; a failure is reported as blocked.
-export function carry(worlds: World[], layout: number[]): { files: Record<string, Buffer | string>; report: string[] } {
+export function carry(worlds: World[], layout: number[], shifts: number[] = [0, 0, 0, 0]): { files: Record<string, Buffer | string>; report: string[] } {
   const S = worlds[0].size, files: Record<string, Buffer | string> = {}, report: string[] = [];
   const order = layout.map((wi, slot) => ({ w: worlds[wi], c: QUADS[slot][0], r: QUADS[slot][1] })); // worlds in slot order
   const one = (w: World, type: number) => { const r = w.res.filter(x => x.type === type); if (r.length !== 1) throw new Error(`${w.name}: ${r.length} resources of type ${hex(type)}`); return r[0].body; };
@@ -611,16 +614,27 @@ export function carry(worlds: World[], layout: number[]): { files: Record<string
     files['res/90624C1B.bin'] = m.bounds; if (m.second) files['res/06CE4804.bin'] = m.second;
     report.push(`5 bounds: origin 0, 0 in all four; joined size ${m.size} m written to 0x90624C1B${m.second ? ' and 0x06CE4804' : ' (no 0x06CE4804 in the first world)'}; the fields that are not decoded are copied from ${order[0].w.name}`);
   });
+  // Each layer moves whole (header, id list, object list, key table under the layer instance): its placed roots shift by
+  // the quadrant and the sea shift, children follow (tools/world-objects.ts). A layer instance met twice is re-keyed in the
+  // later world [inferred: nothing else names a layer instance]. Lot object lists move with the lots (not carried here).
   step('6 layer objects', () => {
-    const rows: (string | number)[][] = [['world', 'layer', 'object_id', 'name']], seen = new Map<bigint, string>();
-    let dup = 0, layers = 0, lots = 0;
-    for (const { w } of order) for (const hdr of w.res.filter(x => x.type === T_LAYERHDR)) {
+    const rows: (string | number)[][] = [['world', 'layer', 'object_id', 'name']], seen = new Map<bigint, string>(), inst = new Set<bigint>(), rekeyed: string[] = [];
+    let dup = 0, layers = 0, lots = 0, moved = 0, children = 0, notPlaced = 0;
+    for (const { w, c, r } of order) for (const hdr of w.res.filter(x => x.type === T_LAYERHDR)) {
       const h = parseLayerHeader(hdr.body), objs = w.res.find(x => x.type === T_LAYEROBJ && x.instance === hdr.instance);
       layers++; lots += h.lots.length;
       for (const ob of objs ? parseLayerObjects(objs.body) : []) { if (seen.has(ob.id) && seen.get(ob.id) !== w.name) dup++; seen.set(ob.id, w.name); rows.push([w.name, h.name, hex(ob.id, 16), ob.name]); }
+      let ni = hdr.instance;
+      if (inst.has(ni)) { ni = BigInt('0x' + createHash('sha256').update(`atlas:layer:${w.name}:${hex(hdr.instance, 16)}`).digest('hex').slice(0, 16)); rekeyed.push(`${w.name} ${hex(hdr.instance, 16)} -> ${hex(ni, 16)}`); }
+      inst.add(ni);
+      for (const t of LAYER_TYPES) for (const x of w.res.filter(y => y.type === t && y.instance === hdr.instance)) {
+        let body = x.body;
+        if (t === T_OBJLIST) { const s = shiftObjectList(body, c * S, shifts[worlds.indexOf(w)] ?? 0, r * S); body = s.data; moved += s.moved; children += s.children; notPlaced += s.notPlaced; }
+        files[`res/${hex(t).slice(2)}-${hex(x.group).slice(2)}-${hex(ni, 16).slice(2)}.bin`] = body;
+      }
     }
     files['objects.csv'] = csv(rows);
-    report.push(`6 layer objects: ${layers} layers, ${rows.length - 1} objects listed, ${lots} lot entries; object ids shared by two worlds: ${dup}; transforms BLOCKED (object data 0x4D1A5589 is not decoded)`);
+    report.push(`6 layer objects: ${layers} layers, ${rows.length - 1} objects listed, ${lots} lot entries; object ids shared by two worlds: ${dup}; transforms carried: ${moved} placed roots moved, ${children} children kept local, ${notPlaced} not placed; layer instances re-keyed: ${rekeyed.length}${rekeyed.length ? ' (' + rekeyed.slice(0, 4).join('; ') + ')' : ''}`);
   });
   report.push('routing: not merged; Create a World rebuilds it');
   return { files, report };
@@ -831,7 +845,7 @@ function selfCheck() {
     res(T_LAYER, bnd(256)), res(T_BOUNDS2, snd(256)), res(T_WTXT, wtxt(i % 2 ? [[0, 5n], [0, 9n]] : [[0, 5n]])),
     res(T_BLEND, writeBlend({ w: 256, h: 256, layers: [new Map<number, Tile>([[0, 255], [255, rawT]]), ...(i % 2 ? [new Map<number, Tile>([[3, 9]])] : [])] }, T_BLEND)), res(T_MASK, maskFix),
     ...(i === 2 ? [] : [res(T_ROAD, rb)]), res(T_CELL, cellBody, 0n), res(T_CELL2, Buffer.alloc(4), 0n), res(T_CELL2, Buffer.alloc(4), 0x0001000000000000n),
-    res(T_LAYERHDR, lh, 50n), res(T_LAYEROBJ, lo, 50n)] });
+    res(T_LAYERHDR, lh, 50n), res(T_LAYEROBJ, lo, 50n), res(T_OBJLIST, synthObjectList([{ id: 0x4646n + BigInt(i), pos: [10, 5, 20] }, { id: 0x4700n, pos: [0, 0, 1], parent: 0x4646n + BigInt(i) }]), 50n), res(T_REFS, Buffer.from('refs' + i), 50n)] });
   const cws = id4.map(cw), cr = carry(cws, id4), rep = cr.report.join('\n');
   const jb = parseBlend(cr.files['res/3D8632D0.bin'] as Buffer, T_BLEND);
   assert.deepEqual([jb.w, jb.layers.length, jb.layers[0].size, jb.layers[1].size], [512, 2, 8, 2]);
@@ -847,6 +861,12 @@ function selfCheck() {
   assert.ok(rep.includes('repeats its key at body +20 in 4 of 4'));
   assert.equal((cr.files['res/90624C1B.bin'] as Buffer).readUInt32LE(10), 512); assert.equal((cr.files['res/06CE4804.bin'] as Buffer).readUInt32LE(32), 512);
   assert.ok(rep.includes('4 layers, 8 objects listed, 4 lot entries; object ids shared by two worlds: 6'), rep);
+  assert.ok(rep.includes('transforms carried: 4 placed roots moved, 4 children kept local, 0 not placed; layer instances re-keyed: 3'), rep);
+  const objFiles = Object.keys(cr.files).filter(k => k.startsWith('res/4D1A5589-')), refFiles = Object.keys(cr.files).filter(k => k.startsWith('res/05ED1226-'));
+  assert.deepEqual([objFiles.length, refFiles.length, objFiles[0]], [4, 4, 'res/4D1A5589-00000000-0000000000000032.bin']);
+  assert.deepEqual(objFiles.map(k => parseObjectList(cr.files[k] as Buffer).recs.map(x => [x.pos[0], x.pos[2]])), [[[10, 20], [0, 1]], [[266, 20], [0, 1]], [[10, 276], [0, 1]], [[266, 276], [0, 1]]]);
+  const raised = carry(cws, id4, [0, 2.5, 0, 0]); assert.equal(parseObjectList(raised.files[Object.keys(raised.files).filter(k => k.startsWith('res/4D1A5589-'))[1]] as Buffer).recs[0].pos[1], 7.5, 'sea shift lifts the roots');
+  assert.equal((cr.files[refFiles[1]] as Buffer).toString(), 'refs1', 'key table carried as stored');
   cws[2] = cw(0);
   const cr2 = carry(cws, [3, 2, 1, 0]), jr = parseRoads(cr2.files['res/9063660E.bin'] as Buffer);
   assert.equal(cr2.report.filter(l => l.includes('BLOCKED:')).length, 0, cr2.report.join('\n'));
@@ -857,11 +877,12 @@ function selfCheck() {
 async function main() {
   const [first, ...rest] = process.argv.slice(2);
   if (['split', 'repair', 'check'].includes(first)) return (await import('./world-regions.ts')).regionsMain(first, rest);
+  if (first === 'window') return (await import('./world-window.ts')).windowMain(rest);
   const { values: o, positionals: [cmd, ...files] } = parseArgs({ allowPositionals: true, options: {
     'self-check': { type: 'boolean' }, out: { type: 'string' }, sea: { type: 'string' }, layout: { type: 'string' },
     seam: { type: 'string', default: '96' }, 'max-height': { type: 'string', default: '300' },
     slope: { type: 'string', default: '0.5' }, smooth: { type: 'string', default: '16' }, 'no-carry': { type: 'boolean' } } });
-  if (o['self-check']) { selfCheck(); const wr = await import('./world-regions.ts'); wr.selfCheckNames(); wr.selfCheckSplit(); wr.selfCheckRepair(); wr.selfCheckCheck(); return; }
+  if (o['self-check']) { selfCheck(); const wr = await import('./world-regions.ts'); wr.selfCheckNames(); wr.selfCheckSplit(); wr.selfCheckRepair(); wr.selfCheckCheck(); (await import('./world-objects.ts')).selfCheck(); (await import('./world-window.ts')).selfCheck(); return; }
   const nums = (s: string | undefined, what: string) => { const a = (s ?? '').split(',').map(Number); if (a.length !== 4 || a.some(v => !Number.isFinite(v))) throw new Error(`${what} needs four numbers`); return a; };
   if (cmd === 'info') return files.forEach(f => console.log(info(loadWorld(f))));
   if (cmd !== 'layout' && cmd !== 'stitch') throw new Error('usage: info | layout | stitch | --self-check (see the file header)');
@@ -883,7 +904,7 @@ async function main() {
   put('report.txt', r.report.join('\n') + '\n');
   console.log(r.report.join('\n'));
   if (o['no-carry']) return;
-  const c = carry(worlds, r.layout);
+  const c = carry(worlds, r.layout, seaShifts(sea));
   for (const [name, data] of Object.entries(c.files)) put(name, data);
   put('carry-report.txt', c.report.join('\n') + '\n');
   console.log(c.report.join('\n'));

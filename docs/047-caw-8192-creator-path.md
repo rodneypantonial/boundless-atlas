@@ -316,3 +316,47 @@ Open, for the first CAW jobs [inferred until then]:
   (post-save refuses when the main file carries a trace, so a wrong guess stops the chain instead of shipping a stand-in).
 - O-5: the stand-in OBJK key is `fnv64("atlas:standin:<name>:objk")` as `standin-bake.ts ids()`; the self-check compares
   when that tool is in the checkout.
+
+## 8. As built: CW-3, CW-5 (2026-11-27, branch `feature/caw-window-objects-1127`)
+
+Built and self-checked offline only. No CAW run, no game run; both CAW jobs below are dry-run only.
+
+### 8.1 What was built
+
+| Package | Built | Checked | Not yet |
+|---|---|---|---|
+| CW-5 | `tools/world-objects.ts`: object list `0x4D1A5589` decode (header, count, record heads, transform), `shiftObjectList` (placed roots move, children stay local, not-placed roots stay), `rootsXZ`, `scan`; world-stitch `carry` step 6 writes each layer whole (header, id list, object list moved by the quadrant and the sea shift, key table) as `res/<type>-<group>-<instance>.bin`, a layer instance met twice re-keyed; `split` moves lot object lists with their lot and logs the layer objects outside the main square | self-check (synthetic lists, refusals); `scan` of 9 worlds (§8.2); shift and shift back on every list of Setra and Sunset Valley: no byte outside the transforms changes, round-trip error at most 0.12 mm (f32) | a CAW reopen of a moved list (job `window-4096-roundtrip` run 2); layer objects in non-main regions after `split` (needs a key-table remap, §8.3) |
+| CW-3 | `tools/world-window.ts` (`world-stitch.ts window cut` / `merge`): the 3 x 3 part layout, heights, paint and mask tiles, paint header cells, 4 m grid, 256 m cell keys and bodies, lots (record and object list moved), roads (a gate pair joined into one junction, split again on merge), layer headers, the centre's layers whole, the centre's other resources; sidecar `<name>.world.window.json` with source hashes and per-part views; merge reads a CAW save (packs `Layers` / `Lots` in memory as `world-pack.ts`) or a packed world, writes only changed non-main parts with the manifest marked pending first, then runs `repair` | self-check on synthetic 3 x 3 and 2 x 2 sets of 512 m regions: cut layout, gate join, frozen lot, centre and lot objects moved, unchanged merge writes nothing, edits across a seam written to both regions with equal seam rows and the set `ok` after repair; refusals: stale source, seam lot, lot over a frozen lot, lot id used elsewhere, seam road piece, object moved out of the centre, centre layer missing, main-world edit, fill-part edit, busy process. `--real` round trip on a split of `AtlasCawFlat_4096.world` (4 regions of 2048 m, window 4096 m, 183.7 MB): unchanged merge 0 written; 64 samples raised in the centre: `Real_r01_01.world` written, set `ok`; 10 s | both CAW jobs; a window over a set with real roads and layer objects (no 4096 m test block with both yet) |
+
+CAW jobs (dry-run only): `window-4096-roundtrip` (open, save unedited, reopen in a new CAW start, save; then `window merge` must write nothing) and `window-4096-edit` (one lot in the centre, one in the east band; merge must write the centre and the east neighbour). Vars `--var window=<dir> --var name=<name>`.
+
+### 8.2 Object list format [verified on file]
+
+`scan` of the MTS copies Setra, Great Sunset Valley, Isla Paradiso Bridges, (Bigger) Builder's Island, the EA copies Sunset Valley, Isla Paradiso, Bridgeport and our `AtlasCawFlat_4096` / `AtlasCawStitched_4096`: every list parses (about 100,000 records; Setra 146 lists, 27,426 records) and the count matches the record heads found in every list.
+
+- Header: u32 20, u32 1, u32 `0x02DC343F`, u32 K, K x 12 bytes, u32 M, M x (u32 type, u32 c, c x 12 bytes; seen: M = 1, type `0x736884F1`), 32 bytes (a lot list holds the lot's position there), u32 count. The records follow back to back, then a trailer (component table, `NOBJ` block).
+- Record: u64 object id, u32 10, u32 n, n x u32 component hash, 3 x u16 index into the key table of the same instance (`0x05ED1226`, group `0xF0B54D`; indices up to 4,019 in Sunset Valley), then the components. The first component is the transform `0x54CB7EBB` whenever the record has one (Setra: all 27,426); a few records (Great Sunset Valley) hold one other component and no transform.
+- Transform: f32 x, y, z (world metres, y up), f32 qx, qy, qz, qw, u64 parent object id. Parent 0 = a root in the world: Setra's placed layer roots lie within 1.5 m of the terrain in 1,261 of 1,533 (the rest stand on objects or water); a child holds a local offset and its parent's id. A root at (-20000, -20000, -20000) is not placed (Setra: 6,757 of its 8,476 layer records). Rotations are unit within 0.0011 in creator files (one at 0.9990 in Great Sunset Valley).
+- Layer id lists `0x04A4D951` equal the object ids of the layer's list in 9 of 13 layers of Setra and 32 of 34 of Sunset Valley (the others differ; not read further).
+
+### 8.3 Limits and decisions [inferred until the CAW jobs]
+
+- **A layer moves whole.** Records name their resources through the key table of their own instance, and component data is not decoded (it may hold more key indices), so a record never moves to another list. Hence `split` keeps layer objects in the main region (logged, with the count outside its square); the window carries the centre's layers only, the neighbours' layer objects inside the window are not shown (counted in the cut log); a changed or new object must stay inside the centre (refused otherwise). A key-table remap would lift all three (G-537).
+- **Other world positions in components** (footprints, effect or light anchors) are not moved; CAW and the game are expected to rebuild them from the transform (G-538). The roundtrip job's reopen is the first proof.
+- **What merge compares:** heights, paint tiles by layer index, roads (order-free digest), lot shapes and lot contents per part. Derived data (paint header cells, the 4 m grid, terrain cell bodies) is never a refusal and is copied from the window with the heights. A CAW save that re-encodes primary data of an unedited part would show up as an edit: the roundtrip job tests that (G-539).
+- **Frozen:** lots and road pieces crossing the window edge stay in their region; a new or moved lot over a frozen lot is refused; frozen road pieces are counted only (no overlap test, G-540).
+- **The main world is never written:** a window centred on the main region can only feed edits in its bands (main-part edits refused); lot contents changed in the main part are logged, not written.
+- **Palette:** cut needs every region's paint palette to be a prefix of the longest one in the window; merge needs the window's palette to extend each written region's. A reordered palette is refused (remap not built, G-541).
+- **Edge of the set:** parts with no region are filled from the centre's nearest samples (heights, tiles, cells); any edit there is refused.
+- Seam rows inside the window stay equal by construction; an edit at the window's outer edge can leave a step inside the neighbour, which is the creator's edit (not smoothed).
+
+### 8.4 Claims
+
+| id | Claim | Tag |
+|---|---|---|
+| V-047-8 | `0x4D1A5589` layout as §8.2 (header, count, record heads, transform first, parent id, not-placed sentinel) | verified (file, 9 worlds) |
+| V-047-9 | Shifting the placed roots changes no byte outside the transforms; shift and shift back is within 0.12 mm | verified (file, 2 worlds) |
+| V-047-10 | The three u16 after the component hashes index the key table of the same instance | verified decompile (`0x939220` writes three key indices through the writer's key table) + file (every list has a `0x05ED1226` of its instance) |
+| I-047-6 | CAW reopens a window whose centre layers were moved by 1024 m with every object in place | inferred (job `window-4096-roundtrip`) |
+| I-047-7 | A CAW save of an unedited window changes no primary data (heights, tiles, roads, lot shapes) | inferred (same job) |
+| I-047-8 | Components hold no world position that must move with the transform | inferred |
