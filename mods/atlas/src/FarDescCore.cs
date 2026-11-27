@@ -86,16 +86,22 @@ namespace Atlas
             return kOk;
         }
 
-        // Load-back inside a by-id lookup (Rodney, docs/045 §8 item 1): paused, CAS, build and a save in progress do not
-        // stop it. It only restores EA's own object so the lookup answers as vanilla, and no sim time passes. Moving out
-        // stays on MoveGate; off, stood down, another thread, a load, travel and menus still refuse.
+        // Load-back inside a by-id lookup (Rodney, docs/045 §8 item 1: lookups load inline, so the answer is vanilla):
+        // paused, CAS, build, a save, travel and a load in progress do not stop it. It only restores EA's own object and
+        // no sim time passes. Moving out stays on MoveGate; off, stood down (no store key: during a load the index is
+        // empty and the store closed until Begin), another thread and menus still refuse.
         public static int LookupGate(GateInput g)
         {
-            bool modal = g.Cas || g.Build;
-            g.Saving = false; g.Cas = false; g.Build = false; g.Paused = false;
+            bool modal = g.Cas || g.Build || g.Travel || g.Loading;
+            g.Saving = false; g.Cas = false; g.Build = false; g.Paused = false; g.Travel = false; g.Loading = false;
             if (modal) g.Live = true;
             return MoveGate(g);
         }
+
+        // Enable=1 (automatic eviction) stays refused while this is not null (F18, docs/045 §8, gap G-653): holders that
+        // keep a Sim by id resolve it through the three hooked Finds or an MH-1 walk (static census, docs/045 §3.6), but
+        // the census of the by-id fields is a heuristic pass not yet reviewed, and no soak with mhEvictLeft 0 has run.
+        public static string Enable1Refusal() { return "enable-1-refused: by-id holder census unreviewed and no soak with mhEvictLeft 0 (G-653): Enable=3 tests only"; }
 
         // ---- facet row (64 bytes = 8 words, docs/045 §3.4 item 1) ----
         //   w0 Sim id            w1 home lot id        w2 traits 0-63       w3 traits 64-127
@@ -517,6 +523,6 @@ namespace Atlas
             "mhRollback", "mhStorePut", "mhStoreGet", "mhStoreFail", "mhStoreBytes", "mhStoreRecords", "mhFindMiss", "mhFindLoad",
             "mhFindGated", "mhMiniFind", "mhMiniMade", "mhPick", "mhPickFar", "mhPickFarRejected", "mhPickFallback", "mhUnhookedPick",
             "mhUpkeepDays", "mhUpkeepPairs", "mhUpkeepCareer", "mhSaveWrites", "mhSaveFail", "mhMinis", "mhErrors", "mhFidelityFail", "mhHookRefused", "mhLeakDropped",
-            "mhQuitReset" };
+            "mhQuitReset", "mhQuitPendDropped", "mhQuitNativeLeft" };
     }
 }

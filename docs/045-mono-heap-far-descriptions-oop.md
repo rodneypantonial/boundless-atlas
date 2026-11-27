@@ -298,8 +298,9 @@ partly inferred.
 
 1. A by-id lookup or a pick that hits a stored Sim while paused, in CAS, build or a save **loads inline**
    (`FarDescCore.LookupGate`): it only restores EA's own object, so the lookup gives the vanilla answer and no sim time
-   passes. `mhFindGated` counts these inline loads. Off, stood down, another thread, a load, travel and menus still
-   refuse; moving out and the evictor's own load-back keep the full gate.
+   passes. `mhFindGated` counts these inline loads. Since the F18 fix (§8.3) travel and a load load inline too; off,
+   stood down (no store key), another thread and menus still refuse; moving out and the evictor's own load-back keep
+   the full gate.
 2. **Minis for stored Sims.** The evict's `Dispose` runs EA's `AddMiniSim` (made or refreshed from the live
    description) and the mini reads `Instantiated` as in vanilla (`mhMiniMade`). `MiniSimDescription.Find` is swapped:
    a stored Sim whose mini EA dropped (`RemoveMSD`, a travel clear) loads back (`mhMiniFind`).
@@ -325,6 +326,40 @@ Gaps from the rule review, closed:
 - **MH-7 careers**: NPCs without a Sim object are not paid (EA's `FinishWorking` pays from the start stamp the work
   interaction sets) [verified, static]; far households have no home lot, so no bills come through a mailbox
   [inferred]; with work days crossed EA's own `DemotionChecker` runs once at load-back (`mhUpkeepCareer`) [inferred].
+
+### 8.3 Review fixes on the host store branch (2026-11-27, F10 F11 F18)
+
+A logic review of `feature/far-desc-host-1127`; each finding checked in the code first.
+
+- **F10, quit [verified].** `OnQuit` reset the script half only: `FarDescNative` had no `Quit` extern, so `g_fdPend`,
+  `g_fdMode` and the host's copy outlived a quit to the menu. Fix: the extern, called from `OnQuit`; `Quit()` returns
+  the ops dropped (`mhQuitPendDropped`) and frees the read buffer; `Switch` reads `PendOps`, `PendKB`, `PendRefused`,
+  `HostLost`, and after the quit `PendOps`, `PendKB` and `Host` must read 0, else `mhQuitNativeLeft` and an ERROR
+  line. G-650.
+- **F11, host waits [verified, partly].** (1) `FdFallBack` waited up to 600 s on the sim thread for a busy host: now
+  2 s (`kFdStandDownMs`), then the host is latched lost for the session; copying `host\` while a late write lands is
+  safe (a torn copy fails and `FdFinish` retries, an older record is replayed over). (2) Store state Bad: already
+  covered, the host refuses every Put, Get, Drop, List and Commit unless Ready, so the next op falls back; `writeErrors`
+  only rises together with Bad. Not changed, except that the new pending check below falls back at once on Bad.
+  (3) Over 64 MB of ops not on disk the put waited 2 s and then went in anyway: now it trims once from `FdStatus` and
+  otherwise refuses the put (rc 10, `PendRefused`), so the eviction rolls back before EA's removal. G-651.
+- **F18, lookups and holders.** (1) [verified] `LookupGate` refused travel and a load, so `FindMiss` returned null
+  where vanilla finds the Sim. Fix: both load inline (Rodney's rule: lookups load inline, the answer is vanilla); world
+  load start now drops the index and the key, so a load without a quit never brings a group of the last world in (the
+  store stays closed until `Begin`). G-652. (2) By-id holders [claim partly wrong]: ids are not scanned (the holder
+  scan pins object references only), but a Sim id only becomes a description through `SimDescription.Find`,
+  `MiniSimDescription.Find` or `Household.Find` (all three swapped, they load inline) or a walk of EA's registries,
+  which MH-1 (`docs/data/mh1-enumerators.csv`) lists [verified, static: EA's `Find` walks `sHouseholdList`, urnstones
+  and the intro tutorial list only]. Opportunities: `TargetSimDescription` is the target Sim object or
+  `mSuspendedSim`, an object field the holder scan reaches through the household's managers; the export target id goes
+  through `MiniSimDescription.Find`. Phone: callee and caller lists are MH-1 class (a) walks, receivers go through
+  `SimDescription.Find`. A same-line pass over the 121 `ulong` Sim-id fields of the gameplay and store scripts: 67
+  resolve through a hooked `Find`, 39 only compare ids, 15 only store them [heuristic, not reviewed per field]. (3)
+  [verified] `Enable=1` checked no soak: it now stands down with `FarDescCore.Enable1Refusal()` (`enable-1-refused:
+  by-id holder census unreviewed and no soak with mhEvictLeft 0`). G-653.
+
+Self-checks: `tools/selftest/fardesc/store.cmd` (35 checks; a fake host: pending cap, quit reset, a busy host lost
+after ~2 s with both puts replayed) and `run.ts` (74 checks: lookup gate in travel and load, Enable=1 refusal).
 
 ### 8.2 Class (b) sites
 

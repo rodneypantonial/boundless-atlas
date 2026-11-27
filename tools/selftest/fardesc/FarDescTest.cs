@@ -380,7 +380,11 @@ static class FarDescTest
         g = ok; g.Cas = true; g.Live = false; Check(FarDescCore.LookupGate(g) == FarDescCore.kOk, "lookup gate: CAS loads inline");
         g = ok; g.Build = true; Check(FarDescCore.LookupGate(g) == FarDescCore.kOk, "lookup gate: build loads inline");
         g = ok; g.Live = false; Check(FarDescCore.LookupGate(g) == FarDescCore.kGNotLive, "lookup gate: menus still refuse");
-        g = ok; g.Loading = true; Check(FarDescCore.LookupGate(g) == FarDescCore.kGLoading, "lookup gate: a load still refuses");
+        g = ok; g.Loading = true; g.Live = false; Check(FarDescCore.LookupGate(g) == FarDescCore.kOk, "lookup gate: a load loads inline (F18)");
+        g = ok; g.Travel = true; g.Live = false; Check(FarDescCore.LookupGate(g) == FarDescCore.kOk, "lookup gate: travel loads inline (F18)");
+        g = ok; g.Loading = true; g.StoodDown = true; Check(FarDescCore.LookupGate(g) == FarDescCore.kGStoodDown, "lookup gate: no store key during a load refuses");
+        g = ok; g.Travel = true; Check(FarDescCore.MoveGate(g) == FarDescCore.kGTravel, "move gate: travel still refuses moving out");
+        Check(FarDescCore.Enable1Refusal() != null && FarDescCore.Enable1Refusal().StartsWith("enable-1-refused"), "Enable=1 refused until the by-id census and soak (F18)");
         g = ok; g.SimThread = false; Check(FarDescCore.LookupGate(g) == FarDescCore.kGNotSimThread, "lookup gate: another thread refuses");
     }
 

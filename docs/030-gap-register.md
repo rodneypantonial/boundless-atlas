@@ -557,6 +557,10 @@ Severity: **GAME** = blocks a game run, **SHIP** = blocks a ship, **NICE** = nic
 | G-490 | 045 §3.4, C-045-6 | class (b) picks whose EA predicate cannot be written as a facet superset | farDesc | SHIP | MH-1 per-site read, MH-6 selftest | in MH-6 |
 | G-491 | 045 §3.6 item 5 | NRaas StoryProgression with far households outside `sHouseholdList` (population control sees R only) | farDesc, compat | SHIP | MH-9 stand-down rule or census hook | 2-4 h |
 | G-492 | 045 §3.8, C-045-8 | materialise cost per far household (1-5 ms inferred) inside the loader A budget | farDesc | NICE | MH-4 timers | in MH-4 |
+| G-650 | 045 §8.3 F10 | world quit left the native host client as it was (`g_fdPend`, host mode, the host's copy): fixed, `Quit()` extern called from `OnQuit`, sizes read back 0 (`mhQuitNativeLeft`); never run in game | farDesc | SHIP | queue `atlas-far-desc-1126` quit-to-menu leg: `mhQuitNativeLeft` 0, `quit:` line with ops dropped | in the queue |
+| G-651 | 045 §8.3 F11 | host fallback waited up to 600 s on the sim thread for a busy host; puts waited 2 s over 64 MB pending: fixed (2 s then host lost, put refused rc 10); a host stuck busy for real never produced | farDesc | NICE | fault-injection leg with the host paused (fake host covers it offline) | 1 h |
+| G-652 | 045 §8.3 F18 | by-id lookups returned null during travel and load (`LookupGate`): fixed, both load inline; a load clears the index first. Travel-time load-back never run in game | farDesc | SHIP | test-moves job: evict, travel with a lookup of a stored Sim before the travel save | in the queue |
+| G-653 | 045 §8.3 F18 | by-id holder census (ulong Sim id fields): resolvers verified to be the three hooked `Find`s or MH-1 walks [verified, static]; the 121-field pass is a same-line heuristic, not reviewed; no soak with `mhEvictLeft` 0. `Enable=1` stands down (`FarDescCore.Enable1Refusal`) | farDesc | SHIP | review the field census per field, soak with `mhEvictLeft` 0, then lift the refusal | 3-6 h + soak |
 
 ## 5. docs/022 kill criteria status (§10)
 

@@ -17,6 +17,8 @@
 //   Clean()                            -> test use: deletes every fd\<16 hex>\ folder tree; folders removed, -1 refused
 //   FacetLoad(key, ulong group)        -> facet rows of one record, frame and CRC checked natively: Sims, -1 none, -2/-3 bad
 //   FacetWord(int i, int w)            -> word w of facet row i of the last FacetLoad (the blob never enters the heap)
+//   Quit()                             -> world quit: host copy and kept ops dropped, file store mode; ops dropped
+//   Switch also reads the host client's sizes: PendOps, PendKB (ops kept until on disk), PendRefused, HostLost
 // Files live under <Documents>\Electronic Arts\The Sims 3\ts3native\atlas\fd\<key16>\ (key = the game guid, 16
 // lower-case hex digits, checked here; no path is ever built from other script text). The .sims3 never holds any of
 // it (memory rule: no mod data in saves; Atlas: pages are save data). With the switch off nothing is registered, the
@@ -29,7 +31,9 @@
 // host that hangs and wakes up after a fallback cannot change work\ or save\.
 // This side keeps each Put and Drop until the host reports it on disk; on any
 // host failure (lost, timeout, refused) it stands the host down, copies host\ to work\, replays what was not on disk
-// yet and goes on as the file store: nothing is lost and no call sees half of either store. The next Begin tries the
+// yet and goes on as the file store: nothing is lost and no call sees half of either store. A host still busy 2 s after
+// the stand-down is latched lost (the wait is on the sim thread). Over 64 MB of ops not on disk a new Put is refused
+// (rc 10: the eviction rolls back) instead of waiting. The next Begin tries the
 // host again (unless Apex latched it lost). Quit() (world quit) drops the host's copy. Switch("Host"): 0 file store,
 // 1 host, 2 fell back this session.
 //
@@ -158,6 +162,7 @@ static bool FdFile(const void* key, unsigned long long group, wchar_t* path, boo
   return _snwprintf(path, MAX_PATH, L"%s%016llx.fdr", d, group) > 0;
 }
 
+static int FdSwitchHost(const char* s);
 static int __cdecl IcFdSwitch(const void* name) {
   char s[64]; FdStr(name, s, sizeof s);
   if (!strcmp(s, "Enable")) return g_fdOn;
@@ -167,7 +172,7 @@ static int __cdecl IcFdSwitch(const void* name) {
   if (!strcmp(s, "MovesPerTick")) return g_fdPerTick;
   if (!strcmp(s, "ThreadId")) return (int)GetCurrentThreadId();
   if (!strcmp(s, "Host")) return g_fdMode;  // 0 file store, 1 host, 2 fell back  // the script half compares the sim thread with the thread it booted on
-  return -1;
+  return FdSwitchHost(s);
 }
 static void __cdecl IcFdLog(const void* line) { char s[1024]; if (FdStr(line, s, sizeof s) < 0) strcpy(s, "atlas:fd (line too long)"); FdLog("%s", s); }
 
@@ -206,7 +211,16 @@ struct FdPend { unsigned long long seq, group; unsigned char* data; int len; }; 
 static FdPend* g_fdPend;
 static int g_fdPendN, g_fdPendCap;
 static long long g_fdPendBytes;
-static long g_fdFallbacks, g_fdReplayed;
+static long g_fdFallbacks, g_fdReplayed, g_fdLostBusy, g_fdPendRefused;
+static const DWORD kFdStandDownMs = 2000;          // FdFallBack: longest wait on the sim thread for a busy host
+static const long long kFdPendCap = 64ll << 20;    // ops not on disk yet over this: a new Put (an eviction) is refused
+static int FdSwitchHost(const char* s) {  // the host client's size counters for Switch; -1 unknown name
+  if (!strcmp(s, "PendOps")) return g_fdPendN;                  // ops kept until the host has them on disk
+  if (!strcmp(s, "PendKB")) return (int)(g_fdPendBytes >> 10);
+  if (!strcmp(s, "PendRefused")) return (int)g_fdPendRefused;   // puts refused over kFdPendCap
+  if (!strcmp(s, "HostLost")) return g_fdLost ? 1 : 0;
+  return -1;
+}
 
 static bool FdKeyOf(const void* keyStr, unsigned long long* k, char* hex) {
   char s[32];
@@ -332,7 +346,11 @@ static void FdFallBack(const char* why) {
   if (FdCall(kAoFdQuit, 1, &in, sizeof in, NULL, 0, NULL)) {
     AoFdStatus s;
     const DWORD t0 = GetTickCount();
-    while (FdHostStatus(&s) && s.busy && GetTickCount() - t0 < 600000) Sleep(5);  // a live host finishes the file it is on
+    bool busy = true;
+    // a live host finishes the file it is on; this runs on the sim thread, so at most kFdStandDownMs, then "host lost".
+    // Copying host\ while a late write lands is safe: a torn copy fails (FdFinish retries), an old record is replayed.
+    while ((busy = FdHostStatus(&s) && s.busy) && GetTickCount() - t0 < kFdStandDownMs) Sleep(5);
+    if (busy) { g_fdLost = true; g_fdLostBusy++; FdLog("atlas:fd host still busy %lu ms after the stand-down: host lost for the session", kFdStandDownMs); }
   }
   if (g_fdKey) { g_fdFinished = false; FdFinish(); }
   g_fdKey = 0;
@@ -346,6 +364,17 @@ static bool FdHostKey(const void* keyStr) {  // a host call for this key; anothe
 
 // 0: done (in the host, or replayed into the file store); else a step code
 static int FdHostPut(unsigned long long group, const unsigned char* d, int len) {
+  if (g_fdPendBytes > kFdPendCap) {  // the host writes behind slower than we put: trim once, else refuse (no wait here)
+    AoFdStatus s;
+    if (FdHostStatus(&s)) {
+      if (s.state == kAoFdBad) { FdFallBack("store bad"); return 9; }  // the next op would be refused anyway
+      FdPendTrim(s.durable);
+    }
+    if (g_fdPendBytes > kFdPendCap) {
+      if (g_fdPendRefused++ % 100 == 0) FdLog("atlas:fd put refused: %lld KB not on disk yet (cap %lld KB), %ld refused so far; the eviction rolls back", g_fdPendBytes >> 10, kFdPendCap >> 10, g_fdPendRefused);
+      return 10;
+    }
+  }
   if (!FdPendAdd(group, d, len)) return 8;
   AoFdIn in = { g_fdEpoch, 0, g_fdKey, group, (uint32_t)len, 0 };
   AoFdAck ack = {};
@@ -360,11 +389,6 @@ static int FdHostPut(unsigned long long group, const unsigned char* d, int len) 
   if (!ack.seq) { FdFallBack("put without a sequence number"); return g_fdFinished ? 0 : 9; }
   g_fdPend[g_fdPendN - 1].seq = ack.seq;
   FdPendTrim(ack.durable);
-  if (g_fdPendBytes > (64ll << 20)) {  // the host writes behind slower than we put: wait a little for its disk
-    AoFdStatus s;
-    const DWORD t0 = GetTickCount();
-    while (g_fdPendBytes > (64ll << 20) && GetTickCount() - t0 < 2000 && FdHostStatus(&s)) { FdPendTrim(s.durable); Sleep(2); }
-  }
   return 0;
 }
 static int FdHostDrop(unsigned long long group) {
@@ -744,13 +768,15 @@ static unsigned long long __cdecl IcFdFacetWord(int i, int w) {
 }
 
 // World quit (FarDesc.cs OnQuit): the host drops its copy; ops not on disk were never saved, so they go too.
+// Returns the ops dropped (the script half counts them; Switch PendOps / PendKB / Host read 0 / 0 / 0 after it).
 static int __cdecl IcFdQuit() {
-  int was = g_fdMode;
+  int was = g_fdMode, dropped = g_fdPendN;
   if (g_fdMode == kFdHost) { AoFdIn q = {}; FdCall(kAoFdQuit, 0, &q, sizeof q, NULL, 0, NULL); AoFdStatus s; FdHostStatus(&s); }
-  if (was != kFdFile || g_fdPendN) FdLog("atlas:fd quit: %s, %d ops not on disk dropped, %ld fallbacks, %ld ops replayed this process", was == kFdHost ? "host copy dropped" : "file store", g_fdPendN, g_fdFallbacks, g_fdReplayed);
+  if (was != kFdFile || g_fdPendN) FdLog("atlas:fd quit: %s, %d ops (%lld KB) not on disk dropped, %ld fallbacks, %ld ops replayed, %ld puts refused this process", was == kFdHost ? "host copy dropped" : "file store", g_fdPendN, g_fdPendBytes >> 10, g_fdFallbacks, g_fdReplayed, g_fdPendRefused);
   FdPendFree();
+  free(g_fdBuf); g_fdBuf = NULL; g_fdLen = 0;
   g_fdMode = kFdFile, g_fdKey = 0, g_fdFinished = true;
-  return 0;
+  return dropped;
 }
 
 static int __cdecl IcFdClean() {

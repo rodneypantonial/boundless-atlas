@@ -79,6 +79,7 @@ namespace Atlas
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int Clean();
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int FacetLoad(string key, ulong group);
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern ulong FacetWord(int i, int w);
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int Quit();  // world quit: host copy and kept ops dropped; ops dropped
     }
 
     public static class FarDesc
@@ -153,11 +154,14 @@ namespace Atlas
                 if (sHooksOk != sHooksAll) StandDown("hook-refused " + (sHooksAll - sHooksOk) + " of " + sHooksAll);
             }
             if (sStandDown == null && sEnable == 1 && Unhooked() > 0) StandDown("class-b-unhooked " + Unhooked() + " of " + kPickSites.Length + " (no gaps, MH-6)");
+            if (sStandDown == null && sEnable == 1 && FarDescCore.Enable1Refusal() != null) StandDown(FarDescCore.Enable1Refusal());
             sBracket = SaveBracket.RegisterGate("fd", 40, delegate(string kind, LoadSaveFileInfo info, bool travelling) { return SaveGate(kind, travelling); }) ?? "ok";
             string post = SaveBracket.Register("fd", 50, delegate(string kind, bool travelling) { sSaving = true; return null; },
                 delegate(object t, string kind, uint result) { SavePost(kind, result); });
             if (post != null) sBracket = post;
-            World.OnWorldLoadStartedEventHandler += delegate { sLoading = true; };
+            // a load without a quit: the old world's index and key go first, so an inline load (LookupGate lets a load
+            // through) never brings a group of the last world into this one (the store stays closed until Begin)
+            World.OnWorldLoadStartedEventHandler += delegate { sLoading = true; IndexReset(); sKey = null; };
             World.OnWorldLoadFinishedEventHandler += delegate { OnLoadFinished(); };
             World.OnWorldQuitEventHandler += delegate { OnQuit(); };
             Say("atlas:fd on " + kVersion + " (Enable=" + sEnable + " " + Mode() + ", Verbose=" + sVerbose + ", MaxGroupSims=" + sMaxGroup + ", MovesPerTick=" + sPerTick
@@ -276,7 +280,7 @@ namespace Atlas
             Inc("mhFindMiss");
             int gate = Gate(true, true);
             if (gate != FarDescCore.kOk) { Refuse("find", gate, "sim " + id.ToString("x16")); return null; }
-            if (Gate(true) != FarDescCore.kOk) Inc("mhFindGated");  // an inline load: paused, CAS, build or mid-save
+            if (Gate(true) != FarDescCore.kOk) Inc("mhFindGated");  // an inline load: paused, CAS, build, mid-save or travel
             if (Materialise(g, "find") != FarDescCore.kOk) return null;
             Inc("mhFindLoad");
             return FdHooks.FindOrig(id);  // only reached with the swap in
@@ -1275,6 +1279,10 @@ namespace Atlas
             if (sTask != null) { sTask.Running = false; sTask = null; }
             IndexReset(); sKey = null; sLastPass = "none"; sLines.Reset(); sRestore = false; Holders.Reset();
             Inc("mhQuitReset");
+            // native half too (F10): the host's copy, the ops kept until on disk and the host mode go; sizes read back 0
+            try { Inc("mhQuitPendDropped", FarDescNative.Quit()); } catch (Exception e) { Error("quit", e); }
+            int ops = SafeSwitch("PendOps"), kb = SafeSwitch("PendKB"), mode = SafeSwitch("Host");
+            if (ops != 0 || kb != 0 || mode != 0) { Inc("mhQuitNativeLeft"); Say("atlas:fd ERROR step quit: native store not reset (ops=" + ops + " kb=" + kb + " host=" + mode + ")"); }
         }
 
         // weak references of evicted objects still alive after collections ran (checked hourly, no forced GC)
