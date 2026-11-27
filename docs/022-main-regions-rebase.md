@@ -2207,7 +2207,7 @@ The window restore gaps of the brief are not touched here: hashes (G-620) and po
 
 **G-610, the restart's messages.**
 - UH-6 restarts four component types with Stop(1) (slot 3) and Start (slot 2): MetaParticles (vt `0x103E150`), FastParticles (`0x103D2F8`), Distribute (`0x103CD10`) and Decal (`0x103C3D8`).
-- Over their callee closures (depth 6), only Distribute's Stop reaches the global message server (`[0x11B1378]`, getter `0x44C470`, post vt+0x18). `0x8D12B0` calls `0x8CEA90`, which posts the definition's id ([+0x18] +0x124, when non-zero) with the effect's object id.
+- Over their callee closures (depth 6), only Distribute's Stop reaches the global message server (`[0x11B1378]`, getter `0x44C470`, vt+0x18 = Send, synchronous; §8.8.20). `0x8D12B0` calls `0x8CEA90`, which posts the definition's id ([+0x18] +0x124, when non-zero) with the effect's object id.
 - MetaParticles' Stop(1) hard-stops its particles' child effects (+0x94, made by `0x91AC60`). Their Distribute components reach the same post.
 - The effect-level start / finish message (id = effect definition +8, set by `0x92D030` / `0x92D060`) is posted by `0x92D9B0` (state 1) and `0x92D0A0` (state 0). A restart never reaches it: the hard stop `0x92CED0` clears bits 9 / 10, so `0x92D0A0` posts nothing.
 - Built, `FxRestartQuiet=1` (with `Effects=1`): during UH-6's one-way walk, on the main thread only, the call at `0x8CEABC` (`E8 AF D9 B7 FF`) becomes `33 C0 90 90 90`. EA's own test / je then skips the post, as if there were no server. The call is restored right after the walk.
@@ -2255,7 +2255,7 @@ Claims:
 - V-022-131 Shape +0x40 / +0x44 is a user-data pair: SetUserData vt+0xC `0x682780`, zeroed by `0x682890`, copied by `0x682950`, copied into hit +0x30 / +0x34 (`0x686CC0`, `0x686FD0`), and compared with an object id at `0xCCF4D2`. No terrain builder sets it.
 - V-022-132 EA's physics add / remove apply at once only on the sim thread or when there is no queue. Elsewhere they post `0x5B57E39` / `0x5B57E61` with an AddRef'd shape (`0x686E50`).
 - V-022-133 EA's realm remove `0x682080` undoes a shape's realm index, group entry and broadphase entry.
-- V-022-134 Of the restarted component types, only Distribute's Stop posts to the global message server (`0x8CEA90`).
+- V-022-134 Of the restarted component types, only Distribute's Stop sends to the global message server (`0x8CEA90`).
 - V-022-135 A hard stop clears the effect's started bits, so `0x92D0A0` posts no finish message after a restart.
 - V-022-136 Route unregister `0x74E410` releases the list's and the handle's references; the route lives until `0x75D640`.
 - V-022-137 Path objects are written only by `0x8204B0`, `0x81FA20` and `0x81FF60`; no class derives from the path.
@@ -2265,6 +2265,68 @@ Claims:
 - I-022-90 The outer callers of the four register-buffer raycasts do not store the hit shape (G-627).
 - I-022-91 The effects update (`0x8CEA90`) runs only on the main thread, and no listener of the Distribute stop message needs it during a restart (G-629).
 - I-022-92 The 70 vt+0x6C call sites outside the routing and footprint code never take a footprint 1 -> 0, and the flag-0 polygon setters write world space (G-613, G-628).
+
+#### 8.8.20 Gap sweep 2: physics queue, flag-0 polygon setters, stop message listeners, raycast holders (branch `feature/rebase-gap-sweep2-1127`, 2026-11-27)
+
+Static work only (capstone on the Steam 1.67 copy, managed source for the script side); no build change, no game run. Thread model and message servers as in sims3-modernization docs/61 (two EAMessage servers: `0x11B1378` drained on the main thread, `0x11D4BC0` on the sim thread).
+
+**G-627, where EA drains the physics queue, and whether `StripPhysDirect` is safe.**
+- The physics world (vtable `0xFEFE5C`, built at `0x687310`, stored to `[0x11CF490]` at `0x687397`) gets its queue in its init `0x686AA0`: [pw+0xC] = `0x7692C0()` = `[0x11D4BC0]`, the script message server, which is drained on the sim thread. The posted payload carries the label `Physics/PostMessageToSim` (`0xFEFE6C` / `0xFEFE94`).
+- The add, remove and update ops post with the physics world as the handler (`0x686F27`: `push esi`). Its handler is vtable slot 1, `0x686BB0`:
+  - `0x5B575EF` calls `0x681E40` (broadphase update: `0x6819B0` = remove plus insert);
+  - `0x5B57E39` calls the realm add `0x6823E0`;
+  - `0x5B57E61` calls the realm remove `0x682080`, but only when shape +0x50 (its group) is non-zero.
+- So every realm write runs on the sim thread: at once when the caller is the sim thread, else queued to it. The realm, its groups and its broadphase take no lock (`0x6823E0`, `0x682080`, `0x6819B0`, `0x686CC0`, `0x686FD0` have no lock call and no locked instruction).
+- Readers of the realm: the raycasts `0x686CC0` / `0x686FD0` and the query `0x681E50`. Over their callers (8 levels up, 680 functions), the roots are:
+  - 46 script icalls (Route_Plan family, World queries and picks, camera, CAS, build tools), all on the sim thread. The s3 route worker runs Route_Plan off the sim thread, but the gate parks it;
+  - 109 virtual roots in the camera (0x96xxxx..0x97xxxx), build tool (0xCDxxxx..0xD4xxxx), routing (`0x63AFD0`, `0x63DBDC`) and object (0x86xxxx) code.
+  - None is in the job, render or resource code (0x59xxxx..0x6Fxxxx except routing).
+- Why the direct ops are safe while the sim thread is parked:
+  - The R-9 step runs either on the main thread inside our slice, or on the sim thread in the fallback. In the fallback EA's own ops already take the direct path.
+  - On the main thread: no sim-thread reader can run (the sim thread is parked in our icall), main-thread readers run before or after our slice, never during it, and the route and mono workers are drained by the gate (`Workers`).
+  - The realm itself needs no lock: EA guards it with thread ownership only.
+- Messages that can still be queued for a cell shape:
+  - The update `0x5B575EF` is posted by `0x687130`. Its callers `0x6871B0` / `0x6871C0` / `0xA8CC50` work on object component shapes (`0x95EC10`, `0x94DBA0`) and lot shapes (lot +0xE0 vector at `0xA8CC50`, `0xA8E530`), never on terrain cell shapes. Terrain cell shapes are added and removed only by the cell builders `0xC83200`, `0xC84090`, `0xC85270` and `0xC7E6D0`, and by R-9.
+  - A queued remove that runs after our direct remove is a no-op, because `0x682080` clears +0x50 (`0x682101`) and the handler tests it.
+  - A queued add of a leaving shape is refused at the gate (`r9-phys-unlisted`).
+- Verdict: `StripPhysDirect` is safe as built; draining the queue at the safe point is not needed. Draining the script message server from the main thread would also run every other sim-thread handler on the wrong thread.
+- Still inferred: that no EA job-thread code reaches the realm readers through a virtual call the census did not follow (I-022-93).
+
+**G-628, the flag-0 polygon setter callers.**
+- `0x831BA0` is the icall `RouteManager_AddPrivateFootprint`. `0x8321F0` is reached from `RouteManager_AddDiscourageFootprint` / `RouteManager_RemoveDiscourageFootprint`, plus two virtual roots.
+  - `0x831BA0` builds a new footprint (`0x80EED0` ctor) and passes the script's points to the setter unchanged: x and z are copied as they come at `0x831EB1` / `0x831EB5`. Only the second, object-local polygon goes through the inverse object matrix (`0x82A610`) [verified].
+  - `0x8321F0` has the same shape (object matrix `0x958EE0`, inverse `0x82AAE0`, new footprint `0x80EED0`, setter `0x8327B1`), but its point loop also calls `0x829600`, and which of its polygons reaches the setter was not read [inferred: the unchanged one, as in `0x831BA0`].
+  - Script passes world points: `DynamicSimFootprint`, `GameObject`, `LotManager` and `PlatformPortalComponent` build them from `PositionOnFloor`, `e.Pos` and the forward / side vectors.
+  - So the private footprint caches are world space [verified], and the discourage ones too [inferred].
+- `0x831710` builds lot footprints (polygons from `0x8369A0`; reached from BuildRoutingData, BulldozeLot, OnExitBuildBuy, the houseboat lot calls and SaveGame).
+  - It takes the routing lock W+0x918 (`0x831748`), creates the footprint (`0x836340`), sets its polygons with flag 0 (`0x831A8D`) and hands it to the lot planner `0x6376D0` (`0x831AA3`), all within that one locked call.
+  - Its count-0 state never outlives the call, so the UH-8 gate (sim parked, main in our slice) cannot see it half made [verified sequence].
+  - The frame of `0x8369A0`'s polygons was not read. That frame matters only if `0x6376D0` does not insert the footprint (I-022-94).
+- Count up `0x80E0E0` and count down `0x80E130` both transform through vt+0xF0 with the caller's matrix. The frame rule (count 0 = world) is kept by the callers, not by EA's footprint code.
+- Verdict: G-628 closed for `0x831BA0` and `0x831710`. `LooseCheck` is not widened. Two cases stay open, both narrow: the polygon that `0x8321F0` passes, and a lot footprint that `0x6376D0` refuses to insert.
+
+**G-629, listeners of the Distribute stop message.**
+- `0x8CEA90` uses vt+0x18 of the main server, which is `EAMessageServer_Send 0x44D5A0`, not Post. It is a synchronous call on the main thread, with the definition's id (+0x124) and a stack payload: effect, object id, +0x17C / +0x180.
+- Handler census on the main server: `[0x11B1378]` is read only by its getter `0x44C470` (and `0x44C480`). There are 57 AddHandler calls (vt+0x24) right after the getter: 44 with a constant id and 13 that loop over constant id tables (`0x105FBA8`, `0x1060E10`, `0x1063960`, `0x10680D4`, `0x1068FC8`, `0x1069C50`, `0x106B380`, `0x106EA3C`, `0x10709BC`, `0x1072470`, `0x1076F58`, `0x1077AB8`, `0x107A1E0`). That makes 160 distinct ids, none of them the wildcard -1.
+- So the stop message reaches a handler only when an effect definition's +0x124 is one of those 160 engine ids. The effect data (Swarm resources) was not read, so whether any Distribute definition names one is open (I-022-91 narrowed).
+- `FxRestartQuiet` stays as built. Handlers that cache the server pointer and register later were not followed.
+
+**Raycast holders (I-022-90).**
+- The four functions that take a caller's hit record (`0x86CF40`, `0x97F440`, `0x97F910`, `0xCCF390`) are each called from one or two outer functions (`0x86D250`, `0x97FE00` = under `World_CapturePhoto`, `0xCED9C0`, `0xD40630`). Every outer call passes a stack local as the hit record [verified at the call sites].
+- Inside, the shape is only tested (flags +0x34, group +0x50, object id +0x30 / +0x34). A scan of the outer functions found no store of the hit's shape slot outside the stack.
+- No such frame can be live across a slide: the sim thread is parked inside our icall, which these functions never call, and main-thread frames end before our slice runs. Closed.
+
+Claims:
+
+- V-022-141 The physics world's queue is the script message server `[0x11D4BC0]` (`0x686AA0`); its handler `0x686BB0` applies `0x5B575EF` / `0x5B57E39` / `0x5B57E61` on the sim thread, and the remove applies only when shape +0x50 is non-zero.
+- V-022-142 The realm, its groups and broadphase take no lock; every EA realm write runs on the sim thread.
+- V-022-143 The broadphase update `0x5B575EF` is posted only for object component and lot shapes; terrain cell shapes are added and removed only by `0xC83200`, `0xC84090`, `0xC85270`, `0xC7E6D0` and R-9.
+- V-022-144 `RouteManager_AddPrivateFootprint` (`0x831BA0`) stores the script's points unchanged in a count-0 cache, and script passes world points.
+- V-022-145 `0x831710` sets a lot footprint's polygons and hands it to the lot planner inside one call under the routing lock.
+- V-022-146 The Distribute stop message is a synchronous Send on the main server, and the main server's AddHandler sites register 160 constant ids, no wildcard.
+- V-022-147 The four raycast callers that take a hit record are passed stack locals by their only outer callers.
+- I-022-93 No EA job-thread code reaches the physics realm readers (G-627).
+- I-022-94 `0x8321F0` (discourage footprints) passes the unchanged script points to the setter, and `0x8369A0` builds lot polygons in world space or `0x6376D0` always inserts the footprint (G-628).
 
 ### 8.9 Routing tiles beyond the live window (design, Rodney 2026-11-26; not built)
 
