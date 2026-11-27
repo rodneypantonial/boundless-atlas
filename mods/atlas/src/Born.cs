@@ -136,6 +136,7 @@ namespace Atlas
         public static void WorldQuit()
         {
             sFails.Clear(); sFailLot = 0;
+            Predict.WorldQuit();                     // docs/050: planner and read-ahead state go with the world
             if (!AtlasNative.Has(AtlasNative.kBorn)) return;
             try { int n = Native.BornQuit(); if (n > 0) Say("atlas:born world-quit lots=" + n + " empty born lots dropped from the session"); } catch (Exception) { }
         }
@@ -185,9 +186,12 @@ namespace Atlas
             if (!GameStates.IsLiveState || Household.ActiveHousehold == null || Sim.ActiveActor == null) return;
             float far = Native.FarM();
             Vector3 cam = CameraController.GetTarget();
-            for (int i = 0; i < Native.BornCount(); i++)
+            bool predict = Predict.On();                       // [Stream] Predict=1 (docs/050): reactive reasons in the planner's order
+            List<ulong> order = predict ? Predict.Plan(far) : null;
+            int count = predict ? order.Count : Native.BornCount();
+            for (int i = 0; i < count; i++)
             {
-                ulong id = Native.BornId(i);
+                ulong id = predict ? order[i] : Native.BornId(i);
                 if (BackedOff(id, now)) continue;
                 Lot lot = PagedLots.Find(id);
                 string why;
@@ -198,10 +202,17 @@ namespace Atlas
                 }
                 catch (Exception e) { why = "check threw " + e.GetType().Name + " (unknown scope)"; }
                 if (why == null) continue;
+                if (predict) Predict.Reactive(id, why);
                 int rc; string line = PageIn(id, why, out rc);
                 Failed(id, why, rc, line, now);
                 return;                              // one page-in per second
             }
+            if (!predict) return;
+            string pwhy;
+            ulong next = Predict.Next(out pwhy);       // no reactive reason: the planner's head lot, budgeted (speculative)
+            if (next == 0 || BackedOff(next, now)) return;
+            int prc; string pline = PageIn(next, pwhy, out prc);
+            Failed(next, pwhy, prc, pline, now);
         }
 
         static bool BackedOff(ulong id, ulong now) { Fail f; return sFails.TryGetValue(id, out f) && now < f.next; }
@@ -216,7 +227,7 @@ namespace Atlas
             f.next = now + (ulong)Math.Min(300000000.0, 5000000.0 * Math.Pow(2, Math.Min(f.n - 1, 6)));
             if (rc != f.lastRc) Say(line + " failures=" + f.n);
             f.lastRc = rc;
-            bool household = why != "edit town" && why != "build mode" && why != "camera near" && why != "future world" && why != "command";
+            bool household = why != "edit town" && why != "build mode" && why != "camera near" && why != "future world" && why != "command" && !Predict.Speculative(why);
             if (f.n >= 3 && household && !f.noticed)
             {
                 f.noticed = true;
@@ -254,7 +265,7 @@ namespace Atlas
             tickBase /= 5;
             ulong t0 = Native.Micros();
             uint wantN = Native.BornExpect(id, 0), wantC = Native.BornExpect(id, 1), wantW = Native.BornExpect(id, 2);
-            int count = 0, steps = 0; uint census = 0, worth = 0; bool ok = false;
+            int count = 0, steps = 0; uint census = 0, worth = 0; bool ok = false, hurried = false, predict = Predict.On();
             rc = -40;
             try
             {
@@ -265,6 +276,7 @@ namespace Atlas
                     bool saving = false;
                     try { saving = Sims3.Gameplay.UI.Responder.Instance.OptionsModel.SaveGameInProgress; } catch (Exception) { saving = true; }
                     if (saving) Native.LoadAHurry("a save is starting");
+                    else if (!hurried && predict && Predict.Hurry(why, (Native.Micros() - t0) / 1000.0)) { hurried = true; Native.LoadAHurry("predict: household wait"); }
                     rc = Native.LoadAStep(); steps++;
                 }
                 if (rc == 0)
