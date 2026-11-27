@@ -950,6 +950,8 @@ namespace Atlas
         // per Seed as a delegate. Never MethodInfo.Invoke: ts3fixes swaps this method (RefTable.cs, fastreftable's hooks are in
         // whether the switch is on or off) and Mono's invoke then throws TargetException "Unable to invoke an invalid target"
         // (EA 1.69 in-game 2026-11-27); a delegate call runs the swapped body like EA's own callers (ts3fixes docs/508).
+        // The swap also makes Add's DeclaringType read as ts3fixes' hook class: SeedBindCore.AddShape accepts EA's class or
+        // that one hook only. ContainsKey (not swapped) proves the first entry landed in the real table before the rest go in.
         delegate void VisitedAdd(object obj, int index);
 
         static string Seed(Lot lot)
@@ -961,9 +963,12 @@ namespace Atlas
             FieldInfo vf = typeof(ScriptCore.PersistWriter).GetField("mVisited", BindingFlags.Instance | BindingFlags.NonPublic);
             object visited = vf == null ? null : vf.GetValue(writer);
             MethodInfo addM = vf == null ? null : vf.FieldType.GetMethod("Add", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, new Type[] { typeof(object), typeof(int) }, null); // swap-safe: bound as VisitedAdd, never invoked
-            if (visited == null || addM == null || !addM.DeclaringType.IsInstanceOfType(visited))
-                throw new InvalidOperationException("writer shape changed: mVisited " + (vf == null ? "not found" : vf.FieldType.FullName) + ", value " + (visited == null ? "null" : visited.GetType().FullName) + ", Add(object, int) " + (addM == null ? "not found" : "on " + addM.DeclaringType.FullName));
+            MethodInfo containsM = vf == null ? null : vf.FieldType.GetMethod("ContainsKey", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, new Type[] { typeof(object) }, null);
+            string why = SeedBindCore.AddShape(vf == null ? null : vf.FieldType, visited == null ? null : visited.GetType(), addM == null ? null : addM.DeclaringType);
+            if (why == null && containsM == null) why = "ContainsKey(object) not found";
+            if (why != null) throw new InvalidOperationException("writer shape changed: " + why);
             VisitedAdd add = (VisitedAdd)Delegate.CreateDelegate(typeof(VisitedAdd), visited, addM);
+            bool proved = false;
             if (sStatics == null) BuildStatics();
             int objects = 0, sims = 0, descs = 0, hhs = 0, statics = 0;
             foreach (GameObject o in Sims3.Gameplay.Queries.GetObjects<GameObject>())
@@ -971,6 +976,11 @@ namespace Atlas
                 if (o == null || o.HasBeenDestroyed || o.LotCurrent == lot && !(o is Sim)) continue; // the lot's own objects are the page
                 PageToken k = new PageToken(); k.Kind = PageToken.kObject; k.Id = o.ObjectId.Value;
                 Put(writer, add, o, k);
+                if (!proved)
+                {
+                    if (!(bool)containsM.Invoke(visited, new object[] { o })) throw new InvalidOperationException("token map not filled: Add on " + addM.DeclaringType.FullName + " left the visited table without the first object");
+                    proved = true;
+                }
                 if (o is Sim) sims++; else objects++;
             }
             foreach (Household h in Household.sHouseholdList)
@@ -986,6 +996,7 @@ namespace Atlas
                 }
             }
             foreach (KeyValuePair<object, PageToken> e in sStatics) { Put(writer, add, e.Key, e.Value); statics++; }
+            if (!proved) throw new InvalidOperationException("token map not proved: no outside object to check");
             return "object " + objects + " sim " + sims + " description " + descs + " household " + hhs + " static " + statics;
         }
 
