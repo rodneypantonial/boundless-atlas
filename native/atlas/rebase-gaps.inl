@@ -19,11 +19,11 @@
 //     vector +8 / +0xC, and the realm count moved by exactly the adds and removes made.
 //   FxRestartQuiet (G-610) UH-6 restarts MetaParticles, FastParticles, Distribute and Decal components with Stop(1) /
 //     Start. Of their Stop / Start bodies only Distribute's Stop reaches the global message server ([0x11B1378] via
-//     0x44C470): 0x8D12B0 -> 0x8CEA90 posts the definition's message id (+0x18 -> +0x124, when non-zero) with the effect's
+//     0x44C470): 0x8D12B0 -> 0x8CEA90 sends (vt+0x18 Send, synchronous) the definition's id (+0x18 -> +0x124, when non-zero) with the effect's
 //     object id (+0xE8 / +0xEC). Any listener can take it, so a restart could tell script or the sim that an effect
 //     stopped [verified post; listeners not read]. MetaParticles' Stop(1) hard-stops its particles' child effects, whose
 //     Distribute components reach the same 0x8CEA90. With the switch the call at 0x8CEABC becomes `xor eax, eax` (EA's own
-//     "no server" branch skips the post) for the length of UH-6's walk on a one-way slide, main thread only (effects are
+//     "no server" branch skips the send) for the length of UH-6's walk on a one-way slide, main thread only (effects are
 //     main-thread state); restored right after. The effect-level start / finish post (0x92D9B0 / 0x92D0A0, id = effect
 //     definition +8) is never reached by the restart: hard stops clear the started bit, so 0x92D0A0 posts nothing.
 //   HeldRoutes (G-612) script's route destroy (icalls 0x750400 / 0x7511D0 -> 0x74E490) unregisters a route (0x74E410:
