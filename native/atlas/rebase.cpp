@@ -2040,11 +2040,21 @@ static int RunImpl(int dx, int dz, int oneWay) {
 
 // ---- offline self-check of the driver: a fake main thread that runs posted jobs while the frame counter stands still ----
 
-static HANDLE g_fakeMainEv; static volatile LONG g_fakeMainOn, g_fakeMainQuit, g_fakeRuns;
-static LONG FakeFrame() { return 777; }   // frozen
+// The fake frame moves with each job the fake main thread runs until the first write, then stands still (docs/052 §4):
+// the game's frame counter moves on its own, so "frozen" must not depend on when this thread gets the CPU. In the game
+// the self-check runs at startup, where a new thread waits for the loader lock and the CPU is busy: a fixed frame from
+// the start made a late first slice look like a frozen main thread before the first write (refuse, check FAIL).
+static HANDLE g_fakeMainEv, g_fakeStartedEv; static volatile LONG g_fakeMainOn, g_fakeMainQuit, g_fakeRuns, g_fakeFrame, g_fakeStartDelayMs;
+static LONG FakeFrame() { return g_fakeFrame; }
 static int FakePost() { SetEvent(g_fakeMainEv); return 1; }
 static DWORD WINAPI FakeMain(LPVOID) {
-  while (!g_fakeMainQuit) if (WaitForSingleObject(g_fakeMainEv, 5) == WAIT_OBJECT_0 && g_fakeMainOn) { InterlockedIncrement(&g_fakeRuns); RcRun(&g_rc, NULL); }
+  if (g_fakeStartDelayMs) Sleep(g_fakeStartDelayMs);  // self-check of the start wait: a thread that starts late
+  SetEvent(g_fakeStartedEv);
+  while (!g_fakeMainQuit) if (WaitForSingleObject(g_fakeMainEv, 5) == WAIT_OBJECT_0 && g_fakeMainOn) {
+    InterlockedIncrement(&g_fakeRuns);
+    if (!g_r.wrote) InterlockedIncrement(&g_fakeFrame);
+    RcRun(&g_rc, NULL);
+  }
   return 0;
 }
 static void SelfCheckDrive(const Item* objItems, int nObj, const Win& w) {
@@ -2052,12 +2062,16 @@ static void SelfCheckDrive(const Item* objItems, int nObj, const Win& w) {
   if (!g_qpf.QuadPart) QueryPerformanceFrequency(&g_qpf);
   g_now = QpcNow; g_frame = FakeFrame; g_post = FakePost; g_sliceMs = 1; g_fallbackMs = 50;
   if (!g_ev) g_ev = CreateEventW(NULL, FALSE, FALSE, NULL);
-  g_fakeMainEv = CreateEventW(NULL, FALSE, FALSE, NULL); g_fakeMainQuit = 0;
+  g_fakeMainEv = CreateEventW(NULL, FALSE, FALSE, NULL); g_fakeStartedEv = CreateEventW(NULL, TRUE, FALSE, NULL); g_fakeMainQuit = 0;
+  g_fakeStartDelayMs = 2 * g_fallbackMs;  // starts later than the fallback: the wait below must cover it
   HANDLE t = CreateThread(NULL, 0, FakeMain, NULL, 0, NULL);
-  for (int k = 0; k < 3; k++) {
-    // k 0: the main thread runs jobs but the frame never moves (give-backs); k 1: it runs nothing before the first write;
-    // k 2: no main thread, a write already done and pass V next: the fallback must not run V on the sim thread
+  const bool started = t && WaitForSingleObject(g_fakeStartedEv, 10000) == WAIT_OBJECT_0;
+  Chk(started, "driver: the fake main thread starts within 10 s");
+  for (int k = 0; k < 3 && started; k++) {
+    // k 0: the main thread runs jobs; once a slice wrote the frame never moves (give-backs); k 1: it runs nothing before
+    // the first write; k 2: no main thread, a write already done and pass V next: the fallback must not run V on the sim thread
     ResetRun(); RunState& r = g_r;
+    g_fakeFrame = 777;
     r.nDirs = 2; r.win[0] = w; r.d[0][0] = 32; r.win[1] = Moved(w, 32, 0); r.d[1][0] = -32;
     r.items[PS_O] = (Item*)objItems; r.n[PS_O] = nObj;
     if (k == 2) { r.items[PS_V] = (Item*)objItems; r.n[PS_V] = 1; r.step = PS_V; r.wrote = 1; }
@@ -2076,7 +2090,7 @@ static void SelfCheckDrive(const Item* objItems, int nObj, const Win& w) {
     }
   }
   g_fakeMainQuit = 1; if (t) { WaitForSingleObject(t, 2000); CloseHandle(t); }
-  CloseHandle(g_fakeMainEv); g_fakeMainEv = NULL;
+  CloseHandle(g_fakeMainEv); g_fakeMainEv = NULL; CloseHandle(g_fakeStartedEv); g_fakeStartedEv = NULL; g_fakeStartDelayMs = 0;
   InterlockedExchange(&g_job, 0); ResetRun();
   g_now = now0; g_frame = fr0; g_post = po0; g_sliceMs = sm0; g_fallbackMs = fb0;
 }

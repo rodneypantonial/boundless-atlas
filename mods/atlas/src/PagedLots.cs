@@ -148,6 +148,8 @@ namespace Atlas
             if (sInstance != null) { sInstance.mRunning = false; sInstance = null; }
         }
 
+        public static bool Running { get { return sInstance != null; } }
+
         public override void Simulate()
         {
             int n = 0;
@@ -309,6 +311,7 @@ namespace Atlas
             r["busy"] = busy; r["pass"] = pass; r["failed"] = !busy && sResult != null && !pass;
             r["result"] = sResult ?? ""; r["command"] = sCommand ?? ""; r["stage"] = sStage; r["damaged"] = sDamaged;
             r["native"] = AtlasNative.Has(AtlasNative.kP1); // the harness waits for true before its first Start (never calls a missing call)
+            r["task"] = PollTask.Running; // false: Start only queues; nothing runs the command until the poll task starts (docs/052 §4)
             return r;
         }
 
