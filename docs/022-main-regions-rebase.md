@@ -2498,7 +2498,7 @@ Claims:
   `0xC0EA90`). The 8000 m at `0xFF4D40` is shared with unrelated code; only `0xC0E952` reads it here [verified].
 - The 16-bit coordinates are absolute world positions. There is no per-tile origin or offset field. No world matrix is
   bound for sea or pond draws: `ObjectToWorldSpaceMatrix` is a global parameter slot that keeps the last value set
-  (`0x799C70`) [verified].
+  (`0x799C70`) [verified]. Corrected in §8.8.24: the scene draw loop `0x6EE5E0` binds it per draw item.
 - Apex's captures show the sea vertex shader with identity world rows and the lake shader with a translation
   [Apex-verified]. So a per-tile origin would mean binding that matrix ourselves before each tile draw. That only
   works if the shader really uses it, and the compiled shaders (`Shaders_Win32.precomp`) are not in `game-copy` to
@@ -2514,17 +2514,59 @@ Claims:
 - Visual cost, 8192 m world: no sea past x or z = 8191 m, which removes the two far horizons, the last metre of the
   edge tiles and the sea under the houseboat strip (docs/057). Today EA draws wrapped sheets there instead.
 - Worlds of 4192-8190 m keep shorter far horizons; smaller worlds have nothing to clamp.
-- Not read: three other readers of the tile rect (`0xC100F0`, `0xC11430`, `0xC11730`, roles unknown) and the readers
-  of the sea bounds sea+0x18..+0x24 (left at EA's +-4000).
+- Three other suspected readers of the tile rect (`0xC100F0`, `0xC11430`, `0xC11730`) were read in §8.8.24: none
+  reads it.
 
 **The 8192 m test worlds today [inferred].** All five 8192 m p0 worlds have a sea record (`AtlasP0_8192`,
 `AtlasP0thin_8192`, `AtlasP0thinG_8192`, `AtlasP0thinU_8192`, `AtlasStrip_8192`; `seaWarnings` on game-copy). The 2048 m
 and 4096 m worlds stay in range. Their far-x and far-z horizon strips and the 8192 m vertex row of the edge tiles
 wrap to about -8192 m. That gives triangles stretched across the whole world at sea level: water sheets wherever the
 terrain is below the sea level, and very large overdraw (and very large triangles for the bridge's ray tracing).
-Worth checking against 8192 m frame times and any wrong water seen there.
+Worth checking against 8192 m frame times and any wrong water seen there: a hypothesis for the 8192 m timing results is
+that the wrapped sheets load the bridge's ray tracing.
 
 Self-check: 682 checks, 0 failed. Four mutations were each caught: clamp at 8192, empty tile kept, no Release, no list compaction.
+
+#### 8.8.24 Pond and sea vertices at scale 1 (same branch, 2026-11-27; built, default off, no game run; G-682)
+
+**Static (RE agent, on the Steam 1.67 `Shaders_Win32.precomp` copy in `game-copy`).**
+- Pond effect `0x79C38597` (technique `PondWater`) uses vertex shader kSeaNoReflVs: `rcp r0.w, v0.w; mul r0.xz, r0.w,
+  v0.xyyw`, so x = v0.x / v0.w and z = v0.y / v0.w. y is `PondWaterLevel` (c23). Clip space comes from
+  `ObjectToClipSpaceMatrix` (c0..c3), world space from `ObjectToWorldSpaceMatrix` (c4..c6). UVs, waves, fog and the
+  pixel shader's world position all use the transformed position. Only the depth v0.z is read raw (x 0.001) [verified].
+- Sea effect `0x82609939` (technique `CloserSeaWater`), vertex shaders #94, #8518 and #9468: the same divide by w.
+  #94 and #8518 use `WorldToClip` plus `ObjectToWorldSpaceMatrix` (translation in c4.w / c6.w); #9468 uses
+  `ObjectToClipSpaceMatrix` plus `ObjectToWorldSpaceMatrix` [verified].
+- kLakeVs and kLakeWeatherVs scale the position by 1/256 with no divide: lot water, not world ponds [inferred].
+- Both matrices are bound per draw item by the scene draw loop `0x6EE5E0` (block+0x00 and +0x40 of block
+  `base + [item+0x24] * 0x80`, through `0x799C70` with the handles at scene renderer +0x1D4 / +0x1D8). Upload is
+  `0x79DFE0`, driven by a version stamp. Pond and sea code never bind them themselves [verified].
+- Writer `0xB60970` rounds first, floor(v + 0.5), and then multiplies by the 4.0 loaded at `0xB60A11`
+  (`movss xmm0, [0xFB2F6C]`; its only uses are `0xB60A38` and `0xB60A53`), then stores w = 4 at `0xB60B33`
+  (`mov word [esp+0x26], 4`) [verified]. The 4.0 at `0xFB2F6C` is shared with other code.
+- The other tile-rect readers: `0xC11430` and `0xC11730` belong to other classes (draw and release of another object);
+  `0xC100F0` reads another object's matrix for a water query (`0xC61200` / `0xC61670`). None reads sea tile rects. The
+  real readers are `0xC0B550`, `0xC0E330`, `0xC0E4C0`, `0xC0E670`, `0xC0EF30` and `0xC0F070` (bounds) [verified].
+- Sea bounds sea+0x18..+0x24: only the writer `0xC0BB60` in `0xC08000..0xC14000`; readers elsewhere were not searched.
+
+**Choice.** The divide by w makes the cheapest exact fix a smaller scale: x x 1 with w = 1 gives the same x / w as
+x x 4 with w = 4, for every integer the writer stores, and the short then holds [-32768.5, 32767.5) m. That covers an
+8192 m world, its 4000 m horizons (to 12192 m) and the houseboat strip (z 8200-10240, docs/057) with no clamp. The
+per-tile origin (translate each tile's scene node) would also be exact, but needs the scene node transform setter and
+the builder of the 0x80-byte matrix blocks, neither found yet, and touches every draw. No Apex change is needed.
+
+**Fix `[Rebase] SeaLocal=0`.**
+- Both writer sites are checked byte for byte; the movss operand is repointed to our own `1.0f` (the shared 4.0 is
+  never written) and the w immediate becomes 1. Off by itself when either site differs or the write fails (the first
+  write is undone).
+- Applies to ponds and sea alike (same writer). Vertices written by EA (x 4, w = 4) and by us (x 1, w = 1) draw the
+  same, since the divide is per vertex; data the writer stores stays EA's format.
+- The backstops widen with it: `WrPondFits` (G-656), the sea step range count and `SeaRange` (G-681) use
+  [-32768.5, 32767.5) m when SeaLocal is on, so SeaRange clamps nothing in an 8192 m world.
+- Exact for position [verified in the shaders]; the bridge's capture of these draws is not checked [inferred: it reads
+  the shader output, as for every other vertex shader draw].
+
+Self-check: 689 checks, 0 failed. Mutations: listed in docs/030 G-682.
 
 ### 8.9 Routing tiles beyond the live window (design, Rodney 2026-11-26; not built)
 

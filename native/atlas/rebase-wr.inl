@@ -559,10 +559,13 @@ static int WrWaterRebuild(const char* when) {
 // G-656: the surface writer 0xB60970 stores floor(v + 0.5) * 4 with `mov word` (0xB60A5E / 0xB60A68), no clamp
 // [verified], so x or z outside [-8192.5, 8191.5) wraps. Every shifted pond position (seed, lookup rect, int rect,
 // nodes; the vertices lie on the nodes [inferred]) must stay in that range: 0 = a shift would put the pond outside.
+// g_wrSpan = 32768 / the writer's x/z scale: 8192 m with EA's * 4, 32768 m with [Rebase] SeaLocal=1 (* 1, G-682).
+static float g_wrSpan = 8192.0f;
+static bool WrInShort(float v) { return v >= -g_wrSpan - 0.5f && v < g_wrSpan - 0.5f; }
 static int WrPondFits(const Item* it, int n, float dx, float dz) {
   for (int i = 0; i < n; i++) {
     SlotRef s[kMaxSlots]; const int k = Slots(it[i], s);
-    for (int j = 0; j < k; j++) { const float v = KeyF(s[j]) + (s[j].axis ? dz : dx); if (!(v >= -8192.5f && v < 8191.5f)) return 0; }
+    for (int j = 0; j < k; j++) { const float v = KeyF(s[j]) + (s[j].axis ? dz : dx); if (!WrInShort(v)) return 0; }
   }
   return 1;
 }
@@ -682,12 +685,12 @@ static void WrPatchBytes(BYTE* out, const BYTE* was, DWORD at, DWORD fn) {
   const DWORD v = was[0] == 0x68 ? fn : fn - (at + 5);
   memcpy(out + 1, &v, 4);
 }
-static int WrWrite(DWORD at, const BYTE* now) {
+static int WrWrite(DWORD at, const BYTE* now, SIZE_T n = 5) {
   DWORD old;
-  if (!VirtualProtect((void*)(DWORD_PTR)at, 5, PAGE_EXECUTE_READWRITE, &old)) return 0;
-  memcpy((void*)(DWORD_PTR)at, now, 5);
-  VirtualProtect((void*)(DWORD_PTR)at, 5, old, &old);
-  FlushInstructionCache(GetCurrentProcess(), (void*)(DWORD_PTR)at, 5);
+  if (!VirtualProtect((void*)(DWORD_PTR)at, n, PAGE_EXECUTE_READWRITE, &old)) return 0;
+  memcpy((void*)(DWORD_PTR)at, now, n);
+  VirtualProtect((void*)(DWORD_PTR)at, n, old, &old);
+  FlushInstructionCache(GetCurrentProcess(), (void*)(DWORD_PTR)at, n);
   return 1;
 }
 // what WrBoot still needs (NULL: ready). F8: InferredSlots=1 (held roads and stickers use the inferred slots a live

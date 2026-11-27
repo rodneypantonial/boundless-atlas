@@ -2,6 +2,8 @@
 // 256 m main tiles in a row and one horizon tile; which tiles a +256 m slide rebuilds, the rollback, the switch,
 // a missing sea, a failed and a faulting rebuild, the range backstop.
 
+static float SeaFl(float x) { const int i = (int)x; return (float)(i - (x < (float)i)); }   // floor (no math.h here)
+static short SeaSt(float v, int k) { return (short)(int)(SeaFl(v + 0.5f) * (float)k); }      // the writer's store
 static DWORD g_seaFk[16]; static int g_seaFkN, g_seaFkOk = 1;
 static int FkSeaBuild(DWORD t) { if (g_seaFkN < 16) g_seaFk[g_seaFkN] = t; g_seaFkN++; return g_seaFkOk; }
 static int FkSeaFault(DWORD) { RaiseException(0xE0000002, 0, 0, NULL); return 1; }
@@ -63,6 +65,26 @@ static void SelfCheckSea() {
     RD(S2 + 0x2CC) = RD(S2 + 0x2C8) + 2; Chk(SeaClampTiles(S2) == -1, "sea range: a list of odd size is not walked");
     Chk(kSeaRangeSite.a == 0xC0DD43 && *(const DWORD*)(kSeaRangeSite.b + 1) + 0xC0DD48 == 0xC0BB60, "sea range site: Sea_PostLoad calls Sea_UpdateBounds 0xC0BB60");
     g_seaRelease = sR; g_seaClamped = g_seaDropped = 0; free(s2); for (int i = 0; i < 4; i++) free(q[i]); }
+  { // G-682 SeaLocal: the site bytes, the patch bytes, exactness of * 1 / w 1, the wider backstops
+    BYTE mv[8], w[7]; SeaLocalBytes(mv, w);
+    Chk(kSeaLocalSite[0].a == 0xB60A11 && *(const DWORD*)(kSeaLocalSite[0].b + 4) == 0xFB2F6C && kSeaLocalSite[1].a == 0xB60B33 && kSeaLocalSite[1].b[5] == 4,
+        "sea local sites: movss from 0xFB2F6C at 0xB60A11, w = 4 at 0xB60B33");
+    Chk(!memcmp(mv, kSeaLocalSite[0].b, 4) && *(const DWORD*)(mv + 4) == (DWORD)(DWORD_PTR)&g_seaOne && g_seaOne == 1.0f,
+        "sea local: the movss keeps its opcode and reads our 1.0 (the shared 4.0 is not written)");
+    Chk(!memcmp(w, kSeaLocalSite[1].b, 5) && w[5] == 1 && w[6] == 0, "sea local: the w store keeps its opcode and stores 1");
+    // the writer: s = (short)(floor(v + 0.5) * k), shader x = s / w
+    bool same = true, wide = true; const float vs[] = { -8192.5f, -4000.2f, -0.5f, 0.0f, 0.49f, 255.5f, 8191.4f };
+    for (int i = 0; i < 7; i++) same = same && SeaSt(vs[i], 4) / 4.0f == (float)SeaSt(vs[i], 1);
+    const float fv[] = { 8192.0f, 10240.0f, 12192.0f, -12192.0f, 32767.4f };
+    for (int i = 0; i < 5; i++) wide = wide && (float)SeaSt(fv[i], 1) == SeaFl(fv[i] + 0.5f) && SeaSt(fv[i], 4) / 4.0f != SeaFl(fv[i] + 0.5f);
+    Chk(same, "sea local: inside the old range * 1 / 1 gives the same x as * 4 / 4");
+    Chk(wide, "sea local: 8192, 10240 (houseboat strip), 12192 (horizon) m and -12192 m are exact at * 1 and wrap at * 4");
+    const float sp = g_wrSpan; g_wrSpan = 32768.0f;
+    DWORD t = (DWORD)(DWORD_PTR)calloc(1, 0x260); RF(t + 0x220) = 8192.0f; RF(t + 0x224) = 0.0f; RF(t + 0x228) = 12192.0f; RF(t + 0x22C) = 12192.0f;
+    Chk(!SeaRectOut(t) && WrInShort(32767.4f) && !WrInShort(32767.5f) && WrInShort(-32768.5f) && !WrInShort(-32769.0f),
+        "sea local: the far horizon fits, the range is [-32768.5, 32767.5) m");
+    g_wrSpan = sp; Chk(SeaRectOut(t) && WrInShort(8191.4f) && !WrInShort(8191.5f), "sea local off: the far horizon is outside [-8192.5, 8191.5)");
+    free((void*)(DWORD_PTR)t); }
   g_seaTestWm = 0; g_seaN = 0; g_seaTileBuild = sB ? sB : EaSeaTileBuild; g_seaOn = sOn; g_quiet = sq;
   g_seaSteps = g_seaTiles = g_seaBad = g_seaRange = g_seaUndos = 0;
   for (int i = 0; i < 5; i++) free(tl[i]); free(vec); free(sea); free(wm);
