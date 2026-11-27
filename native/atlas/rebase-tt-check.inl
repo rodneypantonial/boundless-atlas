@@ -89,6 +89,8 @@ static void SelfCheckTt() {
     Item sp; sp.p = 0x1000; Chk(TtGateW(a, 256, 0, w, &sp, 1) == 0 && g_ttActive, "r8 gate: a cell shape in pass P's list passes"); RD(ci[5].p + 0x70) = s; }
   { Item vm; vm.p = RD(ci[2].p + 0x6C); Chk(TtGateW(a, 256, 0, w, NULL, 0, &vm, 1) == -1 && !strcmp(g_ttWhy, "r8-cell-model-shape"), "r8 gate: a cell model also in pass V refuses"); }
   Chk(TtGateW(a, 256, 0, w, NULL, 0, NULL, 0, false) == -1 && !strcmp(g_ttWhy, "r8-needs-gridkeys"), "r8 gate: no G (GridKeys=0) refuses");
+  { const int s0 = g_ttShift[0], s1 = g_ttShift[1]; memset(&g_tt, 0, sizeof g_tt);   // a gate refused before the owner was listed leaves g_tt empty: R-8 must not touch it (EA port crash at TtTables+0xC6); the round trips below gate again
+    Chk(!g_ttActive && !TtTables(256.0f, 0.0f) && !TtGrid(A32(a.G), 32, 256.0f, 0.0f) && g_ttShift[0] == s0 && g_ttShift[1] == s1, "r8: tables and G on a refused gate (empty state) do nothing"); }
   // round trips: east, south, east and north; hash, cells and shift come back
   for (int k = 0; k < 3; k++) {
     const float dx = k == 1 ? 0.0f : 256.0f, dz = k == 0 ? 0.0f : k == 1 ? -512.0f : 256.0f;

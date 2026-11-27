@@ -83,6 +83,7 @@ static void TtAddIdx(DWORD a, int d) { if (RD(a) != 0xFFFFFFFF) RD(a) += (DWORD)
 
 // ---- G (pass Rt, routing lock held) ----
 static int TtGrid(DWORD G, int rw, float dx, float dz) {
+  if (!g_tt.owner) return 0;   // empty state: no gate passed, so no G layers were listed
   const int W = g_tt.gw, H = g_tt.gh, cx = (int)dx / 4, cz = (int)dz / 4, dC = cz * W + cx;
   const DWORD addKey = (DWORD)(((int)dz / 32) * rw + (int)dx / 32) << 16;
   if (!TtRot(RD(G + 0x1C), 2, W, H, cx, cz)) return 0;
@@ -116,6 +117,8 @@ static void TtModels(float sx, float sz) {   // sx, sz: the shift the models mus
   }
 }
 static int TtTables(float dx, float dz) {
+  // empty state (no gate passed, e.g. a refused gate): nothing to move; the owner read below would be a null read (TtTables+0xC6)
+  if (!g_tt.owner) return 0;
   const int sx = (int)dx / 256, sz = (int)dz / 256, n = g_tt.cols * g_tt.rows;
   if (!TtRot(g_tt.vec, 4, g_tt.cols, g_tt.rows, sx, sz) || !TtRot(g_tt.desc, 0x70, g_tt.cols, g_tt.rows, sx, sz)) return 0;
   for (int i = 0; i < n; i++) {
