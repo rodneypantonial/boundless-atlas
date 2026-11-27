@@ -43,8 +43,9 @@
 // manifest written or read; one line per skipped lot only with [PagedLots] Verbose=1.
 
 static const DWORD kBornSlot = 0x0106528C, kBornTransformFix = 0x00AB5130;
-// born version 3: 0-lot manifests, fallback rule, dirty byte put back, page-in vs rebase (review 2026-11-27)
-static const int kBornVersion = 3, kBornMax = 512, kBornKeep = 5;
+// born version 4: version 3 (0-lot manifests, fallback rule, dirty byte put back, page-in vs rebase; review 2026-11-27)
+// plus the docs/050 predictor hooks ([Stream] Predict, group 12), merged in atlas-main18
+static const int kBornVersion = 4, kBornMax = 512, kBornKeep = 5;
 extern const int g_verBorn = kBornVersion;  // atlas.cpp start line
 static int g_born, g_bornVerbose;
 static bool g_bornLive;                        // the slot holds BornThunk

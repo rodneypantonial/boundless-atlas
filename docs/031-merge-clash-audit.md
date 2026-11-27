@@ -756,3 +756,89 @@ rerun. Nothing ran in the game.
 s3 queues: `atlas-rebase-strip-compare-1127` and `atlas-rebase-strip-build-1127` keep their pins (the test chain is
 running). They need a repin to a staged 0.3.16 set once that chain ends: same R-9 code, plus the UH switches (all off)
 and `RB_VERSION` 9 in the start line.
+
+### 16.7 The atlas-main18 merge wave (0.3.18)
+
+Merged in the worktree branch `release/atlas-main18-1127` off main `34e43b6`, then main fast-forwarded. Merge commits
+(first parent), in order:
+
+| merge | branch tip |
+|---|---|
+| f47e01f | `bugfix/atlas-p0-findings-1127` 052bc73 (clean) |
+| 311e638 | `bugfix/atlas-review-main-1127` 35e18a0 (Atlas 0.3.17, rebase 11) |
+| 575cbc9 | `feature/rebase-window-restore-1127` ac6784e (rebase 10 on its branch) |
+| 1fc99a9 | `feature/rebase-gap-sweep-1127` b9a50ef |
+| 315d064 | `feature/predictive-streaming-1127` c898020 (holds `research/predictive-streaming-1127` 6582b14; its copy of f424c6a merged without a change) |
+| 7a480b2 | `feature/far-desc-store-1126` c55c2b2 (holds the host branch up to 1d0a5f9 and its tile-pager merge) |
+| b4eefb1, b66c097 | `feature/far-desc-host-1127` 41c1d3a, then tip 2305ebc |
+| 30ea1a5 | `feature/long-route-build-1127` 0812fa2 (holds 080680f) |
+| 1db09a6 | `feature/caw-window-objects-1127` 9db6d89 (holds 273502d) |
+| 9c24733 | `feature/seed-sims-p2-p4-1127` 4ac7a64 |
+| 4404ab7 | `research/multi-window-1127` 19230db |
+| 6cde75d, 874744c | `feature/rebase-gap-sweep2-1127` 9274f61, then tip 240e4b2 |
+| 428c5e3, 539149b | `feature/rebase-pond-surface-1127` 928ec11, then its rewritten tip 2fd3075 (ours strategy: same content) |
+
+Order change: the far-desc store went in before the far-desc host tip, because the store branch already carries the
+host branch and its resolution against the tile pager (plugin, unit test, build.cmd); merging the host branch first
+would have redone those conflicts against an older base.
+
+**F1, the window identity (review-main and window-restore both fixed it).** Review-main's version survives:
+`WindowSave(op, key, ticks, witness)` writes the pending `<key>.rebase.jsonl.new` line at the gate (op 0), commits it in
+Post (op 1) or drops it (op 2); `WindowCheck(key, ticks, witness)` adopts a pending line only when it names the loaded
+save. Window-restore's hooks moved into those bodies: op 1 calls `WrMapSave` (key = the guid half of the place key,
+since H1 knows only the guid), and `WindowCheck` calls `WrKeyCheck` when the shifts agree. Both hand their place key,
+ticks and witness to `WrIdentity` (rebase-wr.inl), so there is one identity path; the branch's icall `WindowIdentity`
+(`IcWindowIdentity`, `Rebase.cs Identity()`) is gone. The sidecar line keeps the test-plant shift (`WrShiftOut`). A
+crash between EA's save and Post adopts the pending line but leaves the older map, whose identity then differs: the
+load is marked damaged (safe). Rebase internal calls: 12 on the window-restore branch, 11 here.
+
+Other code conflicts:
+- `Born.cs`: review-main's world-quit epoch (F17) and the predictor hooks combined (Reactive before the page-in, the
+  epoch check on the reactive and the speculative page-in, the hurry recheck before the F17 break).
+- `atlas_oop.h`: ops 19-27 (far desc) then 28-33 (long route) under review-main's registry, `kAoLastOp = kAoLrGet`,
+  protocol 6, plugin version 5; both `static_assert`s compile. Internal-call groups: far desc 11, stream 12, long route
+  13 (`atlas_icall.h`, `AtlasNative.cs`; `Groups()` reports `fd` and `stream`).
+- `atlas.cpp`: start line gains `fd=%d lr=%d`; `build.cmd` builds `fardesc.cpp longroute.cpp`; `plugin.cpp` starts both
+  the fd and the long-route worker; `unit.cpp` keeps both store tests.
+- `FarDesc.cs`: the host branch's counted quit replaces main's plain `Quit()` call (one quit). `FarDescCore.cs`: both
+  counter lists.
+- `Rebase.cs`: `HouseholdScope` stays the shared `Scope.HouseholdExempt` (a superset of the long-route branch's body),
+  made internal for `LongRoute.cs`.
+- `SaveBracket.cs`: the F9 throw rule plus the seed gate at order 40 in the header comment.
+- `rebase.cpp`: the check includes and calls of window restore, gap sweep and pond surface all kept.
+
+Renumbered ids:
+- far-desc host tip: its rows G-486..G-492 (the tile pager's numbers in docs/044) dropped for the store's G-520..G-526
+  copies of the same gaps; its docs/045 "8.3 Review fixes on the host store branch" is §8.4 (G-650..G-653 point there).
+- long route: G-520..G-524 (046 §4.8) -> **G-532..G-536**.
+- CAW window: G-520..G-524 (047 §8.3) -> **G-537..G-541**.
+- seed P2-P4: G-525..G-531 (048) -> **G-542..G-548**.
+- pond surface: its new G-627 (pond x / z shorts past 8191 m) -> **G-656** (the branch's rewritten tip chose the same).
+- No clash: p0 G-614 / G-615, window restore G-616..G-626 (already renumbered on its branch), gap sweep G-627..G-629,
+  review G-630..G-639, predictive G-640..G-649, far desc G-650..G-653, long route G-654 / G-655, multi-window
+  G-560..G-584. Claims V-022-113..124 / I-022-76..83 (window restore, pond) and V-022-130..150 / I-022-90..94 (gap
+  sweeps) do not overlap. The gap-sweep merge had left stale G-612 / G-613 rows (dropped); the G-519..G-656 rows are
+  sorted by id. PLAN next-task 4j of the far-desc store is 4m.
+
+Versions: Atlas **0.3.18**, `RB_VERSION` **12** (window restore 10 + review fixes 11 + gap sweeps + pond surface), born
+**4** (review's 3 plus the predictor hooks), seed 2 (its branch), fd 2, lr 1, oop client 3; oop protocol 6, plugin 5.
+Start line: `atlas 0.3.18 p1=2 loadA=4 w8192=1 rings=2 fz=3 rebase=12 oop=3 seed=2 born=4 tiles=1 paint=1 heights=1
+fd=2 lr=1`. Rebase `version 12, shape 92/92, 11 internal calls registered`; window restore `sites 23/23` (18 plus the
+five pond sites); gap sweep 25 sites over its seven switches; internal calls: far desc 15, long route 3, stream 6,
+born 10, seed 7.
+
+Self-checks of the merged tree, all PASS: atlas.asi and atlas-oop.dll `/W4 /WX` clean (page core 0x8185382E both),
+atlas.package built; rundll32 P1 30, physics 14, loader A 20, born 30, reader 13, rings 41, **rebase 653** (main 495 +
+review, window restore, gap sweep 51, pond), W8192 218, ready 12, scene box 13; node freeze 444, park 65, ready 62,
+rebasewalk 27, savebracket 24, seedsims 54572, predict 57, fardesc 142 (pin rules PASS), predict-replay `--check` PASS;
+readable 9; far-desc `store.cmd` 35, `fd.ps1` (atlas-oop unit 153, host client 42); test-tiles 24, test-paint 24,
+test-heights 96, test-predict 26, test-longroute 102; terrainopt oracle 108/108, paint oracle 800/800, heights oracle
+1000/1000; pagecore-hash, ctor-census, seam-band 13, lr-cut 31, world-objects, looks-pool, world-pack, strip-pack,
+fx-message-scan, world-stitch window OK. Not run: the atlas-oop Apex-host round trip (`run.ps1`, needs the fork).
+Nothing ran in the game.
+
+Staged (s3): `game-copy/atlas-main18-1127/` (`atlas.asi` `8e16f75a...`, `atlas-oop.dll` `08f6bb06...`) and
+`game-copy/mod-sets/atlas-main18-1127/` (`atlas.package` `770dd710...`).
+
+For s3 (not done here): every queue moved to these sets needs the read-backs above; the StripProve guard needs `[Kit]
+Release=1` in release and player-kit `atlas.ini` files, and nothing sets it yet.
