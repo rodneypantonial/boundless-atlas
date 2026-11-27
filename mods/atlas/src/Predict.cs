@@ -212,7 +212,7 @@ namespace Atlas
                              : sim.Household == hh ? PredictCore.kHousehold : -1;
                     if (kind < 0) continue;
                     seen[sim.ObjectId.Value] = true;
-                    AddSim(sim, kind, born);
+                    try { AddSim(sim, kind, born); } catch (Exception) { HouseboatGuard.CountPosUnknown(); }  // one unreadable viewer no longer drops the tick; the reactive path (Born) still pages in on a throw
                 }
                 List<ulong> gone = new List<ulong>();
                 foreach (ulong oid in sViewerIds.Keys()) if (!seen.ContainsKey(oid)) gone.Add(oid);

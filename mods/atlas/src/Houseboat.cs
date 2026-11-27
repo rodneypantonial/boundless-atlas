@@ -76,13 +76,67 @@ namespace Atlas
             }
             bool unknown;
             float[] p = HouseboatCore.Points(raw.x, raw.z, onHb, mapped, shown.x, shown.z, hullKnown, hull.x, hull.z, ShownOn, out unknown);
+            if (onHb && !unknown && p.Length >= 4) sLastBoat[lot.LotId] = new float[] { p[2], p[3] };   // anchor for a later unknown
             return unknown ? null : p;
         }
 
-        // HB-0 for distance tests: nearer than far to the lot from any point (PagedLots.Dist on each)
+        // HB-0 for distance tests: nearer than far to the lot from any point. A Sim on a houseboat whose boat cannot be
+        // placed is near only to lots within far of an anchor (HouseboatCore.UnknownNear); no anchor = near to every lot.
         public static bool Near(Sim s, Lot lot, float far)
         {
-            return Any(s, delegate(float x, float z) { return PagedLots.Dist(new Vector3(x, 0f, z), lot) < far; });
+            float[] p; Vector3 c;
+            try { p = PointsOf(s); c = lot.Position; } catch (Exception) { sPosUnknown++; return true; }
+            if (p == null)
+            {
+                sUnknownNear++;
+                float[] a = Anchors(s);
+                if (!sUnknownLogged)
+                {
+                    sUnknownLogged = true;
+                    Say("atlas:houseboat paging: a household Sim on houseboat lot 0x" + SafeLotId(s) + " has no boat position (no display map, no hull); "
+                        + (a == null ? "no anchor: every candidate refused" : (a.Length / 2) + " anchors (last boat point, gangways of its hull): candidates within the paging distance refused")
+                        + " (logged once per session; counter hbUnknownNear)");
+                }
+                return HouseboatCore.UnknownNear(a, c.x, c.z, far);
+            }
+            for (int i = 0; i + 1 < p.Length; i += 2)
+            {
+                float dx = p[i] - c.x, dz = p[i + 1] - c.z;
+                if (Math.Sqrt(dx * dx + dz * dz) < far) return true;
+            }
+            return false;
+        }
+
+        // session state, dropped at world quit (no leaks): last boat point per houseboat lot, counters
+        static readonly Dictionary<ulong, float[]> sLastBoat = new Dictionary<ulong, float[]>();
+        static int sPosUnknown, sUnknownNear;
+        static bool sUnknownLogged;
+        public static void CountPosUnknown() { sPosUnknown++; }
+        public static void WorldQuit()
+        {
+            Say("atlas:houseboat world quit: last boat points " + sLastBoat.Count + ", hbPosUnknown " + sPosUnknown + ", hbUnknownNear " + sUnknownNear);
+            sLastBoat.Clear(); sPosUnknown = 0; sUnknownNear = 0;
+        }
+
+        static string SafeLotId(Sim s) { try { return s.LotCurrent.LotId.ToString("X16"); } catch (Exception) { return "?"; } }
+
+        // anchors of a Sim on a houseboat lot whose boat cannot be placed; null = none (refuse all)
+        static float[] Anchors(Sim s)
+        {
+            try
+            {
+                Lot lot = s.LotCurrent;
+                if (lot == null) return null;
+                List<float> a = new List<float>();
+                float[] last;
+                if (sLastBoat.TryGetValue(lot.LotId, out last)) { a.Add(last[0]); a.Add(last[1]); }
+                ObjectGuid parent = World.GetHouseboatParent(lot.LotId);
+                if (parent != ObjectGuid.InvalidObjectGuid)
+                    foreach (Gangway g in Sims3.Gameplay.Queries.GetObjects<Gangway>())
+                        if (g != null && !g.HasBeenDestroyed && g.HouseboatId == parent) { Vector3 v = g.Position; a.Add(v.x); a.Add(v.z); }
+                return a.Count >= 2 ? a.ToArray() : null;
+            }
+            catch (Exception) { return null; }
         }
 
         // HB-0 for viewer lists: the extra shown points of a Sim (empty when none)

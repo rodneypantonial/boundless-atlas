@@ -60,6 +60,26 @@ static class HouseboatTest
         string npc = HouseboatCore.HullRefusal(true, false);
         Check(npc != null && npc.StartsWith("boat-in-dropped-column"), "NPC hull in the column refuses too (no far boat model)");
 
+        // slide check per Sim: a throw is unknown scope and refuses (pos-unknown), never skipped
+        Check(HouseboatCore.SlideSim(false, false, false) == HouseboatCore.kUnknown, "position threw: unknown, not skipped");
+        Check(HouseboatCore.SlideSim(false, true, true) == HouseboatCore.kUnknown, "position threw wins over other facts");
+        Check(HouseboatCore.SlideSim(true, false, false) == HouseboatCore.kSkip, "outside the column: skipped");
+        Check(HouseboatCore.SlideSim(true, false, true) == HouseboatCore.kInColumn, "NPC in the column: counted");
+        Check(HouseboatCore.SlideSim(true, true, true) == HouseboatCore.kHouseholdIn, "household in the column");
+        string sw = HouseboatCore.SlideSims(0, 1, null);
+        Check(sw != null && sw.StartsWith("pos-unknown"), "one unreadable Sim refuses as pos-unknown");
+        sw = HouseboatCore.SlideSims(2, 0, "x");
+        Check(sw != null && sw.StartsWith("household-in-dropped-column: 2"), "household Sims refuse with the old reason text");
+        Check(HouseboatCore.SlideSims(0, 0, null) == null, "nothing found: no refusal");
+
+        // paging, boat position unknown: near only to lots by an anchor; no anchor refuses all
+        Check(HouseboatCore.UnknownNear(null, 0f, 0f, 100f) && HouseboatCore.UnknownNear(new float[0], 5000f, 5000f, 100f), "no anchor: every lot near");
+        float[] anchors = { 4500f, 6000f, 7000f, 5000f };
+        Check(HouseboatCore.UnknownNear(anchors, 4550f, 6000f, 100f), "lot near the first anchor");
+        Check(HouseboatCore.UnknownNear(anchors, 7000f, 5099f, 100f), "lot near the second anchor");
+        Check(!HouseboatCore.UnknownNear(anchors, 5500f, 5500f, 100f), "lot far from every anchor: pageable again");
+        Check(!HouseboatCore.UnknownNear(anchors, 4600f, 6000f, 100f), "exactly at the paging distance: not near (strict <, as Dist tests)");
+
         // HB-2 strip
         float[] box;
         Check(HouseboatCore.Strip(0f, 2048f, 2048f, 2048f, 4096f, out box) == "ok", "vanilla Isla Paradiso: strip fits the 4096 root exactly");

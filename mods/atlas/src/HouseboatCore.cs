@@ -58,6 +58,38 @@ namespace Atlas
             return household ? "household-boat-in-dropped-column" : "boat-in-dropped-column (no far boat model yet, docs/057 HB-4)";
         }
 
+        // Slide check, one Sim (Rebase.cs SlideRefusal, HhWatch): readOk false = its position threw. Unknown counts as
+        // household, so a throw is never skipped: kUnknown refuses the slide as pos-unknown.
+        public const int kSkip = 0, kInColumn = 1, kHouseholdIn = 2, kUnknown = 3;
+        public static int SlideSim(bool readOk, bool household, bool dropped)
+        {
+            if (!readOk) return kUnknown;
+            if (!dropped) return kSkip;
+            return household ? kHouseholdIn : kInColumn;
+        }
+
+        // the slide check's verdict over its counts; null = no refusal from Sims
+        public static string SlideSims(int householdIn, int posUnknown, string first)
+        {
+            if (posUnknown > 0) return "pos-unknown: " + posUnknown + " Sims whose position could not be read (unknown scope counts as household)";
+            if (householdIn > 0) return "household-in-dropped-column: " + householdIn + " household, selected or unknown-scope Sims, first " + first;
+            return null;
+        }
+
+        // Paging, a household Sim on a houseboat whose boat cannot be placed (no display map, no hull): the candidate lot
+        // counts as near when it lies within far of any anchor (the last known boat point, a gangway that names the lot's
+        // parent hull). No anchor: every candidate is near (refuse all, as before).
+        public static bool UnknownNear(float[] anchors, float lotX, float lotZ, float far)
+        {
+            if (anchors == null || anchors.Length < 2) return true;
+            for (int i = 0; i + 1 < anchors.Length; i += 2)
+            {
+                float dx = anchors[i] - lotX, dz = anchors[i + 1] - lotZ;
+                if (Math.Sqrt(dx * dx + dz * dz) < far) return true;
+            }
+            return false;
+        }
+
         // HB-2: strip box [x0, x1) x [z0, z1) and the verdict. root = physics loose-tree root (0xFEFBCC, maybe patched).
         // "ok", "none" (no strip: depth 0, no houseboats can exist), or a refusal reason.
         public static string Strip(float minX, float maxX, float maxZ, float depth, float root, out float[] box)

@@ -34,6 +34,12 @@ const mutants: [string, string, string][] = [
   ['if (!dropped) return null;', 'if (!dropped || !household) return null;', 'NPC hull in the column allowed'],
   ['if (maxZ + depth > root || maxX > root)', 'if (maxZ > root || maxX > root)', 'strip depth left out of the root test'],
   ['maxZ + kSlotInset, maxZ + depth', 'maxZ, maxZ + depth', 'strip box z start'],
+  ['if (!readOk) return kUnknown;', 'if (!readOk) return kSkip;', 'position throw skipped'],
+  ['return household ? kHouseholdIn : kInColumn;', 'return kInColumn;', 'household in the column not named'],
+  ['if (posUnknown > 0) return', 'if (posUnknown > 1) return', 'one unreadable Sim allowed'],
+  ['if (anchors == null || anchors.Length < 2) return true;', 'if (anchors == null || anchors.Length < 2) return false;', 'no anchor pages everything'],
+  ['if (Math.Sqrt(dx * dx + dz * dz) < far) return true;', 'if (Math.Sqrt(dx * dx + dz * dz) < far / 2) return true;', 'anchor reach shrunk'],
+  ['i + 1 < anchors.Length; i += 2)', 'i + 1 < 2; i += 2)', 'only the first anchor used'],
 ];
 const src = readFileSync(core, 'utf8');
 let caught = 0;

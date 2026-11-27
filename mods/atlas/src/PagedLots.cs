@@ -121,6 +121,7 @@ namespace Atlas
             World.OnWorldQuitEventHandler += delegate { try { AtlasNative.WorldQuit(); } catch (Exception) { } };
             World.OnWorldLoadFinishedEventHandler += delegate { try { Oop.NoticeIfNeeded(); } catch (Exception) { } try { PollTask.Start(); } catch (Exception) { } try { RingsTask.Start(); } catch (Exception) { } try { RebaseTask.Start(); } catch (Exception) { } try { LongRouteTask.Start(); } catch (Exception) { } };
             World.OnWorldLoadFinishedEventHandler += delegate { try { HouseboatGuard.OnLoadFinished(); } catch (Exception) { } };  // docs/057 HB-0..HB-2 switch and strip line
+            World.OnWorldQuitEventHandler += delegate { try { HouseboatGuard.WorldQuit(); } catch (Exception) { } };  // docs/057: drop the last boat points
             World.OnWorldQuitEventHandler += delegate { try { PollTask.Halt(); } catch (Exception) { } try { PagedLots.WorldQuit(); } catch (Exception) { } try { Oop.WorldQuit(); } catch (Exception) { } try { RingsTask.Quit(); } catch (Exception) { } try { RebaseTask.Halt(); } catch (Exception) { } try { LongRouteTask.Halt(); } catch (Exception) { } }; // each runs even if one throws
         }
     }

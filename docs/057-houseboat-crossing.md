@@ -264,6 +264,17 @@ household checks stricter (they add test points and refusals, never remove one),
   hull or household driver / on-board Sims counted NPC, NPC hull allowed, strip depth or inset left out).
   `rundll32 atlas.asi,AtlasSelfCheckHouseboat`: 12 checks PASS (fake WM and reader). Not yet in game: `PointsOf` on a
   real deck Sim, the slide refusal, the strip line in an 8192 world.
+- **Follow-up fixes (same branch, 2026-11-27).** (1) Skip-on-throw: the slide check skipped a Sim whose position read
+  threw; now `HouseboatCore.SlideSim` classifies a throw as unknown scope and the slide refuses as `pos-unknown`
+  (counter `hbPosUnknown`, in the slide-check line). Audit of the other household position tests: hhwatch already
+  counted a throw; `PagedLots.Refusal` and the household / hurry tests return or page in on a throw (`check threw ...
+  (unknown scope)`); the rings pager commits not-live (vanilla) on a throw; predictive streaming only orders page-ins
+  and lost the whole tick on one unreadable viewer, now one viewer (counted) while Born's reactive path still pages in
+  on a throw; park and the long-route guard test scope, not positions. (2) Unknown boat position in paging:
+  `HouseboatCore.UnknownNear` refuses only candidates within the paging distance of an anchor (the last boat point seen
+  for that houseboat lot this session, gangways whose `HouseboatId` is the lot's `World.GetHouseboatParent`); no anchor
+  refuses every candidate as before; one log line per session (`hbUnknownNear`). Last boat points drop at world quit.
+  Self-test 45 checks, 18/18 mutants caught.
 
 ## 7. Open questions
 
