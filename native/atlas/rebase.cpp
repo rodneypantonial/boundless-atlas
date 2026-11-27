@@ -98,7 +98,7 @@
 #include "atlas_icall.h"
 #include <malloc.h>
 
-#define RB_VERSION 9
+#define RB_VERSION 11   // 11: review fixes (sidecar v2 key / ticks / witness, -9 born page-in, r9-grid-not-square); 10 is the window-restore branch's
 extern const int g_verRb = RB_VERSION;  // atlas.cpp start line
 typedef unsigned __int64 u64;
 typedef void* P;
