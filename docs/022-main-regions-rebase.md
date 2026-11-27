@@ -1568,20 +1568,21 @@ Method: static only, capstone on the Steam 1.67 copy plus three helper agents. N
 
 Build:
 - Code is in `native/atlas/rebase-uh.inl` and `rebase-uh-check.inl`, hooked into `rebase.cpp` by one-line calls (RB_VERSION 7).
-- Four switches in `atlas.ini [Rebase]`, each 0 by default: `WorldLotTree`, `LotEntries`, `FrameBlock`, `SceneMaps`.
-- All four switch themselves off when any of 16 EA site byte checks differs.
+- Seven switches in `atlas.ini [Rebase]`, each 0 by default: `WorldLotTree`, `LotEntries`, `FrameBlock`, `SceneMaps`, `Effects`, `RoutePaths`, `LooseFootprints`.
+- All of them switch themselves off when any of 31 EA site byte checks differs; `LooseFootprints` also needs its three entry hooks in before the first world load.
 
-Self-check: `rundll32 atlas.asi,AtlasRebaseSelfCheck` gives PASS, 393 checks (360 before, plus 33 new UH checks on fakes).
+Self-check: `rundll32 atlas.asi,AtlasRebaseSelfCheck` gives PASS, 420 checks (360 before, plus 60 UH checks on fakes).
 
 | Holder | Stores | Writers / readers, heat | EA rebuild? | Method (built?) | Status |
 |---|---|---|---|---|---|
 | UH-1 world-lot tree | one tree per routing level: origin = min +0x04 / +0x08, max +0x0C / +0x10, root +0x24, side S0 +0x38; nodes store no coordinate | planner `0x627100` pin / unpin; queries in every route plan (sim thread, routing lock) | none short of a world reload | origin moves with the content: min' = min + d - m S0/2, m in {-1, 0, 1}, root child slots permuted; O(1), no EA call (built, `WorldLotTree`) | layout verified; permutation exact by construction; G-600 |
 | UH-2 world-lot footprint polygons | per-level cache [fp+0x38] + 0x24 i: polygons of 8-byte points, bounds +0x10..+0x1C | `0x80E570` fills it from the object; read in every plan | the `+0xF8` invalidate is `ret 4`; refill only on lot ref 0 -> 1 | S on every point and bound of footprints in the world-lot tree with lot count 1; count > 1 refuses one-way (built, `WorldLotTree`) | verified; footprints in no tree: G-601 |
+| UH-8 footprints in no tree | world-space polygon caches of count-0 footprints | 1 -> 0 transition `0x6669A7` converts to world; `0x80EC30` transforms in place | none (no refill from the object) | own registry by entry hooks on `0x80EED0` / `0x80F2F0` / `0x807AA0` (before the first world load), S of every valid level in the window (built, `LooseFootprints`) | layout verified; frame of count-0 caches inferred, G-613 |
 | UH-3 lot planner entries | matrices +0xA0 / +0xE0; room portals (world point +0x50 / +0x54, chunk bits +0x4C); anchor chunk +0x0A; edge hash +0x120 | `0x630CF0` at lot add; read in every lot route | builders `0xAB2F00` / `0xAB2E30` (pure on lot +0x190 / +0x1A0) | builders run on a scratch lot at the new origin, after proving they give the stored bytes; portals S + chunk delta; hash re-keyed by delta << 16 (built, `LotEntries`) | verified; world-lot portals G-607; anchor "none" G-608 |
-| routing finished paths | routes, paths, destinations, interest points (world points) | route planner and followers (sim thread) | re-plan only | S per field (designed in scratch notes, not built) | stays on the list (UhLeft 1), G-602 |
+| UH-7 routing finished paths | routes (RouteManager [0x11D40C4] list +0x38): event points +0x70 / +0x80, end point +0x130, point / radial goals, path nodes (stride 0x30), portal records +0xC0, progress caches +0x110 / +0x130, interest points | route planner and followers (sim thread); EA has no asynchronous route job (`0x82C6E0` under world+0x918) | re-plan only | S per point, planned at the gate under R+8, written in pass Rt; a route made or destroyed since the gate aborts; a route with points on both sides of the window refuses one-way (built, `RoutePaths`) | verified layout; G-612 |
 | UH-4 FrameDatabase | 3-slot ring of sim frames (type-B pose blobs, so no in-place shift) | publish `0x593600` on the sim thread; consume `0x693780` every render frame | EA's own consume switch +0xF8 (`0x593550`, guard `0xD0A080`) | set +0xF8 = 1 at the gate (xchg, old value kept); round trip or FAIL restores at once; one-way PASS: a watcher restores after three publishes (built, `FrameBlock`) | consume skip verified; three-publish bound inferred, G-603 |
 | UH-5 scene maps | fog centres SOM+0x1188 (world); 6 maps of ids; SceneModelArrayMap keyed by 256 m cell | fog: writer `0x701EA0`, sampler `0x6FE8C0` (main thread, no lock); arrays: `0x6FA430` -> `0x6E4130` | array map: EA re-keys at the next draw flush after the virtual writer | fog S in pass V (main thread), rollback by key; SceneModelArray (vt `0xFF99D8`) left out of V (built, `SceneMaps`) | verified; SpeedTree per-tree data cluster-local is inferred, G-604 |
-| effects | Swarm scene objects (+0x80 matrix), cVisualEffect previous transforms, ParticlesEffect bbox / emitter, live particles (world space, pool `0x11DA9B0`) | `EffectsWorld_Update 0x91BAB0` every frame | none (Stop + Start replays one-shots and fires script callbacks) | vfunc +0x20 per Swarm object, plus in-place S of the previous copies and the particle nodes (designed, not built) | hard stop, G-605 |
+| UH-6 effects | effect source / copies / world point, Particles live particles, emitter, bbox, held point; Ribbon points, head, bbox; restart for MetaParticles, FastParticles, Distribute, Decal | `EffectsWorld_Update 0x91BAB0` every frame, main thread, no lock | recompute `0x92E0C0` (dirty bit +0x44 bit 2) re-sends component transforms; comp Stop / Start | in-place S at the start of pass V (main thread) + EA's dirty bit; component restart for the four unmapped types on one-way (built, `Effects`) | walk and Particles / Ribbon verified; restarted types G-610 |
 | window restore at load | sidecar shift vs world-file holders loaded at the origin | load chain `0xC6CF80` | none | partial slide at load (A) or save bracket (B); both need a census | hard stop, G-606 |
 
 **UH-1 detail.**
@@ -1635,21 +1636,28 @@ Self-check: `rundll32 atlas.asi,AtlasRebaseSelfCheck` gives PASS, 393 checks (36
   - Arrays (vt `0xFF99D8`) have a writer `0x6F80A0` that ignores the matrix. Message-made arrays are in the id hash and would fail V's check on a one-way slide, so `SceneMaps=1` leaves them out. Auto batches (`0x702850`) are never in the id hash.
 - Fog record: centre x, y, z and an x copy at node +0x10..+0x1C, next +0x40. Written by message `0x099B63B3` (`0x701EA0`).
 
-**Effects: hard stop.**
-- How an effect is built:
-  - A script effect is an object with a transform and an effect component (`0x776CA0`).
-  - Start / stop messages `0x735DAC73` / `0x9422103A` go to `0x71DA00`, which creates `Renderer/SwarmObject` (0x2C0 bytes, ctor `0x718B70`, vtable `0xFFC0D0`, effect at +0x210).
-  - Parented effects follow their parent through `0x6FCF50` -> `0x6FC9E0` -> child +0x20.
-- Swarm's +0x20 override `0x719E20` pushes the matrix to the effect. Pass V must call it virtually, and it does: `EaModelWrite` uses vtable +0x20.
-- Not covered by that writer:
-  - the effect's previous transforms +0x178 / +0x1B0 / +0x1E8;
-  - the ParticlesEffect (ctor `0x8FD2C0`): bbox +0xA0..+0xB4, emitter +0xBC, held position +0x138 and its previous copy +0x100;
-  - every live particle: 0x80-byte nodes, position +0x14..+0x1C in world space (spawn `0x8FC540` transforms local to world at `0x8FCD89`).
-- `SetTransform 0x8F6900` moves only the bbox.
-- The in-place shift is exact for Particles. Still unmapped:
-  - Ribbon, MetaParticles, Decal, Distribute, Beam and child effects;
-  - the EffectsWorld instance list (`IDToWorldMap`), not found.
-- Effects stay on the list.
+**UH-6 effects (built, `Effects`).**
+- Walk [verified]: EffectsManager `[0x11D2E50]` (written at `0x720DBF`); worlds in the hash at mgr+0x364 (buckets +0x368, count +0x36C; node key +0, world +4, next +8); per world the slot array `[+0x30]` indexed by the live vector +0x50 / +0x54 and the pending vector +0x40 / +0x44. Child and Sequence effects are in the same lists, so each effect is handled once and type-0 components are skipped.
+- Effect fields: transforms of 0x38 bytes (x +4, y +8, z +0xC, flags word +0 with bit 1 = rotation). Parent +0x60, source +0x98, target +0xD0, pair +0x108 / +0x140 (while byte +0x27C). The recompute `0x92E0C0` copies +0x178 / +0x1B0 / +0x1E8 from +0x60 / +0x98 / +0xD0 (they are not previous-frame transforms, a correction to the earlier note) and writes the world point +0x24C..+0x254.
+- Shifted in place at the start of pass V on the main thread, for every effect whose world point lies in the window: the source and its copy (only while the parent transform is identity; a child's source is rewritten by its owner), the world point, the pair, the target (only when a Beam component reads it). Then EA's dirty bit +0x44 bit 2, so the next update re-sends every component transform. Pass V then writes the Swarm scene objects through vtable +0x20 (`0x719E20`), which sets the same source again.
+- Particles (interface vtable `0x103EDD0`, object = comp - 8): every live node (sentinel +0x1C, next +0, count +0x24) at +0x14 / +0x1C, emitter +0xBC, bbox +0xA0..+0xB4, held point +0x138, world xf +0xC8. ParticlesEffect +0x100 is the parent-space argument and is not shifted. `SetTransform 0x8F6900` moves the bbox by the emitter delta, which is then zero.
+- Ribbon (`0x103F9E8`, object = comp - 4): points +0x13C / +0x140 (12 bytes each), head +0x6C, bbox +0x54..+0x68, world xf +0x84.
+- Cached only (rewritten from the effect at its recompute): Sequence, Sound, Shake, Camera, Model, Screen, Game, Beam.
+- Restarted on a one-way slide, visual only: MetaParticles `0x103E150`, FastParticles `0x103D2F8`, Distribute `0x103CD10`, Decal `0x103C3D8` and any unknown type. Their world xf (and emitter) is shifted first; then component Stop(1) and Start(effect +0x3C), the arguments EA's `0x92CED0` / `0x92D9B0` pass. The restart is per component, so the effect-level start message `[VE+0x58]` is not posted. Counted.
+- Rollback: the inverse step on the recorded effects, on the main thread. A rollback on the sim fallback leaves them shifted (visual only; logged and counted, G-611).
+- Values that are not exact under the step are rounded and counted (effects are visual only; the sim does not read them [inferred]).
+
+**UH-7 routing finished paths (built, `RoutePaths`).**
+- Walk [verified]: RouteManager R = `[0x11D40C4]` (ctor `0x753750`), mutex R+8 (EA's lock `0x4E16F0`), list head R+0x38 (node next +0; route = node - 0x10; route vtable `0x10047CC`; route event args share the list and are skipped). Every route constructor registers (`0x75DA40`, `0x7615D0`, `0x761670`).
+- Points: route +0x70 (while byte +0x61), +0x80 event source (when not 0; +0x90 is a direction), +0x130 (while byte +0x141); goal container `[+0x144]` (list +0x18, dest = node - 4: point `0x10041C8` +0x30, radial `0x100423C` +0x40; slot and lot goals hold ids); paths from the list +0xE0 and their sub-path chain +0x17C: nodes `[+0x98, +0x9C)` stride 0x30 at +0, portal record +0xC0 (type +0xB0 = `0x50660D52`), progress cache +0x110 / +0x130 (while +0x144), interest points (list +0x170; +0x10, and +0x20 when not 0). Containers, paths and interest points are shared: each is planned once.
+- Planned at the gate under R+8, written in pass Rt with the other UH values (compare before write). The route list count and hash must equal the gate's at the write, or the run aborts (`uh7-routes-changed`).
+- Refusals for a one-way slide: a route with points on both sides of the window (`uh7-route-straddles`), an unknown goal type, a path type other than plain / portal with a point at +0xC0.
+- EA has no asynchronous route job: the only job site `0x82C6E0` runs under world+0x918. Our `[RouteAsync]` worker is parked through the gate by `[Rewind] Park=1` (atlas.ini).
+
+**UH-8 footprints in no tree (built, `LooseFootprints`).**
+- A count-0 footprint (bits 26-30 of +0x34) keeps a world-space cache: the only 1 -> 0 site `0x6669A7` converts with the lot-to-world matrix, and `0x80EC30` transforms cached points in place without re-reading the object [verified]; that no other 1 -> 0 site exists is inferred (G-613).
+- EA keeps no list of footprints. UH-8 keeps one: entry hooks on the base ctor `0x80EED0` (insert; the only writer of the base vtable `0x1020AE8` besides the destructors), on `0x80F2F0` (the cache free, called by both destructors and the reset `0x80F3F0`: a planned footprint marks the run dead) and on `0x807AA0` (the base destructor body both destructors reach: erase). The hooks go in at Boot only before the first world load; otherwise the part stays off.
+- The gate plans every valid level of every count-0 polygon footprint (the nine vtables) whose points lie in the window; some in and some out refuses a one-way slide. The writes hold the registry lock shared, so no destructor runs meanwhile; a footprint freed since the gate aborts the run (`uh8-fp-destroyed`) and its values are not written back.
 
 **Window restore: hard stop.**
 - Docs/038 §7.1: EA saves the chunk table permuted and positions in window coordinates, while world-file holders load at the origin.
@@ -1658,11 +1666,11 @@ Self-check: `rundll32 atlas.asi,AtlasRebaseSelfCheck` gives PASS, 393 checks (36
 - Neither can be built statically now.
 
 **The unmapped list.**
-- `Unmapped()` leaves out entry 1 only with both `WorldLotTree=1` and `LotEntries=1`, and then lists what is left of it (finished paths; footprints out of every tree).
 - Entry 2 is left out with `FrameBlock=1`.
 - Entry 4 is left out with `SceneMaps=1`, which adds the SpeedTree note.
-- Entries 3 and 5 stay.
-- So on this branch a one-way slide stays refused, whatever the switches.
+- Entry 3 is left out with `Effects=1`, which lists the restarted types.
+- Entry 1 is left out only with `WorldLotTree=1`, `LotEntries=1`, `RoutePaths=1` and `LooseFootprints=1` with a complete registry.
+- Entry 5 (window restore) stays, so on this branch a one-way slide stays refused, whatever the switches.
 
 **Logging:**
 - one gate line per part (`UH-1 gate`, `UH-3 gate`);
@@ -1685,6 +1693,14 @@ Claims:
 - I-022-71 Three publishes after the gate are enough for the consume pair to hold only post-slide frames (G-603).
 - I-022-72 SpeedTree cluster per-tree data (+0x210) is cluster-local, so the matrix write in pass V moves it (G-604).
 - I-022-73 A lot anchor chunk of 0xFFFF means "none" (G-608).
+- V-022-107 Every live Swarm effect is reached from `[0x11D2E50]` through the world hash mgr+0x364 and each world's live and pending index vectors (+0x50, +0x40) into the slot array +0x30.
+- V-022-108 Effect +0x178 / +0x1B0 / +0x1E8 are recompute copies of +0x60 / +0x98 / +0xD0 (`0x92E0C0`).
+- V-022-109 Every route is in the RouteManager list R+0x38 (`[0x11D40C4]`); register and unregister hold R+8.
+- V-022-110 Route +0x80 is the event source point and +0x90 its direction, passed to `World.OnRoutingEvent`.
+- V-022-111 `0x80EC30` transforms cached footprint points in place with its matrix argument and never re-reads the object.
+- V-022-112 Every polygon footprint constructor runs `0x80EED0`; both destructors free the cache through `0x80F2F0` and end in `0x807AA0`.
+- I-022-74 No footprint lot count goes 1 -> 0 except at `0x6669A7`, so a count-0 cache is world space (G-613).
+- I-022-75 The sim never reads effect positions, so rounding an inexact effect value is harmless.
 
 ### 8.9 Routing tiles beyond the live window (design, Rodney 2026-11-26; not built)
 

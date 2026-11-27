@@ -669,6 +669,7 @@ static int Slice(double budgetMs) {
       }
       else {
         Item* it = r.items[p]; int n = r.n[p], k = 0;
+        if (p == PS_V && r.cursor == 0 && UhFxApply(r.win[r.dir], dx, dz, r.dir, r.oneWay) < 0) { r.abortWhy = "uh6-effects-shape"; Log("ERROR pass V dir %d: effect lists of unexpected shape", r.dir); return 0; }
         g_modelWin = r.win[0]; g_modelBack = r.nDirs == 2 && r.dir == 1;
         while (r.cursor < n) {
           const Item& x = it[r.cursor];
@@ -837,6 +838,7 @@ static int RollbackBody() {
   }
   for (int i = 0; i < r.n[PS_T]; i++) { const Item& it = r.items[PS_T][i]; if ((it.holder == H_ROAD || it.holder == H_BRIDGE) && g_elemFix) { g_elemFix(it.p); roads++; } }
   if (roads) RoadsDirty(r.rn);
+  if (g_uhFx) UhFxUndo(r.oneWay);
   if (g_uhScene) { int fb = UhFogUndo(RD(kUhSomPP)); if (fb) Log("UH-5 rollback: fog records written back %d", fb); }
   for (int k = 0; k < r.velZeroed; k++) memcpy((void*)(DWORD_PTR)(r.velCam[k] + 0x7E0), r.velOld[k], 32);
   r.velZeroed = 0;

@@ -11,6 +11,131 @@ static int g_uhFakeFlushes;
 static void UhFakeFlush(DWORD) { g_uhFakeFlushes++; }
 static DWORD UhMapSum(DWORD map) { DWORD h = 0; UhMapWalk(map, 0, &h, 0, 0, 0, 0, NULL); return h; }
 
+// UH-6 on fakes: one world, two effects (one inside the window, one outside); the inside one has Particles (two live
+// nodes), Ribbon (two points), MetaParticles (xf only: restart not called in a round trip) and an unknown type with a
+// fake vtable (restart counted on one-way)
+static int g_uhFakeStops, g_uhFakeStarts, g_uhFakeStartArg;
+static void __fastcall UhFakeStop(DWORD, DWORD, int hard) { g_uhFakeStops += hard == 1; }
+static void __fastcall UhFakeStart(DWORD, DWORD, int a) { g_uhFakeStarts++; g_uhFakeStartArg = a; }
+static DWORD g_uhFakeFxMgr; static bool g_uhFakeMain = true;
+static DWORD UhFakeFxMgr() { return g_uhFakeFxMgr; }
+static bool UhFakeIsMain() { return g_uhFakeMain; }
+static void SelfCheckUhFx() {
+  const int sFx = g_uhFx; DWORD (*sM)() = g_uhFxMgr; bool (*sI)() = g_uhIsMain;
+  BYTE *mgr = UhZ(0x400), *bk = UhZ(8), *node = UhZ(12), *w = UhZ(0xAC), *slots = UhZ(8), *live = UhZ(8), *ve = UhZ(0x280), *ve2 = UhZ(0x280),
+       *comps = UhZ(0x58 * 4), *po = UhZ(0x240), *n1 = UhZ(0x80), *n2 = UhZ(0x80), *ro = UhZ(0x6E0), *rp = UhZ(24), *meta = UhZ(0x288), *unk = UhZ(0x40), *uvt = UhZ(16);
+  bool ok = mgr && bk && node && w && slots && live && ve && ve2 && comps && po && n1 && n2 && ro && rp && meta && unk && uvt;
+  Chk(ok, "UH-6 fakes allocated");
+  if (ok) {
+    g_uhFakeFxMgr = UA(mgr); g_uhFxMgr = UhFakeFxMgr; g_uhIsMain = UhFakeIsMain; g_uhFx = 1;
+    RD(UA(mgr) + 0x368) = UA(bk); RD(UA(mgr) + 0x36C) = 1; RD(UA(bk)) = UA(node); RD(UA(node) + 4) = UA(w);
+    RD(UA(w) + 0x30) = UA(slots); RD(UA(w) + 0x34) = UA(slots) + 8; RD(UA(slots)) = UA(ve); RD(UA(slots) + 4) = UA(ve2);
+    RD(UA(w) + 0x50) = UA(live); RD(UA(w) + 0x54) = UA(live) + 8; RD(UA(live)) = 0; RD(UA(live) + 4) = 1;
+    RF(UA(ve) + 0x9C) = 3000; RF(UA(ve) + 0xA4) = 100; RF(UA(ve) + 0x24C) = 3000; RF(UA(ve) + 0x254) = 100; RF(UA(ve) + 0x1B4) = 3000; RD(UA(ve) + 0x3C) = 77;
+    RF(UA(ve2) + 0x9C) = 9000; RF(UA(ve2) + 0xA4) = 100;   // outside the window
+    RD(UA(ve) + 0x220) = UA(comps); RD(UA(ve) + 0x224) = UA(comps) + 0x58 * 4;
+    RD(UA(comps) + 0x38) = UA(po) + 8; RD(UA(po) + 8) = kFxParticles;
+    RD(UA(po) + 0x1C) = UA(n1); RD(UA(n1)) = UA(n2); RD(UA(n2)) = UA(po) + 0x1C; RD(UA(po) + 0x24) = 2;
+    RF(UA(n1) + 0x14) = 3010; RF(UA(n1) + 0x1C) = 110; RF(UA(n2) + 0x14) = 2990; RF(UA(po) + 0xBC) = 3000;
+    RF(UA(po) + 0xA0) = 2990; RF(UA(po) + 0xAC) = 3010;
+    RD(UA(comps) + 0x58 + 0x38) = UA(ro) + 4; RD(UA(ro) + 4) = kFxRibbon; RD(UA(ro) + 0x13C) = UA(rp); RD(UA(ro) + 0x140) = UA(rp) + 24;
+    RF(UA(rp)) = 3001; RF(UA(rp) + 8) = 101; RF(UA(rp) + 12) = 3002;
+    RD(UA(comps) + 0xB0 + 0x38) = UA(meta); RD(UA(meta)) = 0x0103E150; RF(UA(meta) + 0x40) = 3000; RF(UA(meta) + 0x148) = 100;
+    RD(UA(comps) + 0x108 + 0x38) = UA(unk); RD(UA(unk)) = UA(uvt); RD(UA(uvt) + 8) = (DWORD)(DWORD_PTR)UhFakeStart; RD(UA(uvt) + 12) = (DWORD)(DWORD_PTR)UhFakeStop;
+    const Win win = { 0, 4096, 0, 4096 }, win1 = { -64, 4032, 32, 4128 };
+    // round trip: forward then back = identity; no restart; the outside effect untouched
+    UhFxFree(); g_uhFakeStarts = g_uhFakeStops = 0;
+    int a = UhFxApply(win, -64, 32, 0, 0);
+    Chk(a == 1 && RF(UA(ve) + 0x9C) == 2936 && RF(UA(ve) + 0x1B4) == 2936 && RF(UA(ve) + 0x254) == 132 && (RD(UA(ve) + 0x44) & 4), "UH-6 forward: source, copy, world point, dirty bit");
+    Chk(RF(UA(n1) + 0x14) == 2946 && RF(UA(n1) + 0x1C) == 142 && RF(UA(n2) + 0x14) == 2926 && RF(UA(po) + 0xBC) == 2936 && RF(UA(po) + 0xA0) == 2926 && RF(UA(po) + 0xAC) == 2946, "UH-6 forward: particles, emitter, bbox");
+    Chk(RF(UA(rp)) == 2937 && RF(UA(rp) + 8) == 133 && RF(UA(rp) + 12) == 2938, "UH-6 forward: ribbon points");
+    Chk(RF(UA(meta) + 0x40) == 2936 && RF(UA(meta) + 0x148) == 132 && g_uhFakeStarts == 0, "UH-6 forward: restart type xf moved, no restart in a round trip");
+    Chk(RF(UA(ve2) + 0x9C) == 9000, "UH-6: an effect outside the window is left alone");
+    Chk(UhFxApply(win, -64, 32, 0, 0) == 0, "UH-6: one walk per direction");
+    a = UhFxApply(win1, 64, -32, 1, 0);
+    Chk(a == 1 && RF(UA(ve) + 0x9C) == 3000 && RF(UA(n1) + 0x1C) == 110 && RF(UA(rp) + 12) == 3002 && RF(UA(po) + 0xAC) == 3010 && RF(UA(meta) + 0x148) == 100 && g_uhFxInexact == 0, "UH-6 back: identity");
+    RD(UA(comps) + 0xB0 + 0x38) = 0;   // the real MetaParticles vtable is not mapped here: its restart is left out
+    // one-way: restart of the unknown type (Stop(1), Start(effect +0x3C)); rollback on the main thread shifts back
+    UhFxFree();
+    a = UhFxApply(win, -64, 32, 0, 1);
+    Chk(a == 1 && g_uhFakeStops == 1 && g_uhFakeStarts == 1 && g_uhFakeStartArg == 77, "UH-6 one-way: unknown type restarted with EA's argument");
+    UhFxUndo(1);
+    Chk(RF(UA(ve) + 0x9C) == 3000 && RF(UA(n2) + 0x14) == 2990 && g_uhFakeStarts == 2, "UH-6 rollback: back by the inverse step, restarted again");
+    // rollback on the sim thread: left shifted, counted
+    UhFxFree(); UhFxApply(win, -64, 32, 0, 1); g_uhFakeMain = false; long b0 = g_uhFxBackSkipped; UhFxUndo(1); g_uhFakeMain = true;
+    Chk(g_uhFxBackSkipped == b0 + 1 && RF(UA(ve) + 0x9C) == 2936, "UH-6 rollback off the main thread: left, counted");
+    // a broken particle list (count too small) stops the walk
+    UhFxFree(); RF(UA(ve) + 0x9C) = 3000; RD(UA(po) + 0x24) = 1;
+    Chk(UhFxApply(win, -64, 32, 0, 0) < 0, "UH-6: particle list longer than its count refuses");
+    UhFxFree();
+  }
+  BYTE* all[] = { mgr, bk, node, w, slots, live, ve, ve2, comps, po, n1, n2, ro, rp, meta, unk, uvt };
+  for (BYTE* p : all) _aligned_free(p);
+  g_uhFx = sFx; g_uhFxMgr = sM; g_uhIsMain = sI;
+}
+
+// UH-7 / UH-8 on fakes
+static DWORD g_uhFakeRouteMgr;
+static DWORD UhFakeRouteMgr() { return g_uhFakeRouteMgr; }
+static void SelfCheckUh78() {
+  const int sR = g_uhRoute, sL = g_uhLoose, sC = g_uhFpComplete; DWORD (*sM)() = g_uhRouteMgr; DWORD (*sLv)(DWORD) = g_fpLevels;
+  BYTE *R = UhZ(0x40), *r = UhZ(0x200), *C = UhZ(0x50), *d = UhZ(0x50), *pn1 = UhZ(12), *pn2 = UhZ(12), *p = UhZ(0x190), *nodes = UhZ(0x60), *ipn = UhZ(12), *ip = UhZ(0x70),
+       *r2 = UhZ(0x200), *fp = UhZ(0x40), *cache = UhZ(0x24), *polys = UhZ(16), *pts = UhZ(16);
+  bool ok = R && r && C && d && pn1 && pn2 && p && nodes && ipn && ip && r2 && fp && cache && polys && pts;
+  Chk(ok, "UH-7/8 fakes allocated");
+  if (ok) {
+    g_uhFakeRouteMgr = UA(R); g_uhRouteMgr = UhFakeRouteMgr; g_fpLevels = UhFakeLevels;
+    const DWORD head = UA(R) + 0x38;
+    RD(head) = UA(r) + 0x10; RD(UA(r) + 0x10) = head;
+    RD(UA(r)) = kUhRouteVt; *(BYTE*)(r + 0x61) = 1; RF(UA(r) + 0x70) = 3000; RF(UA(r) + 0x78) = 100;
+    RD(UA(r) + 0x144) = UA(C); RD(UA(C) + 0x18) = UA(d) + 4; RD(UA(d) + 4) = UA(C) + 0x18; RD(UA(d)) = 0x010041C8; RF(UA(d) + 0x30) = 3100; RF(UA(d) + 0x38) = 120;
+    // the same path twice in the route's list: planned once
+    RD(UA(r) + 0xE0) = UA(pn1); RD(UA(pn1)) = UA(pn2); RD(UA(pn2)) = UA(r) + 0xE0; RD(UA(pn1) + 8) = UA(p); RD(UA(pn2) + 8) = UA(p);
+    RD(UA(p) + 0x98) = UA(nodes); RD(UA(p) + 0x9C) = UA(nodes) + 0x60; RF(UA(nodes)) = 3000; RF(UA(nodes) + 8) = 100; RF(UA(nodes) + 0x30) = 3050; RF(UA(nodes) + 0x38) = 110;
+    RD(UA(p) + 0xB0) = kUhPlainPath; RD(UA(p) + 0x170) = UA(ipn); RD(UA(ipn)) = UA(p) + 0x170; RD(UA(ipn) + 8) = UA(ip); RF(UA(ip) + 0x10) = 3020; RF(UA(ip) + 0x18) = 104;
+    const Win win = { 0, 4096, 0, 4096 };
+    UhFree(); g_uhWhy = NULL;
+    Chk(UhRoutes(win, -64, 32, 1) == 0 && g_uh.n == 10, "UH-7 gate: route, goal, two nodes (path seen twice), interest point");
+    g_uh.on = 1; g_uh.routes = 1;
+    Chk(UhApply(0) == 0 && RF(UA(r) + 0x70) == 2936 && RF(UA(d) + 0x38) == 152 && RF(UA(nodes) + 0x30) == 2986 && RF(UA(ip) + 0x18) == 136 && RF(UA(nodes)) == 2936, "UH-7 forward: every point moved once");
+    int slots = 0; Chk(UhVerify(1, 1, &slots) == 0, "UH-7 verify");
+    Chk(UhUndo() && RF(UA(nodes)) == 3000 && RF(UA(ip) + 0x10) == 3020, "UH-7 rollback");
+    UhFree();
+    // a route made since the gate aborts before any write
+    UhRoutes(win, -64, 32, 1); g_uh.on = 1; g_uh.routes = 1;
+    RD(UA(r) + 0x10) = UA(r2) + 0x10; RD(UA(r2) + 0x10) = head;
+    Chk(UhApply(0) < 0 && !strcmp(g_uhWhy, "uh7-routes-changed") && RF(UA(r) + 0x70) == 3000, "UH-7: route list changed aborts, nothing written");
+    RD(UA(r) + 0x10) = head; UhFree();
+    // a route with points on both sides refuses a one-way slide; a round trip shifts the inside ones
+    RF(UA(ip) + 0x10) = 9000;
+    Chk(UhRoutes(win, -64, 32, 1) < 0 && !strcmp(g_uhWhy, "uh7-route-straddles"), "UH-7: straddling route refuses one-way");
+    UhFree(); Chk(UhRoutes(win, -64, 32, 0) == 0 && g_uh.n == 8, "UH-7: round trip plans the inside points");
+    UhFree(); RF(UA(ip) + 0x10) = 3020;
+    // UH-8: a count-0 world footprint in the registry
+    RD(UA(fp)) = 0x00FEB5F8; RD(UA(fp) + 0x38) = UA(cache);
+    RD(UA(cache)) = UA(polys); RD(UA(cache) + 4) = UA(polys) + 16; *(BYTE*)(cache + 0x20) = 1;
+    RD(UA(polys)) = UA(pts); RD(UA(polys) + 4) = UA(pts) + 16; RF(UA(pts)) = 3000; RF(UA(pts) + 4) = 100; RF(UA(pts) + 8) = 3010; RF(UA(pts) + 12) = 108;
+    RF(UA(cache) + 0x10) = 3000; RF(UA(cache) + 0x14) = 100; RF(UA(cache) + 0x18) = 3010; RF(UA(cache) + 0x1C) = 108;
+    AcquireSRWLockExclusive(&g_uhFpLock); UhFpIns(UA(fp)); ReleaseSRWLockExclusive(&g_uhFpLock);
+    g_uhFpComplete = 0; Chk(UhLoose(win, -64, 32, 1) < 0 && !strcmp(g_uhWhy, "uh8-registry-incomplete"), "UH-8: incomplete registry refuses one-way");
+    UhFree(); g_uhFpComplete = 1;
+    Chk(UhLoose(win, -64, 32, 1) == 0 && g_uh.n == 8 && g_uhFpPlanN == 1, "UH-8 gate: two points and the bounds");
+    g_uh.on = 1; g_uh.loose = 1;
+    Chk(UhApply(0) == 0 && RF(UA(pts)) == 2936 && RF(UA(pts) + 12) == 140 && RF(UA(cache) + 0x18) == 2946, "UH-8 forward: points and bounds");
+    Chk(UhUndo() && RF(UA(pts)) == 3000, "UH-8 rollback");
+    UhFree();
+    RD(UA(fp) + 0x34) = 1u << 26; Chk(UhLoose(win, -64, 32, 1) == 0 && g_uh.n == 0, "UH-8: a footprint in a tree is left to UH-2 / its lot");
+    UhFree(); RD(UA(fp) + 0x34) = 0;
+    UhLoose(win, -64, 32, 1); g_uh.on = 1; g_uh.loose = 1;
+    AcquireSRWLockExclusive(&g_uhFpLock); UhFpDel(UA(fp)); ReleaseSRWLockExclusive(&g_uhFpLock);
+    Chk(UhApply(0) < 0 && !strcmp(g_uhWhy, "uh8-fp-destroyed") && RF(UA(pts)) == 3000 && g_uhFpN == 0, "UH-8: footprint freed since the gate aborts, nothing written");
+    UhUndo(); UhFree();
+  }
+  BYTE* all[] = { R, r, C, d, pn1, pn2, p, nodes, ipn, ip, r2, fp, cache, polys, pts };
+  for (BYTE* q : all) _aligned_free(q);
+  g_uhRoute = sR; g_uhLoose = sL; g_uhFpComplete = sC; g_uhRouteMgr = sM; g_fpLevels = sLv;
+}
+
 static void SelfCheckUh() {
   const int sTree = g_uhTree, sLot = g_uhLot, sFrame = g_uhFrame, sScene = g_uhScene; const DWORD sVt = g_uhTreeVt;
   DWORD (*sLv)(DWORD) = g_fpLevels; void (*sW)(DWORD, float*) = g_lotW2L; void (*sL)(DWORD, float*) = g_lotL2W; void (*sF)(DWORD) = g_plannerFlush;
@@ -135,12 +260,17 @@ static void SelfCheckUh() {
     }
     _aligned_free(som); _aligned_free(fb); _aligned_free(fn);
     // 9) the unmapped list: covered entries only with every switch of theirs
-    g_uhTree = 1; g_uhLot = 0; Chk(!UhCovers(1), "UH list: routing needs both WorldLotTree and LotEntries");
-    g_uhLot = 1; Chk(UhCovers(1) && UhLeft(1) != NULL && !UhCovers(3) && !UhCovers(5), "UH list: routing covered, its rest listed, effects and window restore stay");
+    { const int sc = g_uhFpComplete, sr = g_uhRoute, sl = g_uhLoose;
+      g_uhTree = 1; g_uhLot = 1; g_uhRoute = 1; g_uhLoose = 1; g_uhFpComplete = 0; Chk(!UhCovers(1), "UH list: routing needs a complete footprint registry");
+      g_uhFpComplete = 1; g_uhRoute = 0; Chk(!UhCovers(1), "UH list: routing needs RoutePaths");
+      g_uhRoute = 1; Chk(UhCovers(1) && UhLeft(1) == NULL && !UhCovers(5), "UH list: routing covered with all four parts, window restore stays");
+      g_uhFpComplete = sc; g_uhRoute = sr; g_uhLoose = sl; }
   }
   BYTE* all[] = { rw, P, bk, nodeW, nodeL, tv, tree, root, c1, c3, wm, wl, H, hb, hn, he, fp, cache, polys, pts, R, lot, rooms, pv, portal, eb, en1, en2 };
   for (BYTE* p : all) _aligned_free(p);
   Chk(UhFrameBlock() == 0 || RD(kUhFrameDbPP) != 0, "UH-4: no FrameDatabase = nothing done");
+  SelfCheckUhFx();
+  SelfCheckUh78();
   UhFree();
   g_uhTree = sTree; g_uhLot = sLot; g_uhFrame = sFrame; g_uhScene = sScene; g_uhTreeVt = sVt;
   g_fpLevels = sLv; g_lotW2L = sW; g_lotL2W = sL; g_plannerFlush = sF;
