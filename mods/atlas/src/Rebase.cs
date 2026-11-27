@@ -323,12 +323,17 @@ namespace Atlas
                 if (s == null) continue;
                 Vector3 p;
                 try { p = s.Position; } catch (Exception) { continue; }
-                if (!Dropped(b, p, dx, dz)) continue;
+                // HB-0 (docs/057): a Sim on a houseboat stands in EA's strip; its boat may be in the column
+                if (!Dropped(b, p, dx, dz) && !HouseboatGuard.Any(s, delegate(float x, float z) { return Dropped(b, new Vector3(x, 0f, z), dx, dz); })) continue;
                 simsIn++;
                 if (HouseholdScope(s)) { hhIn++; if (first == null) first = SafeName(s) + " at (" + p.x + ", " + p.z + ")"; }
             }
             Say("hub: slide check: window x [" + b[0] + ", " + b[1] + ") z [" + b[2] + ", " + b[3] + "), Sims in the dropped column " + simsIn + " (household scope " + hhIn + "), paging on");
             if (hhIn > 0) return "household-in-dropped-column: " + hhIn + " household, selected or unknown-scope Sims, first " + first;
+            int hulls, hullsIn;   // HB-1 (docs/057): hulls are objects, not Sims; scope from their lot, driver and Sims on board
+            string boat = HouseboatGuard.HullRefusal(delegate(float x, float z) { return Dropped(b, new Vector3(x, 0f, z), dx, dz); }, out hulls, out hullsIn);
+            if (hulls > 0) Say("hub: slide check: houseboat hulls " + hulls + ", in the dropped column " + hullsIn);
+            if (boat != null) return boat;
             return RebaseNative.Window(8) != 0.0f ? LeavingLots(b, dx, dz, page) : null;
         }
 
@@ -573,7 +578,7 @@ namespace Atlas
                     if (s == null || !HouseholdScope(s)) continue;
                     roots.Add(s);
                     Vector3 p; try { p = s.Position; } catch (Exception) { hh++; continue; }
-                    if (Dropped(b, p, dx, dz)) hh++;
+                    if (Dropped(b, p, dx, dz) || HouseboatGuard.Any(s, delegate(float x, float z) { return Dropped(b, new Vector3(x, 0f, z), dx, dz); })) hh++;  // HB-0
                 }
                 RebaseWalk w = new RebaseWalk();
                 w.X0 = b[0]; w.X1 = b[1]; w.Z0 = b[2]; w.Z1 = b[3]; w.Dx = dx; w.Dz = dz; w.Mode = 0; w.MaxDepth = 3;

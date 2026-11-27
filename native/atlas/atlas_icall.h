@@ -11,7 +11,7 @@
 struct AtlasIcall { const char* name; const void* fn; };
 
 // Bit numbers; mods/atlas/src/AtlasNative.cs has the same numbers.
-enum { kIcGroupLog = 1, kIcGroupP1 = 2, kIcGroupOop = 3, kIcGroupFreeze = 4, kIcGroupRebase = 5, kIcGroupRings = 6, kIcGroupSeed = 7, kIcGroupBorn = 8, kIcGroupReader = 9, kIcGroupPlace = 10, kIcGroupFarDesc = 11, kIcGroupStream = 12, kIcGroupLongRoute = 13 };
+enum { kIcGroupLog = 1, kIcGroupP1 = 2, kIcGroupOop = 3, kIcGroupFreeze = 4, kIcGroupRebase = 5, kIcGroupRings = 6, kIcGroupSeed = 7, kIcGroupBorn = 8, kIcGroupReader = 9, kIcGroupPlace = 10, kIcGroupFarDesc = 11, kIcGroupStream = 12, kIcGroupLongRoute = 13, kIcGroupHouseboat = 14 };
 
 // Steam 1.67 only (the caller checks the link stamp first). False: not registered (its line in atlas.log says why).
 bool AtlasIcallsAdd(int group, const char* who, const AtlasIcall* ics, int n);

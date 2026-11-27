@@ -132,6 +132,9 @@ namespace Atlas
             PredictCore.Viewer v = new PredictCore.Viewer();
             v.Id = ViewerId(sim.ObjectId.Value); v.Kind = kind;
             Vector3 p = sim.Position; v.X = p.x; v.Z = p.z;
+            List<Vector3> shown = new List<Vector3>();   // HB-0 (docs/057): a Sim on a houseboat views from its boat, not EA's strip
+            HouseboatGuard.AddShown(sim, shown);
+            if (shown.Count > 0) { v.X = shown[0].x; v.Z = shown[0].z; }
             float speed = sim.Parent is Vehicle ? PredictCore.kCar : PredictCore.kWalk;
             ulong routeEnd = 0;
             try

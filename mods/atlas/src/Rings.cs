@@ -200,6 +200,7 @@ namespace Atlas
             foreach (Sim s in hh.AllActors) if (s != null) { v.Add(s.Position); sims.Add(s); }
             foreach (Sim s in Sims3.Gameplay.Queries.GetObjects<Sim>())
                 if (s != null && (s.SimDescription == null || s.Household == null)) { v.Add(s.Position); sims.Add(s); } // unknown scope counts as household
+            foreach (Sim s in sims) HouseboatGuard.AddShown(s, v);   // HB-0 (docs/057): a Sim on a houseboat also views from its boat
             return v;
         }
 
@@ -218,6 +219,9 @@ namespace Atlas
             {
                 if (s.HasBeenDestroyed) continue;
                 Exempt(ids, s.LotCurrent);
+                List<Lot> hullLots = new List<Lot>();   // HB-0: the lot under its boat and the boat's port
+                HouseboatGuard.HullLots(s, hullLots);
+                foreach (Lot l in hullLots) Exempt(ids, l);
                 Exempt(ids, s.LotHome);
                 InteractionInstance head = s.InteractionQueue == null ? null : s.InteractionQueue.GetHeadInteraction();
                 GameObject t = head == null ? null : head.Target as GameObject;

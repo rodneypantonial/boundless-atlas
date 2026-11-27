@@ -52,7 +52,7 @@ settles it. Claims V-057-n / I-057-n in §8; gaps G-670..G-679 (§9, docs/030).
   ahead of it; a route past the window holds it (H-2) or takes the world switch; never a teleport, fake or skip.
   (b) seen NPC boat: **EA sails it, exact**; it leaves the window only by becoming unseen. (c) unseen NPC boat:
   **dock-to-dock with EA's own create-and-dock primitive** at a computed arrival time (far model), lot untouched.
-- **Packages** (§6): HB-0..HB-6, **11-18 h** plus 5-6 game jobs, after sea windowing for HB-3 and the far model hooks
+- **Packages** (§6): HB-0..HB-6, **11-18 h** plus 5-6 game jobs (HB-0..HB-2 built offline 2026-11-27, §6.1), after sea windowing for HB-3 and the far model hooks
   for HB-4. **Confidence: medium-high** for the mechanism (every holder read), **medium** for the 8192 strip items
   (physics drop and query leak are inferred), **medium-low** for HB-4 timing (no measured boat speeds).
 
@@ -236,10 +236,34 @@ Estimates are wall-clock Claude-with-agents time; game jobs listed apart. All be
 Order: HB-0 and HB-1 first (they close a household-safety hole that exists today with paging and rebase on), HB-2 with
 the next 8192 load job, HB-5, then HB-3 / HB-6 after sea windowing, HB-4 last.
 
-**Switches** (`atlas.ini [Houseboat]`, all default 0): `ShownPos=1` (HB-0), `HullGuard=1` (HB-1), `StripCheck=1`
-(HB-2, log and refuse only), `FollowHull=1` (HB-3, needs `ShownPos`), `FarDock=1` (HB-4, needs `HullGuard`, never on a
-household-scope hull), `PinPorts=1` (HB-5), `Corridor=1` (HB-6). `[Experimental] HouseholdToo` (s3) does not apply to
-any of these: HB-4 is a teleport.
+**Switches** (`atlas.ini [Houseboat]`): `ShownPos` (HB-0) and `HullGuard` (HB-1) **default 1**: both only make
+household checks stricter (they add test points and refusals, never remove one), and household safety guards ship on
+(coordinator 2026-11-27). The rest default 0: `StripCheck=1` (HB-2, log only), `FollowHull=1` (HB-3, needs `ShownPos`),
+`FarDock=1` (HB-4, needs `HullGuard`, never on a household-scope hull), `PinPorts=1` (HB-5), `Corridor=1` (HB-6).
+`[Experimental] HouseholdToo` (s3) does not apply to any of these: HB-4 is a teleport.
+
+### 6.1 HB-0..HB-2 build (branch `feature/houseboat-hb012-1127`, 2026-11-27, offline only, not run)
+
+- **Script** `mods/atlas/src/HouseboatCore.cs` (pure rules) and `Houseboat.cs` (`HouseboatGuard`, game glue). HB-0:
+  `PointsOf` keeps the raw point and adds EA's display point (`World.GetWorldToHouseboatDisplayPosition`), else the
+  hull; a Sim on a houseboat with neither counts as a hit (unknown). Used at the slide check and hhwatch
+  (`Rebase.cs`), the three paging distance tests (`PagedLots.cs`, raw test kept, `|| Near`), the rings viewers and
+  exempt lots (`Rings.cs`: shown points added, the lot under the hull and its port exempt) and the predictive viewer
+  (`Predict.cs`: views from the boat). HB-1: `HullRefusal` over `Queries.GetObjects<Houseboat>`; scope by
+  `HouseboatCore.HullHousehold` over the shared `Scope.HouseholdExempt` (lot household active, driver or any Sim on
+  board exempt, vacant, no active household or any throw = household); NPC hulls refuse as `boat-in-dropped-column`
+  until HB-4. The slide check logs `houseboat hulls n, in the dropped column m`. HB-2: world-load line
+  `atlas:houseboat 0.1.0-hb1 ShownPos=.. HullGuard=.. StripCheck=..; strip <verdict>, root r box x [..) z [..),
+  houseboat lots n`.
+- **Native** `native/atlas/houseboat.cpp` (version 1, internal-call group 14, not a registry boot): `Switch`, `Log`,
+  `Strip(i)` (WM+0xB4 / +0xBC / +0xC0 / +0xC4 and the physics root read through its reader `0x682337`, NaN when
+  unreadable). Writes no game memory. Without atlas.asi or the group the script keeps the defaults (guards on,
+  `StripCheck` off).
+- **Checks:** `node tools/selftest/houseboat/run.ts`: 32 checks PASS, 12/12 mutants of `HouseboatCore.cs` caught (raw
+  point dropped, hull fallback lost, unknown not a hit, ShownPos=0 ignored, unknown switch default, unreadable / vacant
+  hull or household driver / on-board Sims counted NPC, NPC hull allowed, strip depth or inset left out).
+  `rundll32 atlas.asi,AtlasSelfCheckHouseboat`: 12 checks PASS (fake WM and reader). Not yet in game: `PointsOf` on a
+  real deck Sim, the slide refusal, the strip line in an 8192 world.
 
 ## 7. Open questions
 
