@@ -1,0 +1,163 @@
+// Window restore offline self-check (included by rebase.cpp after rebase-wr.inl): the sidecar map, the refusals, the
+// restore of a fake world file by S = (-256, 0) compared with the same world built at the shifted origin, held roads
+// and ponds, the pond hook's register contract, the vacated-range scan, and that the live slide's paths are unchanged
+// with r.load = 0 (camera hooks, the G requirement of R-8). EA's builders are the R-9 fakes (rebase-strip-check.inl).
+
+static int g_wrFkRefs, g_wrFkUnrefs, g_wrFkBefore, g_wrFkAfter;
+static void FkWrRef(DWORD) { g_wrFkRefs++; }
+static void FkWrUnref(DWORD) { g_wrFkUnrefs++; }
+static void FkWrBefore() { g_wrFkBefore++; }
+static void FkWrAfter() { g_wrFkAfter++; }
+static DWORD __fastcall FkPondLoad(DWORD pond, DWORD, DWORD x, DWORD z, DWORD ok) {   // 0xB63340 stand-in: the pond's seed
+  RF(pond + 0x230) = (float)(int)x; RF(pond + 0x234) = (float)(int)z; return ok;
+}
+// the pond hook as EA's PostLoadInit calls it: ecx = pond, edi = pond, 3 args; returns al and edi after the call
+static DWORD WrFkPondCall(DWORD pond, DWORD x, DWORD z, DWORD ok, DWORD* ediOut) {
+  DWORD r = 0, e = 0;
+  __asm {
+    push edi
+    mov edi, pond
+    push ok
+    push z
+    push x
+    mov ecx, pond
+    call WrPondThunk
+    mov r, eax
+    mov e, edi
+    pop edi
+  }
+  *ediOut = e; return r & 0xFF;
+}
+
+static void SelfCheckWr() {
+  const int sSb = g_stripBuild, sTs = g_terrainSlide, sOk = g_r9ShapeOk, sInf = g_inferred, sq = g_quiet, sOn = g_wrOn;
+  void (*sMw)(DWORD, const float*) = g_modelWrite; void (*sEf)(DWORD) = g_elemFix; void (*sBl)() = g_beforeL; void (*sAl)() = g_afterL;
+  int (*sShell)(DWORD) = g_r9Shell; const LONG sR7 = g_r7On; const DWORD sPond = g_wrPondCallee;
+  g_stripBuild = 1; g_terrainSlide = 1; g_r9ShapeOk = 1; g_inferred = 0; g_quiet = 1; g_modelWrite = TtFakeModelWrite; g_elemFix = FakeElemFix;
+  g_r9Dtor = FkDtor; g_r9Ctor = FkCtor; g_r9Stream = FkStream; g_r9Clone = FkClone; g_r9ShapeAdd = FkShapeAdd; g_r9ShapeRemove = FkShapeRemove;
+  g_r9ModelRemove = FkModelRemove; g_r9DescBuild = FkDescBuild; g_r9Has = FkHas; g_r9GetRes = FkGetRes; g_r9Release = FkRelease; g_r9Shell = FkShell; g_r9ShellLot = 0;
+  g_wrRef = FkWrRef; g_wrUnref = FkWrUnref; g_r9GridTest = 1;
+  memset(&g_wr, 0, sizeof g_wr);
+
+  // ---- the sidecar map ----
+  { char sl[512], line[1024]; WrMap m;
+    Chk(WrSlots(sl, sizeof sl, 4, 4, -256, 0) > 0 && !strncmp(sl, "0,0 0,0 0,0 1,0 0,0", 19), "wr map: slot regions for S = -256 (column 3 holds region 1)");
+    char sl2[512]; Chk(WrSlots(sl2, sizeof sl2, 4, 4, 256, 0) > 0 && !strncmp(sl2, "-1,0 0,0", 8), "wr map: a +256 shift puts region -1 in column 0 (floor division)");
+    const int n = WrMapFormat(line, sizeof line, "0123456789abcdef", -256, 0, 3, 4, 4, sl, "p:10:20");
+    Chk(n > 0 && WrMapParse(line, &m) == 1 && m.s0 == -256 && m.s1 == 0 && m.epoch == 3 && m.cols == 4 && m.rows == 4 && !strcmp(m.key, "0123456789abcdef")
+        && m.slotsN == (int)strlen(sl) && !strncmp(m.slots, sl, m.slotsN) && m.heldN == 7 && !strncmp(m.held, "p:10:20", 7), "wr map: line round trip");
+    char t[1024]; strcpy(t, line); char* p = strstr(t, "-256"); p[1] = '5'; Chk(WrMapParse(t, &m) == -2, "wr map: a changed value fails the hash");
+    strcpy(t, line); t[15] = '2'; Chk(WrMapParse(t, &m) == -1, "wr map: another version is refused");
+    Chk(WrMapParse("{\"atlasWindow\":1,\"hash\":\"00000000\"}", &m) < 0, "wr map: missing fields refused");
+    WrMapParse(line, &m); WrIn in;
+    Chk(WrPlan(&in, m, "fedcba9876543210") == -1 && !strcmp(g_wrWhy, "wr-sidecar-bad"), "wr plan: a map of another key is refused");
+    WrMap m2 = m; m2.s0 = -128; Chk(WrPlan(&in, m2, "0123456789abcdef") == -1 && !strcmp(g_wrWhy, "wr-shift-not-cells"), "wr plan: a shift of part of a cell is refused (R-8's limit)");
+    g_r7On = 0; Chk(WrPlan(&in, m, "0123456789abcdef") == -1 && !strcmp(g_wrWhy, "wr-needs-switches"), "wr plan: R-7 sites not in: refused"); }
+
+  // ---- the restore on the R-8 / R-9 fake world: a (content at x 256) restored by -256 must equal b (built at 0) ----
+  g_r9Pool = (BYTE*)TtZ(0x300 * 256); g_r9PoolN = 0; g_r9NFreed = 0; g_r9Removed = g_r9Added = 0;
+  BYTE* flags = (BYTE*)TtZ(0x1C0); RD(A32(flags) + 0x1B4) = 1;
+  TtFake a, b; memset(&a, 0, sizeof a); memset(&b, 0, sizeof b);
+  TtFakeBuild(a, 256); TtFakeBuild(b, 0);
+  RD(A32(a.owner) + 0x14) = A32(flags); RD(A32(a.td) + 0x34) = 10;
+  const int n = kFc * kFr;
+  for (int i = 0; i < n; i++) RD(RD(A32(a.vec) + 4 * i) + 0x70) = R9Alloc(0x20);
+  for (int i = 0; i < n; i++) { const DWORD s = RD(RD(A32(a.vec) + 4 * i) + 0x70), d = A32(a.desc) + 0x70 * i; RF(s + 0x10) = RF(d + 0x20); RF(s + 0x18) = RF(d + 0x28); }
+  // road network with room for the element lists (RN +0x30 spline list) beside the R-8 road records
+  BYTE* rn = (BYTE*)TtZ(0x200); memcpy(rn, a.rn, 0xD0);
+  BYTE* wm = (BYTE*)TtZ(0x200); memcpy(wm, a.wm, 0x60); RD(A32(wm) + 0x5C) = A32(rn);   // room for the pond vector WM+0x100
+  BYTE* rlist = (BYTE*)TtZ(16); BYTE* e1 = (BYTE*)TtZ(0x200); BYTE* e2 = (BYTE*)TtZ(0x200);
+  RF(A32(e1) + 0x30) = 100.0f; RF(A32(e1) + 0x34) = 40.0f;   // leaves the box after -256: held
+  RF(A32(e2) + 0x30) = 600.0f; RF(A32(e2) + 0x34) = 40.0f;   // kept, moves to 344
+  RD(A32(rlist)) = A32(e1); RD(A32(rlist) + 4) = A32(e2);
+  RD(A32(rn) + 0x30) = A32(rlist); RD(A32(rn) + 0x34) = A32(rlist) + 8; RD(A32(rn) + 0x38) = A32(rlist) + 16;
+  BYTE* rw = (BYTE*)TtZ(0x1000);
+  WrIn in; memset(&in, 0, sizeof in);
+  in.wm = A32(wm); in.rw = A32(rw); in.owner = A32(a.owner); in.realm = 0; in.rn = A32(rn);
+  in.box.x0 = 0.0f; in.box.x1 = 1024.0f; in.box.z0 = 0.0f; in.box.z1 = 1024.0f; in.S[0] = -256; in.S[1] = 0; in.epoch = 5;
+  BYTE pos0[kFc * kFr][0x50]; for (int i = 0; i < n; i++) memcpy(pos0[i], (void*)(DWORD_PTR)RD(A32(a.vec) + 4 * i), 0x50);
+  const DWORD vec0 = RD(A32(a.vec));
+  auto untouched = [&]() { bool u = RD(A32(a.vec)) == vec0 && RF(A32(e1) + 0x30) == 100.0f && RF(A32(e2) + 0x30) == 600.0f && g_ttShift[0] == 0 && g_shift[0] == 0;
+                           for (int i = 0; i < n; i++) u &= !memcmp(pos0[i], (void*)(DWORD_PTR)RD(A32(a.vec) + 4 * i), 0x50); return u; };
+  *(rw + 0x981) = 1;
+  Chk(WrRestore(in) == -1 && !strcmp(g_wrWhy, "wr-old-save-routing") && untouched(), "wr refuse: an old save that takes routing from the world file, nothing written");
+  *(rw + 0x981) = 0;
+  Chk(WrRestore(in) == -1 && !strcmp(g_wrWhy, "wr-road-out-of-box") && untouched() && RD(A32(rn) + 0x34) == A32(rlist) + 8, "wr refuse: a road leaving the box with InferredSlots=0, nothing written");
+  g_inferred = 1;
+  g_terrainSlide = 0; Chk(WrRestore(in) == -1 && !strcmp(g_wrWhy, "wr-r8") && untouched(), "wr refuse: R-8 off, nothing written"); g_terrainSlide = 1;
+  { WrIn odd = in; odd.S[0] = -224; Chk(WrRestore(odd) == -1 && !strcmp(g_wrWhy, "wr-r8") && untouched(), "wr refuse: a step that is not whole cells gets no R-8, refused before any write"); }
+  g_r9SrcMax = 1024; Chk(WrRestore(in) == -1 && !strcmp(g_wrWhy, "wr-strip") && untouched(), "wr refuse: no source for the entered strip (R-9), nothing written"); g_r9SrcMax = 2048;
+  g_r9NCalls = 0; g_r9Calls[0] = 0;
+  const int rr = WrRestore(in);
+  Chk(rr == 1 && g_wr.done && g_shift[0] == -256 && g_epoch == 5 && g_ttShift[0] == -256, "wr restore: PASS, window shift and epoch from the map, terrain shift -256");
+  Chk(!strcmp(g_r9Calls, "MRDBCSKAMRDBCSKAMRDBCSKAMRDBCSKA"), "wr restore: R-9 built the entered column EA's way (4 cells)");
+  bool cellsEq = true, descEq = true, shapesEq = true, modelsEq = true, keysEq = true;
+  for (int i = 0; i < n; i++) {
+    const DWORD ca = RD(A32(a.vec) + 4 * i), cb = RD(A32(b.vec) + 4 * i), da = A32(a.desc) + 0x70 * i, db = A32(b.desc) + 0x70 * i;
+    static const int kOff[] = { 4, 8, 0xC, 0x10, 0x14, 0x18, 0x40, 0x44, 0x48, 0x4C };
+    for (int k = 0; k < 10; k++) cellsEq &= RD(ca + kOff[k]) == RD(cb + kOff[k]);
+    cellsEq &= *(BYTE*)(DWORD_PTR)(ca + 0x50) == *(BYTE*)(DWORD_PTR)(cb + 0x50);
+    static const int kD[] = { 0, 4, 8, 0xC, 0x10, 0x14, 0x20, 0x24, 0x28 };
+    for (int k = 0; k < 9; k++) descEq &= RD(da + kD[k]) == RD(db + kD[k]);
+    shapesEq &= RF(RD(da + 0x38) + 0x10) == RF(RD(db + 0x38) + 0x10) && RF(RD(ca + 0x70) + 0x10) == RF(RD(db + 0x38) + 0x10) && RF(RD(ca + 0x70) + 0x18) == RF(RD(db + 0x38) + 0x18);
+    modelsEq &= RF(RD(ca + 0x6C) + 0xB0) == RF(RD(cb + 0x6C) + 0xB0) && RF(RD(ca + 0x6C) + 0xB8) == RF(RD(cb + 0x6C) + 0xB8);
+    int sx, sz; R7Src(ca, &sx, &sz); keysEq &= sx == (int)RD(cb + 4) + 256 && sz == (int)RD(cb + 8);
+  }
+  Chk(cellsEq, "wr restore: every cell's x, z, size, centre, rect and flag byte equal the world built at the shifted origin");
+  Chk(descEq, "wr restore: every descriptor position and frame equal the world built at the shifted origin");
+  Chk(shapesEq, "wr restore: every cell physics shape (kept and rebuilt) at its descriptor's place in the shifted world");
+  Chk(modelsEq, "wr restore: every cell scene model translation equals the shifted world");
+  Chk(keysEq, "wr restore: R-7 source keys are the world-file places (entered cells: source x 1024)");
+  { bool tm = true, bl = true;   // type map and blend tables rotated as in the shifted world (content moved, margins wrapped)
+    for (int k = 0; k < 256 * 256; k++) { const int x = 4 * (k % 256); if (x < 512) tm &= RD(A32(a.tIdx) + 4 * k) == RD(A32(b.tIdx) + 4 * k) && a.tUni[k] == b.tUni[k]; }
+    for (int k = 0; k < 64 * 64; k++) { const int x = 16 * (k % 64); if (x < 512) bl &= RD(A32(a.lay0) + 4 * k) == RD(A32(b.lay0) + 4 * k) && RD(A32(a.lay1) + 4 * k) == RD(A32(b.lay1) + 4 * k); }
+    Chk(tm && bl, "wr restore: type map and blend layers equal the shifted world on the kept content"); }
+  Chk(RF(A32(e2) + 0x30) == 344.0f && RF(A32(e2) + 0x10) == 344.0f && RF(A32(e1) + 0x30) == 100.0f, "wr restore: the kept road moved (and its recompute ran), the held one did not");
+  Chk(RD(A32(rn) + 0x34) == A32(rlist) + 4 && RD(A32(rlist)) == A32(e2) && g_wr.nHeld == 1 && g_wr.held[0].kind == 'r' && g_wr.held[0].x == 100 && g_wr.held[0].p == A32(e1),
+      "wr rule 4: the road leaving the box is out of its list and held (x 100, origin frame)");
+  { char why[96]; Chk(WrScan(why, sizeof why) == 0, "wr H2: the vacated-range scan passes after the restore");
+    const DWORD c = RD(A32(a.vec) + 4 * 5); RD(c + 4) += 256; Chk(WrScan(why, sizeof why) == 1 && !strncmp(why, "cell slot 5", 11), "wr H2: a cell off its slot fails the scan"); RD(c + 4) -= 256;
+    RD(A32(rn) + 0x34) = A32(rlist) + 8; RD(A32(rlist) + 4) = A32(e1); Chk(WrScan(why, sizeof why) >= 1, "wr H2: a held road back in a list fails the scan"); RD(A32(rn) + 0x34) = A32(rlist) + 4; }
+  { R9Cell c[2]; memset(c, 0, sizeof c); c[0].sx = 1024; c[1].sx = 0;
+    Chk(!WrHeldEnters(c, 1, 4) && WrHeldEnters(c, 2, 4), "wr rule 4: R-9 sees a held road in an entered source (r9-held-content), not elsewhere"); }
+  // ponds at H1b: the pond hook after a restore
+  { BYTE* pd = (BYTE*)TtZ(0x600); const DWORD p = A32(pd);
+    RF(p + 0x230) = 300.0f; RF(p + 0x234) = 40.0f; RF(p + 0x524) = 280.0f; RD(p + 0x21C) = 280; RD(p + 0x224) = 320;
+    const LONG sh0 = g_wrPondsShifted;
+    Chk(WrPondLoaded(p) == 1 && RF(p + 0x230) == 44.0f && RF(p + 0x524) == 24.0f && (int)RD(p + 0x21C) == 24 && (int)RD(p + 0x224) == 64 && g_wrPondsShifted == sh0 + 1,
+        "wr H1b: a pond in the box moves by S (seed, lookup rect, int rect)");
+    RF(p + 0x230) = 100.0f; g_wrFkRefs = g_wrFkUnrefs = 0;
+    Chk(WrPondLoaded(p) == 0 && g_wrFkRefs == 1 && g_wrFkUnrefs == 1 && g_wr.nHeld == 2 && g_wr.held[1].kind == 'p' && g_wr.held[1].x == 100, "wr H1b: a pond leaving the box is not instantiated (EA's AddRef / Release) and held");
+    g_wrPondCallee = A32((void*)FkPondLoad); DWORD edi = 0;
+    Chk(WrFkPondCall(p, 300, 40, 1, &edi) == 1 && edi == p && RF(p + 0x230) == 44.0f, "wr H1b thunk: a kept pond: true, edi kept");
+    Chk(WrFkPondCall(p, 100, 40, 1, &edi) == 0 && edi == 0, "wr H1b thunk: a dropped pond: false and edi 0 (EA frees nothing, stores nothing)");
+    const LONG sh1 = g_wrPondsShifted;
+    Chk(WrFkPondCall(p, 300, 40, 0, &edi) == 0 && edi == p && g_wrPondsShifted == sh1, "wr H1b thunk: EA's failed load passes through untouched");
+    g_wrPondCallee = sPond; g_wr.nHeld = 1; _aligned_free(pd); }
+  { char t[64]; Chk(WrHeldText(t, sizeof t) > 0 && !strcmp(t, "r:100:40"), "wr map: the held list as written to the sidecar"); }
+  // world quit: the held road goes back into its list (EA's teardown frees it)
+  WrQuit();
+  Chk(RD(A32(rn) + 0x34) == A32(rlist) + 8 && RD(A32(rlist) + 4) == A32(e1) && !g_wr.done && !g_wr.nHeld, "wr quit: the held road is back in its list");
+  R9Free(); R7Reset("self-check");
+  g_ttShift[0] = g_ttShift[1] = 0; g_ttActive = 0; memset(&g_tt, 0, sizeof g_tt); g_shift[0] = g_shift[1] = 0; g_epoch = 0;
+
+  // ---- the live slide's paths with r.load = 0 ----
+  { TtFake c; memset(&c, 0, sizeof c); TtFakeBuild(c, 256); const Win w = { 0.0f, 1024.0f, 0.0f, 1024.0f };
+    g_wrLoading = 0; Chk(TtGateW(c, -256, 0, w, NULL, 0, NULL, 0, false) == -1 && !strcmp(g_ttWhy, "r8-needs-gridkeys"), "wr live: R-8 still needs G in a live slide");
+    g_wrLoading = 1; Chk(TtGateW(c, -256, 0, w, NULL, 0, NULL, 0, false) == 0 && g_ttActive, "wr live: only the load-time run takes R-8 without G"); g_wrLoading = 0;
+    g_ttActive = 0; memset(&g_tt, 0, sizeof g_tt); TtFakeFree(c); }
+  { g_beforeL = FkWrBefore; g_afterL = FkWrAfter; g_wrFkBefore = g_wrFkAfter = 0;
+    ResetRun(); g_r.nDirs = 1; Chk(Slice(0) == 1 && g_wrFkBefore == 1 && g_wrFkAfter == 1, "wr live: a live run calls the camera hooks around L");
+    ResetRun(); g_r.nDirs = 1; g_r.load = 1; Chk(Slice(0) == 1 && g_wrFkBefore == 1 && g_wrFkAfter == 1, "wr load: the load-time run calls no camera hook");
+    ResetRun(); g_beforeL = sBl; g_afterL = sAl; }
+  { BYTE nb[5]; WrPatchBytes(nb, kWrSite[0].b, 0xC6D16E, 0x10001000); Chk(nb[0] == 0x68 && *(DWORD*)(nb + 1) == 0x10001000, "wr site H1: the push gets the thunk address");
+    WrPatchBytes(nb, kWrSite[1].b, 0xC6AFCD, 0x10001000); Chk(nb[0] == 0xE8 && *(DWORD*)(nb + 1) == 0x10001000 - 0xC6AFD2, "wr site H1b: the call gets rel32 to the thunk");
+    Chk(*(const DWORD*)(kWrSite[1].b + 1) + 0xC6AFD2 == 0xB63340 && *(const DWORD*)(kWrSite[2].b + 1) + 0xC6D3E9 == 0x78F2B0 && *(const DWORD*)(kWrSite[0].b + 1) == 0xC622D0,
+        "wr sites: the bytes checked name EA's callees (pond load, world event, world init)"); }
+
+  TtFakeFree(a); TtFakeFree(b); _aligned_free(flags); _aligned_free(g_r9Pool); g_r9Pool = NULL; _aligned_free(rn); _aligned_free(wm); _aligned_free(rlist); _aligned_free(e1); _aligned_free(e2); _aligned_free(rw);
+  memset(&g_wr, 0, sizeof g_wr); g_wrLoads = g_wrRestored = g_wrPlain = g_wrRefused = g_wrFailed = g_wrPondsShifted = g_wrPondsDropped = g_wrRoadsHeld = g_wrRoadsBack = g_wrScans = g_wrScanBad = 0;
+  g_r9Gates = g_r9Ready = g_r9Refused = g_r9Built = g_r9Undone = 0; g_r9GridTest = 0; g_r9Shell = sShell;
+  g_stripBuild = sSb; g_terrainSlide = sTs; g_r9ShapeOk = sOk; g_inferred = sInf; g_quiet = sq; g_wrOn = sOn; g_r7On = sR7;
+  g_modelWrite = sMw; g_elemFix = sEf; g_wrRef = EaWrRef; g_wrUnref = EaWrUnref;
+}

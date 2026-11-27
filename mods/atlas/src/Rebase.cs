@@ -17,6 +17,8 @@
 //   "rebase striphash x0 z0 x1 z1 ox oz" R-9 reference half of the live comparison (docs/022 §8.8.16): hashes of the
 //                         terrain structures of the cells in [x0, x1) x [z0, z1) of the loaded world, positions minus
 //                         (ox, oz); read-only. The window world's half is "rebase slidecheck" with StripBuild=1.
+//   "rebase restoreplant dx dz" TEST ONLY (WindowRestore=1, StripProve=1, docs/022 §8.8.18): the next save writes shift
+//                         (dx, dz) to both sidecars, so its reload runs the window restore; this session is not moved.
 // The native half (native/atlas/rebase.cpp) owns the gate and every native pass.
 //
 // Rd, the lag shim (§8.5): script-held positions move after the native passes, in this same task, before it yields.
@@ -67,6 +69,8 @@ namespace Atlas
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int WindowCheck(string key);
         // R-9: hashes of the terrain structures of the cells in [x0, x1) x [z0, z1), positions minus (ox, oz); cells hashed, < 0 refused
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int StripHash(int x0, int z0, int x1, int z1, int ox, int oz);
+        // window restore test plant: 0 set, < 0 refused
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int WindowPlant(int dx, int dz);
     }
 
     public class RebaseTask : Task
@@ -194,6 +198,11 @@ namespace Atlas
                 for (int i = 0; i < 6; i++) if (!int.TryParse(w[2 + i], out h6[i])) return Refuse("command (use: rebase striphash x0 z0 x1 z1 ox oz)");
                 int c = RebaseNative.StripHash(h6[0], h6[1], h6[2], h6[3], h6[4], h6[5]);
                 return Said("RESULT CHECKED rebase striphash: " + (c >= 0 ? c + " cells hashed" : "refused " + c) + "; nothing written");
+            }
+            if (w.Length == 4 && w[0] == "rebase" && w[1] == "restoreplant" && int.TryParse(w[2], out ex) && int.TryParse(w[3], out ez))
+            {
+                int c = RebaseNative.WindowPlant(ex, ez);
+                return c == 0 ? Said("RESULT CHECKED rebase restoreplant: the next save writes shift (" + ex + ", " + ez + ")") : Refuse("restoreplant (" + c + ": needs WindowRestore=1, StripProve=1, whole 256 m cells)");
             }
             if (w.Length == 5 && w[0] == "rebase" && w[1] == "hhwatch" && int.TryParse(w[2], out en) && int.TryParse(w[3], out ex) && int.TryParse(w[4], out ez)) return Said(HhWatch(Math.Max(1, Math.Min(en, 100000)), ex, ez));
             bool slide = w.Length == 4 && w[1] == "slide";

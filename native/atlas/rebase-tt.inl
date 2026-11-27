@@ -217,6 +217,7 @@ static int TtShape(DWORD owner, DWORD wm, DWORD G, const Win& win, const Item* P
       }
     }
   }
+  if (!G && g_wrLoading) return 0;   // window restore at load: G is built after the load from the moved inputs (0xC6D33A)
   if (!G) TT_NO("r8-needs-gridkeys");
   t.G = G; t.gw = (int)RD(G + 4); t.gh = (int)RD(G + 8);
   if (t.gw <= 0 || t.gh <= 0 || (int)RD(G + 0xC) != t.gw * t.gh || TtVecN(G + 0x1C, 2) != t.gw * t.gh) TT_NO("r8-g-shape");

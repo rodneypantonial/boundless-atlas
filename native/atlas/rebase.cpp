@@ -98,7 +98,7 @@
 #include "atlas_icall.h"
 #include <malloc.h>
 
-#define RB_VERSION 9
+#define RB_VERSION 10   // 10: window restore at load (rebase-wr.inl, [Rebase] WindowRestore)
 extern const int g_verRb = RB_VERSION;  // atlas.cpp start line
 typedef unsigned __int64 u64;
 typedef void* P;
@@ -147,6 +147,7 @@ struct Item { DWORD p, a; u64 id; BYTE holder; DWORD ox, oz; };
 struct SlotRef { DWORD addr; BYTE axis, isInt; WORD off; };  // axis 0 = x, 1 = z; off = field offset for the log
 static int g_ttActive;      // R-8 (rebase-tt.inl): terrain tables move this run (TerrainSlide=1, whole-cell step)
 static int g_ttShift[2];    // metres the terrain tables stand shifted (site H subtracts it); 0 at world load
+static int g_wrLoading;     // window restore (rebase-wr.inl): the load-time run is in progress (G is built after load, not moved)
 bool AtlasPaintPagerHolds(const void* blendMap);   // paintpager.cpp: the pager has entries of this map paged
 static int g_uhScene;       // UH-5 (rebase-uh.inl, [Rebase] SceneMaps): SceneModelArray models are left out of V
 // slots of an item; [0] and [1] are its key point (x, z) for the window test
@@ -475,6 +476,19 @@ static int EnumRoads(DWORD rn, Item* out, int cap) {
 }
 // T: ponds, WM+0x100 / +0x104 vector of pond pointers (0xC6AFE6) [verified]; per pond its lookup's node vector
 // (lookup G = pond+0x480, nodes G+0x5C / +0x60, 0x28 bytes, rect +0x00..+0x0C) [inferred world space, 0xB611B0].
+// one pond and its lookup nodes from out[n]; the new count, or < 0 (also the window restore's pond load, rebase-wr.inl)
+static int PondItems(DWORD pd, DWORD idx, Item* out, int cap, int n) {
+  if (out) { if (n >= cap) return -3; out[n].p = pd; out[n].a = 0; out[n].id = idx; out[n].holder = H_POND; }
+  n++;
+  DWORD nb = RD(pd + 0x480 + 0x5C), ne = RD(pd + 0x480 + 0x60);
+  if (!nb || !g_inferred) return n;  // lookup nodes [inferred]: only with InferredSlots=1
+  if (ne < nb || (ne - nb) % 0x28 || (ne - nb) / 0x28 > 100000) return -1;
+  for (DWORD k = nb; k < ne; k += 0x28) {
+    if (out) { if (n >= cap) return -3; out[n].p = k; out[n].a = 0; out[n].id = (u64)idx << 32 | (k - nb) / 0x28; out[n].holder = H_PNODE; }
+    n++;
+  }
+  return n;
+}
 static int EnumPonds(DWORD wm, Item* out, int cap) {
   if (!wm) return 0;
   DWORD b = RD(wm + 0x100), e = RD(wm + 0x104);
@@ -483,15 +497,8 @@ static int EnumPonds(DWORD wm, Item* out, int cap) {
   int n = 0;
   for (DWORD q = b; q < e; q += 4) {
     DWORD pd = RD(q); if (!pd) continue;
-    if (out) { if (n >= cap) return -3; out[n].p = pd; out[n].a = 0; out[n].id = (q - b) / 4; out[n].holder = H_POND; }
-    n++;
-    DWORD nb = RD(pd + 0x480 + 0x5C), ne = RD(pd + 0x480 + 0x60);
-    if (!nb || !g_inferred) continue;  // lookup nodes [inferred]: only with InferredSlots=1
-    if (ne < nb || (ne - nb) % 0x28 || (ne - nb) / 0x28 > 100000) return -1;
-    for (DWORD k = nb; k < ne; k += 0x28) {
-      if (out) { if (n >= cap) return -3; out[n].p = k; out[n].a = 0; out[n].id = (u64)((q - b) / 4) << 32 | (k - nb) / 0x28; out[n].holder = H_PNODE; }
-      n++;
-    }
+    n = PondItems(pd, (q - b) / 4, out, cap, n);
+    if (n < 0) return n;
   }
   return n;
 }
@@ -549,7 +556,7 @@ static const char* const kUnmapped[] = {
   "FrameDatabase queued frames (positions of streamed models)",
   "unparented effects and Swarm particles",
   "scene maps SceneObjectLocationMap, regional fog map, lot scene node map",
-  "window restore at load (R-1: the shift is saved beside the save and checked; a load of a shifted save is marked damaged, the compose at 0xC6CF80 only resets)",
+  "window restore at load (R-1, G-606: built behind [Rebase] WindowRestore, design A at 0xC6D16E / 0xC6AFCD / 0xC6D3E4; stays listed until the live restore comparison passes; without it a load of a shifted save is marked damaged)",
   "water grid payload trees and the G maps with GridKeys=0 (shorelineMap / blockedNodeMap keys move only with [Rebase] GridKeys=1)",
   // P3: R-3 (seam compaction and the bounds scan) and R-6 (WM+0x46 pending refused live, a rebuilt graph drops the
   // stash) are mapped in rebase-p3.inl; Edit Town is refused by the script half
@@ -580,6 +587,7 @@ struct RunState {
   // P3: seam compaction (one-way), bounds scan before / after, records restored; G re-key per direction; T5 hashes
   int seamRecs, seamRefs, seamBad0, seamBad, seamAlias, seamBack; DWORD G; int gridDone[2], gridShore, gridBlocked; volatile LONG rbDone, rbOk, rbFault;
   int stripStep, stripOk;   // R-9: the strip step after Verify is the job of the next Drive (main thread only)
+  int load;                 // window restore at load (rebase-wr.inl): world-file holders only; no effects, fog or camera hooks
 };
 static RunState g_r;
 static bool CamFixed(int holder, DWORD off) { return g_r.oneWay && holder == H_CAM && (off == 0x840 || off == 0x850); }
@@ -664,7 +672,7 @@ static int Slice(double budgetMs) {
       bool mirror = Atomic(p) && r.lastAtomic == p;
       if (!mirror && worked && budgetMs > 0 && g_now() - t0 >= budgetMs) return 0;
       if (Atomic(p) && worked && !mirror && budgetMs > 0) return 0;  // budget 0 = one stall, no slices
-      if (p == PS_L && r.dir == 0 && r.cursor == 0 && g_beforeL) g_beforeL();
+      if (p == PS_L && r.dir == 0 && r.cursor == 0 && g_beforeL && !r.load) g_beforeL();
       double ps = g_now();
       r.wrote = 1;
       if (r.cursor == 0) Log("pass %s start dir %d step (%g, %g): %d items", kPass[p].tag, r.dir, dx, dz, p == PS_RT ? 1 : r.n[p]);
@@ -681,7 +689,7 @@ static int Slice(double budgetMs) {
       }
       else {
         Item* it = r.items[p]; int n = r.n[p], k = 0;
-        if (p == PS_V && r.cursor == 0 && UhFxApply(r.win[r.dir], dx, dz, r.dir, r.oneWay) < 0) { r.abortWhy = "uh6-effects-shape"; Log("ERROR pass V dir %d: effect lists of unexpected shape", r.dir); return 0; }
+        if (p == PS_V && r.cursor == 0 && !r.load && UhFxApply(r.win[r.dir], dx, dz, r.dir, r.oneWay) < 0) { r.abortWhy = "uh6-effects-shape"; Log("ERROR pass V dir %d: effect lists of unexpected shape", r.dir); return 0; }
         g_modelWin = r.win[0]; g_modelBack = r.nDirs == 2 && r.dir == 1;
         while (r.cursor < n) {
           const Item& x = it[r.cursor];
@@ -698,7 +706,7 @@ static int Slice(double budgetMs) {
               r.dir, dx, dz, g_tt.cols * g_tt.rows, g_tt.nModel, g_tt.nRecs, g_tt.tStride * g_tt.tRows, g_tt.nLay, g_ttShift[0], g_ttShift[1]);
         }
         if (p == PS_T && r.cursor >= n) RoadsDirty(r.rn);
-        if (p == PS_V && r.cursor >= n && g_uhScene) {   // UH-5: regional fog records, re-walked here (main-thread map)
+        if (p == PS_V && r.cursor >= n && g_uhScene && !r.load) {   // UH-5: regional fog records, re-walked here (main-thread map)
           int f = UhFogShift(RD(kUhSomPP), dx, dz);
           if (f < 0) { r.abortWhy = f == -2 ? "uh5-fog-binade" : "uh5-fog-shape"; Log("ERROR pass V dir %d: fog map %s", r.dir, r.abortWhy); return 0; }
           g_uhFog += f; if (r.dir == 0) Log("UH-5 dir %d: fog records shifted %d", r.dir, f);
@@ -715,7 +723,7 @@ static int Slice(double budgetMs) {
       if (Atomic(p)) r.lastAtomic = p;
       if (r.cursor < (p == PS_RT ? 1 : r.n[p])) return 0;
       Log("pass %s done dir %d: items %d, shifted %d, %.2f ms, slices %d", kPass[p].tag, r.dir, st.items, st.shifted, st.ms, st.slices);
-      if (p == PS_L && r.dir == r.nDirs - 1 && g_afterL) g_afterL();
+      if (p == PS_L && r.dir == r.nDirs - 1 && g_afterL && !r.load) g_afterL();
       r.cursor = 0; r.step++;
     }
     if (r.step >= PS_N) { r.step = 0; r.dir++; }
@@ -930,6 +938,7 @@ static void Chk(bool ok, const char* what) { g_checks++; if (!ok) { g_fails++; L
 #include "rebase-strip-check.inl"
 #include "rebase-strip-grid-check.inl"
 #include "rebase-uh-check.inl"
+static void SelfCheckWr();   // rebase-wr-check.inl (included with rebase-wr.inl before Session)
 static double g_fakeT;
 static double FakeNow() { return g_fakeT += 0.01; }   // 0.01 ms per read
 static int g_fakeReinserts, g_fakeLotMoves, g_fakeLocks;
@@ -1210,6 +1219,7 @@ static bool SelfCheck() {
     SelfCheckR9();
     SelfCheckR9Grid();
     SelfCheckUh();
+    SelfCheckWr();
     g_seamTaken = c0; g_seamRestored = c1; g_seamDropped = c2; g_seamUndone = c3; }
 
   free(objItems); free(shItems); free(lItems); free(g_snap); g_snap = NULL; g_capSnap = 0;
@@ -1754,6 +1764,7 @@ static const char* Workers(int* code) {
 // sim thread, one poll per tick, so a running job can finish.
 static LONG g_runs;
 static Item* g_items[6]; // O, P, L, V, T, M lists of the current run
+static void WrQuit();   // rebase-wr.inl: held roads back into EA's lists, counters
 static int DrainImpl(int op) {
   if (op == 2) {
     DrainImpl(0);
@@ -1769,6 +1780,7 @@ static int DrainImpl(int op) {
     R9DbDrop("world quit");
     TtReset("world quit");
     UhFrameClear("world quit"); UhCounters("world quit");
+    WrQuit();
     return live;
   }
   if (!op) {
@@ -1799,6 +1811,9 @@ static void FreeRun() {
   memset(&g_r, 0, sizeof g_r);
   UhFree();
 }
+
+#include "rebase-wr.inl"
+#include "rebase-wr-check.inl"
 
 // 1 pass, 0 fail, < 0 refused (nothing written), -99 fault (world may be damaged)
 // oneWay: 0 identity or round trip, 1 slide, 2 slide dry run (stops after the precheck)
@@ -2117,6 +2132,8 @@ static int __cdecl IcStripHash(int x0, int z0, int x1, int z1, int ox, int oz) {
   Log("R-9 striphash [%d, %d) x [%d, %d) minus (%d, %d): %d", x0, x1, z0, z1, ox, oz, r);
   return r;
 }
+// window restore, test only (WindowRestore=1 and StripProve=1): the next window save writes this shift (rebase-wr.inl)
+static int __cdecl IcWindowPlant(int dx, int dz) { int r = -9; __try { r = WrPlant(dx, dz); } __except (OurFault(GetExceptionInformation()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) { r = -99; } return r; }
 static int __cdecl IcWindowCheck(const void* key) { char k[32]; Str(key, k, sizeof k); int r = 9; __try { r = WindowCheckImpl(k); } __except (OurFault(GetExceptionInformation()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) { r = -99; } return r; }
 
 // camera: read again right before L of direction 0, compared right after L of the last direction, both in one slice
@@ -2181,13 +2198,15 @@ static DWORD WINAPI Boot(LPVOID) {
     R9Start();
     R7Install();
     UhBoot(ini, Readable);
+    WrBoot(ini);
   }
   static const AtlasIcall kIcs[] = {
     { "Atlas.RebaseNative::Version", (const void*)IcVersion }, { "Atlas.RebaseNative::Log", (const void*)IcLog },
     { "Atlas.RebaseNative::Drain", (const void*)IcDrain }, { "Atlas.RebaseNative::Run", (const void*)IcRun },
     { "Atlas.RebaseNative::Damaged", (const void*)IcDamaged }, { "Atlas.RebaseNative::Slide", (const void*)IcSlide },
     { "Atlas.RebaseNative::Window", (const void*)IcWindow }, { "Atlas.RebaseNative::WindowSave", (const void*)IcWindowSave },
-    { "Atlas.RebaseNative::WindowCheck", (const void*)IcWindowCheck }, { "Atlas.RebaseNative::StripHash", (const void*)IcStripHash } };
+    { "Atlas.RebaseNative::WindowCheck", (const void*)IcWindowCheck }, { "Atlas.RebaseNative::StripHash", (const void*)IcStripHash },
+    { "Atlas.RebaseNative::WindowPlant", (const void*)IcWindowPlant } };
   const int nIc = (int)(sizeof kIcs / sizeof kIcs[0]);
   if (!AtlasIcallsAdd(kIcGroupRebase, "rebase", kIcs, nIc)) { Log("SKIP internal calls not registered"); return 0; }
   g_enabled = 1;
