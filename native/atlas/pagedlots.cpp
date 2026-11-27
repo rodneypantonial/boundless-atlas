@@ -51,6 +51,7 @@ static void Log(const char* fmt, ...) {
 
 // ---- page format: pagecore.h (shared with the 64-bit store plugin, native/atlas-oop; docs/025 §3.3) ----
 #include "pagecore.h"
+#include "worldlots.h" // the lots of EA's world tree (one walk for every file)
 // region store client (oop.cpp, docs/025): all answer "no change" while [PagedLots] Oop=0
 void AtlasOopVerifySubmit(u64 lot, DWORD gen, const wchar_t* page, const PageHeader* h);
 int AtlasOopPageGate(u64 lot, DWORD gen);
@@ -248,33 +249,11 @@ static void Str(const void* ms, char* out, size_t cap) {
 
 static DWORD World() { return Readable(kWorldMgrPP, 4) ? RD(kWorldMgrPP) : 0; }
 
-// EA's world list WM+0x9C..+0xA0 is a tree, not a list of lots [verified 1.67]: the factory 0xC64420 builds type 1 (lot,
-// vtable 0x1065268, "Lot/ObjMgr - Lot") and type 2 (layer, vtable 0x10641B0, "Lot/ObjMgr - Layer"); a layer's children are
-// the pointer vector +0xA0..+0xA4 (child count 0xAA93C0, child i 0xAA9190), and EA's own lot list rebuild 0xC68680 walks
-// every top node through 0xC66700: type 1 = a lot, else recurse into the children. Sunset Valley's 32 top nodes are all
-// layers (2026-11-27 diag: their ids are no lot's). Collects every type-1 lot under [b, e); returns how many (<= cap).
-static const DWORD kLayerVtable = 0x010641B0;
-static int CollectLots(DWORD b, DWORD e, DWORD* out, int cap, int* layers, int depth = 0) {
-  if (!b || e < b || (e - b) > 0x40000 || depth > 16 || !Readable(b, e - b)) return 0;
-  int n = 0;
-  for (DWORD p = b; p < e && n < cap; p += 4) {
-    DWORD node = RD(p);
-    if (!node || !Readable(node, 4)) continue;
-    if (RD(node) == kLotVtable) { if (Readable(node, 0x3C0)) out[n++] = node; }
-    else if (RD(node) == kLayerVtable && Readable(node, 0xB8)) {
-      if (layers) (*layers)++;
-      n += CollectLots(RD(node + 0xA0), RD(node + 0xA4), out + n, cap - n, layers, depth + 1);
-    }
-  }
-  return n;
-}
-static const int kMaxLots = 4096;
-
-// A lot of the world tree by id; not found = refused.
+// The lots of the world tree (worldlots.h: lots sit under layer nodes, EA walk 0xC66700). Not found = refused.
 static DWORD FindLotIn(DWORD b, DWORD e, u64 id) {
-  static DWORD lots[kMaxLots]; // sim thread only, like every caller
-  int n = CollectLots(b, e, lots, kMaxLots, NULL);
-  for (int i = 0; i < n; i++) if (RD(lots[i] + 0x48) == (DWORD)id && RD(lots[i] + 0x4C) == (DWORD)(id >> 32)) return lots[i];
+  static DWORD lots[kAtlasMaxLots]; // sim thread only, like every caller
+  const int n = AtlasCollectLots(b, e, kLotVtable, lots, kAtlasMaxLots, NULL, NULL);
+  for (int i = 0; i < n && i < kAtlasMaxLots; i++) if (RD(lots[i] + 0x48) == (DWORD)id && RD(lots[i] + 0x4C) == (DWORD)(id >> 32)) return lots[i];
   return 0;
 }
 static DWORD FindLot(u64 id) {
@@ -283,23 +262,15 @@ static DWORD FindLot(u64 id) {
   return FindLotIn(RD(wm + 0x9C), RD(wm + 0xA0), id);
 }
 
-// self-check: a fake tree (top lot, layer with a lot and a nested layer with a lot, an unknown node, an empty layer)
+// self-check: the shared tree walk, and the id match on a lot under a layer (full 64-bit id)
 static bool LotTreeCheck() {
-  static __declspec(align(16)) BYTE mem[6][0x400]; memset(mem, 0, sizeof mem);
-  DWORD lotA = (DWORD)(DWORD_PTR)mem[0], lotB = (DWORD)(DWORD_PTR)mem[1], lotC = (DWORD)(DWORD_PTR)mem[2];
-  DWORD lay1 = (DWORD)(DWORD_PTR)mem[3], lay2 = (DWORD)(DWORD_PTR)mem[4], other = (DWORD)(DWORD_PTR)mem[5];
-  static DWORD top[4], kids1[2], kids2[1];
-  RD(lotA) = RD(lotB) = RD(lotC) = kLotVtable; RD(lay1) = RD(lay2) = kLayerVtable; RD(other) = 0x01079D68;
-  RD(lotA + 0x48) = 0xA; RD(lotB + 0x48) = 0xB; RD(lotC + 0x48) = 0xC; RD(lotC + 0x4C) = 0x6C11001C;
-  kids2[0] = lotC; kids1[0] = lotB; kids1[1] = lay2;
-  RD(lay1 + 0xA0) = (DWORD)(DWORD_PTR)kids1; RD(lay1 + 0xA4) = (DWORD)(DWORD_PTR)(kids1 + 2);
-  RD(lay2 + 0xA0) = (DWORD)(DWORD_PTR)kids2; RD(lay2 + 0xA4) = (DWORD)(DWORD_PTR)(kids2 + 1);
-  top[0] = lay1; top[1] = lotA; top[2] = other; top[3] = 0;
+  static __declspec(align(16)) BYTE mem[2][0x400]; memset(mem, 0, sizeof mem);
+  const DWORD lot = (DWORD)(DWORD_PTR)mem[0], lay = (DWORD)(DWORD_PTR)mem[1];
+  static DWORD top[1], kids[1];
+  RD(lot) = kLotVtable; RD(lot + 0x48) = 0xC; RD(lot + 0x4C) = 0x6C11001C; RD(lay) = kAtlasLayerVtable;
+  kids[0] = lot; top[0] = lay; RD(lay + 0xA0) = (DWORD)(DWORD_PTR)kids; RD(lay + 0xA4) = (DWORD)(DWORD_PTR)(kids + 1);
   const DWORD b = (DWORD)(DWORD_PTR)top, e = b + sizeof top;
-  DWORD got[8]; int layers = 0;
-  const int n = CollectLots(b, e, got, 8, &layers);
-  return n == 3 && layers == 2 && FindLotIn(b, e, 0xA) == lotA && FindLotIn(b, e, 0xB) == lotB
-      && FindLotIn(b, e, 0x6C11001C0000000Cull) == lotC && FindLotIn(b, e, 0xC) == 0 && FindLotIn(b, e, 0xD) == 0;
+  return AtlasLotTreeCheck() && FindLotIn(b, e, 0x6C11001C0000000Cull) == lot && FindLotIn(b, e, 0xC) == 0 && FindLotIn(b, e, 0xD) == 0;
 }
 
 static int LotObjects(DWORD lot, DWORD* begin) {
@@ -714,10 +685,10 @@ static int Inspect() {
   const char* busy = Busy();
   if (busy) { Log("p1 inspect: %s, set not probed", busy); return 1; }
   DWORD b = RD(wm + 0x9C), e = RD(wm + 0xA0);
-  static DWORD all[kMaxLots];
+  static DWORD all[kAtlasMaxLots];
   int layerNodes = 0, hooked = 0, groups = 0, layers = 0;
-  const int nodes = (int)((e - b) / 4), lots = CollectLots(b, e, all, kMaxLots, &layerNodes);
-  for (int i = 0; i < lots; i++) {
+  const int nodes = (int)((e - b) / 4), lots = AtlasCollectLots(b, e, kLotVtable, all, kAtlasMaxLots, &layerNodes, NULL);
+  for (int i = 0; i < lots && i < kAtlasMaxLots; i++) {
     DWORD lot = all[i];
     groups += RB(lot + 0x75); layers += RD(lot + 0x2D0) != 0;
     if ((VT(lot, 0x24) != aLotLoad && VT(lot, 0x24) != (DWORD)(DWORD_PTR)BornThunk) || VT(lot, 0x28) != aLotSave) hooked++;
