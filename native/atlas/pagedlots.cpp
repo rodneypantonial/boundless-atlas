@@ -678,6 +678,11 @@ static int Inspect() {
     if (lot && RD(lot) != kLotVtable) { // the other node kinds by vtable: says where the plain lots went when none match
       int k = 0; while (k < nVt && vts[k] != RD(lot)) k++;
       if (k < nVt) vtN[k]++; else if (nVt < 4) { vts[nVt] = RD(lot); vtN[nVt++] = 1; }
+      // 0x10641B0 is EA's type-2 node ("Lot/ObjMgr - Layer", 0xB8 bytes, ctor 0xAA9370; type 1 = 0x1065268 "Lot/ObjMgr -
+      // Lot", 0x4C0 bytes), both built by 0xC64420 on the shared base 0xC71980 (+0x14/+0x18 objects, +0x48 id, +0x75):
+      // whether these carry the lot ids the script half asks for decides the lookup fix [diag, docs/020]
+      if (Readable(lot, 0xB8)) Log("p1 inspect: node 0x%08X vtable 0x%08X id 0x%08X%08X objects %d, +0x75 %d", lot, RD(lot), RD(lot + 0x4C), RD(lot + 0x48),
+                                   Readable(lot, 0x1C) && RD(lot + 0x18) >= RD(lot + 0x14) ? (int)((RD(lot + 0x18) - RD(lot + 0x14)) / 4) : -1, RB(lot + 0x75));
     }
     if (!lot || RD(lot) != kLotVtable) continue;
     lots++; groups += RB(lot + 0x75); layers += RD(lot + 0x2D0) != 0;
