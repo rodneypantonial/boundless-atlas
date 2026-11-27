@@ -170,4 +170,24 @@ namespace Atlas
 
         public static void Say(string line) { if (Has(kLog)) { try { Log(line); } catch (Exception) { } } }
     }
+
+    // The shared household predicate (sims3-modernization Fixes.HouseholdExempt / PlayerSims.cs rule): true for every Sim the
+    // player controls or may control (active household, selected, selectable) and for unknown scope (no Sim, destroyed, no
+    // description, no household, no active household, any throw). Atlas never parks, skips, fakes or moves these;
+    // [Experimental] HouseholdToo does not lift it (docs/030 G-633).
+    public static class Scope
+    {
+        public static bool HouseholdExempt(Sims3.Gameplay.Actors.Sim s)
+        {
+            try
+            {
+                if (s == null || s.HasBeenDestroyed) return true;
+                Sims3.Gameplay.CAS.SimDescription d = s.SimDescription;
+                if (d == null || s == Sims3.Gameplay.Actors.Sim.ActiveActor || s == Sims3.Gameplay.Core.PlumbBob.SelectedActor || s.IsSelectable) return true;
+                Sims3.Gameplay.CAS.Household h = d.Household, act = Sims3.Gameplay.CAS.Household.ActiveHousehold;
+                return h == null || act == null || h == act || !ReferenceEquals(d.CreatedSim, s);
+            }
+            catch (Exception) { return true; }
+        }
+    }
 }

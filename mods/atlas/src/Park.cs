@@ -1,5 +1,5 @@
 // Frozen park (docs/022 §6.3 step 4, §11.4 gaps, docs/030 G-202) and the RG-3 placement file (docs/022 §6.3 step 3,
-// G-203). A household Sim held by the FZ-1 hold (Freeze.cs) is also parked: hidden from view, autonomy and its own tasks
+// G-203). A Sim held by the FZ-1 hold (Freeze.cs), never a household one (F6 below), is also parked: hidden from view, autonomy and its own tasks
 // stopped, no routing, no aging re-roll, and restored exactly at release. Behind atlas.ini [Regions] FrozenPark=1 (default
 // 0: nothing is swapped, every park command is refused); needs FreezeLeftBehind=1. Placement=1 (default 0) adds the
 // placement file. Doc: docs/042.
@@ -31,11 +31,13 @@
 //                 check shows it
 // Safe point: a park is applied only with an empty queue, no running interaction, no route and the standing posture
 // (ParkCore.Safe), checked every sim-minute up to [Regions] ParkWaitMin (default 60), then refused (wait-timeout).
-// Household rule: this acts on household Sims on purpose, so it is exact: every value it changes is read before and
-// written back at release, and the check of FZ-1 compares position, hidden flags, footprint, pie menu flag, autonomy
-// counter and motive decay flags too. Never the selected Sim (checked at request, at apply, in every hook and by the
-// minute tick, which releases a parked Sim that became selected); never unknown scope (no description, no household,
-// not the active household, a Sim object that is not the description's).
+// Household rule (F6, docs/030 G-633, 2026-11-27 review): household Sims stay untouched, so the park never acts on them:
+// every Sim Scope.HouseholdExempt names (active household, selectable, selected, unknown scope) is refused with
+// "household" / "selected" / "unknown-scope", checked at request, at apply, in every hook and by the minute tick, which
+// releases a parked Sim that became household scope. [Experimental] HouseholdToo does not lift it (a freeze is no
+// realistic-only site). The machinery stays for Sims the player does not control; it is still exact: every value it
+// changes is read before and written back at release, and the FZ-1 check compares position, hidden flags, footprint,
+// pie menu flag, autonomy counter and motive decay flags. The C-042-3/8 exactness claims are unproven (no game run).
 // Saves: SaveBracket gate "park", order 5 (free; before the rings guard 10): every parked Sim's live values must equal
 // what the park set (after the adopt step), else the save is refused (kRefuseCode) and the line says which; a travel
 // save cannot be refused and is logged. Handler "park", order 15 (free; runs before freeze 20 and after it on the way
@@ -189,7 +191,8 @@ namespace Atlas
                 if (!ParkCore.Safe(0, false, false, true) || ParkCore.Safe(1, false, false, true) || ParkCore.Hidden(0) != 1 || ParkCore.Hidden(6) != 7)
                     throw new InvalidOperationException("ParkCore rules");
                 n++;
-                if (ParkCore.Refuse(true, true, true, true, false, false, true, false) != "selected" || ParkCore.Refuse(true, false, true, false, false, false, true, false) != "unknown-scope")
+                if (ParkCore.Refuse(true, true, true, true, false, false, true, false) != "selected" || ParkCore.Refuse(true, false, true, false, false, false, true, false) != "unknown-scope"
+                    || ParkCore.Refuse(true, true, true, false, false, false, true, false) != "household")
                     throw new InvalidOperationException("ParkCore refusal order");
                 n++;
                 if (ParkCore.HiddenRepair(3, 0) != 2 || ParkCore.HiddenRepair(3, 1) != 3 || ParkCore.RepairLeft("pie", 0, 0, true, false, false, false, false, 0, 0, new Dictionary<int, bool>()) != "pie")
@@ -230,7 +233,7 @@ namespace Atlas
             Sim s = known ? d.CreatedSim : null;
             bool hidden = false;
             try { hidden = s != null && ((uint)s.GetHiddenFlags() & ParkCore.kModel) != 0; } catch (Exception) { known = false; }
-            return ParkCore.Refuse(sOn, known, known && d.Household == Household.ActiveHousehold, s != null && s == Sim.ActiveActor,
+            return ParkCore.Refuse(sOn, known, !known || Scope.HouseholdExempt(s), s != null && s == Sim.ActiveActor,
                 d != null && sParked.ContainsKey(d.SimDescriptionId), d != null && sPending.ContainsKey(d.SimDescriptionId), s != null && s.InWorld, hidden);
         }
 
@@ -728,8 +731,8 @@ namespace Atlas
                     if (p.Sim != null && p.Sim == Sim.ActiveActor) { cSelected++; Say("atlas:park selected sim " + p.Id + ": parked Sim selected, released"); Freeze.ReleaseFor(p.Id, "selected"); continue; }
                     if (d == null || !d.IsValidDescription) { Drop(p.Id, "description disposed while parked"); continue; }
                     if (!Freeze.IsHeld(d)) { Unpark(p, "hold-gone"); sWant.Remove(p.Id); sWantSaved.Remove(p.Id); continue; }  // never parked without its hold
-                    if (d.Household == null || d.Household != Household.ActiveHousehold || d.CreatedSim != p.Sim)
-                    { cScope++; Say("atlas:park scope sim " + p.Id + ": no longer a member of the active household with this Sim object, released"); Freeze.ReleaseFor(p.Id, "scope-changed"); continue; }
+                    if (d.Household == null || Scope.HouseholdExempt(p.Sim) || d.CreatedSim != p.Sim)
+                    { cScope++; Say("atlas:park scope sim " + p.Id + ": now household or unknown scope (or another Sim object), released"); Freeze.ReleaseFor(p.Id, "scope-changed"); continue; }
                     Reassert(p);
                     AgingOffList(d);
                 }
