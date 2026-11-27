@@ -56,9 +56,11 @@ it; **[community]** = player or modder report. Claims V-049-n / I-049-n (§12); 
   low-to-middle end of the rates; at the high end the controller drops secondaries to 512. At the floor's high
   end (budget ~260 MB) one or two windows fit. The floor is the deciding number and it is unmeasured.
 - **Confidence: medium** for the whole (was medium-low); medium for the slot geometry and tiers, medium-high for
-  render isolation and the tree step (verified sites, game check pending), medium for leakage (census verified,
-  quotas open). HS-MW-1 (the 8192 floor) and HS-MW-2 (R-9) remain the deciding stops. **Packages** (§11):
-  MW-1..MW-10, **46-75 h** plus 12-14 game jobs, after the dependencies; MW-10 alone 11-14 h and 3-4 jobs.
+  render isolation (scene, effects, fog, rays) and the tree step (verified sites, game check pending), medium for
+  leakage (picks and quotas census verified; one random stream for all slots makes household results vanilla in
+  distribution, not draw for draw, G-580). HS-MW-1 (the 8192 floor) and HS-MW-2 (R-9) remain the deciding stops.
+  **Packages** (§11): MW-1..MW-10, **58-88 h** plus 14-16 game jobs, after the dependencies; MW-10 alone 22-26 h
+  and 5-6 jobs.
 
 ## 1. Facts this design rests on
 
@@ -200,12 +202,29 @@ Between the live content (and live waypoints) of two slots: **at least 256 m of 
 | Routing references | relative steps of up to 3-4 chunks (fact 4) | guard >= 5 chunks; met by 8 | verified layout |
 | Routing goal snapping | closest-waypoint band ~100-200 m (fact 5) | guard >= 200 m; met by 256 m; seam links restore only to a tile live **in the same slot** (a change to the P3 stash rule, which today restores when the target decodes live) | inferred |
 | A* | expands only along references; empty chunks stop it | none beyond the above | verified 037 / s3 99 |
-| Physics | shapes collide only when they overlap; segment rays (`PhysicsWorld_RayCastSegment 0x686FD0`, s3 docs/33) have caller-set ends: routing's vertical ray (`0x686CC0`, only caller `0x6583E0`) is local; camera collision and UI picking reach them through vtables and can be as long as the 350 m zoom or the 3000 m clip | guard 256 m; clip camera and pick rays to the camera slot's rectangle at `0x686FD0` (G-565) | verified sites (s3 33), pick length inferred |
+| Physics | shapes collide only when they overlap; segment rays (`PhysicsWorld_RayCastSegment 0x686FD0`) have caller-set ends (ray census below); routing's vertical ray (`0x686CC0`, only caller `0x6583E0`) is local | guard 256 m; clip rays to the slot of their start at `0x686FD0`; `CanSeeObject` across slots answers false (G-565) | verified census |
 | Audio | a new sound event is dropped beyond 200 m (squared limit `[0x1043644]` = 40000 at `0x944390`) from the lot renderer camera point (`0x96B820`); the camera eye can sit over the guard at 350 m zoom, so another slot's emitters can come inside 200 m | drop events and park positions of emitters outside the camera slot at the same compare (`0x9442D0`) and the emitter position pass `0x9436A0` (G-564) | verified limit and site, eye reach inferred |
 | Render, LOD | far clip 3000 m on every setting (fact 9): a camera at a slot edge sees content 256 m away | **render isolation** (§3.4): one cull hook in the two scene cull loops; fog alone would need fog end < 256 m | verified clip and cull funnel |
 | Lot scoring | every lot scored by camera distance (fact 12): lots of a neighbouring slot can take `Max Active Lots` from far lots of the camera slot | score lots outside the camera slot as unreachable (I-patch on the distance `0xC62D80`, G-570) | verified site s3 |
 | Spatial and world-wide queries | lots and objects of other slots exist in EA's lists with EA distances that mean nothing; the native road search's footpath ring reaches 346 m | `InSameSlot` filter in six hook groups (§3.5) | verified census |
 | Camera | target clamp to world bounds inset 50 m (fact 11) | clamp to the camera slot's live rectangle instead (same site `0x978CA7`, G-571) | verified site |
+
+**Ray census (G-565, closed statically, second MW-0 pass).** `0x686FD0` (from, to, type mask, out hit, flag) has
+28 direct call sites in 19 functions [verified, capstone scan; the docs/33 note "through vtables" does not hold for
+these]:
+
+| Callers | Kind | Length | Slot effect | Handling |
+|---|---|---|---|---|
+| `IC_World_CanSeeSkyFromPosImpl 0x786C90` | vertical sky test | short | none | - |
+| `World_CanSeeObject 0x789DD0` (2 sites) | line of sight between two objects | caller-set, any | across slots the ray crosses the empty guard and reports "can see" | answer false when the objects are in different slots (`InSameSlot`, MW-10) |
+| `IC_World_PickWallAtWindowPoint 0x78BF20`, `IC_World_PickFloorAtWindowPoint 0x78C0F0` (2), the pick dispatcher `0x97FE00` -> `0x97F440` / `0x97F6C0` / `0x97F910` (6), build and buy tools `0xCCE990`..`0xCCF390` (7) | mouse picks from the camera | the far end the caller passes | can pick terrain or objects of another slot through a gap | clip to the camera slot |
+| camera `0x964D70` (4 callers in the camera controller), `0x96BB40`, `0x96C480`, `0x974770` | camera collision and target rays | `0x964D70` uses 1000 m (`[0xF98970]`) | can hit another slot's terrain | clip to the camera slot |
+| audio `0x86CF40` (2) | interior or occlusion query from the listener | short | none after the G-564 drop | - |
+| `0x82AEC0` (from `0x831530`), `0x9E57E0` / `0x9E5940` | placement and tool queries | caller-set | local [inferred] | clip (free) |
+
+One wrapper at the entry of `0x686FD0` that clips the segment (x and z) to the slot rectangle holding its start
+covers all 28 sites; a ray inside one slot is unchanged, so it is exact. It is not enough for line of sight: a
+clipped ray finds no blocker and would answer "visible", so `CanSeeObject` gets the explicit slot test.
 
 ### 3.3 Each window follows its own Sims
 
@@ -260,10 +279,22 @@ and EA has no region mask. **Cheapest exact hide: a cull hook, not flag flips.**
 - **What stays per piece:** the lot scoring I-patch (G-570) and the imposter veto `0xAD9F80` are no longer needed
   to hide anything; they keep lots of other slots from taking `Max Active Lots` and imposter memory. Terrain cells of
   other slots stay registered (no unregister path needed); they are culled.
-- **Not covered by the scene cull** [inferred, open as G-577]: the visual effects system (particle effects; none of
-  the 62 scene-add callers lies in the effects range `0x8D0000`..`0x910000`), sky and ocean (global, harmless), and
-  the regional fog map (a fog marker in another slot blends by camera distance, docs/028 §2). Effects of other slots
-  (fires, smoke, auras) inside the 3000 m clip would still draw until the effects path gets the same test.
+- **Effects and regional fog (G-577, closed statically, second MW-0 pass):**
+  - *Effects* [verified]: a visual effect is a sim-side object (the `Swarm_*` ICs, e.g. `Swarm_SetPosAndOrient
+    0x776930`, look it up by object id and write its transform component); its render side is a `Swarm/SceneModel`
+    made per owner id by `0x71A640` and added with `0x6E84B0` (also from `0x719D40`, `0x71A080`, `0x71D730`, in the
+    Swarm renderer range `0x719000`..`0x721000`). The first pass's guess that effects bypass the scene was wrong:
+    `0x8C0000`..`0x910000` holds effect descriptions, not drawing. So per-object effects (fires, smoke, auras,
+    effects on a target object or bone) are scene models and the G-561 hook culls them with no extra site [that a
+    Swarm model's bound is its effect's bound: inferred]. One shared model exists for the sentinel id `0x7F000000:0`
+    (`+0x38B0`), and one global Swarm scene object is made at init (`0x720C70`); they carry effects with no owner
+    object (camera and screen effects [inferred]) and stay drawn, which is right.
+  - *Regional fog* [verified]: the fog compute `0x6FE890` walks the marker map (`Scene+0x118C`, count `+0x1194`)
+    and blends each marker whose distance is under its radius (`marker+0x38`); `FogMarker` defaults are 30 / 150 m
+    influence. A marker of another slot within 150 m of the camera eye (possible over the guard at 350 m zoom)
+    would thicken fog. Minimal exact cull: skip markers outside the camera slot's rectangle in that loop; one site,
+    render only.
+  - Sky and ocean are global and harmless.
 - **Stand-ins (G-575, closed):** the camera slot's stand-ins (docs/041) overlap other slots' areas; with those areas
   culled, only the stand-ins draw there. A stand-in's bound sphere overlaps the camera slot, so the hook keeps it.
 - **Scene quadtree box:** the insert clamps objects outside its box into the edge cells (docs/041 §1.1), so an 8192
@@ -330,11 +361,38 @@ riskier: 82 object write sites would need an allow-list.
 the vanilla town lies inside one window, the candidate lists and the random draws are identical; unknown-scope Sims
 are treated the same.
 
-**Not fixable by a filter** (each its own item, G-578): world-wide quotas (hot spots and dead zones,
-`CalculateTotalDesiredNumSims`, the fake meta autonomy venue fill, pool caps) spread over every loaded slot and need
-per-slot scaling; "exists in the world" tests (dreams, venue-type existence, `TeenHangout`, base camp) answer for the
-loaded slots, not the Atlas world, and need an Atlas table; cross-window travel after an identity pick belongs to
-docs/046. **Guard:** the footpath ring reaches 346 m, so either H3 ships with the first multi-slot build or the guard
+**Not fixable by a pick filter: quotas and existence tests (G-578, census in the second MW-0 pass).** EA counts
+every loaded slot, which is neither the Atlas world nor the household's window, so counts are wrong both ways: too
+many (other slots' Sims and lots) and too few (Atlas content not loaded). Census in the script decompile [verified
+unless tagged]:
+
+| Group | Entry | What is counted | Slot effect | Household-facing | Handling |
+|---|---|---|---|---|---|
+| Q1 venue crowds | `Autonomy.GetDesiredNumSimsForMetaObject` (desired Sims x actors / total required), `MetaAutonomyManager.CalculateTotalDesiredNumSims` (hourly), `DecideTodaysHotSpotsAndDeadZones` (daily random N over all public lots) | Sims per venue, hot spots | ratio averaged over all slots; N spread over slots, fewer per window | yes (crowds where household Sims go) | (a) per slot: EA's own logic on each slot's venues and actors |
+| Q2 service pools | `Service.GetMaxNumNPCsInPool` and its gate, `FakeMetaAutonomy` (one filler, pool 20), firefighter under the pool cap | pool size per service type | other slots use up the pool; the household lot is served first but can wait | yes | (a) per-slot pool, or cap x requesting slots |
+| Q3 story progression | `Demographics.Collect` (all lots and households), `AllowMoreStoryProgressionMoveIns` (floor of 3 vacant houses, 10 %) | population, vacancy | loaded slots instead of the Atlas world | no: EA excludes the active household [verified gate] | (b) Atlas table, or EA's story progression only in household slots with the far model for the rest (G-579) |
+| Q4 exists in the world | three base functions in the dreams delegates (`RabbitHoleExistsInWorld`, `VenueExistsInWorld`, `VenueTypeExistsInWorld`; 31 wrappers, 60 uses), challenge and reward bases (9), `AgingManager.SchoolInWorld`, coupons, opportunity requirements, phone menu tests, genie, dragon, uncharted islands | a lot or object type exists | true from another slot, false for unloaded Atlas content | **yes** (household wishes, school, opportunities, mail) | (b) answer from an Atlas content index (lot type, rabbit-hole and object types per lot, every location, loaded or not); the destination pick then goes through `InSameSlot` |
+| Q4' travel destinations | subway, teleporter, routine machine, tablet, hover train | a destination exists, then the Sim moves there | true from another slot and a cross-slot jump | yes | (a) same slot only; trips between locations are docs/046 routes |
+| Q5 object caps | marine life spawner (world count vs cap, only with a selectable Sim on the lot), ghosts (15 in world) | spawn caps | fewer spawns near the household | yes | (a) count in the slot |
+| Q6 one per world | `LotManager.ChooseNewTeenHangout`, base camp, city hall picks | singletons | one for all slots, likely in another window | yes (household teens) | (a) one per slot |
+| (c) harmless | role givers (per giver), tourists, save metadata, books to libraries, weather, celebrity | per object or global flavour | none | - | leave |
+
+No EA managed cap on total Sims or townies was found besides the service pools (negative grep). **Size:** 6 groups,
+~45 sites; the new piece is the Atlas content index (type -> count over every location, from Atlas lot records).
+2 h index and reader, Q1 2 h, Q2 1 h, Q3 1.5 h (0.5 h for a stand-down switch), Q4 4.5 h, Q5 + Q6 1 h, counters,
+self-check and docs 1.5 h: **13-14 h and 3 game jobs** on top of the pick filters, folded into MW-10 with the shared
+predicate and harness. Household rule: household-facing existence answers come from the Atlas index, i.e. what a
+vanilla town with the same content would answer; per-slot counts are exact for windows of vanilla size [inferred].
+
+**Unfixable or open, flagged:**
+1. **One random stream.** All slots draw from EA's one `RandomUtil` stream, so once another slot draws, household
+   results equal vanilla in distribution, never draw for draw. This corrects the first pass's "identical draws",
+   which holds only while other slots make no draws; single-location play is unaffected. Whether
+   distribution-equal is enough for the household rule is Rodney's call (G-580).
+2. In a large Atlas world most existence tests become always true; that matches "a vanilla town with the same
+   content", but the wish then needs a trip to another window.
+3. Hot-spot and venue tuning assume one town per world; per slot is exact only at vanilla window sizes.
+4. Cross-window travel after an identity pick belongs to docs/046. **Guard:** the footpath ring reaches 346 m, so either H3 ships with the first multi-slot build or the guard
 grows to two cells (512 m), which would cost slot area (§3.1 table); H3 is the choice.
 
 ## 4. Window shape: a circle of 64 m squares (Rodney 2026-11-27)
@@ -601,10 +659,11 @@ one camera window at 2048 plus pockets is the honest capacity. The floor (G-002,
 | HS-MW-5 | world-lot routing trees permute only at 2048 m depth | 256 m masked steps | **cleared statically (MW-0)**: partly covering entries sit only at the deepest level, so the pointer permute works at depth levels - 9; whole-cell entries above it are re-made | MW-2 round trip | verified insert |
 | HS-MW-6 | grow-before-plan wait at the 512 tier | the 512 tier for awake household Sims | **decided** (Rodney 2026-11-27): 512 only under memory pressure, wait accepted then | measure page-in (docs/023 timers, G-034) | decision |
 | - | audio of other slots | polish | low | slot test at the 200 m drop compare `0x944390` and the emitter pass (G-564, static closed) | verified site |
-| - | long physics raycasts across slots | rare wrong hits, picks of another slot | low | clip camera and pick rays at `0x686FD0` to the camera slot; vtable caller census open (G-565) | verified sites, length inferred |
+| - | long physics raycasts across slots | rare wrong hits, picks of another slot | low | **closed statically**: 28 direct sites, one clip wrapper at `0x686FD0` plus a `CanSeeObject` slot test (G-565) | verified census |
 | - | rabbit-hole Sim physics and exit placement | pocket size | low | exit placement read (door slot, route forced on the lot: pocket is enough); faded physics shape still native-open (G-566) | verified managed |
-| - | effects, regional fog outside the scene cull | other slots' fires and smoke drawn | low-medium | effects draw path read (G-577) | inferred |
-| - | world-wide quotas, "exists in the world" tests | NPC density and dream checks skewed across slots | medium | per-slot scaling and an Atlas table (G-578) | verified census |
+| - | effects, regional fog outside the scene cull | other slots' fires and smoke drawn | low | **closed statically**: per-object effects are scene models (G-561 hook); fog markers one skip in `0x6FE890` (G-577) | verified |
+| - | world-wide quotas, "exists in the world" tests | venue crowds, service waits, wishes and school checks skewed across slots | medium | **sized**: 6 groups, ~45 sites, per-slot counts plus an Atlas content index, in MW-10 (G-578) | verified census |
+| - | one random stream for all slots | household results vanilla in distribution, not draw for draw, once another slot draws | design | Rodney's call (G-580) | verified |
 | - | Apex memory numbers | controller accuracy | low | ask Apex (G-567) | - |
 | - | shrink never returns address space | controller model | known | stress run of grow / shrink cycles (G-572) | verified mechanism 039 |
 
@@ -621,12 +680,12 @@ realistic big-world judgments). All after HS-MW-1 and HS-MW-2 clear, except the 
 | MW-3 | location tracker (managed): household scope incl. pets, babies, toddlers, unknown = household; clustering; rabbit-hole and empty-home pockets; tier rules and dwell | 4-7 | 1 |
 | MW-4 | content pager per 64 m square: square map of lots and world-lot objects, disc union, hysteresis, corridor order, loader A budget | 5-8 | 1 |
 | MW-5 | budget controller: inputs, high-water model, sizing order, rate limits, fog and ring follow | 3-5 | 1 (grow / shrink stress) |
-| MW-6 | render isolation build (from MW-0): cull hook in `0x6E4F90` / `0x6E5880` (+ optional node reject at `0x705FA4`), on-screen test in `0x980D50` and `0x78AAB0`, audio drop, ray clip, lot scoring, camera clamp per slot, camera cut; no cell unregister | 4-7 | 2 |
+| MW-6 | render isolation build (from MW-0): cull hook in `0x6E4F90` / `0x6E5880` (+ optional node reject at `0x705FA4`), on-screen test in `0x980D50` and `0x78AAB0`, fog marker skip in `0x6FE890`, audio drop, ray clip wrapper at `0x686FD0`, lot scoring, camera clamp per slot, camera cut; no cell unregister | 5-8 | 2 |
 | MW-7 | split cut and merge with routes and the leg driver; seam restore only within a slot | 5-9 | 2 |
 | MW-8 | sidecar `slots`, load rebuild, damaged-session rule | 2-4 | 1 |
 | MW-9 | 6th-split policy (after Rodney decides) and counters (`mwSplits`, `mwMerges`, `mwCutVetoed`, `mwGrowWaitMs`, `mw6thSwitch`) | 1-2 | 0 |
-| MW-10 | leakage fixes (§3.5): `InSameSlot` predicate and slot table 1 h, H1 1.5 h, H2 + H3 1 h, H4 1 h (+ shadow worker), H5 + H6 4.5 h, world-lot review 1.5 h, counters, self-check, docs 1.5 h; quotas and the Atlas table (G-578) not included | 11-14 | 3-4 |
-| **total** | | **46-75** after MW-0 (G-577 and G-578 not included) | **12-14** |
+| MW-10 | leakage fixes (§3.5). Picks: `InSameSlot` predicate and slot table 1 h, H1 1.5 h, H2 + H3 1 h, H4 1 h (+ shadow worker), H5 + H6 4.5 h, world-lot review 1.5 h, `CanSeeObject` 0.5 h, counters, self-check, docs 1.5 h (11-14 h). Quotas and existence (G-578): Atlas content index 2 h, Q1-Q6 10 h, counters and docs 1.5 h (13-14 h). Predicate and harness shared | 22-26 | 5-6 |
+| **total** | | **58-88** after MW-0 | **14-16** |
 
 Order: MW-0 now (static, no build); MW-1 offline; MW-2 after R-9; MW-3/4 in parallel; MW-5; MW-6 and MW-7; MW-8;
 MW-9 when decided. Tests: T-MW1 split and merge with two household groups, every household transform byte-equal to
@@ -671,7 +730,13 @@ T-MW5 save with three locations and reload, sidecar rebuild.
 - I-049-9 A 256 m step of the world-lot trees by pointer permute at depth levels - 9 is exact when no whole-cell
   entry sits above that depth (expected none on the world lot).
 - I-049-10 The `InSameSlot` filter gives vanilla-equal candidate lists when the vanilla town is in one window, so
-  it needs no household exemption.
+  it needs no household exemption (draw for draw only while other slots make no random draws, V-049-15).
+- V-049-13 `0x686FD0` has 28 direct call sites in 19 functions (script line of sight and sky ICs, wall and floor
+  picks, the camera pick dispatcher `0x97FE00`, camera rays of 1000 m at `0x964D70`, audio, build tools).
+- V-049-14 Effects are sim objects whose render side is a per-owner `Swarm/SceneModel` added through `0x6E84B0`;
+  regional fog markers are walked in `0x6FE890` (map `Scene+0x118C`), default influence 30 / 150 m.
+- V-049-15 All slots share EA's one random stream; venue crowd ratios, hot spots, service pools, demographics and
+  "exists in the world" tests count every loaded slot.
 
 ## 13. Gaps (registered in docs/030)
 
@@ -682,8 +747,10 @@ per square; lot scoring I-patch; camera clamp per slot and cut; high-water shrin
 part, the rest stashed as seam links, if snapped centres prove too coarse); effects and regional fog outside the
 scene cull (G-577); world-wide quotas and "exists in the world" tests (G-578).
 
-Closed by MW-0 (statically) or by Rodney on 2026-11-27: G-561, G-562, G-563, G-564, G-568 (decision), G-573
-(decision), G-575. Narrowed: G-565 (vtable ray callers), G-566 (native faded physics only).
+Closed by MW-0 (statically) or by Rodney on 2026-11-27: G-561, G-562, G-563, G-564, G-565, G-568 (decision),
+G-573 (decision), G-575, G-577; G-578 sized (build in MW-10). Narrowed: G-566 (native faded physics only). New:
+G-579 (story progression across slots: EA's in household slots vs the far model), G-580 (one random stream:
+distribution-equal household results, Rodney's call).
 
 ## 14. Method
 
