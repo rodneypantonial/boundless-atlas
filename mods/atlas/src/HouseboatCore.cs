@@ -149,6 +149,18 @@ namespace Atlas
             return kWakeNot;
         }
 
+        // A hull woken mid-trip resumes by EA's own sail (port set to the destination as Helm.MoveToPort does, then
+        // Houseboat.RequestAutopilotReturnToPort, EA's ReturnToPort with no driver). Each tick after the request:
+        // docked = done; still autopiloting or routing = wait; EA gave up (refused) = dock at the nearest free gangway while
+        // unseen, else leave it at sea and log it.
+        public const int kResumeWait = 0, kResumeDone = 1, kResumeDockNearest = 2, kResumeLeave = 3;
+        public static int Resume(bool docked, bool autopiloting, bool routing, bool seen, bool nearestFree)
+        {
+            if (docked) return kResumeDone;
+            if (autopiloting || routing) return kResumeWait;
+            return !seen && nearestFree ? kResumeDockNearest : kResumeLeave;
+        }
+
         // Sidecar line (never in the .sims3): hull guid, origin gangway, destination gangway, depart, arrive, the point the
         // hull was put at for the save (x, z), then the path pairs. All hex / invariant numbers, space separated.
         public struct Trip { public ulong Hull, Origin, Dest; public long Depart, Arrive; public float SavedX, SavedZ; public float[] Path; }

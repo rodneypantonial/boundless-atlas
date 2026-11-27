@@ -327,17 +327,68 @@ while someone looks at a boat crossing:
 - **Counters.** The world-quit line counts parked, woken seen and arrived, save placements, stops (failed, restarted),
   no estimate, seen outside the window, replanned, stale and errors. Every map drops at world quit.
 - **Checks.**
-  - `node tools/selftest/houseboat/run.ts`: 90 checks PASS, 34/34 mutants caught (HB-4: household or seen hull
+  - `node tools/selftest/houseboat/run.ts`: 95 checks PASS, 36/36 mutants caught (HB-4: household or seen hull
     parks, FarDock=0 narrows, on-screen or unreadable unseen, hull radius, seen hull leaves, trip without an estimate,
     estimate not scaled or clamped, no hold before departure, arrived-and-live not docked, origin fallback lost, stale
-    or foreign trip accepted, NaN path accepted).
+    or foreign trip accepted, NaN path accepted, a seen boat docked on a refused resume, a queued EA sail counted
+    refused).
   - `AtlasSelfCheckHouseboat`: 15 checks PASS (sidecar key: 16 lower-case hex only).
+- **Resume after a mid-trip wake.** A hull woken at its computed point before arrival, with a destination, sails on
+  by EA's own path. As `Helm.MoveToPort` does, `SetPortGangway(destination)` comes first. Then
+  `Houseboat.RequestAutopilotReturnToPort` runs: EA's `ReturnToPort` with no driver, the same call `MoveToPort`'s
+  continuation makes [verified decompile, `Houseboat.cs` `AutopilotReturnToPort`, `Helm.cs` `ReturnToPort.Run`].
+  EA's route from the woken point sets the remaining time. The trip's own point already follows EA's estimate, so the
+  two agree up to EA's re-plan. `HouseboatCore.Resume` judges each tick from the second one on:
+  - docked: done;
+  - autopiloting or routing: wait;
+  - EA gave up, the hull is unseen and a free live gangway exists: EA's docking steps at the nearest one;
+  - anything else (EA gave up while seen, or no free gangway): left at sea and logged.
+
+  A resumed hull that goes unseen again becomes a new trip. Counters: `resume asked (sailed, docked nearest, left)`.
 - **Limits [inferred, game run needed].**
   - A hull hidden by `RemoveFromWorld` with its lot attached keeps the deck display stable.
   - NPC autonomy does not start routes on a hidden hull. Each tick re-cancels one and counts it as `restarted`.
   - `PlanToSlot` from an alarm callback plans as in an interaction.
-  - shortcut: a hull woken mid-trip stands at sea, because EA's cancelled route is not resumed. Upgrade: push EA's
-    `ReturnToPort` when a run shows NPC boats idling.
+  - `RequestAutopilotReturnToPort` sails a hull without the autopilot upgrade. EA's enqueue has no upgrade test; only
+    the helm's interaction tests `AutopilotAllowed` [verified decompile]. Whether the native route accepts it is
+    unmeasured.
+
+### 6.3 Island Paradise game job spec (for the s3 merger, 0.3.20 wave)
+
+Steam 1.67, Isla Paradiso, Apex + bridge (Bin state `apex`), Atlas and this branch's `atlas.package` + `atlas.asi`
+(native 2). Two arms per scenario: `[Houseboat] FarDock=0` and `FarDock=1`. Every other `[Houseboat]` switch stays at
+its default, with `StripCheck=1` and `Verbose=1`. Read back from the world-load line:
+`atlas:houseboat 0.1.0-hb1 ShownPos=1 HullGuard=1 StripCheck=1 FarDock=<0|1>` and, with 1, `atlas:fardock 0.1.0-hb4 on:
+save bracket ok`. Fail fast: a script error, `fardock tick threw`, or a routing hitch over 300 ms.
+
+1. **Household crossing (both arms, must match).** Move the active household into a houseboat. Sail it across a rebase
+   or window seam with the Helm `CruiseHere` interaction (forced), then `MoveToPort` to a second port.
+   - Pass: the slide check refuses while the hull or a deck Sim is in the dropped column
+     (`household-boat-in-dropped-column` or `household-in-dropped-column`), never `pos-unknown` with readable Sims.
+   - Pass: `fardock` parks 0 household hulls (`parked 0` in the world-quit line), and the boat docks at the second
+     port as vanilla.
+   - The household result equals the FarDock=0 arm.
+2. **NPC boat unseen mid-trip, then seen (FarDock=1; FarDock=0 as baseline).** Pick an NPC-household houseboat and
+   push `MoveToPort` to a far port on its NPC driver (forced action). Move the camera away (> 2 reach, no household
+   Sim within 80 m).
+   - Pass: within 2 sim minutes `stops 1`, then `parked 1`; the hull is hidden; the deck lot and its Sims are intact.
+   - Bring the camera to the computed point (log it with Verbose). Pass: `woken seen 1`, the hull shows at the point
+     and `resume asked 1`, then `sailed 1` (docked at the destination) or `docked nearest` / `left` with the log line.
+   - Second run: keep the camera away until the arrival time. Pass: `arrived 1`, docked at the destination gangway.
+   - FarDock=0 arm: the same boat sails in EA the whole way, and a slide with it in the dropped column refuses
+     `boat-in-dropped-column`.
+3. **Save and load mid-trip (FarDock=1).** With the NPC boat parked mid-trip, save (menu save).
+   - Pass: no refusal (or `fardock save refused` naming a real no-place case); `save placements 1`;
+     `<Documents>\Electronic Arts\The Sims 3\ts3native\atlas\<game guid>.boats.txt` holds one `boat` line; the
+     `.sims3` holds the hull in the world (load the save with FarDock=0: the hull stands at the saved point, no
+     sidecar effect).
+   - Load with FarDock=1. Pass: `sidecar trips 1`, then `replanned 1`, `parked 1`; it arrives or wakes as in 2.
+   - Load an older save of the same game. Pass: `stale 1`, nothing parked.
+4. **Slide with an unseen docked NPC boat in the column (FarDock=1).** A rebase slide whose dropped column holds a
+   docked NPC hull. Pass: the slide goes through (no `boat-in-dropped-column`), `parked 1`; the boat comes back docked
+   when the camera returns. Seen variant: `seen-boat-in-dropped-column` refusal.
+5. **Counters at quit, all arms.** `stale`, `errors`, `failed`, `restarted` and `left` are listed. Any non-zero value is
+   triaged before the switch goes ON.
 
 ## 7. Open questions
 

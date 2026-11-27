@@ -56,6 +56,8 @@ const mutants: [string, string, string][] = [
   ['return dx * dx + dz * dz <= 1f;', 'return dx * dx + dz * dz <= 100f;', 'stale trip accepted'],
   ['if (t.Hull != hull) return false;', 'if (t.Hull != hull && hull == 0) return false;', 'trip applied to another hull'],
   ['|| float.IsNaN(t.Path[i]) ||', '||', 'NaN path accepted'],
+  ['return !seen && nearestFree ? kResumeDockNearest : kResumeLeave;', 'return nearestFree ? kResumeDockNearest : kResumeLeave;', 'seen boat teleported to a dock on a refused resume'],
+  ['if (autopiloting || routing) return kResumeWait;', 'if (routing) return kResumeWait;', 'EA sail still queued counted refused'],
 ];
 const src = readFileSync(core, 'utf8');
 let caught = 0;

@@ -133,6 +133,13 @@ static class HouseboatTest
         Check(HouseboatCore.WakePlace(false, false, true, false) == HouseboatCore.kWakeDockOrigin, "no destination: origin dock");
         Check(HouseboatCore.WakePlace(false, false, false, false) == HouseboatCore.kWakeNot, "nowhere: stays parked");
 
+        // HB-4 resume after a mid-trip wake
+        Check(HouseboatCore.Resume(true, false, false, true, false) == HouseboatCore.kResumeDone, "docked: resumed trip done");
+        Check(HouseboatCore.Resume(false, true, false, true, true) == HouseboatCore.kResumeWait && HouseboatCore.Resume(false, false, true, false, true) == HouseboatCore.kResumeWait, "EA still sailing: wait");
+        Check(HouseboatCore.Resume(false, false, false, false, true) == HouseboatCore.kResumeDockNearest, "EA refused, unseen, free gangway: dock nearest");
+        Check(HouseboatCore.Resume(false, false, false, true, true) == HouseboatCore.kResumeLeave, "EA refused while seen: left at sea, never a seen teleport");
+        Check(HouseboatCore.Resume(false, false, false, false, false) == HouseboatCore.kResumeLeave, "EA refused, no free gangway: left");
+
         // HB-4 sidecar line
         HouseboatCore.Trip trip = new HouseboatCore.Trip();
         trip.Hull = 0x00ab00cd00ef0012UL; trip.Origin = 5; trip.Dest = 0xffffffffffffffffUL; trip.Depart = 123456789; trip.Arrive = 123460000;

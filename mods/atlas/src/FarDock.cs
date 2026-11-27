@@ -18,8 +18,10 @@
 // vanilla hull; Post writes the trips to the sidecar (never the .sims3) and hides the hulls again. Load: a trip whose hull
 // loaded where the save put it is replanned with EA's route planner to its destination's lead slot (HouseboatCore.
 // TripMatches; any other trip is stale and dropped).
-// Counters in the world-quit line. shortcut: a woken mid-trip hull stands at sea (EA's cancelled route is not resumed;
-// NPC autonomy decides next), upgrade by pushing EA's ReturnToPort for it when a game run shows NPC boats idling.
+// A hull woken mid-trip with a destination resumes by EA's own sail: SetPortGangway(destination) as Helm.MoveToPort does,
+// then Houseboat.RequestAutopilotReturnToPort (EA's ReturnToPort with no driver; EA's route sets the remaining time from
+// the woken point). If EA gives up (HouseboatCore.Resume): docked at the nearest free gangway while unseen, else left
+// at sea and logged. Counters in the world-quit line.
 using System;
 using System.Collections.Generic;
 using System.Text;
@@ -47,6 +49,9 @@ namespace Atlas
         static readonly List<HouseboatCore.Trip> sLoaded = new List<HouseboatCore.Trip>();
         static AlarmHandle sTick = AlarmHandle.kInvalidHandle;
         static string sBracket;
+        sealed class Resuming { public Parked P; public int Waited; }
+        static readonly Dictionary<ulong, Resuming> sResuming = new Dictionary<ulong, Resuming>();
+        static int sNResumed, sNResumeAsked, sNResumeDocked, sNResumeLeft;
         static int sNParked, sNWokeSeen, sNWokeArrived, sNSaveOut, sNStops, sNStopFailed, sNNoEstimate, sNRestarted, sNReplanned, sNStale, sNSeenOutside, sNErrors;
 
         // ---- unseen rule ----
@@ -234,6 +239,7 @@ namespace Atlas
                 if (!live) { sNSeenOutside++; return; }   // never a seen teleport to a dock: wait until the point is live
                 if (arrived && p.T.Dest != 0 && Dock(p, p.T.Dest, true)) { sParked.Remove(p.T.Hull); sNWokeArrived++; return; }
                 AtPoint(p, x, z); sParked.Remove(p.T.Hull); sNWokeSeen++;
+                if (!arrived) AskResume(p);
                 return;
             }
             if (arrived && p.T.Dest != 0)
@@ -246,6 +252,48 @@ namespace Atlas
             }
         }
 
+        static void AskResume(Parked p)
+        {
+            Gangway g = FreeGangway(p.T.Dest, p.Hb);
+            if (g == null) { sNResumeLeft++; Say("atlas:fardock resume: hull 0x" + p.T.Hull.ToString("X16") + " woken mid-trip, destination gangway gone or taken: left at sea"); return; }
+            p.Hb.SetPortGangway(g);
+            p.Hb.RequestAutopilotReturnToPort();
+            sResuming[p.T.Hull] = new Resuming { P = p };
+            sNResumeAsked++;
+        }
+
+        static void StepResume(Resuming r)
+        {
+            Houseboat hb = r.P.Hb;
+            if (hb == null || hb.HasBeenDestroyed || sParked.ContainsKey(r.P.T.Hull) || sStopping.ContainsKey(r.P.T.Hull)) { sResuming.Remove(r.P.T.Hull); return; }   // went far again: the trip owns it
+            if (++r.Waited < 2) return;   // EA's one-shot function starts on a later tick
+            Gangway near = null;
+            float best = float.MaxValue;
+            bool docked = hb.IsDocked, auto = hb.IsAutopiloting, routing = hb.CurrentStatus == Houseboat.Status.Routing, seen = Seen(hb);
+            if (!docked && !auto && !routing && !seen)
+            {
+                Vector3 q = hb.Position;
+                foreach (Gangway g in Sims3.Gameplay.Queries.GetObjects<Gangway>())
+                {
+                    if (FreeGangway(g == null ? 0 : g.ObjectId.Value, hb) == null) continue;
+                    Vector3 d = g.Position;
+                    float dd = (d.x - q.x) * (d.x - q.x) + (d.z - q.z) * (d.z - q.z);
+                    if (dd < best && Rebase.LivePoint(d.x, d.z)) { best = dd; near = g; }
+                }
+            }
+            switch (HouseboatCore.Resume(docked, auto, routing, seen, near != null))
+            {
+                case HouseboatCore.kResumeWait: return;
+                case HouseboatCore.kResumeDone: sNResumed++; break;
+                case HouseboatCore.kResumeDockNearest: if (Dock(r.P, near.ObjectId.Value, true)) sNResumeDocked++; else sNResumeLeft++; break;
+                default:
+                    sNResumeLeft++;
+                    Say("atlas:fardock resume: EA refused the sail of hull 0x" + r.P.T.Hull.ToString("X16") + (seen ? " (seen)" : " (no free gangway)") + ": left at sea");
+                    break;
+            }
+            sResuming.Remove(r.P.T.Hull);
+        }
+
         static void Tick()
         {
             if (!HouseboatGuard.FarOn) return;
@@ -253,6 +301,7 @@ namespace Atlas
             try
             {
                 if (sLoaded.Count > 0) Replan();
+                foreach (Resuming r in new List<Resuming>(sResuming.Values)) StepResume(r);
                 foreach (Parked p in new List<Parked>(sStopping.Values))
                 {
                     if (p.Hb == null || p.Hb.HasBeenDestroyed) { sStopping.Remove(p.T.Hull); continue; }
@@ -426,8 +475,9 @@ namespace Atlas
             if (sNParked + sNStops + sNReplanned + sNStale + sNErrors > 0 || sParked.Count > 0)
                 Say("atlas:fardock world quit: parked now " + sParked.Count + ", parked " + sNParked + ", woken seen " + sNWokeSeen + ", arrived " + sNWokeArrived
                     + ", save placements " + sNSaveOut + ", stops " + sNStops + " (failed " + sNStopFailed + ", restarted " + sNRestarted + "), no estimate " + sNNoEstimate
-                    + ", seen outside the window " + sNSeenOutside + ", replanned " + sNReplanned + ", stale " + sNStale + ", errors " + sNErrors);
-            sParked.Clear(); sStopping.Clear(); sLoaded.Clear();
+                    + ", seen outside the window " + sNSeenOutside + ", resume asked " + sNResumeAsked + " (sailed " + sNResumed + ", docked nearest " + sNResumeDocked + ", left " + sNResumeLeft + ")" + ", replanned " + sNReplanned + ", stale " + sNStale + ", errors " + sNErrors);
+            sParked.Clear(); sStopping.Clear(); sLoaded.Clear(); sResuming.Clear();
+            sNResumed = sNResumeAsked = sNResumeDocked = sNResumeLeft = 0;
             sNParked = sNWokeSeen = sNWokeArrived = sNSaveOut = sNStops = sNStopFailed = sNNoEstimate = sNRestarted = sNReplanned = sNStale = sNSeenOutside = sNErrors = 0;
         }
 
