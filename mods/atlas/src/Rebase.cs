@@ -67,6 +67,8 @@ namespace Atlas
         // P3: the window shift beside the save (sidecar <key>.rebase.jsonl); 0 written, 2 = the save holds a shift (damaged)
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int WindowSave(string key);
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int WindowCheck(string key);
+        // window restore (F1): the save's identity for the window map, before WindowSave and WindowCheck; 0 taken, < 0 refused
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int WindowIdentity(string place, long ticks, string witness);
         // R-9: hashes of the terrain structures of the cells in [x0, x1) x [z0, z1), positions minus (ox, oz); cells hashed, < 0 refused
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int StripHash(int x0, int z0, int x1, int z1, int ox, int oz);
         // window restore test plant: 0 set, < 0 refused
@@ -502,6 +504,25 @@ namespace Atlas
 
         static string sBracket;
         static string GameKey() { try { return LoadSaveManager.GetCurrentGameGuid().ToString("x16"); } catch (Exception) { return null; } }
+        // F1: the window map names its save by ParkCore.PlaceKey (game guid + save id), the clock ticks and a witness read
+        // from the save's own world state, so a map of another file of this game (Save As, an older backup) never passes
+        static string LoadedSaveId()
+        {
+            try { using (LoadSaveFileInfo info = LoadSaveManager.GetCurrentSaveGameInfo()) return info != null ? info.ID ?? "" : ""; } catch (Exception) { return ""; }
+        }
+        // id and whole-metre position of the lowest-id lot (pass L moves lots, so a slid and an unslid file differ); "none" without lots
+        internal static string Witness()
+        {
+            Lot best = null;
+            try { foreach (Lot l in LotManager.AllLots) if (l != null && l.LotId != 0 && (best == null || l.LotId < best.LotId)) best = l; } catch (Exception) { best = null; }
+            if (best == null) return "none";
+            try { Vector3 p = best.Position; return best.LotId.ToString("x") + ":" + (int)Math.Round(p.x) + "," + (int)Math.Round(p.z); } catch (Exception) { return "none"; }
+        }
+        static void Identity()
+        {
+            try { RebaseNative.WindowIdentity(ParkCore.PlaceKey(LoadSaveManager.GetCurrentGameGuid(), LoadedSaveId()), Sims3.Gameplay.Utilities.SimClock.CurrentTicks, Witness()); }
+            catch (Exception e) { Say("window identity threw " + e.GetType().Name); }
+        }
 
         internal static void RegisterWindow()
         {
@@ -510,6 +531,7 @@ namespace Atlas
             {
                 if (result != 0) return;   // EA's save failed: the old sidecar line still matches the old file
                 string k = GameKey();
+                if (k != null) Identity();
                 int r = k == null ? -1 : RebaseNative.WindowSave(k);
                 if (r != 0) Say("window save: " + (k == null ? "no game key" : "code " + r));
             }) ?? "ok";
@@ -521,6 +543,7 @@ namespace Atlas
         {
             string k = GameKey();
             if (k == null) return;
+            Identity();
             int r = RebaseNative.WindowCheck(k);
             if (r == 2) Say("window check: the save was written after a slide; restore not built, session marked damaged (saves refused)");
         }

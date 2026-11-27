@@ -13,6 +13,7 @@ static DWORD FkPondNew(DWORD, DWORD idx) {   // EA's create path stand-in: a pon
   RF(p + 0x230) = 100.0f; RF(p + 0x234) = 40.0f; RF(p + 0x524) = 80.0f; RD(p + 0x21C) = 80; RD(p + 0x224) = 120; return p;
 }
 static void FkWrAfter() { g_wrFkAfter++; }
+static DWORD FkPondNewFail(DWORD, DWORD) { return 0; }   // EA's pond load fails
 static DWORD __fastcall FkPondLoad(DWORD pond, DWORD, DWORD x, DWORD z, DWORD ok) {   // 0xB63340 stand-in: the pond's seed
   RF(pond + 0x230) = (float)(int)x; RF(pond + 0x234) = (float)(int)z; return ok;
 }
@@ -48,14 +49,23 @@ static void SelfCheckWr() {
   { char sl[512], line[1024]; WrMap m;
     Chk(WrSlots(sl, sizeof sl, 4, 4, -256, 0) > 0 && !strncmp(sl, "0,0 0,0 0,0 1,0 0,0", 19), "wr map: slot regions for S = -256 (column 3 holds region 1)");
     char sl2[512]; Chk(WrSlots(sl2, sizeof sl2, 4, 4, 256, 0) > 0 && !strncmp(sl2, "-1,0 0,0", 8), "wr map: a +256 shift puts region -1 in column 0 (floor division)");
-    const int n = WrMapFormat(line, sizeof line, "0123456789abcdef", -256, 0, 3, 4, 4, sl, "p:10:20");
+    char wset[64]; const DWORD wid = WrWorldId(wset, sizeof wset);
+    const int n = WrMapFormat(line, sizeof line, "0123456789abcdef", -256, 0, 3, 4, 4, sl, "p:10:20", "0123456789abcdef-01234567", 0x1A2B3Cull, "1f:120,-64", wid, wset);
+    Chk(n > 0 && WrMapParse(line, &m) == 1 && m.ticks == 0x1A2B3Cull && !strcmp(m.place, "0123456789abcdef-01234567") && !strcmp(m.witness, "1f:120,-64") && m.world == wid && !strcmp(m.set, wset),
+        "wr map v2: the save identity and the world file round trip (F1, F15)");
     Chk(n > 0 && WrMapParse(line, &m) == 1 && m.s0 == -256 && m.s1 == 0 && m.epoch == 3 && m.cols == 4 && m.rows == 4 && !strcmp(m.key, "0123456789abcdef")
         && m.slotsN == (int)strlen(sl) && !strncmp(m.slots, sl, m.slotsN) && m.heldN == 7 && !strncmp(m.held, "p:10:20", 7), "wr map: line round trip");
     char t[1024]; strcpy(t, line); char* p = strstr(t, "-256"); p[1] = '5'; Chk(WrMapParse(t, &m) == -2, "wr map: a changed value fails the hash");
-    strcpy(t, line); t[15] = '2'; Chk(WrMapParse(t, &m) == -1, "wr map: another version is refused");
-    Chk(WrMapParse("{\"atlasWindow\":1,\"hash\":\"00000000\"}", &m) < 0, "wr map: missing fields refused");
+    strcpy(t, line); t[15] = '1'; Chk(WrMapParse(t, &m) == -1, "wr map: another version (a v1 map without identity) is refused");
+    Chk(WrMapParse("{\"atlasWindow\":2,\"hash\":\"00000000\"}", &m) < 0, "wr map: missing fields refused");
+    { int c = 0; Chk(WrHeldSig("r:1:2 p:3:4:5", 13, &c) == WrHeldSig("p:3:4:5 r:1:2", 13, &c) && c == 2 && WrHeldSig("r:1:2", 5, &c) != WrHeldSig("r:1:3", 5, &c),
+                     "wr map: the held list signature is order-free and names each entry (F15)"); }
+    { wchar_t mp[MAX_PATH]; Chk(WrMapPath("0123456789abcdef-01234567", mp) == WrMapPath("0123456789abcdef", mp) && !WrMapPath("0123456789ABCDEF", mp) && !WrMapPath("0123456789abcdef_x", mp),
+                     "wr map: the file is named by the game guid of either key form"); }
     WrMapParse(line, &m); WrIn in;
     Chk(WrPlan(&in, m, "fedcba9876543210") == -1 && !strcmp(g_wrWhy, "wr-sidecar-bad"), "wr plan: a map of another key is refused");
+    { WrMap m3 = m; m3.world ^= 1; Chk(WrPlan(&in, m3, "0123456789abcdef") == -1 && !strcmp(g_wrWhy, "wr-world-file-differs"), "wr plan: a map of another world file is refused (plain load, F15)");
+      strcpy(m3.set, "AtlasOther"); m3.world = m.world; Chk(WrPlan(&in, m3, "0123456789abcdef") == -1 && !strcmp(g_wrWhy, "wr-world-file-differs"), "wr plan: a map of another set is refused (F15)"); }
     WrMap m2 = m; m2.s0 = -128; Chk(WrPlan(&in, m2, "0123456789abcdef") == -1 && !strcmp(g_wrWhy, "wr-shift-not-cells"), "wr plan: a shift of part of a cell is refused (R-8's limit)");
     g_r7On = 0; Chk(WrPlan(&in, m, "0123456789abcdef") == -1 && !strcmp(g_wrWhy, "wr-needs-switches"), "wr plan: R-7 sites not in: refused"); }
 
@@ -122,15 +132,33 @@ static void SelfCheckWr() {
       "wr rule 4: the road leaving the box is out of its list and held (x 100, origin frame)");
   { char why[96]; Chk(WrScan(why, sizeof why) == 0, "wr H2: the vacated-range scan passes after the restore");
     const DWORD c = RD(A32(a.vec) + 4 * 5); RD(c + 4) += 256; Chk(WrScan(why, sizeof why) == 1 && !strncmp(why, "cell slot 5", 11), "wr H2: a cell off its slot fails the scan"); RD(c + 4) -= 256;
-    RD(A32(rn) + 0x34) = A32(rlist) + 8; RD(A32(rlist) + 4) = A32(e1); Chk(WrScan(why, sizeof why) >= 1, "wr H2: a held road back in a list fails the scan"); RD(A32(rn) + 0x34) = A32(rlist) + 4; }
-  { R9Cell c[2]; memset(c, 0, sizeof c); c[0].sx = 1024; c[1].sx = 0;
-    Chk(!WrHeldEnters(c, 1, 4) && WrHeldEnters(c, 2, 4), "wr rule 4: R-9 sees a held road in an entered source (re-entry), not elsewhere"); }
+    RD(A32(rn) + 0x34) = A32(rlist) + 8; RD(A32(rlist) + 4) = A32(e1); Chk(WrScan(why, sizeof why) >= 1, "wr H2: a held road back in a list fails the scan"); RD(A32(rn) + 0x34) = A32(rlist) + 4;
+    g_wr.heldSig = WrHeldSig("r:100:40", 8, &g_wr.heldCnt); g_wr.heldSet = 1;
+    Chk(WrScan(why, sizeof why) == 0, "wr H2: the held list equals the map's (F15)");
+    g_wr.heldSig = WrHeldSig("r:100:40 p:7:7:1", 16, &g_wr.heldCnt);
+    Chk(WrScan(why, sizeof why) == 1 && !strncmp(why, "held list", 9), "wr H2: a held list that differs from the map's fails the scan (damaged, F15)");
+    g_wr.heldSet = 0; }
+  // F1: the map must name the loaded save (place key, clock, witness); a plant is written once
+  { const LONG sd = g_damaged; strcpy(g_wr.key, "0123456789abcdef"); strcpy(g_wr.place, "0123456789abcdef-01234567"); strcpy(g_wr.witness, "1f:120,-64"); g_wr.ticks = 77;
+    strcpy(g_wrIdPlace, g_wr.place); strcpy(g_wrIdWitness, g_wr.witness); g_wrIdTicks = 77; g_wrIdSet = 1; g_damaged = 0;
+    Chk(WrKeyCheck("0123456789abcdef") == 0 && !g_damaged && !g_wrIdSet, "wr check: the map names the loaded save (same place, clock and witness)");
+    g_wrIdSet = 1; g_wrIdTicks = 78; Chk(WrKeyCheck("0123456789abcdef") == 2 && g_damaged, "wr check: another clock (an older backup of the slot): damaged"); g_damaged = 0;
+    g_wrIdSet = 1; g_wrIdTicks = 77; strcpy(g_wrIdWitness, "1f:120,-63"); Chk(WrKeyCheck("0123456789abcdef") == 2 && g_damaged, "wr check: another witness: damaged"); g_damaged = 0;
+    g_wrIdSet = 1; strcpy(g_wrIdWitness, g_wr.witness); strcpy(g_wrIdPlace, "0123456789abcdef-76543210"); Chk(WrKeyCheck("0123456789abcdef") == 2 && g_damaged, "wr check: another save id (Save As): damaged"); g_damaged = 0;
+    Chk(WrKeyCheck("0123456789abcdef") == 2 && g_damaged, "wr check: no save identity at the check: damaged"); g_damaged = 0;
+    g_wrPlantOn = 1; WrPlantSaved(8); const int keep = g_wrPlantOn; WrPlantSaved(0);
+    Chk(keep == 1 && g_wrPlantOn == 0, "wr plant: cleared after its first good save, kept after a failed one");
+    g_wr.key[0] = 0; g_damaged = sd; }
   // ponds at H1b: the pond hook after a restore
-  { BYTE* pd = (BYTE*)TtZ(0x600); const DWORD p = A32(pd);
+  { BYTE* pd = (BYTE*)TtZ(0x600); const DWORD p = A32(pd); const LONG sDm = g_damaged; g_damaged = 0;
     RF(p + 0x230) = 300.0f; RF(p + 0x234) = 40.0f; RF(p + 0x524) = 280.0f; RD(p + 0x21C) = 280; RD(p + 0x224) = 320;
     const LONG sh0 = g_wrPondsShifted;
     Chk(WrPondLoaded(p, 7) == 1 && RF(p + 0x230) == 44.0f && RF(p + 0x524) == 24.0f && (int)RD(p + 0x21C) == 24 && (int)RD(p + 0x224) == 64 && g_wrPondsShifted == sh0 + 1,
         "wr H1b: a pond in the box moves by S (seed, lookup rect, int rect)");
+    Chk(g_damaged == 1, "wr H1b: a kept pond marks the session damaged while its surface buffer is not moved (F8, G-625)"); g_damaged = 0;
+    { const int sh = g_wr.nHeld; g_wr.nHeld = kWrHeldCap; RF(p + 0x230) = 100.0f; g_wrFkRefs = g_wrFkUnrefs = 0;
+      Chk(WrPondLoaded(p, 7) == 1 && !g_wrFkRefs && !g_wrFkUnrefs && g_damaged == 1 && RF(p + 0x230) == 100.0f, "wr H1b: a full held list keeps the leaving pond (not destroyed) and marks damaged (F14)");
+      g_wr.nHeld = sh; g_damaged = 0; }
     RF(p + 0x230) = 100.0f; g_wrFkRefs = g_wrFkUnrefs = 0;
     Chk(WrPondLoaded(p, 7) == 0 && g_wrFkRefs == 1 && g_wrFkUnrefs == 1 && g_wr.nHeld == 2 && g_wr.held[1].kind == 'p' && g_wr.held[1].x == 100, "wr H1b: a pond leaving the box is not instantiated (EA's AddRef / Release) and held");
     g_wrPondCallee = A32((void*)FkPondLoad); DWORD edi = 0;
@@ -138,12 +166,15 @@ static void SelfCheckWr() {
     Chk(WrFkPondCall(p, 100, 40, 1, &edi) == 0 && edi == 0, "wr H1b thunk: a dropped pond: false and edi 0 (EA frees nothing, stores nothing)");
     const LONG sh1 = g_wrPondsShifted;
     Chk(WrFkPondCall(p, 300, 40, 0, &edi) == 0 && edi == p && g_wrPondsShifted == sh1, "wr H1b thunk: EA's failed load passes through untouched");
-    g_wrPondCallee = sPond; g_wr.nHeld = 1; _aligned_free(pd); }
+    g_wrPondCallee = sPond; g_wr.nHeld = 1; _aligned_free(pd); g_damaged = sDm; }
   // ---- R-9 re-entry of held content (G-622): the held road and a held pond come back when their source enters ----
   { BYTE* pvec = (BYTE*)TtZ(16); RD(A32(wm) + 0x100) = A32(pvec); RD(A32(wm) + 0x104) = A32(pvec); RD(A32(wm) + 0x108) = A32(pvec) + 16;
     WrHeldAdd('p', 0, 0, 100.0f, 40.0f, 0, 7);
     { char t[64]; Chk(WrHeldText(t, sizeof t) > 0 && !strcmp(t, "r:100:40 p:100:40:7"), "wr map: a held pond keeps its world-file index"); }
     g_wrPondNew = FkPondNew; g_wrFkNewIdx = 0; g_wrFkRefs = g_wrFkUnrefs = 0;
+    g_wrPondReenter = 0; { R9Cell c0[1]; memset(c0, 0, sizeof c0); const char* w0 = NULL; const int t0s = g_ttShift[0]; g_ttShift[0] = 0;
+      Chk(WrReenterPlan(c0, 1, 256, 0, &w0) == -1 && w0 && !strcmp(w0, "r9-held-pond-water-grid"), "r9 re-entry: a held pond refuses the slide until the water grid is redone (G-626)"); g_ttShift[0] = t0s; }
+    g_wrPondReenter = 1;   // the path below, as it will run once G-626 is built
     const int t0 = g_ttShift[0]; g_ttShift[0] = 0;   // a later slide back by +256 lets region (0, 0) column 0 enter again
     R9Cell c[1]; memset(c, 0, sizeof c); c[0].sx = 0; c[0].sz = 0; const char* why = NULL;
     RD(A32(wm) + 0x108) = A32(pvec);   // no room for a pond
@@ -152,7 +183,13 @@ static void SelfCheckWr() {
     R9Cell away[1]; memset(away, 0, sizeof away); away[0].sx = 768;
     Chk(WrReenterPlan(away, 1, 256, 0, &why) == 0 && g_wr.nPlan == 0, "r9 re-entry: held content outside the entered sources stays held");
     Chk(WrReenterPlan(c, 1, 256, 0, &why) == 0 && g_wr.nPlan == 2, "r9 re-entry: the held road and pond in the entered source are planned");
+    { g_wrPondNew = FkPondNewFail; Chk(WrReenter() == 0 && g_wr.nHeld == 1 && g_wr.held[0].kind == 'p' && g_wr.nRe == 1, "r9 re-entry: a failed pond step leaves no empty held entry (compacted, F14)");
+      WrReenterUndo(); Chk(g_wr.nHeld == 2 && g_wr.nRe == 0 && RD(A32(rn) + 0x34) == A32(rlist) + 4 && RF(A32(e1) + 0x30) == 100.0f, "r9 re-entry: its rollback holds the road again (two held)");
+      g_wrPondNew = FkPondNew; Chk(WrReenterPlan(c, 1, 256, 0, &why) == 0 && g_wr.nPlan == 2, "r9 re-entry: planned again after the failed step"); }
     Chk(WrReenter() == 1 && g_wr.nHeld == 0 && g_wr.nRe == 2, "r9 re-entry: both came back, nothing held");
+    { const int sNre = g_wr.nRe; WrRunEnd(); WrReenterUndo();
+      Chk(RD(A32(rn) + 0x34) == A32(rlist) + 8 && g_wr.nHeld == 0, "r9 re-entry: a later run's rollback (after FreeRun) leaves it in place (F2)");
+      g_wr.nRe = sNre; g_wr.reThisRun = 1; }
     const DWORD np = RD(A32(pvec));
     Chk(RD(A32(rn) + 0x34) == A32(rlist) + 8 && RD(A32(rlist) + 4) == A32(e1) && RF(A32(e1) + 0x30) == 356.0f && RF(A32(e1) + 0x10) == 356.0f,
         "r9 re-entry: the road is back in its RN list at its world-file place plus the shift (100 + 256), recomputed");
@@ -161,13 +198,31 @@ static void SelfCheckWr() {
     WrReenterUndo();
     Chk(RD(A32(rn) + 0x34) == A32(rlist) + 4 && RF(A32(e1) + 0x30) == 100.0f && RD(A32(wm) + 0x104) == A32(pvec) && g_wrFkUnrefs == 1 && g_wr.nHeld == 2,
         "r9 re-entry rollback: road out of its list at the world-file place, pond released, both held again");
-    g_ttShift[0] = t0; g_wrPondNew = EaWrPondNew; _aligned_free((void*)(DWORD_PTR)np);
+    g_ttShift[0] = t0; g_wrPondNew = EaWrPondNew; g_wrPondReenter = 0; _aligned_free((void*)(DWORD_PTR)np);
     for (int i = 0; i < g_wr.nHeld; i++) if (g_wr.held[i].kind == 'r') { g_wr.held[0] = g_wr.held[i]; break; }
     g_wr.nHeld = 1; RD(A32(wm) + 0x100) = RD(A32(wm) + 0x104) = RD(A32(wm) + 0x108) = 0; _aligned_free(pvec); }
   { char t[64]; Chk(WrHeldText(t, sizeof t) > 0 && !strcmp(t, "r:100:40"), "wr map: the held list as written to the sidecar"); }
-  // world quit: the held road goes back into its list (EA's teardown frees it)
+  // RN teardown 0xB7E960: the held road goes back into its list before EA's clear-all frees the lists
+  WrRnClearPre(0, 0, 0, 0, 0, 0, 0, A32(rn) + 4, 0);
+  Chk(RD(A32(rn) + 0x34) == A32(rlist) + 4 && g_wr.rn == A32(rn), "wr teardown: another network's teardown leaves the held road held");
+  WrRnClearPre(0, 0, 0, 0, 0, 0, 0, A32(rn), 0);
+  Chk(RD(A32(rn) + 0x34) == A32(rlist) + 8 && RD(A32(rlist) + 4) == A32(e1) && !g_wr.rn && !g_wr.held[0].p, "wr teardown: the RN teardown puts the held road back first (EA frees it)");
+  g_wr.rn = A32(rn);
+  // F22: roads hashed by key point, order-free, positions minus the offset
+  { R9HCell hc[1] = { { 0, 0, 0 } }, hs[1] = { { 0, 512, 0 } }; DWORD h0[4], h1[4], h2[4];
+    R9HashWorld("t", A32(rn), 0, hc, 1, 0, 0, h0);
+    WrHeld rh; memset(&rh, 0, sizeof rh); rh.kind = 'r'; rh.p = A32(e1); Apply(WrRoadItem(rh), kWrAll, 512.0f, 0.0f);
+    R9HashWorld("t", A32(rn), 0, hs, 1, 512, 0, h1); R9HashWorld("t", A32(rn), 0, hs, 1, 0, 0, h2);
+    Apply(WrRoadItem(rh), kWrAll, -512.0f, 0.0f);
+    Chk(h0[1] >= 1 && h0[0] == h1[0] && h0[1] == h1[1] && h2[0] != h0[0], "F22: a road moved by 512 hashes as the unmoved one minus the offset, not without it");
+    Chk(R9HashSafe("t", 0x10, 0x10, hc, 1, 0, 0, 0, 0) == -1, "F24: a bad pointer in the hash log is caught (no fault)"); }
+  // world quit: nothing held is left (the teardown put it back)
   WrQuit();
-  Chk(RD(A32(rn) + 0x34) == A32(rlist) + 8 && RD(A32(rlist) + 4) == A32(e1) && !g_wr.done && !g_wr.nHeld, "wr quit: the held road is back in its list");
+  Chk(RD(A32(rn) + 0x34) == A32(rlist) + 8 && RD(A32(rlist) + 4) == A32(e1) && !g_wr.done && !g_wr.nHeld, "wr quit: the road is in its list once (no second add)");
+  { const int si = g_inferred; const LONG sr7 = g_r7On; g_r7On = 1; g_inferred = 0; Chk(WrBootNeeds(true, 0) && strstr(WrBootNeeds(true, 0), "InferredSlots"), "wr boot: InferredSlots=0 keeps window restore off (F8)");
+    g_inferred = 1; Chk(WrBootNeeds(true, 1) && strstr(WrBootNeeds(true, 1), "PaintPager"), "wr boot: PaintPager=1 keeps window restore off (F21)");
+    Chk(!WrBootNeeds(true, 0) && !WrBootNeeds(true, 2), "wr boot: ready with every switch (PaintPager 0 or its test arm 2)");
+    Chk(kWrSite[kWrRnClear].a == 0xB7E960 && kWrSite[kWrRnClear].b[5] == 0xE8, "wr site: the RN teardown entry is listed"); g_inferred = si; g_r7On = sr7; }
   R9Free(); R7Reset("self-check");
   g_ttShift[0] = g_ttShift[1] = 0; g_ttActive = 0; memset(&g_tt, 0, sizeof g_tt); g_shift[0] = g_shift[1] = 0; g_epoch = 0;
 

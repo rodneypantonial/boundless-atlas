@@ -1817,7 +1817,9 @@ static int DrainImpl(int op) {
   return g_parkIdleTicks >= 5 ? 0 : 1;
 }
 
+static void WrRunEnd();   // rebase-wr.inl: this run's re-entry record ends with it (F2)
 static void FreeRun() {
+  WrRunEnd();
   for (int i = 0; i < 6; i++) { free(g_items[i]); g_items[i] = NULL; }
   free(g_snap); g_snap = NULL; g_capSnap = g_nSnap = 0;
   free(g_r.rt.tmp); free(g_r.rt.tabCopy); free(g_r.rt.idxCopy); free(g_r.rt.cnt);
@@ -2184,6 +2186,14 @@ static int __cdecl IcStripHash(int x0, int z0, int x1, int z1, int ox, int oz) {
   return r;
 }
 // window restore, test only (WindowRestore=1 and StripProve=1): the next window save writes this shift (rebase-wr.inl)
+// F1: the save's identity for the window map (before WindowSave and WindowCheck): place key, clock ticks, witness
+static int __cdecl IcWindowIdentity(const void* place, unsigned __int64 ticks, const void* witness) {
+  char p[32], w[48]; Str(place, p, sizeof p); Str(witness, w, sizeof w); g_wrIdSet = 0;
+  if (!p[0] || !w[0]) return -1;
+  for (const char* c = w; *c; c++) if (!((*c >= '0' && *c <= '9') || (*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') || strchr(":,._-", *c))) return -2;
+  strcpy(g_wrIdPlace, p); strcpy(g_wrIdWitness, w); g_wrIdTicks = ticks; g_wrIdSet = 1;
+  return 0;
+}
 static int __cdecl IcWindowPlant(int dx, int dz) { int r = -9; __try { r = WrPlant(dx, dz); } __except (OurFault(GetExceptionInformation()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) { r = -99; } return r; }
 static int __cdecl IcWindowCheck(const void* key) { char k[32]; Str(key, k, sizeof k); int r = 9; __try { r = WindowCheckImpl(k); } __except (OurFault(GetExceptionInformation()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) { r = -99; } return r; }
 
@@ -2259,7 +2269,7 @@ static DWORD WINAPI Boot(LPVOID) {
     { "Atlas.RebaseNative::Damaged", (const void*)IcDamaged }, { "Atlas.RebaseNative::Slide", (const void*)IcSlide },
     { "Atlas.RebaseNative::Window", (const void*)IcWindow }, { "Atlas.RebaseNative::WindowSave", (const void*)IcWindowSave },
     { "Atlas.RebaseNative::WindowCheck", (const void*)IcWindowCheck }, { "Atlas.RebaseNative::StripHash", (const void*)IcStripHash },
-    { "Atlas.RebaseNative::WindowPlant", (const void*)IcWindowPlant } };
+    { "Atlas.RebaseNative::WindowPlant", (const void*)IcWindowPlant }, { "Atlas.RebaseNative::WindowIdentity", (const void*)IcWindowIdentity } };
   const int nIc = (int)(sizeof kIcs / sizeof kIcs[0]);
   if (!AtlasIcallsAdd(kIcGroupRebase, "rebase", kIcs, nIc)) { Log("SKIP internal calls not registered"); return 0; }
   g_enabled = 1;
