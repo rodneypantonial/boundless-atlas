@@ -140,6 +140,7 @@ namespace Atlas
         {
             sQuitEpoch++;
             sFails.Clear(); sFailLot = 0;
+            Predict.WorldQuit();                     // docs/050: planner and read-ahead state go with the world
             if (!AtlasNative.Has(AtlasNative.kBorn)) return;
             try { int n = Native.BornQuit(); if (n > 0) Say("atlas:born world-quit lots=" + n + " empty born lots dropped from the session"); } catch (Exception) { }
         }
@@ -190,9 +191,13 @@ namespace Atlas
             if (!GameStates.IsLiveState || Household.ActiveHousehold == null || Sim.ActiveActor == null) return;
             float far = Native.FarM();
             Vector3 cam = CameraController.GetTarget();
-            for (int i = 0; i < Native.BornCount(); i++)
+            bool predict = Predict.On();                       // [Stream] Predict=1 (docs/050): reactive reasons in the planner's order
+            if (predict && !Predict.Allowed()) predict = false;   // paused: the reactive rule only, no planning (F12)
+            List<ulong> order = predict ? Predict.Plan(far) : null;
+            int count = predict ? order.Count : Native.BornCount();
+            for (int i = 0; i < count; i++)
             {
-                ulong id = Native.BornId(i);
+                ulong id = predict ? order[i] : Native.BornId(i);
                 if (BackedOff(id, now)) continue;
                 Lot lot = PagedLots.Find(id);
                 string why;
@@ -203,10 +208,17 @@ namespace Atlas
                 }
                 catch (Exception e) { why = "check threw " + e.GetType().Name + " (unknown scope)"; }
                 if (why == null) continue;
+                if (predict) Predict.Reactive(id, why);
                 int ep = sQuitEpoch, rc; string line = PageIn(id, why, out rc);
                 if (ep == sQuitEpoch) Failed(id, why, rc, line, now); else Say(line);
                 return;                              // one page-in per second
             }
+            if (!predict) return;
+            string pwhy;
+            ulong next = Predict.Next(out pwhy);       // no reactive reason: the planner's head lot, budgeted (speculative)
+            if (next == 0 || BackedOff(next, now)) return;
+            int pep = sQuitEpoch, prc; string pline = PageIn(next, pwhy, out prc);
+            if (pep == sQuitEpoch) Failed(next, sInFlightWhy, prc, pline, now); else Say(pline);   // F17: after a quit, no fail record
         }
 
         static bool BackedOff(ulong id, ulong now) { Fail f; return sFails.TryGetValue(id, out f) && now < f.next; }
@@ -221,7 +233,7 @@ namespace Atlas
             f.next = now + (ulong)Math.Min(300000000.0, 5000000.0 * Math.Pow(2, Math.Min(f.n - 1, 6)));
             if (rc != f.lastRc) Say(line + " failures=" + f.n);
             f.lastRc = rc;
-            bool household = why != "edit town" && why != "build mode" && why != "camera near" && why != "future world" && why != "command";
+            bool household = PredictCore.HouseholdReason(why);
             if (f.n >= 3 && household && !f.noticed)
             {
                 f.noticed = true;
@@ -254,6 +266,7 @@ namespace Atlas
             finally { if (ep == sQuitEpoch) foreach (KeyValuePair<Lot, bool> kv in locks) kv.Key.BuildBuyEnabledOnLot = kv.Value; }   // after a quit: no lot writes
         }
 
+        static string sInFlightWhy;
         static string PageIn(ulong id, string why, out int rc)
         {
             double tickBase = 0;
@@ -261,7 +274,8 @@ namespace Atlas
             tickBase /= 5;
             ulong t0 = Native.Micros();
             uint wantN = Native.BornExpect(id, 0), wantC = Native.BornExpect(id, 1), wantW = Native.BornExpect(id, 2);
-            int count = 0, steps = 0, ep = sQuitEpoch; uint census = 0, worth = 0; bool ok = false;
+            int count = 0, steps = 0, ep = sQuitEpoch; uint census = 0, worth = 0; bool ok = false, hurried = false;
+            PredictCore.InFlight fl = Predict.On() ? new PredictCore.InFlight(why, 0) : null;
             rc = -40;
             try
             {
@@ -272,6 +286,12 @@ namespace Atlas
                     bool saving = false;
                     try { saving = Sims3.Gameplay.UI.Responder.Instance.OptionsModel.SaveGameInProgress; } catch (Exception) { saving = true; }
                     if (saving) Native.LoadAHurry("a save is starting");
+                    else if (fl != null && !hurried)
+                    {
+                        double nowMs = (Native.Micros() - t0) / 1000.0;
+                        Predict.Recheck(fl, id, nowMs);
+                        if (Predict.Hurry(fl, nowMs)) { hurried = true; Native.LoadAHurry("predict: household wait"); }
+                    }
                     if (ep != sQuitEpoch) { Native.LoadAAbort(); rc = -33; break; }   // F17: the world quit while we yielded
                     rc = Native.LoadAStep(); steps++;
                 }
@@ -285,6 +305,8 @@ namespace Atlas
             }
             finally
             {
+                if (fl != null) why = fl.Why;                  // promoted in place: the line and Failed see the household reason
+                sInFlightWhy = why;
                 if (rc == 1) { Native.LoadAAbort(); rc = -32; }
                 if (ep == sQuitEpoch) count = Native.BornDone(id, rc, ok ? 1 : 0);   // after a quit the set is gone: nothing to record
             }
