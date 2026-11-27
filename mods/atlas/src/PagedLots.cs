@@ -55,6 +55,8 @@ namespace Atlas
         // last page header on disk: 0 lot id low, 1 lot id high, 2 count, 3 census hash; 0 when none
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern uint Last(int what);
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int FarM();
+        // [PagedLots] LotRect (docs/058 G-666): 1 = Dist measures to the lot rectangle
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int LotRect();
         // deletes the probe's page files and the last-page pointer; returns the number of files removed, -1 refused
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int Clean();
         // imposter dirty byte of the lot (docs/021): 0 note it, 1 / 2 put it back after drop / page-in; returns the byte read
@@ -580,13 +582,31 @@ namespace Atlas
             return null;
         }
 
-        // distance from a point to the lot centre; FarM is at least 150 m, well past a lot's half diagonal
+        // distance from a point to the lot: with [PagedLots] LotRect=1 (docs/058 G-666) to the nearest point of the lot
+        // rectangle (lot.Corners, 0 inside), else to lot.Position (the corner it grows from, I-058-2); FarM is at least 150 m.
+        // The rectangle is never farther than its own corner, so every "nearer than FarM" refusal (household, camera,
+        // routing Sims) only gets stricter; Born and Predict ask the same function. No corners: the old point.
         internal static float Dist(Vector3 p, Lot lot)
         {
+            if (LotRectOn())
+            {
+                float[] xs = new float[4], zs = new float[4]; bool ok = false;
+                try { Corners k = lot.Corners; if (k != null) { for (int i = 0; i < 4; i++) { Vector3 q = k[i]; xs[i] = q.x; zs[i] = q.z; } ok = true; } } catch (Exception) { ok = false; }
+                if (ok) return LotFootprint.RectDist(xs, zs, p.x, p.z);
+            }
             Vector3 c = lot.Position;
             float dx = p.x - c.x, dz = p.z - c.z;
             return (float)Math.Sqrt(dx * dx + dz * dz);
         }
+
+        // [PagedLots] LotRect, read once from atlas.asi (P1's internal call group; absent = 0)
+        static int sLotRect = -1;
+        static bool LotRectOn()
+        {
+            if (sLotRect < 0) { try { sLotRect = ReadLotRect() == 1 ? 1 : 0; } catch (Exception) { sLotRect = 0; } }
+            return sLotRect == 1;
+        }
+        static int ReadLotRect() { return Native.LotRect(); }   // own method: an unbound call fails here, inside the try
 
         static bool On(object o, Lot lot)
         {

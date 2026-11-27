@@ -45,6 +45,29 @@ namespace Atlas
             for (int j = j0; j <= j1; j++) for (int i = i0; i <= i1; i++) l.Add(i + j * 65536);
             return l;
         }
+        // G-666: distance from (px, pz) to the rectangle of the four corners (any order), 0 inside. The corners are sorted
+        // by angle around their mean first, so a list in crossed order still gives the rectangle, not its diagonals.
+        public static float RectDist(float[] xs, float[] zs, float px, float pz)
+        {
+            double cx = (xs[0] + xs[1] + xs[2] + xs[3]) / 4.0, cz = (zs[0] + zs[1] + zs[2] + zs[3]) / 4.0;
+            int[] o = { 0, 1, 2, 3 };
+            double[] a = new double[4];
+            for (int i = 0; i < 4; i++) a[i] = System.Math.Atan2(zs[i] - cz, xs[i] - cx);
+            System.Array.Sort(a, o);
+            bool inside = true; double best = double.MaxValue;
+            for (int i = 0; i < 4; i++)
+            {
+                double x0 = xs[o[i]], z0 = zs[o[i]], x1 = xs[o[(i + 1) % 4]], z1 = zs[o[(i + 1) % 4]];
+                double ex = x1 - x0, ez = z1 - z0, wx = px - x0, wz = pz - z0;
+                if (ex * wz - ez * wx < 0) inside = false;   // angle order is counter-clockwise: inside is left of every edge
+                double len = ex * ex + ez * ez, t = len > 0 ? (wx * ex + wz * ez) / len : 0;
+                if (t < 0) t = 0; else if (t > 1) t = 1;
+                double dx = px - (x0 + t * ex), dz = pz - (z0 + t * ez), d = dx * dx + dz * dz;
+                if (d < best) best = d;
+            }
+            return inside ? 0f : (float)System.Math.Sqrt(best);
+        }
+
         static int FloorDiv(int a, int d) { int q = a / d; return (a % d != 0 && (a < 0) != (d < 0)) ? q - 1 : q; }
     }
 }

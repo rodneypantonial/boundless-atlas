@@ -16,6 +16,8 @@ static class LotSeamTest
         Case c; c.ox = ox; c.oz = oz; c.x0 = x0; c.z0 = z0; c.x1 = x1; c.z1 = z1; c.dx = dx; c.dz = dz; c.leaves = leaves; c.what = what; return c;
     }
 
+    static bool Near(float a, float b) { return Math.Abs(a - b) < 1e-3f; }
+
     static int Main()
     {
         float[] w = { 0f, 1024f, 0f, 1024f };
@@ -62,6 +64,25 @@ static class LotSeamTest
           Check(c.Count == 1 && c[0] == 0 + 65536, "cells: touching the line from below (x1 = 256 exclusive) stays one cell"); }
         { List<int> c = LotFootprint.Cells(new int[] { -10, 0, 10, 10 }, 256);
           Check(c.Count == 2 && c.Contains(-1) && c.Contains(0), "cells: negative coordinates floor (cell -1)"); }
+
+        // G-666: distance to the lot rectangle (PagedLots.Dist with [PagedLots] LotRect=1)
+        { float[] xs = { 0, 64, 64, 0 }, zs = { 0, 0, 64, 64 };
+          Check(LotFootprint.RectDist(xs, zs, 10, 10) == 0f, "rect: a point inside is at 0");
+          Check(Near(LotFootprint.RectDist(xs, zs, 100, 32), 36f), "rect: beside the far edge, 36 m (the corner reading says 106)");
+          Check(Near(LotFootprint.RectDist(xs, zs, -3, -4), 5f), "rect: off the corner, 5 m");
+          Check(Near(LotFootprint.RectDist(xs, zs, -10, 32), 10f), "rect: beside the edge from corner 3 back to corner 0, 10 m");
+          float[] cx = { 0, 64, 64, 0 }, cz = { 0, 64, 0, 64 };   // crossed order: diagonals if taken as listed
+          Check(LotFootprint.RectDist(cx, cz, 10, 20) == 0f && Near(LotFootprint.RectDist(cx, cz, 100, 32), 36f), "rect: corners in crossed order still give the rectangle"); }
+        { double r = Math.PI / 4, cs = Math.Cos(r), sn = Math.Sin(r); float[] xs = new float[4], zs = new float[4];   // the 45 degree 64 m lot at (300, 400)
+          int[,] uv = { { 0, 0 }, { 64, 0 }, { 64, 64 }, { 0, 64 } };
+          for (int i = 0; i < 4; i++) { xs[i] = (float)(300 + uv[i, 0] * cs + uv[i, 1] * sn); zs[i] = (float)(400 - uv[i, 0] * sn + uv[i, 1] * cs); }
+          Check(LotFootprint.RectDist(xs, zs, 345.25f, 400f) == 0f, "rect: the turned lot's centre is inside");
+          Check(Near(LotFootprint.RectDist(xs, zs, 500f, 400f), (float)(500 - 300 - 128 * cs)), "rect: east of the turned lot, to its far corner");
+          // household rule: never farther than the corner lot.Position, so a FarM refusal can only get stricter
+          Random g = new Random(58); bool never = true;
+          for (int i = 0; i < 2000; i++) { float px = (float)(g.NextDouble() * 1000), pz = (float)(g.NextDouble() * 1000);
+            double d0 = Math.Sqrt((px - xs[0]) * (px - xs[0]) + (pz - zs[0]) * (pz - zs[0])); if (LotFootprint.RectDist(xs, zs, px, pz) > d0 + 1e-3) never = false; }
+          Check(never, "rect: 2000 points, never farther than the corner"); }
 
         Console.WriteLine("lotseam self-check: " + (sFails == 0 ? "PASS" : "FAIL") + " (" + sChecks + " checks, " + sFails + " failed)");
         return sFails == 0 ? 0 : 1;

@@ -1,5 +1,5 @@
-// Offline self-check of the lot footprint test (mods/atlas/src/LotFootprint.cs, docs/058 §4, G-662): four corners of the
-// integer box as native LotCornerAny, int box rounding, the 256 m cells a lot belongs to.
+// Offline self-check of the lot footprint test (mods/atlas/src/LotFootprint.cs, docs/058 §4, G-662, G-666): four corners
+// of the integer box as native LotCornerAny, int box rounding, the 256 m cells a lot belongs to, distance to the rectangle.
 //   node tools/selftest/lotseam/run.ts
 // Windows-only by nature: the .NET Framework C# compiler (TS3_CSC names another).
 import { execFileSync } from 'node:child_process';
