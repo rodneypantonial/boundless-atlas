@@ -196,6 +196,66 @@ itself. [Inferred: the handler did not run to its first try.]
   - StartMissing: only a task that is not running gets a Start, a running task is never restarted, an off task is not
     named, a Start that throws is reported while the others still run, and a second pass does nothing.
 
+### 4.2 The main20 smoke: D6 never passed, the script half left no line (bugfix/oop-d6-gate-1127)
+
+Smoke `atlas-main18-smoke-strip` on 0.3.20 (asi `7c972767`, pkg `8cda3053`, `[PagedLots] Oop=1`, Freeze, FarDesc and
+Rebase on): the repro went hollow (`rebase` never true). atlas.log ends at `atlas:oop D5 pass` (27 lines); no D6 line, so
+the registry stayed held and rebase never registered. Static and log reads only, no game run.
+
+- **What the logs show [verified, kept logs of 11-26/27].** No atlas.log since 11-26 (24 kept logs, Oop=0 and Oop=1,
+  world loads included) has a single line written by the script half: no `atlas:script pkg=`, no `atlas:ready`, no
+  `atlas: world`, no save gate line, no `script half ready`. The smoke loaded `AtlasStripSet.world` (ts3native `world
+  load #1`) before its `Groups` wait, yet neither a D6 report nor `stood down: D6: the dependency gate did not decide
+  before the first world load` came: the world load start handler of `Instantiator` never called `OopGate`.
+  `AtlasNative.Groups` read `log` and `probe` true, `ready` 1, `waiting` 0, `freeze` false with `FreezeLeftBehind=1`.
+- **So the static constructor's body never ran [inferred].** Its third statement, `Freeze.Boot`, calls
+  `Decided("freeze", 4)`; group 4 is held (Oop=1, registry held, `ready` 1), so it adds a waiter that only the release
+  can resolve. `waiting` 0 means that call never happened. The constructor also subscribes every world handler, so
+  none ran either; that also explains §4.1 (no task ever started), which blamed the multicast. Why the body did not
+  start is open. The candidate: TS3's Mono loads or initialises a class named in the constructor (`OwnReader`,
+  `Freeze`, `Oop`, `FarDesc`, `SeedSims`) when it compiles the constructor, so a type that fails throws before the
+  first statement and the tuning loader swallows the `TypeInitializationException` [inferred, not checked in the game].
+  Suspect 1 of the triage (Say decided `Has(kLog)` too early) is a real defect but not this cause; suspect 2 (D6 needs
+  a world) does not apply to this job: it loads the world first, and the script load report (`OopGate(0, 0)`) passes
+  D6 without a world.
+- **Fix, script half.**
+  - `Instantiator`'s constructor names only its own members: every boot (`OwnReader.Install`, `Freeze.Boot`,
+    `Oop.Report`, `FarDesc.Boot`, `SeedSims.Boot`) runs in its own delegate under `ReadyCore.Guard`, so a class that
+    fails stops only its step and logs `atlas: world script load: <step> threw <type>: <message>`.
+  - `AtlasNative.Say` keeps lines said before the log call is registered (`ReadyCore.EarlyLines`, 64, the rest
+    counted) and writes them in order at the first `Say`, `Pump` or `Groups` that finds the log call, then
+    `atlas:ready <n> early lines written late (said before the log call was registered)[, <k> dropped over 64]`.
+  - `atlas:script pkg=<id> (script half loadA-4)` is said at script load, once per session (it waits in the early
+    lines until the log call exists).
+  - `AtlasNative.Stage` (`Groups()["stage"]`): `""` = the constructor never ran, then `cctor`, `cctor done`,
+    `startup-app`, `load-start`, `load-finished`; `Groups()["early"]` = lines still waiting.
+  - `Oop.Report`: the script load report sends the code, pass or refusal (the gate is registered once, so the code is
+    final), so the native D6 decides without a world. A retry never waits (a late `wait = 1` from the in-world task
+    would put the patches in under a loaded world); a world load start before the oop group is known logs
+    `atlas:oop world load start before the oop group was known: ...` and does not arm.
+  - `ReadyCore.Held` gains 11 (far desc, `FdInstall` is in the registry) and 13 (long route, its call boot starts inside
+    `AtlasLongRouteInstall`): with Oop=1 both were decided off at bit 1 before the release [verified, `fardesc.cpp`,
+    `longroute.cpp`, atlas.cpp `DllMain`].
+- **Fix, atlas.asi (oop 4).**
+  - The D6 wait (`D6Wait`) measures real time (the counted `Sleep(50)` loop ran long), logs `D6 waiting for the script
+    half: <s> s of 600 s, no OopGate report yet (script calls so far <n>)` every 60 s and, when it ends, `D6 wait ended
+    after <ms> ms: <the script half reported the save bracket live | the script half reported a refusal | the gate was
+    decided meanwhile | no report in time> (script calls <n>)`.
+  - The first `OopGate` and the first `OopState` call from the script half log `atlas:oop script half first call:
+    OopGate(<code>, <wait>)` / `... OopState`: a rerun tells "the script half never ran" from "it ran, lines lost".
+  - `AtlasLogV` appends each line with one `WriteFile` on a `FILE_APPEND_DATA` handle (4 KB cap), as oop.cpp does: the
+    CRT `"a"` mode seeks, then writes, so two threads overwrote each other's lines (the 0715 smoke log has cut lines).
+- **Save safety unchanged.** The patches still go in only at the first world load start on the sim thread after D1-D8
+  pass (`AtlasOopWaitVerdict`); D6 still needs the script half's save gate report, now taken at script load.
+- **Self-checks.** rundll32 `AtlasSelfCheckOopD6` (7 checks): no report = the 0.3.20 hang (the wait runs to its end,
+  two beat lines, one end line), a report before any world ends it at once, a refusal at once, a forced verdict at
+  once. `tools/selftest/ready` (109): held table with 11 and 13; early lines kept in order, once, capped; the 0.3.20
+  boot order replayed (the old rule loses both script load lines, the new rule writes them first).
+- **Rerun check.** atlas.log has `atlas:script pkg=`, `atlas:oop script half first call: OopGate(0, 0)`, `D6 wait
+  ended ... reported the save bracket live` and `D6 pass`; `Groups().stage` is `cctor done` or later. If `stage` reads
+  `""`, the constructor still never ran: the tuning loader did not run `Atlas.Instantiator` at all, and the next step is
+  a census of that (ts3native tune-isolate lines for AtlasMod).
+
 ## 5. Strip world: the wide paint reader is not on its load path
 
 `atlas-8192-load-strip-8192`: all 7 PaintIndex sites installed, then `paint wide tiles read 0 (largest index 0), read
@@ -227,4 +287,7 @@ fails 0` in 2 min of poses. The thin grow-paint job of the same queue (`atlas-81
 | I-052-2 | Rebase driver check failed from a late fake main thread at startup; the driver's pre-write rule now tells a late first slice (`FirstSliceMs`) from a frozen thread | timing path, offline pass, driver self-checks k3/k4 | inferred; check: smoke rerun |
 | I-052-3 | `inspect` hung because PollTask never started (startup race) | no "script half ready" line | refuted by the p0fix rerun (groups registered, waiting 0, task false); see §4.1 |
 | I-052-4 | The load-finished handler that starts PollTask and RebaseTask did not run to its start (a subscriber ahead of it threw, or the handler failed to compile) | EA multicast without try; no task line of any kind; Groups p1/born true | inferred; check: next smoke shows `p1: script half ready`, an `atlas: world load:` line (incl. `started by fallback`), or `taskWhy` |
+| I-052-5 | The 0.3.20 smoke's `Instantiator` static constructor never ran its body (no Freeze waiter, no script line in any log since 11-26) | `Groups` waiting 0 with FreezeLeftBehind=1 and ready 1; 24 kept logs; world loaded without a D6 report | inferred; check: `Groups().stage` and `script half first call` on the rerun (§4.2) |
+| I-052-6 | Cause candidate: a class named in the constructor fails to load or initialise when Mono compiles it | Mono class init at compile time; the tuning loader swallows the exception | inferred; check: `atlas: world script load: <step> threw` on the rerun |
+| V-052-5 | With Oop=1, groups 11 (far desc) and 13 (long route) register only at the registry release, but ReadyCore.Held left them out | `fardesc.cpp` FdInstall, `longroute.cpp` LrIcBoot inside AtlasLongRouteInstall | verified; fixed §4.2 |
 | V-052-4 | v11+ worlds with the 4 m grid skip the legacy paint reader at load | `0xC2EF4A`, `0xC2C4D0`, strip/thinG files and logs | verified |

@@ -583,7 +583,7 @@ held line and no patch lines. `atlas-oop-install.ts --self-check` PASS. AtlasMod
   (routing world 0x..., world manager 0x...)`. Both addresses verified with capstone. Whether the routing world or the
   world manager already exist at the main menu is not known: if one does, every `Oop=1` run stands down at D8, and the
   line says which.
-- **Script load** reports only a pass; codes 1/2 only at world load.
+- **Script load** reports only a pass; codes 1/2 only at world load. (0.3.21, docs/052 §4.2: script load reports the code, pass or refusal; only the world load start call waits and may arm.)
 - **`OutBegin`** refuses with -7 when the store is not armed (`page-out refused: <state>`).
 - **Worlds over 4096 m with Atlas stood down** (`World.GetTerrainExtents`): a notice that the world was made with Atlas
   and cannot run without it, and every save refused through the save gate; never "plays as without Atlas".

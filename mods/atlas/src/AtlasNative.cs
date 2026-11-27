@@ -118,6 +118,7 @@ namespace Atlas
         // by the task.
         public static void Pump(string where)
         {
+            if (Has(kLog)) Flush();
             for (int i = sWaiters.Count - 1; i >= 0; i--)
             {
                 if (i >= sWaiters.Count) continue; // a retry may have resolved others
@@ -164,12 +165,33 @@ namespace Atlas
             r["probe"] = sProbe > 0; // Registered itself answered (atlas.asi on Steam 1.67)
             r["ready"] = ReadyBits(); // 3 = every group final (docs/031 §16.2)
             r["waiting"] = sWaiters.Count;
+            r["stage"] = Stage;       // "" = Instantiator's static constructor never ran (no boot, no world handler)
+            r["early"] = sEarly.Count; // lines still waiting for the log call
+            if (Has(kLog)) Flush();
             r["p1"] = Has(kP1); r["oop"] = Has(kOop); r["freeze"] = Has(kFreeze);
             r["rebase"] = Has(kRebase); r["rings"] = Has(kRings); r["seed"] = Has(kSeed); r["born"] = Has(kBorn); r["reader"] = Has(kReader); r["place"] = Has(kPlace); r["fd"] = Has(kFarDesc); r["stream"] = Has(kStream);
             return r;
         }
 
-        public static void Say(string line) { if (Has(kLog)) { try { Log(line); } catch (Exception) { } } }
+        // Before the log call is registered a line waits in sEarly (ReadyCore.EarlyLines) instead of being dropped; the first
+        // Say or Pump that finds the log call writes them first. No atlas.asi (probe -1): dropped, nothing can write them.
+        static readonly ReadyCore.EarlyLines sEarly = new ReadyCore.EarlyLines();
+        public static void Say(string line)
+        {
+            if (!Has(kLog)) { if (sProbe >= 0) sEarly.Add(line); return; }
+            Flush();
+            try { Log(line); } catch (Exception) { }
+        }
+        static void Flush()
+        {
+            if (sEarly.Count == 0 && sEarly.Dropped == 0) return;
+            string summary;
+            foreach (string l in sEarly.Take(out summary)) { try { Log(l); } catch (Exception) { } }
+            if (summary != null) try { Log(summary); } catch (Exception) { }
+        }
+
+        // Where the script half got to (Instantiator, PagedLots.cs): "" = its static constructor never ran. Read by Groups.
+        public static string Stage = "";
         // one player-visible system notice (EA's StyledNotification), never throws
         public static void Notice(string text)
         {

@@ -104,13 +104,21 @@ namespace Atlas
     {
         [Tunable] protected static bool kInstantiator = false;
 
+        // docs/052 §4.2: the 0.3.20 smoke showed no script-half line at all and Groups "waiting" 0 with FreezeLeftBehind=1, so this
+        // body never reached Freeze.Boot [inferred]. The boots below therefore run each in its own delegate under Guard (a
+        // class that fails to load or initialise stops only its step and names itself), the stage is kept for Groups, and
+        // the first line goes out through Say, which keeps lines said before the log call is registered.
         static Instantiator()
         {
-            try { OwnReader.Install("instantiator"); } catch (Exception) { } // before the first world load compiles BeginLoadObjects
+            AtlasNative.Stage = "cctor";
+            Step("script load", "pkg line", SayPkg);
+            Step("script load", "reader", delegate { OwnReader.Install("instantiator"); }); // before the first world load compiles BeginLoadObjects
             World.OnStartupAppEventHandler += delegate { try { OwnReader.Install("startup-app"); } catch (Exception) { } };
-            Freeze.Boot();  // [Regions] FreezeLeftBehind (Freeze.cs): swaps go in here, before the game compiles the methods
-            try { Oop.Report(false); } catch (Exception) { } // docs/025 D6 (Oop.cs): idle unless [PagedLots] Oop=1; script load reports a pass only
-            FarDesc.Boot();  // [FarDesc] Enable (FarDesc.cs, docs/045): by-id swaps go in here, before the game compiles the methods
+            Step("script load", "freeze", delegate { Freeze.Boot(); });  // [Regions] FreezeLeftBehind (Freeze.cs): swaps go in here, before the game compiles the methods
+            Step("script load", "oop", delegate { Oop.Report(false); }); // docs/025 D6 (Oop.cs): idle unless [PagedLots] Oop=1; answers D6 at script load
+            Step("script load", "fardesc", delegate { FarDesc.Boot(); });  // [FarDesc] Enable (FarDesc.cs, docs/045): by-id swaps go in here, before the game compiles the methods
+            World.OnStartupAppEventHandler += delegate { AtlasNative.Stage = "startup-app"; };
+            World.OnWorldLoadStartedEventHandler += delegate { AtlasNative.Stage = "load-start"; };
             World.OnStartupAppEventHandler += delegate { Freeze.BootLate(); FarDesc.BootLate(); };
             World.OnStartupAppEventHandler += delegate { try { AtlasNative.Pump("startup-app"); } catch (Exception) { } }; // boots waiting for registration (docs/031 §16.2)
             // second start path (docs/052 §4.1): armed from other events than load finished, and by the harness's State read
@@ -144,7 +152,9 @@ namespace Atlas
                 Step("quit", "rebase task", delegate { RebaseTask.Halt(); });
                 Step("quit", "long route task", delegate { LongRouteTask.Halt(); });
             };
-            SeedSims.Boot();  // [Regions] SeedSims (SeedSims.cs): event handlers only; the switch is read at world load. After the task starts above
+            Step("script load", "seed", delegate { SeedSims.Boot(); });  // [Regions] SeedSims (SeedSims.cs): event handlers only; the switch is read at world load. After the task starts above
+            World.OnWorldLoadFinishedEventHandler += delegate { AtlasNative.Stage = "load-finished"; };
+            AtlasNative.Stage = "cctor done";
         }
 
         static void Step(string when, string what, ReadyCore.Step step)
@@ -153,11 +163,12 @@ namespace Atlas
             if (e != null) try { AtlasNative.Say("atlas: world " + when + ": " + e); } catch (Exception) { }
         }
 
-        // Script half build id (tools/build-mod.ts hashes the sources): one line once the log call is registered.
+        // Script half build id (tools/build-mod.ts hashes the sources): one line per session, said at script load; Say keeps
+        // it until the log call is registered (docs/052 §4.2).
         static bool sPkgSaid;
         static void SayPkg()
         {
-            if (sPkgSaid || !AtlasNative.Has(AtlasNative.kLog)) return;
+            if (sPkgSaid) return;
             sPkgSaid = true;
             AtlasNative.Say("atlas:script pkg=" + BuildId.Pkg + " (script half " + PagedLots.kScriptBuild + ")");
         }

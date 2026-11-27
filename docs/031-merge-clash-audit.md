@@ -952,3 +952,43 @@ Queue specs to add (s3):
 
 For s3 (not done here): repin every Atlas queue moved to these sets with the read-backs above; the StripProve rule of
 §16.7 (`[Kit] Release=1`) is unchanged.
+
+### 16.9 bugfix/oop-d6-gate-1127 on main (0.3.21)
+
+The main20 smoke (`atlas-main18-smoke-strip`, asi `7c972767`, pkg `8cda3053`) stopped at `atlas:oop D5 pass`: no D6,
+the registry held, rebase never registered. Cause and fix: docs/052 §4.2 (the script half's static constructor never
+ran its body [inferred]; boots now guarded, early lines kept, D6 wait lines, script first-call lines, held groups 11
+and 13, atomic log appends). Merged with no conflicts; no ids renumbered. `ATLAS_VERSION` 0.3.21, oop feature 4.
+
+Self-checks of the merged tree, all PASS: atlas.asi `/W4 /WX` clean; rundll32 P1 30, physics 14, loader A 20, born 30,
+reader 13, rings 41, rebase 704, W8192 218, ready 12, scene box 13, config probe 15, oop D2 11, **oop D6 7 (new)**,
+houseboat 15; node freeze 444, park 65, **ready 109**, rebasewalk 27, savebracket 24, seedsims 54572, predict 57,
+fardesc 142 (pin rules PASS), lotseam 26, houseboat 95, predict-replay `--check` PASS, world-empty self-check OK;
+readable 9; far-desc `store.cmd` 35, `fd.ps1` (atlas-oop unit 153, host client 42); test-tiles 24, test-paint 24,
+test-heights 96, test-predict 26, test-longroute 102; terrainopt oracle 108/108, paint oracle 800/800, heights oracle
+1000/1000. Not run: the atlas-oop Apex-host round trip (`run.ps1`). Nothing ran in the game.
+
+Staged (s3): `game-copy/atlas-main20c-1127/` (`atlas.asi`
+`0943acb6e723c9ff1c3305c39ece47086a154357aab31d74cc0b77c660198798`; `atlas-oop.dll` the main20 copy
+`6afc79b5a60a2919907a73f6343d0bffd26b675dbfa622202e4c604f323e4062`, plugin source unchanged) and
+`game-copy/mod-sets/atlas-main20c-1127/` (`atlas.package`
+`dcbe7bb1536e744370f601824f079e0fe570f7b16772d78ef906aa6b25e17630`, pkg=273b675c, `set.json`).
+
+#### 16.9.1 Repin facts for the s3 merger
+
+- Start line: `^atlas 0\.3\.21 p1=2 loadA=4 w8192=1 rings=2 fz=3 rebase=13 oop=4 seed=2 born=4 tiles=1 paint=1
+  heights=1 fd=2 lr=1 built .*, TS3W\.exe link stamp 0x[0-9A-F]{8}$` (was `0\.3\.20`, `oop=3`).
+- Script half: `atlas:script pkg=273b675c (script half loadA-4)` once per session, now at script load (it may land
+  after other lines: written when the log call exists). New `atlas:ready <n> early lines written late (said before
+  the log call was registered)` when lines waited. A failed boot step: `atlas: world script load: <step> threw ...`
+  (forbid in smokes).
+- Oop=1 D6: new `^atlas:oop script half first call: OopGate\(0, 0\)$` (script load), later `OopGate\(0, 1\)` is not
+  logged (first call only); `^atlas:oop D6 wait ended after \d+ ms: the script half reported the save bracket live
+  \(script calls \d+\)$`, then `^atlas:oop D6 pass: script half reports the save bracket live \(gate oop, order 30\)$`.
+  Forbid `D6 wait ended after \d+ ms: no report in time` and `stood down: D6`. Waiting jobs see `D6 waiting for the
+  script half: \d+ s of 600 s` every 60 s.
+- `AtlasNative.Groups()` gains `stage` (`""` = the constructor never ran; `cctor done`, `startup-app`, `load-start`,
+  `load-finished`) and `early`. A smoke's Groups wait can add `{"path":"stage","equals":"load-finished"}`; its hollow
+  text should say "stage \"\" = Atlas.Instantiator's static constructor never ran (docs/052 §4.2)".
+- With Oop=1, `fd` and `longroute` now wait for the registry release (were decided off before it): a job that needs
+  them waits past the world load start, as for rebase.
