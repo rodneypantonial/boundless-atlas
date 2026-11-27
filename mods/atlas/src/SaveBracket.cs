@@ -22,12 +22,14 @@
 // Order: Pre handlers run by ascending order before EA's body, Post handlers by descending order after it (also when
 // EA's body throws). A Pre that throws is logged and its Post is skipped; the save goes on. A gate that throws is
 // logged and refuses a save or a trip (F9, G-635); on a travel save it is logged and the save goes on. Orders in use: gates 5 park (docs/042: refuses a save a parked Sim cannot be undone for),
-// 10 rings save guard, 20 rebase, 30 oop, 35 born (docs/036); handlers 10 loader A (drain parked proxies,
+// 10 rings save guard, 20 rebase, 30 oop, 35 born (docs/036), 40 seed (docs/048 §4: evict pending or a household Sim 10 loader A (drain parked proxies,
+// outside the world, only with [Regions] SeedSave=1); handlers 10 loader A (drain parked proxies,
 // docs/023 §9.10.1), 15 park (docs/042: unpark before freeze releases its holds, park again after freeze held them
 // again, then the RG-3 placement file after a kNoError save), 20 freeze (release holds before, re-hold after), 30 rebase
 // (docs/022 §8.8.12: window sidecar after the save, Post only), 35 born
-// (docs/036: skipped-lot manifest, temp in Pre, commit in Post), 40 seed (Post only: seed sidecar after a kNoError save,
-// docs/361 §6.6; its Post runs first, right after EA's body).
+// (docs/036: skipped-lot manifest, temp in Pre, commit in Post), 40 seed (seed sidecar after a kNoError save,
+// docs/361 §6.6, its Post runs first, right after EA's body; with SeedSave=1 also a Pre: transient generated households
+// promoted, relationship audit, docs/048 §4).
 // Offline self-check: node tools/selftest/savebracket/run.ts.
 using System;
 using System.Collections.Generic;
