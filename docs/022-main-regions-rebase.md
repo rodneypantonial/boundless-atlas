@@ -1988,6 +1988,103 @@ Claims:
 - I-022-74 No footprint lot count goes 1 -> 0 except at `0x6669A7`, so a count-0 cache is world space (G-613).
 - I-022-75 The sim never reads effect positions, so rounding an inexact effect value is harmless.
 
+#### 8.8.18 Window restore at load, design A (branch `feature/rebase-window-restore-1127`, 2026-11-27)
+
+Built behind `[Rebase] WindowRestore=0` (default off), RB_VERSION 10, `native/atlas/rebase-wr.inl` and
+`rebase-wr-check.inl`. Offline self-check 537 checks, 0 failed (495 before, so 42 new); no game run. G-606.
+
+**What it does.** A save made after a one-way slide holds the window frame (objects, lots, routing, script
+positions). The holders that come from the world file load at the origin frame. At load, the world-file subset gets the
+same one-way slide by the saved shift S, then R-9 builds the entered strip. It is the same code as a live slide:
+`Slice()` runs with a RunState that lists only those holders. `r.load = 1` skips effects, fog and the camera hooks
+around L. Then R-7 / R-8 / R-9 run as in Session, Verify checks against the snapshot, and any FAIL rolls back. The item
+builders are shared, not forked: `EnumCells`, `EnumRoads`, `PondItems` (now factored out of `EnumPonds`), `TtGate`,
+`R9Gate` / `R9Step`. The only change to the live paths is `TtShape`: G is missing at load (EA builds it after the load
+at `0xC6D33A`, from the moved inputs), so `TtShape` lets that pass while `g_wrLoading` is set. A live slide still
+refuses `r8-needs-gridkeys`. Self-checks "wr live" confirm both, and that a live run still calls the camera hooks.
+
+**Hook sites** [verified, capstone on the Steam 1.67 copy; byte checks of all 14 sites at Boot, all three patches or
+none, only before the first world load]:
+- H1 `0xC6D16E` `68 D0 22 C6 00`: the push of world init `0xC622D0` (thiscall, `ret 8`, main thread). The thunk runs
+  EA's world init, then the restore. Nothing from the save is in the lists yet.
+- H1b `0xC6AFCD` `E8 6E 83 EF FF`: PostLoadInit's call of the pond load `0xB63340` (ecx = edi = the new pond, 3 args,
+  `ret 0xC`). Once the restore is done, a pond is shifted before EA stores it in WM+0x100. A pond whose key point
+  leaves the box goes through EA's own AddRef / Release (vtable `0x106DDF0` +0 / +4; refcount 0 after the ctor, so
+  0 -> 1 -> 0 runs the deleting dtor vt +8). The thunk then returns false with edi = 0: on false EA skips the store and
+  frees edi through `0x4E51B0`, which returns on null.
+- H2 `0xC6D3E4` `E8 C7 1E B2 FF`: the call of world event 0x0A (`0x78F2B0`, cdecl), before the save-loaded event. It
+  runs the vacated-range scan: every cell at its slot with R-7 source = slot - S, ponds and road keys in the box, held
+  roads out of the lists. A failed scan marks the session damaged.
+- Game key at H1: EA's `GetCurrentGameGuid_Impl` `0x742D00` (cdecl, u64) [inferred that it already holds the loading
+  save's guid at world init; `WrKeyCheck` compares it with the script half's key after the load and marks the session
+  damaged when they differ].
+
+**Sidecar map** `<game guid>.window.atlas`, beside the `.rebase.jsonl` line in `ts3native\atlas\`, never in the
+`.sims3`. It is one JSON line `{"atlasWindow":1,"key","shift","epoch","grid","slots","held","hash"}`. `slots` holds the
+region of every slot in slot order (from the live R-7 sources at save). `held` lists the held roads and ponds
+(`kind:x:z`, origin frame). `hash` is FNV-1a over the line before the hash field. The map is written by `WrMapSave`
+after the `.rebase.jsonl` line, in the same SaveBracket Post (order 30), only with WindowRestore=1, via a temp file
+and a replace. It is read at H1. A missing map, or shift (0, 0), is a plain load (logged). A bad version, hash or
+field is `wr-sidecar-bad`.
+
+**Refusals** happen before any write: `window restore: RESULT REFUSED <code>`, then a plain load, and WindowCheck then
+marks a slid save damaged, as before this build. The codes:
+- `wr-sidecar-bad`, `wr-shift-not-cells`: R-8 moves whole 256 m cells only.
+- `wr-old-save-routing`: routing world +0x981 is set, so R came from the world file.
+- `wr-needs-switches`, `wr-world-differs`, `wr-world-origin`, `wr-slot-map-differs`.
+- `wr-not-main`, `wr-busy`, `wr-cells`, `wr-roads-shape`.
+- `wr-bridges`: bridges derive from objects that load after H1.
+- `wr-road-out-of-box`: with InferredSlots=0.
+- `wr-road-outside-box`.
+- `wr-r8 (<R-8 reason>)`, `wr-binade`, `wr-physics-root`.
+- `wr-strip` (with R-9's reason logged), `wr-world-lot-tree`, `wr-memory`.
+
+If something fails after a write, the result is `RESULT FAIL`, the rollback runs, and a rollback that leaves anything
+behind sets damaged. Counters (loads, restored, plain, refused, failed, ponds shifted / dropped, roads held / back,
+scans / bad) are logged at the end of each load and at world quit.
+
+**Rule (Rodney's default, to confirm):** roads and ponds whose world-file key point falls outside the box after the
+shift are content of a leaving strip:
+- not instantiated: the pond is destroyed EA's way; the road element is taken out of its RN list and put back at world
+  quit, so EA's teardown frees it;
+- recorded in the sidecar map and in `g_wr.held`;
+- rebuilt only through R-9 when their region enters the window again. Until R-9 has a road and pond builder, `R9Gate`
+  refuses such a slide with `r9-held-content`.
+
+Road detach rests on the inferred road element layout, so with InferredSlots=0 such a road refuses the restore. A live
+slide cannot write such a save today, because a live one-way slide refuses when the dropped column is occupied (below),
+so the rule is defensive for now.
+
+**Finding (source read, not run):** a live one-way slide with R-8 / R-9 looks unreachable. `Precheck` counts the
+H_CELL items and cell shapes in the leaving column as `dropped`, and terrain cells always occupy it. So such a slide
+refuses -9 `dropped-column-occupied`. Shapes pushed out of the physics root would also refuse -5. The load path does
+not use that count (it checks exactness and the physics root of kept shapes itself). The live slide needs the same
+split (leaving cells and their shapes replaced by R-9, not dropped) before the R-9 StripProve job can pass. Not
+changed here (live behaviour stays byte-for-byte the same).
+
+**World-lot tree (UH-1):** at H1 no save content is pinned, so the tree's vanilla origin covers the box and answers as
+a moved one would. A tree with a root at H1 refuses `wr-world-lot-tree` [inferred that none has one].
+
+**Household Sims:** nothing from the save is touched. Sims, lots, objects and routing load after H1 in the window
+frame. Only world-file terrain, roads, ponds and their shapes move, by the exact step a live slide uses.
+
+**Test command** `rebase restoreplant dx dz` (WindowRestore=1 and StripProve=1, test only): the next save writes
+shift (dx, dz) to both sidecars, so its reload runs the restore. With StripProve=1, H2 logs the whole-window hash as
+`R-9 hash strip`, the window half of the live comparison. The reference half is `rebase striphash` on the world built
+at the shifted origin, and `tools/strip-compare.ts` compares the two. s3 queue `atlas-window-restore-1127` (dry-run
+only).
+
+The entry stays on the unmapped list (entry 5) until that comparison passes in the game.
+
+Claims:
+- V-022-113 H1 `0xC6D16E` pushes world init `0xC622D0` (thiscall, two stack args, `ret 8` at `0xC6277A`), which `0xC64950` posts to the main thread.
+- V-022-114 H1b `0xC6AFCD` calls the pond load `0xB63340` on edi (`mov ecx, edi` before it); on false the jump at `0xC6AFD4` skips the WM+0x100 store and `0xC6B032` frees edi through `0x4E5920` / `0x4E51B0`, which returns on null.
+- V-022-115 The pond vtable `0x106DDF0` holds AddRef `0x5044C0` and Release `0x692720` (refcount +4, at 0 the deleting dtor vt +8 `0xB606D0`); the ctor `0xB605E0` leaves the count at 0.
+- V-022-116 H2 `0xC6D3E4` calls `0x78F2B0` (cdecl, 4 args) with event 0x0A, after the G build `0xC6D33A`.
+- I-022-76 `GetCurrentGameGuid_Impl` `0x742D00` returns the loading save's guid at H1 (G-614).
+- I-022-77 The routing world-lot tree has no root at H1 (G-615).
+- I-022-78 A road element taken out of its RN list at H1 and put back at world quit is read by nothing in between that needs it (connections, bridges, lot roads) (G-616).
+
 ### 8.9 Routing tiles beyond the live window (design, Rodney 2026-11-26; not built)
 
 Framing: the 16-bit routing chunk id (shorelineMap key `chunk << 16 | wp`, §8.8.12; the lot portal's 14 stored bits,
