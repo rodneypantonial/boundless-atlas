@@ -2099,12 +2099,11 @@ The entry stays on the unmapped list (entry 5) until that comparison passes in t
 generated test world cannot clear yet are let through, each logged as `atlas:rebase PROVE bypass <entry>`: `effects`
 (entry 3 without `Effects=1`), `window-restore` (entry 5) and `g-footprint` (InferredSlots=0). Every other entry
 stays. `ProveGuard` refuses the bypass (logged `PROVE bypass refused: <why>`) unless:
-- the strip set (`StripPack`) is an Atlas generated set (name starting `Atlas`) whose main world file is installed;
-- no live lot is loaded (generated test worlds have none; a player save has lots) [inferred: the world lot is not in
-  WM+0x9C];
+- the strip set (`StripPack`) is an Atlas generated set (name starting `Atlas`; sets are made only by
+  `tools/world-regions.ts split` from our generated worlds) whose main world file is installed;
 - `[Kit] Release` is not 1. Release and player-kit inis set `[Kit] Release=1` (new key, 0 in `atlas.ini`).
 
-The entries stay in `kUnmapped`; they leave it only after the live comparison passes. 9 offline checks, one mutation of
+The entries stay in `kUnmapped`; they leave it only after the live comparison passes. 8 offline checks, one mutation of
 the release guard caught.
 
 **G-624 fixed: the effects entry with `Effects=1`.** `Unmapped()` added the leftover text of a UH-covered entry
@@ -2182,7 +2181,7 @@ Claims:
 - V-022-120 `0xB88650` has one caller, `0xC6B1C8` in the save-world `0xC6B090`.
 - V-022-121 Pond lookup fields G+0x8C..+0x9C / +0xB8 (G = pond+0x480) are written only by `0xB62900` from the load and hold no x / z; the pond's scene registration is inside its load (`0xB63240`, not re-entrant).
 - I-022-80 The pond surface vertex buffer G+0x3C holds world coordinates (G-625).
-- I-022-81 A generated Atlas test world has no live lot in WM+0x9C (the StripProve guard).
+- I-022-81 Only our generated worlds have a strip set whose name starts with `Atlas` (the StripProve guard).
 - I-022-79 No EA code needs a road element to be in a list between H1 and world quit other than the world-file save `0xB88650` (reached through `0xC6CC40` / `0xC6B090`; whether an ordinary game save reaches it is open) and the RN clear `0xB7DC30` (G-618).
 
 ### 8.9 Routing tiles beyond the live window (design, Rodney 2026-11-26; not built)

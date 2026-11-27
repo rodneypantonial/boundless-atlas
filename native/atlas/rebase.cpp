@@ -1968,7 +1968,7 @@ static int Session(int dx, int dz, int oneWay) {
       }
       Log("precheck R-9: leaving cells and %d of their shapes owned by the strip step; again: exact %d, inexact %d, outside the root after the step %d", own, pr.exact, pr.inexact, rootOut);
     }
-    const char* pg = NULL; g_proveBypass = ProveGuard(r.items[PS_L], r.n[PS_L], &pg);
+    const char* pg = NULL; g_proveBypass = ProveGuard(&pg);
     if (g_r9Proven && !g_proveBypass) Log("PROVE bypass refused: %s", pg);
     char list[1536]; int un = Unmapped(otherBodies, ponds, stickers, list, sizeof list);
     g_proveBypass = 0;

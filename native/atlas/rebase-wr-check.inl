@@ -276,18 +276,16 @@ static void SelfCheckWr() {
     g_uhFx = 1; const int un2 = Unmapped(0, 0, 0, list, sizeof list);
     Chk(un2 == un0 - 1 && !strstr(list, "Swarm") && !strstr(list, "restarted"), "G-624: Effects=1 takes the effects entry off the list; its note is logged, not counted");
     g_uhFx = 0;
-    Item lot; memset(&lot, 0, sizeof lot); lot.holder = H_LOT; lot.p = 0x1234;
     const char* why = NULL;
-    g_r9Proven = 0; Chk(!ProveGuard(NULL, 0, &why), "prove guard: StripProve=0 refuses");
+    g_r9Proven = 0; Chk(!ProveGuard(&why), "prove guard: StripProve=0 refuses");
     g_r9Proven = 1; g_kitRelease = 1; wcscpy(g_r9Pack, L"C:\\D\\ts3native\\atlas\\sets\\AtlasStripSet\\AtlasStripSet.strip.package"); g_r9GridTest = 1; g_r9Shell = NULL;
-    Chk(!ProveGuard(NULL, 0, &why) && strstr(why, "release"), "prove guard: a release ini ([Kit] Release=1) refuses");
+    Chk(!ProveGuard(&why) && strstr(why, "release"), "prove guard: a release ini ([Kit] Release=1) refuses");
     g_kitRelease = 0;
-    Chk(ProveGuard(NULL, 0, &why) == 1, "prove guard: an Atlas generated set with no live lot passes");
-    Chk(!ProveGuard(&lot, 1, &why) && strstr(why, "live lot"), "prove guard: a live lot (a player save) refuses");
+    Chk(ProveGuard(&why) == 1, "prove guard: an Atlas generated set passes");
     wcscpy(g_r9Pack, L"C:\\D\\ts3native\\atlas\\sets\\MyTown\\MyTown.strip.package");
-    Chk(!ProveGuard(NULL, 0, &why) && strstr(why, "Atlas"), "prove guard: a set that is not an Atlas generated set refuses");
+    Chk(!ProveGuard(&why) && strstr(why, "Atlas"), "prove guard: a set that is not an Atlas generated set refuses");
     g_r9GridTest = 0; wcscpy(g_r9Pack, L"C:\\D\\none\\ts3native\\atlas\\sets\\AtlasNone\\AtlasNone.strip.package");
-    Chk(!ProveGuard(NULL, 0, &why) && strstr(why, "installed"), "prove guard: the set's main world file must be installed");
+    Chk(!ProveGuard(&why) && strstr(why, "installed"), "prove guard: the set's main world file must be installed");
     g_ttActive = sTt; g_inferred = pInf; g_uhFx = sFx; g_r9Proven = sPv; g_kitRelease = sKr; g_r9GridTest = sGt; g_r9Shell = sSh; wcscpy(g_r9Pack, sPack); }
   TtFakeFree(a); TtFakeFree(b); _aligned_free(flags); _aligned_free(g_r9Pool); g_r9Pool = NULL; _aligned_free(rn); _aligned_free(wm); _aligned_free(rlist); _aligned_free(e1); _aligned_free(e2); _aligned_free(rw);
   memset(&g_wr, 0, sizeof g_wr); g_wrLoads = g_wrRestored = g_wrPlain = g_wrRefused = g_wrFailed = g_wrPondsShifted = g_wrPondsDropped = g_wrRoadsHeld = g_wrRoadsBack = g_wrScans = g_wrScanBad = 0;
