@@ -1110,6 +1110,8 @@ static bool SelfCheck() {
   g_now = FakeNow; g_reinsert = FakeReinsert; g_lotMoved = FakeLotMoved; g_lockEnter = FakeLock; g_lockLeave = FakeUnlock;
   int savedVerbose = g_verbose; g_verbose = 0; g_quiet = 1;
   int savedInferred = g_inferred; g_inferred = 1;   // the fakes carry the inferred slots too
+  // the live ini (StripPack, StripProve) is read before the self-check; the checks expect neither (G-683: an ini with both failed r9 gate / r9 unmapped)
+  wchar_t savedPack[MAX_PATH]; wcscpy(savedPack, g_r9Pack); const int savedProven = g_r9Proven; g_r9Pack[0] = 0; g_r9Proven = 0;
 
   // exactness (§8.1)
   Chk(Exact(4100.5f, 2048.0f), "exact: top binade +2048");
@@ -1358,11 +1360,20 @@ static bool SelfCheck() {
   _aligned_free(R); _aligned_free(tab); _aligned_free(idx);
   ResetRun();
   g_now = now0; g_reinsert = ri; g_lotMoved = lm; g_lockEnter = le; g_lockLeave = ll; g_beforeL = bl; g_afterL = al; g_verbose = savedVerbose; g_quiet = 0; g_inferred = savedInferred;
+  wcscpy(g_r9Pack, savedPack); g_r9Proven = savedProven;
   Log("self-check: %s (%d checks, %d failed)", g_fails ? "FAIL" : "PASS", g_checks, g_fails);
   return !g_fails;
 }
 #pragma comment(linker, "/EXPORT:AtlasRebaseSelfCheck=_AtlasRebaseSelfCheck@16")
-extern "C" void CALLBACK AtlasRebaseSelfCheck(HWND, HINSTANCE, LPSTR, int) { SelfCheck(); }
+extern "C" void CALLBACK AtlasRebaseSelfCheck(HWND, HINSTANCE, LPSTR, int) {
+  SelfCheck();
+  // again as a StripProve job's ini leaves it (read before the self-check, G-683); restored after
+  const wchar_t* pack = L"C:\\D\\ts3native\\atlas\\sets\\AtlasStripSet\\AtlasStripSet.strip.package";
+  wcscpy(g_r9Pack, pack); g_r9Proven = 1;
+  Log("self-check run 2: StripPack=AtlasStripSet StripProve=1 (a StripProve job's ini)"); SelfCheck();
+  if (g_r9Proven != 1 || wcscmp(g_r9Pack, pack)) Log("self-check: FAIL the ini StripPack / StripProve were not restored");
+  g_r9Pack[0] = 0; g_r9Proven = 0;
+}
 
 // P2 passes on fakes: scene models (V), rail track table, road elements, bridges, ponds (T), locomotion bodies (M);
 // round trips with every pass, EA's interpolation writing a model back mid-run, a one-way slide with the column load,
