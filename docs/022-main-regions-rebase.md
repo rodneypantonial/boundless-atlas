@@ -2043,7 +2043,7 @@ If something fails after a write, the result is `RESULT FAIL`, the rollback runs
 behind sets damaged. Counters (loads, restored, plain, refused, failed, ponds shifted / dropped, roads held / back,
 scans / bad) are logged at the end of each load and at world quit.
 
-**Rule (Rodney's default, to confirm):** roads and ponds whose world-file key point falls outside the box after the
+**Rule (Rodney confirmed 2026-11-27, G-620 closed):** roads and ponds whose world-file key point falls outside the box after the
 shift are content of a leaving strip:
 - not instantiated: the pond is destroyed EA's way; the road element is taken out of its RN list and put back at world
   quit, so EA's teardown frees it;
@@ -2055,12 +2055,16 @@ Road detach rests on the inferred road element layout, so with InferredSlots=0 s
 slide cannot write such a save today, because a live one-way slide refuses when the dropped column is occupied (below),
 so the rule is defensive for now.
 
-**Finding (source read, not run):** a live one-way slide with R-8 / R-9 looks unreachable. `Precheck` counts the
-H_CELL items and cell shapes in the leaving column as `dropped`, and terrain cells always occupy it. So such a slide
-refuses -9 `dropped-column-occupied`. Shapes pushed out of the physics root would also refuse -5. The load path does
-not use that count (it checks exactness and the physics root of kept shapes itself). The live slide needs the same
-split (leaving cells and their shapes replaced by R-9, not dropped) before the R-9 StripProve job can pass. Not
-changed here (live behaviour stays byte-for-byte the same).
+**G-619 fixed (same branch, offline only):** a live one-way slide with R-8 / R-9 was unreachable: `Precheck` counted
+the H_CELL items and cell shapes in the leaving column as `dropped`, and terrain cells always occupy it, so such a slide
+refused -9 `dropped-column-occupied`, and shapes pushed out of the physics root would refuse -5. Now, when `R9Gate`
+returns ready, those cells belong to R-9 (its teardown `0x6E84C0` / `0x686F50` / `0xC85F10`, then the build):
+`R9SplitShapes` moves the leaving cells' shapes to the end of pass P, out of the slice and the snapshot (`nPFull` brings
+them back for `R9Remap` / `R9Check` at the strip step), the snapshot is taken again, and the precheck and the physics
+root count run again with `g_preR9Own` (cells not counted as dropped). Every other item in the leaving column (objects,
+their shapes, lots, roads, ponds, G keys) still refuses as before. With R-9 off or refused nothing changes (6 checks
+"G-619", one source mutation caught). A live one-way slide still refuses -10 `one-way-unmapped`: effects (UH-6 leaves
+`UhLeft(3)` listed) and window restore (entry 5) stay hard stops, and InferredSlots=0 lists the G footprint entry.
 
 **World-lot tree (UH-1):** at H1 no save content is pinned, so the tree's vanilla origin covers the box and answers as
 a moved one would. A tree with a root at H1 refuses `wr-world-lot-tree` [inferred that none has one].

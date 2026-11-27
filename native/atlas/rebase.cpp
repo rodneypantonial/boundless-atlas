@@ -587,6 +587,7 @@ struct RunState {
   // P3: seam compaction (one-way), bounds scan before / after, records restored; G re-key per direction; T5 hashes
   int seamRecs, seamRefs, seamBad0, seamBad, seamAlias, seamBack; DWORD G; int gridDone[2], gridShore, gridBlocked; volatile LONG rbDone, rbOk, rbFault;
   int stripStep, stripOk;   // R-9: the strip step after Verify is the job of the next Drive (main thread only)
+  int nPFull;               // R-9 (G-619): pass P with the leaving cells' shapes, which wait after the slice for the strip step
   int load;                 // window restore at load (rebase-wr.inl): world-file holders only; no effects, fog or camera hooks
 };
 static RunState g_r;
@@ -767,6 +768,7 @@ static void SnapReread(int holder) {
 }
 
 struct Pre { int exact, inexact, caught, outside, dropped; const Item* first; DWORD firstOff; float firstV; const Item* firstDrop; };
+static int g_preR9Own;   // G-619: R-9's gate is ready, so its teardown (0x6E84C0 / 0x686F50 / 0xC85F10) owns the leaving column's cells
 // round-trip proof before any write: shifted items come back bit-exact; unshifted ones are not caught by the way back
 static void Precheck(const Item* it, int n, const Win& w, float dx, float dz, int only, Pre* pr) {
   Win back = Moved(w, dx, dz);
@@ -780,7 +782,8 @@ static void Precheck(const Item* it, int n, const Win& w, float dx, float dz, in
     // R-9: an empty paged lot shell (P1 drop, born paged) leaves with the step; its page is the lot's data [inferred: a
     // shell outside the window is read by nothing until its page-in, docs/022 §8.8.16]
     const bool shell = it[i].holder == H_LOT && g_stripBuild && g_ttActive && g_r9Shell && g_r9Shell(it[i].p);
-    if (g_r.oneWay && it[i].holder != H_CAM && !shell && In(w, kx, kz) && !In(w, Sh(kx, dx), Sh(kz, dz))) { pr->dropped++; if (!pr->firstDrop) pr->firstDrop = &it[i]; }
+    const bool r9 = g_preR9Own && it[i].holder == H_CELL;   // torn down and rebuilt by R-9, not dropped
+    if (g_r.oneWay && it[i].holder != H_CAM && !shell && !r9 && In(w, kx, kz) && !In(w, Sh(kx, dx), Sh(kz, dz))) { pr->dropped++; if (!pr->firstDrop) pr->firstDrop = &it[i]; }
     if (!In(w, kx, kz)) {
       pr->outside++;
       if ((dx != 0.0f || dz != 0.0f) && !g_r.oneWay) if (In(back, kx, kz)) { pr->caught++; if (!pr->first) { pr->first = &it[i]; pr->firstOff = s[0].off; pr->firstV = kx; } }
@@ -1812,8 +1815,26 @@ static void FreeRun() {
   UhFree();
 }
 
+static int R9SplitShapes(RunState& r, const Win& win, float dx, float dz);   // G-619, below
 #include "rebase-wr.inl"
 #include "rebase-wr-check.inl"
+
+// G-619: with R-9 ready the leaving cells' physics shapes are freed by R-9's teardown and replaced by the build, so
+// they are not shifted (a shift would push them out of the physics root, a drop). They go to the end of pass P, out of
+// the slice and the snapshot, and come back into the list (nPFull) for R9Remap / R9Check at the strip step. Count moved.
+static int R9SplitShapes(RunState& r, const Win& win, float dx, float dz) {
+  Item* P = r.items[PS_P]; const Item* T = r.items[PS_T]; int k = r.n[PS_P];
+  if (!P || !T) return 0;
+  for (int i = 0; i < k; ) {
+    bool own = false;
+    for (int t = 0; t < r.n[PS_T] && !own; t++)
+      own = T[t].holder == H_CELL && RD(T[t].p + 0x70) == P[i].p && !In(win, (float)(int)RD(T[t].p + 4) + dx, (float)(int)RD(T[t].p + 8) + dz);
+    if (own) { const Item x = P[i]; P[i] = P[--k]; P[k] = x; } else i++;
+  }
+  const int moved = r.n[PS_P] - k;
+  r.nPFull = r.n[PS_P]; r.n[PS_P] = k;
+  return moved;
+}
 
 // 1 pass, 0 fail, < 0 refused (nothing written), -99 fault (world may be damaged)
 // oneWay: 0 identity or round trip, 1 slide, 2 slide dry run (stops after the precheck)
@@ -1918,7 +1939,23 @@ static int Session(int dx, int dz, int oneWay) {
   if (UhGate(rw, wm, R, win, (float)dx, (float)dz, oneWay, r.nDirs, r.items[PS_L], r.n[PS_L]) < 0) return -1;
   if (oneWay) {
     int stickers = 0; for (int i = 0; i < r.n[PS_T]; i++) stickers += r.items[PS_T][i].holder == H_ROAD && r.items[PS_T][i].a == 2;
-    R9Gate(r.items[PS_L], r.n[PS_L], dx, dz, oneWay);   // R-9: plan and refusal logged; read-only (the strip stays unmapped unless proved)
+    // R-9: plan and refusal logged; read-only (the strip stays unmapped unless proved)
+    if (R9Gate(r.items[PS_L], r.n[PS_L], dx, dz, oneWay) == 1) {
+      // G-619: the leaving column's cells and shapes are R-9's (teardown, then the build): proof again without them
+      const int own = R9SplitShapes(r, win, (float)dx, (float)dz);
+      g_nSnap = 0; int full2 = 0;
+      for (int i = 0; i < 6; i++) full2 |= SnapTake(r.items[kSnapOrder[i]], r.n[kSnapOrder[i]], -1) < 0;
+      if (full2) { Log("RESULT REFUSED snapshot-full (%d slots)", g_capSnap); return -1; }
+      memset(&pr, 0, sizeof pr); g_preR9Own = 1;
+      for (int p = 0; p < PS_N; p++) if (r.items[p]) Precheck(r.items[p], r.n[p], win, (float)dx, (float)dz, -1, &pr);
+      g_preR9Own = 0;
+      rootOut = 0;
+      for (int i = 0; i < r.n[PS_P]; i++) {
+        float x = RF(r.items[PS_P][i].p + 0x10), z = RF(r.items[PS_P][i].p + 0x18);
+        if (In(win, x, z) && (x + dx < 0 || x + dx > root || z + dz < 0 || z + dz > root)) rootOut++;
+      }
+      Log("precheck R-9: leaving cells and %d of their shapes owned by the strip step; again: exact %d, inexact %d, outside the root after the step %d", own, pr.exact, pr.inexact, rootOut);
+    }
     char list[1536]; int un = Unmapped(otherBodies, ponds, stickers, list, sizeof list);
     Log("precheck slide: dropped column items %d, unmapped holders %d%s%s", pr.dropped, un, un ? ": " : "", list);
     if (pr.dropped) {
@@ -1987,6 +2024,7 @@ static int Session(int dx, int dz, int oneWay) {
   const char* mode = oneWay ? "slide" : r.nDirs == 2 ? "roundtrip" : "identity";
   // R-9: the entered strip, one main-thread step after Verify; any failure is a FAIL with the rollback below
   if (ran && !mis && drops == drops0 && !r.workerWoke && oneWay && g_r9.n > 0) {
+    if (r.nPFull) r.n[PS_P] = r.nPFull;   // G-619: the leaving shapes back in the list for R9Remap / R9Check
     r.stripStep = 1; r.done = 0; r.stripOk = 0;
     const int ds = Drive();
     r.stripStep = 0;
