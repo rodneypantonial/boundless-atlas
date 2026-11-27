@@ -97,6 +97,7 @@
 #include <math.h>
 #include "atlas_mem.h"
 #include "atlas_icall.h"
+#include "worldlots.h"  // the lots of EA's world tree (one walk for every file)
 #include <malloc.h>
 
 #define RB_VERSION 13   // 13: sea and pond in the window (G-656 pond range gate, G-680 SeaWindow, G-681 SeaRange, G-682 SeaLocal) and the lot footprint (G-661 LotCornerAny, G-662 LotCells); 12: window restore (10) and the gap sweep (G-610 / G-612 / G-613 / G-627) on the review fixes (11): one window identity path (WindowSave / WindowCheck); 11: review fixes (sidecar v2 key / ticks / witness, -9 born page-in, r9-grid-not-square); 10: window restore at load (rebase-wr.inl, [Rebase] WindowRestore)
@@ -390,12 +391,12 @@ static int EnumLots(DWORD wm, DWORD lotVt, Item* out, int cap, int* other) {
   DWORD b = RD(wm + 0x9C), e = RD(wm + 0xA0); *other = 0;
   if (!b) return 0;
   if (e < b || ((e - b) & 3) || (e - b) > 0x40000) return -1;
-  int n = 0;
-  for (DWORD q = b; q < e; q += 4) {
-    DWORD l = RD(q);
-    if (!l || RD(l) != lotVt) { (*other)++; continue; }  // group nodes: not searched (as pagedlots.cpp FindLot)
-    if (out) { if (n >= cap) return -3; out[n].p = l; out[n].a = 0; out[n].id = RD(l + 0x48) | (u64)RD(l + 0x4C) << 32; out[n].holder = H_LOT; }
-    n++;
+  static DWORD lots[kAtlasMaxLots];  // the lots sit under layer nodes: worldlots.h walks the tree as EA 0xC66700 does
+  const int n = AtlasCollectLots(b, e, lotVt, lots, kAtlasMaxLots, NULL, other);
+  if (n > kAtlasMaxLots) return -3;
+  if (out) {
+    if (n > cap) return -3;
+    for (int i = 0; i < n; i++) { DWORD l = lots[i]; out[i].p = l; out[i].a = 0; out[i].id = RD(l + 0x48) | (u64)RD(l + 0x4C) << 32; out[i].holder = H_LOT; }
   }
   return n;
 }
@@ -1188,6 +1189,12 @@ static bool SelfCheck() {
   *(DWORD*)(wm + 0x9C) = A(lotVec); *(DWORD*)(wm + 0xA0) = A(lotVec) + 12;
   int other = 0, nLot = EnumLots(A(wm), kVtLot, NULL, 0, &other);
   Chk(nLot == 2 && other == 1, "lots: group node skipped");
+  Chk(AtlasLotTreeCheck(), "lots: found under layer nodes of the world tree (worldlots.h, EA walk 0xC66700)");
+  { BYTE* lay = Z(0xB8); DWORD* kids = (DWORD*)Z(4); DWORD* top = (DWORD*)Z(8); BYTE* wm2 = Z(0x100);
+    *(DWORD*)lay = 0x010641B0; kids[0] = lotVec[1]; *(DWORD*)(lay + 0xA0) = A(kids); *(DWORD*)(lay + 0xA4) = A(kids) + 4;
+    top[0] = A(lay); top[1] = lotVec[0]; *(DWORD*)(wm2 + 0x9C) = A(top); *(DWORD*)(wm2 + 0xA0) = A(top) + 8;
+    int o2 = 0; Item it[2] = {}; const int n2 = EnumLots(A(wm2), kVtLot, it, 2, &o2);
+    Chk(n2 == 2 && o2 == 0 && it[0].id == 51 && it[1].id == 50, "lots: a lot under a layer node listed (Sunset Valley shape)"); }
   BYTE* camSvc = Z(0x20); BYTE* glue = Z(0x100); BYTE* ctl = Z(0x9F0);
   *(DWORD*)ctl = kVtCam; *(DWORD*)(camSvc + 0x14) = A(glue);
   *(DWORD*)(glue + 0x94) = A(ctl); *(DWORD*)(glue + 0xB0) = A(ctl);        // main and edit share one: listed once
