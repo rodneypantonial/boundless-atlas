@@ -249,14 +249,25 @@ static int BornDoneImpl(u64 id, int rc, int censusOk) {
   return now;
 }
 static int __cdecl IcBornDone(DWORD lo, DWORD hi, int rc, int censusOk) { GUARDED("BornDone", BornDoneImpl(lo | (u64)hi << 32, rc, censusOk)) }
-// the save gate: 1 = a born page-in is in flight (refuse a normal save). Born lots still empty get lot+0xBA (imposter
-// dirty) 0, so the save does not bake an empty imposter for them.
-static int BornGateImpl() {
-  if (g_bornReq) return 1;
-  int held = 0;
-  for (int i = 0; i < g_setN; i++) { DWORD lot = FindLot(g_set[i].id); if (lot && RB(lot + 0xBA)) { RB(lot + 0xBA) = 0; held++; } }
-  if (held) Log("atlas:born save-gate lots=%d imposter dirty cleared on %d empty born lots", g_setN, held);
-  return 0;
+// the save gate: 1 = a born page-in is in flight (refuse a normal save)
+static int BornGateImpl() { return g_bornReq ? 1 : 0; }
+// F13 (G-636): born lots still empty get lot+0xBA (imposter dirty) 0 in the save's Pre (op 0), so the save does not
+// bake an empty imposter for them, and 1 again in its Post (op 1 / 2), as rings does around EA's save for P1's lots.
+// The list is the Pre's token (one save at a time). One owner per flag: Born clears only a 1 and puts back only its own
+// 0; rings runs inside EA's body, after this Pre, sees the 0 and holds nothing of these lots.
+static u64 g_bornHeld[kBornMax]; static int g_bornHeldN;
+static int BornHoldDirty(DWORD (*find)(u64)) {
+  g_bornHeldN = 0;
+  for (int i = 0; i < g_setN && g_bornHeldN < kBornMax; i++) { DWORD lot = find(g_set[i].id); if (lot && RB(lot + 0xBA)) { RB(lot + 0xBA) = 0; g_bornHeld[g_bornHeldN++] = g_set[i].id; } }
+  if (g_bornHeldN) Log("atlas:born save-pre lots=%d imposter dirty held 0 on %d empty born lots", g_setN, g_bornHeldN);
+  return g_bornHeldN;
+}
+static int BornPutDirty(DWORD (*find)(u64)) {
+  int put = 0;
+  for (int i = 0; i < g_bornHeldN; i++) { DWORD lot = find(g_bornHeld[i]); if (lot && !RB(lot + 0xBA)) { RB(lot + 0xBA) = 1; put++; } }
+  if (g_bornHeldN) Log("atlas:born save-post imposter dirty put back on %d of %d lots", put, g_bornHeldN);
+  g_bornHeldN = 0;
+  return put;
 }
 static int __cdecl IcBornGate() { GUARDED("BornGate", BornGateImpl()) }
 static bool BornDir(const void* saveId, const void* world, wchar_t* dir, char* key, char* wk) {
@@ -313,6 +324,7 @@ static wchar_t g_bornTmp[MAX_PATH], g_bornFinal[MAX_PATH], g_bornTmpDir[MAX_PATH
 static char g_bornTmpKey[128], g_bornTmpWk[128]; static u64 g_bornTmpGuid; static int g_bornTmpN, g_bornTmpForeign;
 static int BornSaveImpl(int op, const void* saveId, const void* world, u64 guid, u64 ticks) {
   if (op == 2 || op == 1) {
+    BornPutDirty(FindLot);
     if (!g_bornTmp[0]) return 0;
     bool ok = op == 1 && MoveFileExW(g_bornTmp, g_bornFinal, MOVEFILE_REPLACE_EXISTING);
     if (op == 1 && ok) { BornLedger(g_bornTmpKey, g_bornTmpWk, g_bornTmpGuid, true); BornPrune(g_bornTmpDir); }
@@ -322,6 +334,7 @@ static int BornSaveImpl(int op, const void* saveId, const void* world, u64 guid,
     return op == 2 ? 0 : ok ? g_bornTmpN : -1;
   }
   g_bornTmp[0] = 0;
+  BornHoldDirty(FindLot);
   BornLot keep[kBornMax]; int n = 0, foreign = 0;
   for (int i = 0; i < g_setN; i++) {
     DWORD lot = FindLot(g_set[i].id); int c = lot ? LotObjects(lot, NULL) : -1;
@@ -508,7 +521,7 @@ static int __cdecl IcBornMark(int op, DWORD lo, DWORD hi, DWORD count, DWORD cen
 static int BornQuitImpl() {
   int n = g_setN;
   if (g_bornTmp[0]) { DeleteFileW(g_bornTmp); g_bornTmp[0] = 0; }
-  g_setN = 0; g_bornReq = 0; g_bornSrc[0] = 0; memset(&bc, 0, sizeof bc);
+  g_setN = 0; g_bornReq = 0; g_bornSrc[0] = 0; g_bornHeldN = 0; memset(&bc, 0, sizeof bc);
   AtlasSaveBlock(6, NULL);
   return n;
 }
@@ -568,6 +581,16 @@ static int BornSelfCheck() {
   Chk(k > 0 && BornParse(buf, (size_t)k, &gid, &t, &s, &tm, src, back, 4) == 0 && t == 0xA0 && !wcscmp(src, L"-"), "born: 0-lot manifest round trip");
   Chk(BornUse(0xA0, true, 0x90, 0xB0) == 0xA0 && BornUse(0xA0, false, 0x90, 0x90) == 0x90 && BornUse(0xA0, false, 0x90, 0xB0) == 0 && BornUse(0xA0, false, 0, 0xB0) == 0,
       "born: fallback to an earlier manifest only when no Atlas save came after it");
+  { // F13 (G-636): Pre holds lot+0xBA 0 only where it was 1, Post puts back only those; a lot EA cleaned stays as EA left it
+    static BYTE fa[0xC0], fb[0xC0]; memset(fa, 0, sizeof fa); memset(fb, 0, sizeof fb); fa[0xBA] = 1;
+    struct F { static DWORD Find(u64 id) { return id == 0x61 ? (DWORD)(DWORD_PTR)fa : id == 0x62 ? (DWORD)(DWORD_PTR)fb : 0; } };
+    int n0 = g_setN; g_setN = 3; g_set[0].id = 0x61; g_set[1].id = 0x62; g_set[2].id = 0x63;
+    Chk(BornHoldDirty(F::Find) == 1 && fa[0xBA] == 0 && fb[0xBA] == 0, "born: save Pre holds the dirty byte 0 on the dirty empty lot only");
+    Chk(BornPutDirty(F::Find) == 1 && fa[0xBA] == 1 && fb[0xBA] == 0 && g_bornHeldN == 0, "born: save Post puts it back on that lot only");
+    BornHoldDirty(F::Find); fa[0xBA] = 1;   // another owner wrote 1 meanwhile: kept, no double write
+    Chk(BornPutDirty(F::Find) == 0 && fa[0xBA] == 1, "born: a 1 written by another owner during the save is kept");
+    Chk(BornPutDirty(F::Find) == 0, "born: Post without Pre puts nothing back");
+    g_setN = n0; }
   { // F4 (G-632): the lot of the page-in in flight is no empty shell for the rebase, and the gate sees the page-in
     bool AtlasLotBornEmpty(u64 id); bool AtlasBornBusy();
     int n0 = g_setN; u64 r0 = g_bornReq; g_setN = 2; g_set[0].id = 0x51; g_set[1].id = 0x52; g_bornReq = 0x52;
