@@ -262,6 +262,7 @@ static DWORD AreaHash(DWORD R) {
 static LONG g_loadHookOn;
 // world load entry (any thread; no slide can run: the sim thread is not in our gate during a load)
 static void R9DbLoad();   // rebase-strip.inl: the strip pack of this world registered, the last one's removed
+static void WrOnLoadEntry();   // rebase-wr.inl: the last world's restore state goes
 static void __cdecl OnLoadWorld() {
   InterlockedIncrement(&g_loadResets);
   if (g_shift[0] || g_shift[1] || g_nSeam || g_fpSet)
@@ -270,6 +271,7 @@ static void __cdecl OnLoadWorld() {
   g_shift[0] = g_shift[1] = 0; g_epoch = 0; g_fpSet = 0;
   if (g_r7On) R7Reset("world load");
   R9DbLoad();
+  WrOnLoadEntry();
   g_ttShift[0] = g_ttShift[1] = 0;   // R-8: the terrain of the new world is unshifted   // the cells of the last world are gone [inferred: no key build of them runs at the load entry]
 }
 // Entry hook: 8 bytes at `at` (8-aligned) replaced in one locked write by E9 rel32 + NOPs up to `move` + the rest. Stub:
@@ -327,8 +329,9 @@ static bool SidecarPath(const char* key, wchar_t* path) {
   wchar_t dir[MAX_PATH];
   return KeyOk(key) && AtlasSidecarDir(dir) && _snwprintf(path, MAX_PATH, L"%s%S.rebase.jsonl", dir, key) > 0;
 }
+static int WrShiftOut(int axis);   // rebase-wr.inl: g_shift, or the test plant (WindowPlant)
 static int FormatWindow(char* b, size_t cap, const char* key, u64 ticks, const char* witness) {
-  int n = _snprintf(b, cap, "{\"atlasRebase\":2,\"key\":\"%s\",\"ticks\":\"%016I64x\",\"witness\":\"%s\",\"shift\":[%d,%d],\"epoch\":%ld,\"stash\":%d,\"r6\":%ld}\n", key, ticks, witness, g_shift[0], g_shift[1], g_epoch, g_nSeam, g_r6Seen);
+  int n = _snprintf(b, cap, "{\"atlasRebase\":2,\"key\":\"%s\",\"ticks\":\"%016I64x\",\"witness\":\"%s\",\"shift\":[%d,%d],\"epoch\":%ld,\"stash\":%d,\"r6\":%ld}\n", key, ticks, witness, WrShiftOut(0), WrShiftOut(1), g_epoch, g_nSeam, g_r6Seen);
   if (n < 0 || n >= (int)cap) return -1;
   return n;
 }
@@ -337,6 +340,11 @@ static int ParseShift(const char* s, int* sx, int* sz) {
   const char* p = strstr(s, "\"shift\":[");
   return p && sscanf(p + 9, "%d,%d", sx, sz) == 2;
 }
+// window restore (rebase-wr.inl): the slot map is written at the commit and checked at the load, both named by the
+// identity WindowSave / WindowCheck carry (one identity path, F1)
+static int WrMapSave(const char* key, const wchar_t* rebasePath);
+static int WrKeyCheck(const char* key);
+static void WrIdentity(const char* place, u64 ticks, const char* witness);
 // F1 (G-630): saved in two steps like the born manifest. op 0 (the rebase gate, before EA's body) writes
 // <key>.rebase.jsonl.new, op 1 (Post, EA's result 0) moves it over <key>.rebase.jsonl, op 2 (Post, EA failed) deletes it.
 // A crash between EA's save and Post leaves the .new line; the load adopts it only when it names the loaded save.
@@ -349,8 +357,12 @@ static int WindowSaveImpl(int op, const char* key, u64 ticks, const char* witnes
   if (op == 2) { DeleteFileW(tmp); Log("window: save of key %s failed in EA's body: pending line dropped", key); return 0; }
   if (op == 1) {
     if (!MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) { Log("window: commit of key %s failed (%lu): its load is marked damaged", key, GetLastError()); return 4; }
-    Log("window: saved key %s ticks %016I64x witness %s shift (%d, %d) epoch %ld stash %d", key, ticks, witness, g_shift[0], g_shift[1], g_epoch, g_nSeam);
-    return 0;
+    Log("window: saved key %s ticks %016I64x witness %s shift (%d, %d) epoch %ld stash %d", key, ticks, witness, WrShiftOut(0), WrShiftOut(1), g_epoch, g_nSeam);
+    // window restore: the slot map beside it (WindowRestore=1; 0 otherwise), named by this save's identity; its key is
+    // the game guid half of the place key (H1 knows only the guid)
+    char guid[17]; memcpy(guid, key, 16); guid[16] = 0;
+    WrIdentity(key, ticks, witness);
+    return WrMapSave(guid, path);
   }
   int n = FormatWindow(b, sizeof b, key, ticks, witness);
   if (n < 0) return 2;
@@ -387,7 +399,7 @@ static int WindowCheckImpl(const char* key, u64 ticks, const char* witness) {
     if (!ParseShift(b, &sx, &sz)) { Log("window: sidecar of %s has no shift: ignored", key); sx = sz = 0; }
   }
   Log("window: load check key %s: sidecar shift (%d, %d), this world (%d, %d), load resets %ld", key, sx, sz, g_shift[0], g_shift[1], g_loadResets);
-  if (sx == g_shift[0] && sz == g_shift[1]) return 0;
+  if (sx == g_shift[0] && sz == g_shift[1]) { WrIdentity(key, ticks, witness); return WrKeyCheck(key); }   // window restore: the map read at H1 names this save
   SetDamaged("window-restore-unbuilt: the save holds window coordinates of a slid window; this build loads base slots");
   return 2;
 }

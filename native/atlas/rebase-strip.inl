@@ -207,6 +207,9 @@ static bool R9InLeaving(int cols, int rows, int dx, int dz, int x, int z) {
 }
 
 // Gate (sim thread, before any write, after R-8's gate): 1 ready, 0 off / not needed, -1 refused (logged).
+static int WrReenterPlan(const R9Cell* c, int n, int dx, int dz, const char** why);   // rebase-wr.inl: held roads and ponds that enter
+static int WrReenter();
+static void WrReenterUndo();
 #include "rebase-strip-grid.inl"
 #include "rebase-strip-move.inl"
 static bool R9GridLive() { return !g_r9GridTest || g_r9gTest; }   // the grid half runs (live, or the grid self-check)
@@ -235,6 +238,7 @@ static int R9Gate(const Item* L, int nL, int dx, int dz, int oneWay) {
   }
   if (s.lots) R9_NO("r9-lot-in-leaving-strip");
   for (int i = 0; i < s.n; i++) if (s.c[i].sx < 0 || s.c[i].sz < 0 || s.c[i].sx > 0xFF00 || s.c[i].sz > 0xFF00) R9_NO("r9-source-range");
+  { const char* hw = NULL; if (WrReenterPlan(s.c, s.n, dx, dz, &hw) < 0) R9_NO(hw); }   // window restore: held roads and ponds in an entered source come back (G-622)
   for (int i = 0; i < s.n; i++) {   // the keys EA will ask for: descriptor 0x033B2B66, geometry for both LOD flags
     const DWORD lo = (DWORD)((s.c[i].sz << 16) + s.c[i].sx);
     s.need += 3;
@@ -264,6 +268,20 @@ refused:
   s.n = 0;
   return -1;
 #undef R9_NO
+}
+// The StripProve bypass guard: 1 only on an Atlas generated test world with a test ini. Refused (0, *why) when
+// StripProve is off, [Kit] Release=1, the strip set is not an Atlas set (name "Atlas...": sets are made only by
+// tools/world-regions.ts split from our generated worlds), or the set's main world file is not installed. Lots are no
+// test: the generated strip worlds carry lots (world-empty.ts --strip needs one past z = 2048 m).
+static int ProveGuard(const char** why) {
+  *why = NULL;
+  if (!g_r9Proven) { *why = "StripProve=0"; return 0; }
+  if (g_kitRelease) { *why = "release ini ([Kit] Release=1)"; return 0; }
+  const wchar_t* f = wcsrchr(g_r9Pack, L'\\');
+  if (!g_r9Pack[0] || !f || _wcsnicmp(f + 1, L"Atlas", 5)) { *why = "the strip set is not an Atlas generated set"; return 0; }
+  wchar_t w[MAX_PATH];
+  if (!g_r9GridTest && (!R9RegionPath(0, 0, w) || GetFileAttributesW(w) == INVALID_FILE_ATTRIBUTES)) { *why = "the set's main world file is not installed"; return 0; }
+  return 1;
 }
 static void R9Free() { R9GridFree(); R9TablesFree(); for (int i = 0; i < g_r9.n; i++) { if (g_r9Release) { g_r9Release(g_r9.c[i].res); g_r9Release(g_r9.c[i].ores); } g_r9.c[i].res = g_r9.c[i].ores = 0; } g_r9.n = 0; g_r9.built = 0; }
 

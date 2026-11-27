@@ -98,7 +98,7 @@
 #include "atlas_icall.h"
 #include <malloc.h>
 
-#define RB_VERSION 11   // 11: review fixes (sidecar v2 key / ticks / witness, -9 born page-in, r9-grid-not-square); 10 is the window-restore branch's
+#define RB_VERSION 12   // 12: window restore (10) on the review fixes (11): one window identity path (WindowSave / WindowCheck); 11: review fixes (sidecar v2 key / ticks / witness, -9 born page-in, r9-grid-not-square); 10: window restore at load (rebase-wr.inl, [Rebase] WindowRestore)
 extern const int g_verRb = RB_VERSION;  // atlas.cpp start line
 typedef unsigned __int64 u64;
 typedef void* P;
@@ -147,6 +147,7 @@ struct Item { DWORD p, a; u64 id; BYTE holder; DWORD ox, oz; };
 struct SlotRef { DWORD addr; BYTE axis, isInt; WORD off; };  // axis 0 = x, 1 = z; off = field offset for the log
 static int g_ttActive;      // R-8 (rebase-tt.inl): terrain tables move this run (TerrainSlide=1, whole-cell step)
 static int g_ttShift[2];    // metres the terrain tables stand shifted (site H subtracts it); 0 at world load
+static int g_wrLoading;     // window restore (rebase-wr.inl): the load-time run is in progress (G is built after load, not moved)
 bool AtlasPaintPagerHolds(const void* blendMap);   // paintpager.cpp: the pager has entries of this map paged
 static int g_uhScene;       // UH-5 (rebase-uh.inl, [Rebase] SceneMaps): SceneModelArray models are left out of V
 // slots of an item; [0] and [1] are its key point (x, z) for the window test
@@ -475,6 +476,19 @@ static int EnumRoads(DWORD rn, Item* out, int cap) {
 }
 // T: ponds, WM+0x100 / +0x104 vector of pond pointers (0xC6AFE6) [verified]; per pond its lookup's node vector
 // (lookup G = pond+0x480, nodes G+0x5C / +0x60, 0x28 bytes, rect +0x00..+0x0C) [inferred world space, 0xB611B0].
+// one pond and its lookup nodes from out[n]; the new count, or < 0 (also the window restore's pond load, rebase-wr.inl)
+static int PondItems(DWORD pd, DWORD idx, Item* out, int cap, int n) {
+  if (out) { if (n >= cap) return -3; out[n].p = pd; out[n].a = 0; out[n].id = idx; out[n].holder = H_POND; }
+  n++;
+  DWORD nb = RD(pd + 0x480 + 0x5C), ne = RD(pd + 0x480 + 0x60);
+  if (!nb || !g_inferred) return n;  // lookup nodes [inferred]: only with InferredSlots=1
+  if (ne < nb || (ne - nb) % 0x28 || (ne - nb) / 0x28 > 100000) return -1;
+  for (DWORD k = nb; k < ne; k += 0x28) {
+    if (out) { if (n >= cap) return -3; out[n].p = k; out[n].a = 0; out[n].id = (u64)idx << 32 | (k - nb) / 0x28; out[n].holder = H_PNODE; }
+    n++;
+  }
+  return n;
+}
 static int EnumPonds(DWORD wm, Item* out, int cap) {
   if (!wm) return 0;
   DWORD b = RD(wm + 0x100), e = RD(wm + 0x104);
@@ -483,15 +497,8 @@ static int EnumPonds(DWORD wm, Item* out, int cap) {
   int n = 0;
   for (DWORD q = b; q < e; q += 4) {
     DWORD pd = RD(q); if (!pd) continue;
-    if (out) { if (n >= cap) return -3; out[n].p = pd; out[n].a = 0; out[n].id = (q - b) / 4; out[n].holder = H_POND; }
-    n++;
-    DWORD nb = RD(pd + 0x480 + 0x5C), ne = RD(pd + 0x480 + 0x60);
-    if (!nb || !g_inferred) continue;  // lookup nodes [inferred]: only with InferredSlots=1
-    if (ne < nb || (ne - nb) % 0x28 || (ne - nb) / 0x28 > 100000) return -1;
-    for (DWORD k = nb; k < ne; k += 0x28) {
-      if (out) { if (n >= cap) return -3; out[n].p = k; out[n].a = 0; out[n].id = (u64)((q - b) / 4) << 32 | (k - nb) / 0x28; out[n].holder = H_PNODE; }
-      n++;
-    }
+    n = PondItems(pd, (q - b) / 4, out, cap, n);
+    if (n < 0) return n;
   }
   return n;
 }
@@ -549,7 +556,7 @@ static const char* const kUnmapped[] = {
   "FrameDatabase queued frames (positions of streamed models)",
   "unparented effects and Swarm particles",
   "scene maps SceneObjectLocationMap, regional fog map, lot scene node map",
-  "window restore at load (R-1: the shift is saved beside the save and checked; a load of a shifted save is marked damaged, the compose at 0xC6CF80 only resets)",
+  "window restore at load (R-1, G-606: built behind [Rebase] WindowRestore, design A at 0xC6D16E / 0xC6AFCD / 0xC6D3E4; stays listed until the live restore comparison passes; without it a load of a shifted save is marked damaged)",
   "water grid payload trees and the G maps with GridKeys=0 (shorelineMap / blockedNodeMap keys move only with [Rebase] GridKeys=1)",
   // P3: R-3 (seam compaction and the bounds scan) and R-6 (WM+0x46 pending refused live, a rebuilt graph drops the
   // stash) are mapped in rebase-p3.inl; Edit Town is refused by the script half
@@ -557,6 +564,12 @@ static const char* const kUnmapped[] = {
   // FrameBlock=1, 4 with SceneMaps=1; 3 (effects) and 5 (window restore) are hard stops (G-605, G-606)
 };
 static int g_stubsMapped;   // self-check only: the static list counts as mapped
+// StripProve bypass (Rodney 2026-11-27, test only): with ProveGuard passing, the entries a generated test world cannot
+// clear yet (effects without Effects=1, window restore, the G footprint entry with InferredSlots=0) are let through and
+// logged as `PROVE bypass <entry>`; they stay on the list for every other run, and leave it only after the compare passes.
+static int g_proveBypass;   // set by Session for one Unmapped call when ProveGuard passes
+static LONG g_proveBypassed;
+static int g_kitRelease;    // [Kit] Release=1 (release and player-kit inis): every test-only bypass refused
 
 struct RunState {
   // plan
@@ -580,6 +593,8 @@ struct RunState {
   // P3: seam compaction (one-way), bounds scan before / after, records restored; G re-key per direction; T5 hashes
   int seamRecs, seamRefs, seamBad0, seamBad, seamAlias, seamBack; DWORD G; int gridDone[2], gridShore, gridBlocked; volatile LONG rbDone, rbOk, rbFault;
   int stripStep, stripOk;   // R-9: the strip step after Verify is the job of the next Drive (main thread only)
+  int nPFull;               // R-9 (G-621): pass P with the leaving cells' shapes, which wait after the slice for the strip step
+  int load;                 // window restore at load (rebase-wr.inl): world-file holders only; no effects, fog or camera hooks
 };
 static RunState g_r;
 static bool CamFixed(int holder, DWORD off) { return g_r.oneWay && holder == H_CAM && (off == 0x840 || off == 0x850); }
@@ -664,7 +679,7 @@ static int Slice(double budgetMs) {
       bool mirror = Atomic(p) && r.lastAtomic == p;
       if (!mirror && worked && budgetMs > 0 && g_now() - t0 >= budgetMs) return 0;
       if (Atomic(p) && worked && !mirror && budgetMs > 0) return 0;  // budget 0 = one stall, no slices
-      if (p == PS_L && r.dir == 0 && r.cursor == 0 && g_beforeL) g_beforeL();
+      if (p == PS_L && r.dir == 0 && r.cursor == 0 && g_beforeL && !r.load) g_beforeL();
       double ps = g_now();
       r.wrote = 1;
       if (r.cursor == 0) Log("pass %s start dir %d step (%g, %g): %d items", kPass[p].tag, r.dir, dx, dz, p == PS_RT ? 1 : r.n[p]);
@@ -681,7 +696,7 @@ static int Slice(double budgetMs) {
       }
       else {
         Item* it = r.items[p]; int n = r.n[p], k = 0;
-        if (p == PS_V && r.cursor == 0 && UhFxApply(r.win[r.dir], dx, dz, r.dir, r.oneWay) < 0) { r.abortWhy = "uh6-effects-shape"; Log("ERROR pass V dir %d: effect lists of unexpected shape", r.dir); return 0; }
+        if (p == PS_V && r.cursor == 0 && !r.load && UhFxApply(r.win[r.dir], dx, dz, r.dir, r.oneWay) < 0) { r.abortWhy = "uh6-effects-shape"; Log("ERROR pass V dir %d: effect lists of unexpected shape", r.dir); return 0; }
         g_modelWin = r.win[0]; g_modelBack = r.nDirs == 2 && r.dir == 1;
         while (r.cursor < n) {
           const Item& x = it[r.cursor];
@@ -698,7 +713,7 @@ static int Slice(double budgetMs) {
               r.dir, dx, dz, g_tt.cols * g_tt.rows, g_tt.nModel, g_tt.nRecs, g_tt.tStride * g_tt.tRows, g_tt.nLay, g_ttShift[0], g_ttShift[1]);
         }
         if (p == PS_T && r.cursor >= n) RoadsDirty(r.rn);
-        if (p == PS_V && r.cursor >= n && g_uhScene) {   // UH-5: regional fog records, re-walked here (main-thread map)
+        if (p == PS_V && r.cursor >= n && g_uhScene && !r.load) {   // UH-5: regional fog records, re-walked here (main-thread map)
           int f = UhFogShift(RD(kUhSomPP), dx, dz);
           if (f < 0) { r.abortWhy = f == -2 ? "uh5-fog-binade" : "uh5-fog-shape"; Log("ERROR pass V dir %d: fog map %s", r.dir, r.abortWhy); return 0; }
           g_uhFog += f; if (r.dir == 0) Log("UH-5 dir %d: fog records shifted %d", r.dir, f);
@@ -715,7 +730,7 @@ static int Slice(double budgetMs) {
       if (Atomic(p)) r.lastAtomic = p;
       if (r.cursor < (p == PS_RT ? 1 : r.n[p])) return 0;
       Log("pass %s done dir %d: items %d, shifted %d, %.2f ms, slices %d", kPass[p].tag, r.dir, st.items, st.shifted, st.ms, st.slices);
-      if (p == PS_L && r.dir == r.nDirs - 1 && g_afterL) g_afterL();
+      if (p == PS_L && r.dir == r.nDirs - 1 && g_afterL && !r.load) g_afterL();
       r.cursor = 0; r.step++;
     }
     if (r.step >= PS_N) { r.step = 0; r.dir++; }
@@ -759,6 +774,7 @@ static void SnapReread(int holder) {
 }
 
 struct Pre { int exact, inexact, caught, outside, dropped; const Item* first; DWORD firstOff; float firstV; const Item* firstDrop; };
+static int g_preR9Own;   // G-621: R-9's gate is ready, so its teardown (0x6E84C0 / 0x686F50 / 0xC85F10) owns the leaving column's cells
 // round-trip proof before any write: shifted items come back bit-exact; unshifted ones are not caught by the way back
 static void Precheck(const Item* it, int n, const Win& w, float dx, float dz, int only, Pre* pr) {
   Win back = Moved(w, dx, dz);
@@ -772,7 +788,8 @@ static void Precheck(const Item* it, int n, const Win& w, float dx, float dz, in
     // R-9: an empty paged lot shell (P1 drop, born paged) leaves with the step; its page is the lot's data [inferred: a
     // shell outside the window is read by nothing until its page-in, docs/022 §8.8.16]
     const bool shell = it[i].holder == H_LOT && g_stripBuild && g_ttActive && g_r9Shell && g_r9Shell(it[i].p);
-    if (g_r.oneWay && it[i].holder != H_CAM && !shell && In(w, kx, kz) && !In(w, Sh(kx, dx), Sh(kz, dz))) { pr->dropped++; if (!pr->firstDrop) pr->firstDrop = &it[i]; }
+    const bool r9 = g_preR9Own && it[i].holder == H_CELL;   // torn down and rebuilt by R-9, not dropped
+    if (g_r.oneWay && it[i].holder != H_CAM && !shell && !r9 && In(w, kx, kz) && !In(w, Sh(kx, dx), Sh(kz, dz))) { pr->dropped++; if (!pr->firstDrop) pr->firstDrop = &it[i]; }
     if (!In(w, kx, kz)) {
       pr->outside++;
       if ((dx != 0.0f || dz != 0.0f) && !g_r.oneWay) if (In(back, kx, kz)) { pr->caught++; if (!pr->first) { pr->first = &it[i]; pr->firstOff = s[0].off; pr->firstV = kx; } }
@@ -837,6 +854,7 @@ static int RollbackBody() {
   RunState& r = g_r; int wrote = 0;
   // R-9 first: the cells that wrapped in, rebuilt EA's way at their place after R-8's add (main thread), with pass P and
   // the snapshot re-pointed at their new shapes; then the snapshot, R-8 and the rest as for any run
+  WrReenterUndo();   // window restore: held roads and ponds that came back in the strip step are held again
   const int r9Back = g_r9.built ? R9Undo() : 1;
   // scene models go back through EA's writer below (it skips a matrix equal to the one stored)
   for (int i = 0; i < g_nSnap; i++) if (g_snap[i].holder != H_MODEL && RD(g_snap[i].addr) != g_snap[i].old) { RD(g_snap[i].addr) = g_snap[i].old; wrote++; }
@@ -898,21 +916,24 @@ static int CheckStep(int dx, int dz, const char** why, int oneWay = 0) {
 static int Unmapped(int otherBodies, int ponds, int stickers, char* out, size_t cap) {
   int n = 0; size_t o = 0; out[0] = 0;
 #define ADD(s) do { if (o < cap) o += _snprintf(out + o, cap - o, "%s%s", n ? "; " : "", s); n++; if (o >= cap) o = cap - 1; } while (0)
+#define ADDP(s, tag) do { if (g_proveBypass) { g_proveBypassed++; Log("PROVE bypass %s (test only, StripProve=1 on a generated test world): %s", tag, s); } else ADD(s); } while (0)
   // R-8: with the terrain tables moving, entries 0 (terrain) and 6 (G payload) are mapped; the entered strip is not
-  if (!g_stubsMapped) for (int i = 0; i < (int)(sizeof kUnmapped / sizeof kUnmapped[0]); i++) if ((!g_ttActive || (i != 0 && i != 6)) && !UhCovers(i)) ADD(kUnmapped[i]);
+  if (!g_stubsMapped) for (int i = 0; i < (int)(sizeof kUnmapped / sizeof kUnmapped[0]); i++) if ((!g_ttActive || (i != 0 && i != 6)) && !UhCovers(i)) { if (i == 3 || i == 5) ADDP(kUnmapped[i], i == 3 ? "effects" : "window-restore"); else ADD(kUnmapped[i]); }
   if (!g_stubsMapped && g_ttActive) {
     // R-9 (rebase-strip.inl) builds the strip with EA's own per-cell builders once its gate passes; the entry goes only
     // when that build is proved against a world loaded at the shifted origin in a live job (g_r9Proven)
     if (!g_r9Proven || g_r9.n <= 0)
       ADD("terrain entered strip: the cells that leave wrap in with the meshes, kd-trees and resource keys of the place they left; R-9 strip build not proved (r9 gate: no source for the entered keys, grid half not built)");
-    if (!g_inferred) ADD("G footprint polygons +0x7D0 and the road key list +0xC0 [inferred] (InferredSlots=0)");
+    if (!g_inferred) ADDP("G footprint polygons +0x7D0 and the road key list +0xC0 [inferred] (InferredSlots=0)", "g-footprint");
   }
-  if (!g_stubsMapped) for (int i = 0; i < (int)(sizeof kUnmapped / sizeof kUnmapped[0]); i++) if (UhCovers(i) && UhLeft(i)) ADD(UhLeft(i));   // UH: what is left of a covered entry
+  // UH: a covered entry leaves the list (docs/022 §8.8.17); what is left of it is a note, logged, not counted (G-624)
+  if (!g_stubsMapped) for (int i = 0; i < (int)(sizeof kUnmapped / sizeof kUnmapped[0]); i++) if (UhCovers(i) && UhLeft(i)) Log("unmapped note (entry covered, not counted): %s", UhLeft(i));
   char b[96];
   if (otherBodies) { _snprintf(b, sizeof b, "%d locomotion bodies of other kinds (paddle boat, simple body)", otherBodies); b[95] = 0; ADD(b); }
   if (ponds) { _snprintf(b, sizeof b, "%d ponds: lookup +0x8C..+0x9C / +0xB8 and the terrain registration", ponds); b[95] = 0; ADD(b); }
   if (stickers && !g_inferred) { _snprintf(b, sizeof b, "%d road stickers: second point +0x40 [inferred] (InferredSlots=0)", stickers); b[95] = 0; ADD(b); }
 #undef ADD
+#undef ADDP
   out[cap - 1] = 0;
   return n;
 }
@@ -930,6 +951,7 @@ static void Chk(bool ok, const char* what) { g_checks++; if (!ok) { g_fails++; L
 #include "rebase-strip-check.inl"
 #include "rebase-strip-grid-check.inl"
 #include "rebase-uh-check.inl"
+static void SelfCheckWr();   // rebase-wr-check.inl (included with rebase-wr.inl before Session)
 static double g_fakeT;
 static double FakeNow() { return g_fakeT += 0.01; }   // 0.01 ms per read
 static int g_fakeReinserts, g_fakeLotMoves, g_fakeLocks;
@@ -1210,6 +1232,7 @@ static bool SelfCheck() {
     SelfCheckR9();
     SelfCheckR9Grid();
     SelfCheckUh();
+    SelfCheckWr();
     g_seamTaken = c0; g_seamRestored = c1; g_seamDropped = c2; g_seamUndone = c3; }
 
   free(objItems); free(shItems); free(lItems); free(g_snap); g_snap = NULL; g_capSnap = 0;
@@ -1762,6 +1785,7 @@ static const char* Workers(int* code) {
 // sim thread, one poll per tick, so a running job can finish.
 static LONG g_runs;
 static Item* g_items[6]; // O, P, L, V, T, M lists of the current run
+static void WrQuit();   // rebase-wr.inl: held roads back into EA's lists, counters
 static int DrainImpl(int op) {
   if (op == 2) {
     DrainImpl(0);
@@ -1777,6 +1801,7 @@ static int DrainImpl(int op) {
     R9DbDrop("world quit");
     TtReset("world quit");
     UhFrameClear("world quit"); UhCounters("world quit");
+    WrQuit();
     return live;
   }
   if (!op) {
@@ -1800,12 +1825,35 @@ static int DrainImpl(int op) {
   return g_parkIdleTicks >= 5 ? 0 : 1;
 }
 
+static void WrRunEnd();   // rebase-wr.inl: this run's re-entry record ends with it (F2)
 static void FreeRun() {
+  WrRunEnd();
   for (int i = 0; i < 6; i++) { free(g_items[i]); g_items[i] = NULL; }
   free(g_snap); g_snap = NULL; g_capSnap = g_nSnap = 0;
   free(g_r.rt.tmp); free(g_r.rt.tabCopy); free(g_r.rt.idxCopy); free(g_r.rt.cnt);
   memset(&g_r, 0, sizeof g_r);
   UhFree();
+}
+
+static int R9SplitShapes(RunState& r, const Win& win, float dx, float dz);   // G-621, below
+#include "rebase-wr.inl"
+#include "rebase-wr-check.inl"
+
+// G-621: with R-9 ready the leaving cells' physics shapes are freed by R-9's teardown and replaced by the build, so
+// they are not shifted (a shift would push them out of the physics root, a drop). They go to the end of pass P, out of
+// the slice and the snapshot, and come back into the list (nPFull) for R9Remap / R9Check at the strip step. Count moved.
+static int R9SplitShapes(RunState& r, const Win& win, float dx, float dz) {
+  Item* P = r.items[PS_P]; const Item* T = r.items[PS_T]; int k = r.n[PS_P];
+  if (!P || !T) return 0;
+  for (int i = 0; i < k; ) {
+    bool own = false;
+    for (int t = 0; t < r.n[PS_T] && !own; t++)
+      own = T[t].holder == H_CELL && RD(T[t].p + 0x70) == P[i].p && !In(win, (float)(int)RD(T[t].p + 4) + dx, (float)(int)RD(T[t].p + 8) + dz);
+    if (own) { const Item x = P[i]; P[i] = P[--k]; P[k] = x; } else i++;
+  }
+  const int moved = r.n[PS_P] - k;
+  r.nPFull = r.n[PS_P]; r.n[PS_P] = k;
+  return moved;
 }
 
 // 1 pass, 0 fail, < 0 refused (nothing written), -99 fault (world may be damaged)
@@ -1911,8 +1959,27 @@ static int Session(int dx, int dz, int oneWay) {
   if (UhGate(rw, wm, R, win, (float)dx, (float)dz, oneWay, r.nDirs, r.items[PS_L], r.n[PS_L]) < 0) return -1;
   if (oneWay) {
     int stickers = 0; for (int i = 0; i < r.n[PS_T]; i++) stickers += r.items[PS_T][i].holder == H_ROAD && r.items[PS_T][i].a == 2;
-    R9Gate(r.items[PS_L], r.n[PS_L], dx, dz, oneWay);   // R-9: plan and refusal logged; read-only (the strip stays unmapped unless proved)
+    // R-9: plan and refusal logged; read-only (the strip stays unmapped unless proved)
+    if (R9Gate(r.items[PS_L], r.n[PS_L], dx, dz, oneWay) == 1) {
+      // G-621: the leaving column's cells and shapes are R-9's (teardown, then the build): proof again without them
+      const int own = R9SplitShapes(r, win, (float)dx, (float)dz);
+      g_nSnap = 0; int full2 = 0;
+      for (int i = 0; i < 6; i++) full2 |= SnapTake(r.items[kSnapOrder[i]], r.n[kSnapOrder[i]], -1) < 0;
+      if (full2) { Log("RESULT REFUSED snapshot-full (%d slots)", g_capSnap); return -1; }
+      memset(&pr, 0, sizeof pr); g_preR9Own = 1;
+      for (int p = 0; p < PS_N; p++) if (r.items[p]) Precheck(r.items[p], r.n[p], win, (float)dx, (float)dz, -1, &pr);
+      g_preR9Own = 0;
+      rootOut = 0;
+      for (int i = 0; i < r.n[PS_P]; i++) {
+        float x = RF(r.items[PS_P][i].p + 0x10), z = RF(r.items[PS_P][i].p + 0x18);
+        if (In(win, x, z) && (x + dx < 0 || x + dx > root || z + dz < 0 || z + dz > root)) rootOut++;
+      }
+      Log("precheck R-9: leaving cells and %d of their shapes owned by the strip step; again: exact %d, inexact %d, outside the root after the step %d", own, pr.exact, pr.inexact, rootOut);
+    }
+    const char* pg = NULL; g_proveBypass = ProveGuard(&pg);
+    if (g_r9Proven && !g_proveBypass) Log("PROVE bypass refused: %s", pg);
     char list[1536]; int un = Unmapped(otherBodies, ponds, stickers, list, sizeof list);
+    g_proveBypass = 0;
     Log("precheck slide: dropped column items %d, unmapped holders %d%s%s", pr.dropped, un, un ? ": " : "", list);
     if (pr.dropped) {
       const Item* d = pr.firstDrop;
@@ -1980,6 +2047,7 @@ static int Session(int dx, int dz, int oneWay) {
   const char* mode = oneWay ? "slide" : r.nDirs == 2 ? "roundtrip" : "identity";
   // R-9: the entered strip, one main-thread step after Verify; any failure is a FAIL with the rollback below
   if (ran && !mis && drops == drops0 && !r.workerWoke && oneWay && g_r9.n > 0) {
+    if (r.nPFull) r.n[PS_P] = r.nPFull;   // G-621: the leaving shapes back in the list for R9Remap / R9Check
     r.stripStep = 1; r.done = 0; r.stripOk = 0;
     const int ds = Drive();
     r.stripStep = 0;
@@ -2160,6 +2228,8 @@ static int __cdecl IcStripHash(int x0, int z0, int x1, int z1, int ox, int oz) {
   return r;
 }
 static int __cdecl IcWindowCheck(const void* key, u64 ticks, const void* wit) { char k[32], w[48]; Str(key, k, sizeof k); Str(wit, w, sizeof w); int r = 9; __try { r = WindowCheckImpl(k, ticks, w); } __except (OurFault(GetExceptionInformation()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) { r = -99; } return r; }
+// window restore, test only (WindowRestore=1 and StripProve=1): the next window save writes this shift (rebase-wr.inl)
+static int __cdecl IcWindowPlant(int dx, int dz) { int r = -9; __try { r = WrPlant(dx, dz); } __except (OurFault(GetExceptionInformation()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) { r = -99; } return r; }
 
 // camera: read again right before L of direction 0, compared right after L of the last direction, both in one slice
 static void AfterL() { int s = 0; g_r.camMis = Verify(1 << H_CAM, &s); g_r.camSlots = s; }
@@ -2188,6 +2258,8 @@ static DWORD WINAPI Boot(LPVOID) {
   GetPrivateProfileStringW(L"Rebase", L"StripPack", L"", g_r9Pack, MAX_PATH, ini);
   R9PackPath();   // a bare set name: the pack under the user's game folder (rebase-strip.inl)
   g_r9Proven = (int)GetPrivateProfileIntW(L"Rebase", L"StripProve", 0, ini) == 1;   // test only (the live comparison job)
+  g_kitRelease = (int)GetPrivateProfileIntW(L"Kit", L"Release", 0, ini) == 1;
+  if (g_r9Proven) Log("PROVE: StripProve=1 (TEST ONLY: generated Atlas test worlds; unmapped entries effects / window-restore / g-footprint may be bypassed)%s", g_kitRelease ? "; [Kit] Release=1: every bypass refused" : "");
   if (g_sliceMs < 0) g_sliceMs = 0; if (g_sliceMs > 50) g_sliceMs = 50;
   if (g_fallbackMs < 50) g_fallbackMs = 50;
   if (en != 1) { Log("off (Enable=%d)", en); return 0; }
@@ -2224,13 +2296,15 @@ static DWORD WINAPI Boot(LPVOID) {
     R9Start();
     R7Install();
     UhBoot(ini, Readable);
+    WrBoot(ini);
   }
   static const AtlasIcall kIcs[] = {
     { "Atlas.RebaseNative::Version", (const void*)IcVersion }, { "Atlas.RebaseNative::Log", (const void*)IcLog },
     { "Atlas.RebaseNative::Drain", (const void*)IcDrain }, { "Atlas.RebaseNative::Run", (const void*)IcRun },
     { "Atlas.RebaseNative::Damaged", (const void*)IcDamaged }, { "Atlas.RebaseNative::Slide", (const void*)IcSlide },
     { "Atlas.RebaseNative::Window", (const void*)IcWindow }, { "Atlas.RebaseNative::WindowSave", (const void*)IcWindowSave },
-    { "Atlas.RebaseNative::WindowCheck", (const void*)IcWindowCheck }, { "Atlas.RebaseNative::StripHash", (const void*)IcStripHash } };
+    { "Atlas.RebaseNative::WindowCheck", (const void*)IcWindowCheck }, { "Atlas.RebaseNative::StripHash", (const void*)IcStripHash },
+    { "Atlas.RebaseNative::WindowPlant", (const void*)IcWindowPlant } };
   const int nIc = (int)(sizeof kIcs / sizeof kIcs[0]);
   if (!AtlasIcallsAdd(kIcGroupRebase, "rebase", kIcs, nIc)) { Log("SKIP internal calls not registered"); return 0; }
   g_enabled = 1;

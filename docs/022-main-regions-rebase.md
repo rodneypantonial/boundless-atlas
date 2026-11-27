@@ -1988,6 +1988,205 @@ Claims:
 - I-022-74 No footprint lot count goes 1 -> 0 except at `0x6669A7`, so a count-0 cache is world space (G-613).
 - I-022-75 The sim never reads effect positions, so rounding an inexact effect value is harmless.
 
+#### 8.8.18 Window restore at load, design A (branch `feature/rebase-window-restore-1127`, 2026-11-27)
+
+Built behind `[Rebase] WindowRestore=0` (default off), RB_VERSION 10, `native/atlas/rebase-wr.inl` and
+`rebase-wr-check.inl`. Offline self-check 537 checks, 0 failed (495 before, so 42 new); no game run. G-606.
+
+**What it does.** A save made after a one-way slide holds the window frame (objects, lots, routing, script
+positions). The holders that come from the world file load at the origin frame. At load, the world-file subset gets the
+same one-way slide by the saved shift S, then R-9 builds the entered strip. It is the same code as a live slide:
+`Slice()` runs with a RunState that lists only those holders. `r.load = 1` skips effects, fog and the camera hooks
+around L. Then R-7 / R-8 / R-9 run as in Session, Verify checks against the snapshot, and any FAIL rolls back. The item
+builders are shared, not forked: `EnumCells`, `EnumRoads`, `PondItems` (now factored out of `EnumPonds`), `TtGate`,
+`R9Gate` / `R9Step`. The only change to the live paths is `TtShape`: G is missing at load (EA builds it after the load
+at `0xC6D33A`, from the moved inputs), so `TtShape` lets that pass while `g_wrLoading` is set. A live slide still
+refuses `r8-needs-gridkeys`. Self-checks "wr live" confirm both, and that a live run still calls the camera hooks.
+
+**Hook sites** [verified, capstone on the Steam 1.67 copy; byte checks of all 17 sites at Boot (the three pond create sites added with the re-entry builder), all three patches or
+none, only before the first world load]:
+- H1 `0xC6D16E` `68 D0 22 C6 00`: the push of world init `0xC622D0` (thiscall, `ret 8`, main thread). The thunk runs
+  EA's world init, then the restore. Nothing from the save is in the lists yet.
+- H1b `0xC6AFCD` `E8 6E 83 EF FF`: PostLoadInit's call of the pond load `0xB63340` (ecx = edi = the new pond, 3 args,
+  `ret 0xC`). Once the restore is done, a pond is shifted before EA stores it in WM+0x100. A pond whose key point
+  leaves the box goes through EA's own AddRef / Release (vtable `0x106DDF0` +0 / +4; refcount 0 after the ctor, so
+  0 -> 1 -> 0 runs the deleting dtor vt +8). The thunk then returns false with edi = 0: on false EA skips the store and
+  frees edi through `0x4E51B0`, which returns on null.
+- H2 `0xC6D3E4` `E8 C7 1E B2 FF`: the call of world event 0x0A (`0x78F2B0`, cdecl), before the save-loaded event. It
+  runs the vacated-range scan: every cell at its slot with R-7 source = slot - S, ponds and road keys in the box, held
+  roads out of the lists. A failed scan marks the session damaged.
+- Game key at H1: EA's `GetCurrentGameGuid_Impl` `0x742D00` (cdecl, u64) [inferred that it already holds the loading
+  save's guid at world init; `WrKeyCheck` compares it with the script half's key after the load and marks the session
+  damaged when they differ].
+
+**Sidecar map** `<game guid>.window.atlas`, beside the `.rebase.jsonl` line in `ts3native\atlas\`, never in the
+`.sims3`. It is one JSON line `{"atlasWindow":1,"key","shift","epoch","grid","slots","held","hash"}`. `slots` holds the
+region of every slot in slot order (from the live R-7 sources at save). `held` lists the held roads and ponds
+(`kind:x:z`, origin frame). `hash` is FNV-1a over the line before the hash field. The map is written by `WrMapSave`
+after the `.rebase.jsonl` line, in the same SaveBracket Post (order 30), only with WindowRestore=1, via a temp file
+and a replace. It is read at H1. A missing map, or shift (0, 0), is a plain load (logged). A bad version, hash or
+field is `wr-sidecar-bad`.
+
+**Refusals** happen before any write: `window restore: RESULT REFUSED <code>`, then a plain load, and WindowCheck then
+marks a slid save damaged, as before this build. The codes:
+- `wr-sidecar-bad`, `wr-shift-not-cells`: R-8 moves whole 256 m cells only.
+- `wr-old-save-routing`: routing world +0x981 is set, so R came from the world file.
+- `wr-needs-switches`, `wr-world-differs`, `wr-world-origin`, `wr-slot-map-differs`.
+- `wr-not-main`, `wr-busy`, `wr-cells`, `wr-roads-shape`.
+- `wr-bridges`: bridges derive from objects that load after H1.
+- `wr-road-out-of-box`: with InferredSlots=0.
+- `wr-road-outside-box`.
+- `wr-r8 (<R-8 reason>)`, `wr-binade`, `wr-physics-root`.
+- `wr-strip` (with R-9's reason logged), `wr-world-lot-tree`, `wr-memory`.
+
+If something fails after a write, the result is `RESULT FAIL`, the rollback runs, and a rollback that leaves anything
+behind sets damaged. Counters (loads, restored, plain, refused, failed, ponds shifted / dropped, roads held / back,
+scans / bad) are logged at the end of each load and at world quit.
+
+**Rule (Rodney confirmed 2026-11-27, G-622 closed):** roads and ponds whose world-file key point falls outside the box after the
+shift are content of a leaving strip:
+- not instantiated: the pond is destroyed EA's way; the road element is taken out of its RN list and put back at world
+  quit, so EA's teardown frees it;
+- recorded in the sidecar map and in `g_wr.held`;
+- rebuilt only through R-9 when their region enters the window again.
+
+**R-9 re-entry of held content (built, offline only).** `R9Gate` plans every held entry whose world-file key point
+lies in the source rect of an entered cell (`WrReenterPlan`): roads need their element (still allocated, only out of
+the RN list since H1), an exact step and room in their RN list; ponds need the three EA create sites to match and room
+in WM+0x100. A failed plan refuses before any write (`r9-held-road-lost`, `r9-held-binade`, `r9-held-road-list`,
+`r9-held-road-room`, `r9-held-pond-sites`, `r9-held-pond-lost`, `r9-held-pond-room`, `r9-held-too-many`). In the strip
+step, after the cells are built and checked, `WrReenter` puts each road element back into its list and shifts it by
+the terrain shift after the step with the slide's own `Apply` (EA's recompute through `g_elemFix`), and makes each pond
+EA's way: PostLoadInit's own create path (heap alloc `0x4E3F90` with size 0x550 and tag `0x1079974`, ctor `0xB605E0`
+on WM, load `0xB63340` with the pond's world-file index, WM+0x80 and WM+0x43 == 0, AddRef, the WM+0x100 store), then
+`PondItems` + `Apply`. The held pond records carry that index (sidecar `p:x:z:idx`). A failed step undoes the re-entry
+before R9Undo (`WrReenterUndo`: roads out of their list again at their world-file place, rebuilt ponds released, all
+held again). Pond re-entry is refused for now (`r9-held-pond-water-grid`, G-626): EA builds the routing water grid once
+per load (message 0x38E3C1E at `0xC6B076`), so a pond made later is not in it, and its surface buffer would stay at the
+world-file place (G-625). 8 offline checks "r9 re-entry"; one mutation caught.
+
+Road detach rests on the inferred road element layout, so with InferredSlots=0 such a road refuses the restore. A live
+slide cannot write such a save today, because a live one-way slide refuses when the dropped column is occupied (below),
+so the rule is defensive for now.
+
+**G-621 fixed (same branch, offline only):** a live one-way slide with R-8 / R-9 was unreachable: `Precheck` counted
+the H_CELL items and cell shapes in the leaving column as `dropped`, and terrain cells always occupy it, so such a slide
+refused -9 `dropped-column-occupied`, and shapes pushed out of the physics root would refuse -5. Now, when `R9Gate`
+returns ready, those cells belong to R-9 (its teardown `0x6E84C0` / `0x686F50` / `0xC85F10`, then the build):
+`R9SplitShapes` moves the leaving cells' shapes to the end of pass P, out of the slice and the snapshot (`nPFull` brings
+them back for `R9Remap` / `R9Check` at the strip step), the snapshot is taken again, and the precheck and the physics
+root count run again with `g_preR9Own` (cells not counted as dropped). Every other item in the leaving column (objects,
+their shapes, lots, roads, ponds, G keys) still refuses as before. With R-9 off or refused nothing changes (6 checks
+"G-621", one source mutation caught). A live one-way slide still refuses -10 `one-way-unmapped`: effects (UH-6 leaves
+`UhLeft(3)` listed) and window restore (entry 5) stay hard stops, and InferredSlots=0 lists the G footprint entry.
+The effects part is fixed (G-624, below).
+
+**World-lot tree (UH-1):** at H1 no save content is pinned, so the tree's vanilla origin covers the box and answers as
+a moved one would. A tree with a root at H1 refuses `wr-world-lot-tree` [inferred that none has one].
+
+**Household Sims:** nothing from the save is touched. Sims, lots, objects and routing load after H1 in the window
+frame. Only world-file terrain, roads, ponds and their shapes move, by the exact step a live slide uses.
+
+**Test command** `rebase restoreplant dx dz` (WindowRestore=1 and StripProve=1, test only): the next save writes
+shift (dx, dz) to both sidecars, so its reload runs the restore. With StripProve=1, H2 logs the whole-window hash as
+`R-9 hash strip`, the window half of the live comparison. The reference half is `rebase striphash` on the world built
+at the shifted origin, and `tools/strip-compare.ts` compares the two. s3 queue `atlas-window-restore-1127` (dry-run
+only).
+
+The entry stays on the unmapped list (entry 5) until that comparison passes in the game.
+
+**StripProve bypass (Rodney 2026-11-27, test only, offline checks only).** With `StripProve=1` the unmapped entries a
+generated test world cannot clear yet are let through, each logged as `atlas:rebase PROVE bypass <entry>`: `effects`
+(entry 3 without `Effects=1`), `window-restore` (entry 5) and `g-footprint` (InferredSlots=0). Every other entry
+stays. `ProveGuard` refuses the bypass (logged `PROVE bypass refused: <why>`) unless:
+- the strip set (`StripPack`) is an Atlas generated set (name starting `Atlas`; sets are made only by
+  `tools/world-regions.ts split` from our generated worlds) whose main world file is installed;
+- `[Kit] Release` is not 1. Release and player-kit inis set `[Kit] Release=1` (new key, 0 in `atlas.ini`).
+
+The entries stay in `kUnmapped`; they leave it only after the live comparison passes. 8 offline checks, one mutation of
+the release guard caught.
+
+**G-624 fixed: the effects entry with `Effects=1`.** `Unmapped()` added the leftover text of a UH-covered entry
+(`UhLeft`) to the list and counted it, and `UhLeft(3)` always has text (the restarted types). So entry 3 stayed listed
+with `Effects=1`, against §8.8.17 ("Entry 3 is left out with `Effects=1`"). The leftover is now a logged note
+(`unmapped note (entry covered, not counted)`), not a list entry. The same holds for entries 1, 2 and 4 (§8.8.17).
+
+**Review fixes (2026-11-27, offline checks only):**
+- F1. The map is version 2. It carries the save's place key (`ParkCore.PlaceKey`, game guid and save id), its clock
+  ticks and a witness read from the save's own world state (`Rebase.Witness`: id and whole-metre position of the
+  lowest-id lot). Since the atlas-main18 merge (0.3.18, `RB_VERSION` 12) they come from the one identity path of the
+  review fixes (G-630): the place key, ticks and witness `WindowSave` carries (the map is written at op 1, the Post
+  commit of the pending `.rebase.jsonl.new` line) and `WindowCheck` carries (the map check runs inside it).
+  The branch's own icall `WindowIdentity` is gone. A crash between EA's save and Post adopts the pending line
+  but leaves the older map: its identity differs, so the load is marked damaged (safe). At the load check, both sidecars' shifts must agree and the map H1 used must name the loaded save;
+  otherwise the session is marked damaged (`wr-witness-differs`, `wr-witness-missing`) and saves are refused. The
+  file stays `<game guid>.window.atlas`, because H1 knows only the guid; either key form (16 or 25 characters) names
+  it. A `restoreplant` is cleared after its first good save.
+- F2. `FreeRun` ends the run's re-entry record (`WrRunEnd`). `WrReenterUndo` acts only in the run whose strip step
+  re-entered.
+- F8. `WrBoot` needs `InferredSlots=1` (held roads and stickers). A kept pond marks the session damaged while its
+  surface buffer is not moved (G-625).
+- F14. The held list (roads and ponds together, 256) is bounded on every path:
+  - H1b keeps a leaving pond and marks damaged when the list is full;
+  - the restore takes a road out of its list only when it can be held;
+  - `WrReenter` compacts the list on failure too;
+  - an undo with no room leaves the entry in EA's list (damaged, not leaked).
+- F15. The map stores the strip set and a world-file id (FNV of the set, the main world file's size and write time).
+  A different one refuses at H1 (`wr-world-file-differs`, plain load). H2 compares the held list with the map's
+  (order-free signature); a mismatch is damaged.
+- F21. `WrBoot` refuses with `[Terrain] PaintPager=1` (logged once at boot), because R-8 would refuse every load with
+  `r8-paint-paged`.
+- F22 (G-620). New `R-9 hash` lines `roads` and `ponds` on the strip, ref and H2 sides: items whose key point lies in
+  the hashed cells, positions minus the offset, order-free (a re-entered road at the end of its list hashes as one
+  loaded in file order). `tools/strip-compare.ts` compares them; they may be empty. The gap-sweep branch had nothing
+  on this.
+- F24. Both hash logs run under SEH (`R9HashSafe`). The dead `WrHeldEnters` is removed.
+
+**Held roads at EA's teardown (task 5).**
+- An entry hook at the RN teardown `0xB7E960` (thiscall, RN in ecx; its first call is the clear-all `0xB7DC30`) puts
+  held roads back into their lists first, so EA frees them. It then clears `g_wr.rn`, so the script-side `WrQuit`
+  never writes into a freed network.
+- The LoadWorld entry hook puts held roads back too. It runs before the world unload `0xC6B780` that LoadWorld calls
+  at `0xC6CF92`.
+- The only callers of `0xB7DC30` are `0xB7E965` and the loader `0xB80E55`. The loader runs inside world init
+  `0xC622D0`, before H1. Every caller of `0xB7E960` is a teardown path: `0xC6B500` from the world unload `0xC6B780`
+  and from `0xC6CC2A`, and `0xB7F700` [verified, call scan].
+- The world-file road save `0xB88650` has one caller, `0xC6B1C8`, in the save-world `0xC6B090`. That is reached only
+  from `LoadSaveManager.SaveWorld` (CAW edit-in-game), never from a `.sims3` save [verified: call scan, with docs/026
+  §2]. So a held road is never missing from a saved world file in normal play.
+
+**G-619 closed (static read 2026-11-27).** Offsets below are inside the pond lookup block G = pond+0x480.
+- G+0x8C..+0x9C and G+0xB8 are written once, by grid init `0xB62900` from the load. They hold the WM pointer, the
+  water height, constants (0.5, 2, -1) and a WM float. None is an x / z position [verified stores; meanings inferred].
+- The pond registers inside its load: `0xB6353F` calls `Pond_Activate` `0xB63240`, which clamps the int rect to the
+  terrain and adds the scene node (`0x6E84B0`). `Pond_Activate` is not re-entrant: a second call dereferences a
+  cleared +0x214 [verified].
+- Nothing later walks WM+0x100. The routing water grid is built on message 0x38E3C1E (`0xC6B076`), from the live rect
+  and nodes, which a restored pond already has shifted.
+- New gap G-625: the surface vertex buffer G+0x3C (D3D9 managed) keeps the file's vertices, so a moved pond's surface
+  is drawn at the world-file place [inferred: world coordinates]. Hence the F8 rule.
+- New gap G-626: a pond re-entered in a live slide is not in the water grid (`0xC61FE0` would redo it), so pond
+  re-entry is refused.
+
+Self-check: 587 checks, 0 failed. Mutations of F1, F15, F8, F2 and the teardown hook were each caught.
+
+Claims:
+- V-022-113 H1 `0xC6D16E` pushes world init `0xC622D0` (thiscall, two stack args, `ret 8` at `0xC6277A`), which `0xC64950` posts to the main thread.
+- V-022-114 H1b `0xC6AFCD` calls the pond load `0xB63340` on edi (`mov ecx, edi` before it); on false the jump at `0xC6AFD4` skips the WM+0x100 store and `0xC6B032` frees edi through `0x4E5920` / `0x4E51B0`, which returns on null.
+- V-022-115 The pond vtable `0x106DDF0` holds AddRef `0x5044C0` and Release `0x692720` (refcount +4, at 0 the deleting dtor vt +8 `0xB606D0`); the ctor `0xB605E0` leaves the count at 0.
+- V-022-116 H2 `0xC6D3E4` calls `0x78F2B0` (cdecl, 4 args) with event 0x0A, after the G build `0xC6D33A`.
+- I-022-76 `GetCurrentGameGuid_Impl` `0x742D00` returns the loading save's guid at H1 (G-616).
+- I-022-77 The routing world-lot tree has no root at H1 (G-617).
+- I-022-78 A road element taken out of its RN list at H1 and put back at world quit is read by nothing in between that needs it (connections, bridges, lot roads) (G-618).
+- V-022-117 Road element connections are live pointers: spline ends `+0x174 + 8i` (i < 2, `{elem, port}`, `0xB71820`), intersection ports `+0x90 + 8i` (i < 4, ctor `0xB73D70`), bridge `+0x38` (from the file id `+0x28`, `0xB72EA0`); stickers have none (`0xB9C560`). File links are 16-bit ids into a load-time table (`0xB80E40`, `0xB71C40`), renumbered from the active lists at each world-file save (`0xB88650`, `elem+8`).
+- V-022-118 The 12 RN lists are active / hidden pairs (StreetList +0x30 / +0x40, Footpath +0x54 / +0x64, intersections +0x78 / +0x88 and +0x9C / +0xAC, stickers +0xD0 / +0xE0, bridges +0xF0 / +0x100; tags in the RN ctor `0xB7BD60`); vtable slot 4 SetHidden (thiscall, 1 arg, `ret 4`, e.g. `0xB72450`) moves an element between them and marks its tiles (`0xB77C50`); queries (`0xB87D30`, `0xB7E020`, `0xB85A20`, `0xB793F0`, planner `0x63A859` / `0x63A88C`) walk the active lists only.
+- V-022-119 `0xB7DC30` (RN clear-all) is called only from `0xB7E965` (the RN teardown `0xB7E960`) and `0xB80E55` (the RN loader, inside world init); `0xB7E960`'s callers are `0xC6B683` (in `0xC6B500`, from the world unload `0xC6B780` and `0xC6CC2A`) and `0xB7F70C`.
+- V-022-120 `0xB88650` has one caller, `0xC6B1C8` in the save-world `0xC6B090`.
+- V-022-121 Pond lookup fields G+0x8C..+0x9C / +0xB8 (G = pond+0x480) are written only by `0xB62900` from the load and hold no x / z; the pond's scene registration is inside its load (`0xB63240`, not re-entrant).
+- I-022-80 The pond surface vertex buffer G+0x3C holds world coordinates (G-625).
+- I-022-81 Only our generated worlds have a strip set whose name starts with `Atlas` (the StripProve guard).
+- I-022-79 No EA code needs a road element to be in a list between H1 and world quit other than the world-file save `0xB88650` (reached through `0xC6CC40` / `0xC6B090`; whether an ordinary game save reaches it is open) and the RN clear `0xB7DC30` (G-618).
+
 ### 8.9 Routing tiles beyond the live window (design, Rodney 2026-11-26; not built)
 
 Framing: the 16-bit routing chunk id (shorelineMap key `chunk << 16 | wp`, §8.8.12; the lot portal's 14 stored bits,

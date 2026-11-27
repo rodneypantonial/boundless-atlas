@@ -199,12 +199,45 @@ static void R9HashLog(const char* who, DWORD owner, DWORD td, const R9HCell* c, 
   }
   for (int i = 0; i < HN; i++) { if (out) out[i] = h[i]; else Log("R-9 hash %s %s cells %d: %08lX", who, kName[i], n, h[i]); }
 }
+// F22: roads and ponds whose key point lies in the hashed cells, positions minus (ox, oz); order-free (sum of FNV per
+// item over its slots), so a re-entered road at the end of its list hashes as one loaded in file order
+static void R9HashWorld(const char* who, DWORD rn, DWORD wm, const R9HCell* c, int n, int ox, int oz, DWORD* out = NULL) {
+  DWORD h[2] = { 0, 0 }; int cnt[2] = { 0, 0 };
+  for (int pass = 0; pass < 2; pass++) {
+    const DWORD at = pass ? wm : rn; if (!at) continue;
+    const int m = pass ? EnumPonds(at, NULL, 0) : EnumRoads(at, NULL, 0); if (m <= 0) continue;
+    Item* it = (Item*)calloc(m, sizeof(Item)); if (!it) continue;
+    const int k = pass ? EnumPonds(at, it, m) : EnumRoads(at, it, m);
+    for (int i = 0; i < k; i++) {
+      SlotRef s[kMaxSlots]; const int ns = Slots(it[i], s); if (ns < 2) continue;
+      const float kx = KeyF(s[0]), kz = KeyF(s[1]); bool in = false;
+      for (int j = 0; j < n && !in; j++) in = kx >= (float)c[j].x && kx < (float)(c[j].x + 256) && kz >= (float)c[j].z && kz < (float)(c[j].z + 256);
+      if (!in) continue;
+      DWORD e = TtFnv(2166136261u, (DWORD)(DWORD_PTR)&it[i].holder, sizeof it[i].holder);
+      for (int q = 0; q < ns; q++) {
+        const int o = s[q].axis ? oz : ox;
+        if (s[q].isInt) { const int v[2] = { (int)s[q].off, (int)RD(s[q].addr) - o }; e = TtFnv(e, (DWORD)(DWORD_PTR)v, sizeof v); }
+        else { const float v = RF(s[q].addr) - (float)o; const int w = (int)s[q].off; e = TtFnv(TtFnv(e, (DWORD)(DWORD_PTR)&w, 4), (DWORD)(DWORD_PTR)&v, 4); }
+      }
+      h[pass] += e; cnt[pass]++;
+    }
+    free(it);
+  }
+  static const char* kName[2] = { "roads", "ponds" };
+  for (int p = 0; p < 2; p++) { if (out) { out[2 * p] = h[p]; out[2 * p + 1] = (DWORD)cnt[p]; } else Log("R-9 hash %s %s cells %d: %08lX", who, kName[p], cnt[p], h[p]); }
+}
+// F24: both hash logs under SEH (a bad pointer in a live world logs and returns -1 instead of faulting the caller)
+static int R9HashSafe(const char* who, DWORD owner, DWORD td, const R9HCell* c, int n, int ox, int oz, DWORD rn, DWORD wm) {
+  __try { R9HashLog(who, owner, td, c, n, ox, oz); R9HashWorld(who, rn, wm, c, n, ox, oz); return 0; }
+  __except (EXCEPTION_EXECUTE_HANDLER) { Log("R-9 hash %s: fault while hashing (no comparison lines)", who); return -1; }
+}
 static int R9HCmp(const void* a, const void* b) { const R9HCell *x = (const R9HCell*)a, *y = (const R9HCell*)b; return x->z != y->z ? (x->z < y->z ? -1 : 1) : (x->x < y->x ? -1 : x->x > y->x); }
 // strip side: the entered cells after the step, in the window's own frame
 static void R9HashStrip() {
   R9HCell c[kR9Cap]; for (int i = 0; i < g_r9.n; i++) { c[i].slot = g_r9.c[i].slot; c[i].x = g_r9.c[i].x; c[i].z = g_r9.c[i].z; }
   qsort(c, g_r9.n, sizeof c[0], R9HCmp);
-  R9HashLog("strip", g_r9.owner, g_r9.td, c, g_r9.n, 0, 0);
+  const DWORD wm = (DWORD_PTR)GetModuleHandleW(NULL) == 0x00400000 ? RD(0x011ECBC4) : 0;   // WorldManager (rebase.cpp kWorldMgrPP); none in the self-check host
+  R9HashSafe("strip", g_r9.owner, g_r9.td, c, g_r9.n, 0, 0, wm ? RD(wm + 0x5C) : 0, wm);
 }
 // reference side ('rebase striphash'): the loaded world's cells with origin in [x0, x1) x [z0, z1); cells hashed or < 0
 static int R9HashRef(DWORD owner, int x0, int z0, int x1, int z1, int ox, int oz) {
@@ -219,7 +252,9 @@ static int R9HashRef(DWORD owner, int x0, int z0, int x1, int z1, int ox, int oz
     if (x >= x0 && x < x1 && z >= z0 && z < z1) { c[m].slot = i; c[m].x = x; c[m].z = z; m++; }
   }
   qsort(c, m, sizeof c[0], R9HCmp);
-  R9HashLog("ref", owner, td, c, m, ox, oz);
+  const DWORD wm = (DWORD_PTR)GetModuleHandleW(NULL) == 0x00400000 ? RD(0x011ECBC4) : 0;   // WorldManager (rebase.cpp kWorldMgrPP); none in the self-check host
+  const int ok = R9HashSafe("ref", owner, td, c, m, ox, oz, wm ? RD(wm + 0x5C) : 0, wm);
   free(c);
+  if (ok < 0) return -4;
   return m;
 }

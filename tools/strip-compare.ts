@@ -9,7 +9,9 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
 export const LINE = /^atlas:rebase R-9 hash (strip|ref) ([a-z][a-z0-9-]*) cells (\d+): ([0-9A-F]{8})$/;
-export const STRUCTURES = ['cells', 'descriptors', 'shapes', 'keys', 'paint', 'type-map', 'blend'];
+export const STRUCTURES = ['cells', 'descriptors', 'shapes', 'keys', 'paint', 'type-map', 'blend', 'roads', 'ponds'];
+// roads and ponds (F22): their count may be 0 (a strip with no road or pond); the terrain structures must hash cells
+export const MAY_BE_EMPTY = new Set(['roads', 'ponds']);
 type Row = { cells: number; hash: string };
 
 export function rows(text: string, who: 'strip' | 'ref'): Map<string, Row> {
@@ -23,7 +25,7 @@ export function compare(win: string, ref: string) {
     const x = a.get(s), y = b.get(s);
     out.push({ structure: s, result: !x || !y ? 'missing' : x.cells === y.cells && x.hash === y.hash ? 'equal' : 'DIFFER', strip: x, ref: y });
   }
-  return { ok: out.every(r => r.result === 'equal') && out.every(r => r.strip!.cells > 0), rows: out };
+  return { ok: out.every(r => r.result === 'equal') && out.every(r => MAY_BE_EMPTY.has(r.structure) || r.strip!.cells > 0), rows: out };
 }
 
 function selfCheck() {
@@ -36,6 +38,9 @@ function selfCheck() {
   assert.equal(compare(all('strip'), all('ref').split('\n').slice(1).join('\n')).ok, false, 'a missing structure fails');
   assert.equal(compare(all('strip') + '\n' + L('strip', 'cells', 8, 'FFFFFFFF'), all('ref')).ok, false, 'the last run of a structure counts');
   assert.equal(compare(all('strip').replace(/cells 8/g, 'cells 0'), all('ref').replace(/cells 8/g, 'cells 0')).ok, false, 'zero cells is not a comparison');
+  const noRoads = (t: string) => t.replace(/(roads|ponds) cells 8/g, '$1 cells 0');
+  assert.equal(compare(noRoads(all('strip')), noRoads(all('ref'))).ok, true, 'a strip with no roads or ponds compares');
+  assert.equal(compare(all('strip'), all('ref', s => (s === 'roads' ? 'FFFFFFFF' : '0000000' + (STRUCTURES.indexOf(s) + 1)))).ok, false, 'a road that differs fails');
   console.log('strip-compare self-check OK');
 }
 
