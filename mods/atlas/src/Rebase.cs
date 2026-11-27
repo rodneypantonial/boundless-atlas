@@ -307,7 +307,7 @@ namespace Atlas
         static bool Dropped(float[] b, Vector3 p, int dx, int dz) { return InBox(b, p.x, p.z) && !InBox(b, p.x + dx, p.z + dz); }
 
         // household, selected and unknown-scope Sims count as household (sims3-modernization PlayerSims.cs rule, no lift)
-        static bool HouseholdScope(Sim s) { return Scope.HouseholdExempt(s); }   // the shared predicate (AtlasNative.cs)
+        internal static bool HouseholdScope(Sim s) { return Scope.HouseholdExempt(s); }   // the shared predicate (AtlasNative.cs); LongRoute.cs too (G-654)
 
         // page: page out the one ordinary lot of the leaving strip (R-9, real slides only; slidecheck and the second check
         // only classify)

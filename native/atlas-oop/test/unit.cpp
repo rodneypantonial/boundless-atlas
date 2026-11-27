@@ -1,5 +1,5 @@
 // x64 unit checks of the Atlas store plugin (atlas-oop.dll) without a host: the page core, then the plugin's handler
-// through its real export ApexOopPluginInit with a fake host API. Usage: unit.exe <atlas-oop.dll> <work dir>
+// through its real export ApexOopPluginInit with a fake host API. Usage: unit.exe <atlas-oop.dll> <work dir> [<store.lrts>]
 // Built and run by run.ps1.
 #define WIN32_LEAN_AND_MEAN
 #ifndef NOMINMAX
@@ -11,6 +11,7 @@
 #include "testpages.h"
 #include "../../atlas/terrainopt.h"
 #include <stdio.h>
+#include <math.h>
 #include <algorithm>
 #include <string>
 #include <vector>
@@ -97,7 +98,7 @@ static void PageCore() {
 }
 
 int wmain(int argc, wchar_t** argv) {
-  if (argc < 3) return printf("usage: unit <atlas-oop.dll> <work dir>\n"), 2;
+  if (argc < 3) return printf("usage: unit <atlas-oop.dll> <work dir> [<store.lrts> from tools/lr-cut.ts fixture]\n"), 2;
   PageCore();
 
   HMODULE dll = LoadLibraryW(argv[1]);
@@ -355,6 +356,54 @@ int wmain(int argc, wchar_t** argv) {
     CHECK(!Op(kAoPaintPut, 0, &zero, sizeof zero));  // generation 0 is never valid
   }
   FarDescStore(work);  // its own FdHello; after the page counters above (its refused ops count as errors)
+  // long-route tile store (docs/046 LR-2, LR-4): Load of the lr-cut fixture under the root, Route, Put in pieces
+  // answered with the tile's hash, a path outside the root refused, world quit drops every tile
+  if (argc > 3) {
+    const std::wstring store = work + L"ts3native\\lw\\fixture.lrts";
+    CHECK(CopyFileW(argv[3], store.c_str(), FALSE));
+    std::vector<BYTE> st;
+    { FILE* sf = _wfopen(argv[3], L"rb"); BYTE b[65536]; size_t n; while (sf && (n = fread(b, 1, sizeof b, sf)) > 0) st.insert(st.end(), b, b + n); if (sf) fclose(sf); }
+    wchar_t path[kAoPath] = {};
+    wcsncpy_s(path, (work + L"elsewhere\\fixture.lrts").c_str(), _TRUNCATE);
+    CHECK(!Op(kAoLrLoad, 0, path, sizeof path));                // outside the page root
+    wcsncpy_s(path, store.c_str(), _TRUNCATE);
+    CHECK(Op(kAoLrLoad, 0, path, sizeof path));
+    AoLrStatus ls{};
+    std::vector<BYTE> lo;
+    for (int i = 0; i < 500 && ls.state != kLrReady && ls.state != kLrBad; i++) { Sleep(10); Op(kAoLrStatus, 0, nullptr, 0, &lo); memcpy(&ls, lo.data(), sizeof ls); }
+    CHECK(ls.state == kLrReady && ls.tiles == 16 && ls.bad == 0);
+    const AoLrRouteIn q{kLrWalk, 32, 10 * 512 + 16, 20 * 512 + 16, 13 * 512 + 500, 23 * 512 + 500};
+    CHECK(Op(kAoLrRoute, 0, &q, sizeof q, &lo) && lo.size() >= sizeof(AoLrRouteOut));
+    AoLrRouteOut ro{};
+    memcpy(&ro, lo.data(), sizeof ro);
+    CHECK(ro.found == kLrPath && fabsf(ro.cost - 40320.0f) < 1.0f && lo.size() == sizeof ro + ro.count * sizeof(AoLrHop));
+    // Put the first tile again in pieces of 4 KB: the last piece answers the tile's own hash
+    uint32_t n0, h0;
+    int32_t tx, tz;
+    memcpy(&n0, &st[16], 4), memcpy(&h0, &st[20 + 28], 4), memcpy(&tx, &st[20 + 8], 4), memcpy(&tz, &st[20 + 12], 4);
+    AoLrAck ack{};
+    for (uint32_t off = 0; off < n0; off += 4096) {
+      const uint32_t part = std::min<uint32_t>(4096, n0 - off);
+      std::vector<BYTE> in(sizeof(AoLrPutIn) + part);
+      const AoLrPutIn h{tx, tz, 1, n0, off, 0};
+      memcpy(in.data(), &h, sizeof h), memcpy(in.data() + sizeof h, &st[20 + off], part);
+      CHECK(Op(kAoLrPut, 0, in.data(), (uint32_t)in.size(), &lo) && lo.size() == sizeof ack);
+      memcpy(&ack, lo.data(), sizeof ack);
+    }
+    CHECK(ack.state == 2 && ack.hash == h0 && ack.tiles == 16);
+    // G-655: a stored Put is a file of the game's folder too (fake API game pid 1234); world quit deletes it
+    wchar_t lrt[24];
+    swprintf_s(lrt, L"%08x%08x.lrt", (uint32_t)tx, (uint32_t)tz);
+    const std::wstring tileFile = work + L"ts3native\\lw\\lr\\host-1234\\" + lrt;
+    WIN32_FILE_ATTRIBUTE_DATA fa{};
+    CHECK(GetFileAttributesExW(tileFile.c_str(), GetFileExInfoStandard, &fa) && fa.nFileSizeLow == n0);
+    const AoKey all{0, 0, 0};
+    CHECK(Op(kAoForget, 0, &all, sizeof all));
+    CHECK(GetFileAttributesW(tileFile.c_str()) == INVALID_FILE_ATTRIBUTES);
+    Op(kAoLrStatus, 0, nullptr, 0, &lo); memcpy(&ls, lo.data(), sizeof ls);
+    CHECK(ls.tiles == 0 && ls.hostMb == 0 && ls.state == kLrNone);
+    printf("long-route store: 16 tiles, route %u hops in %u us\n", ro.count, ro.us);
+  }
   printf(g_fail ? "atlas-oop unit: FAIL (%d of %d checks)\n" : "atlas-oop unit: PASS (%d checks)\n", g_fail ? g_fail : g_checks, g_checks);
   return g_fail ? 1 : 0;
 }

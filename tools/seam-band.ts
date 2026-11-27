@@ -22,7 +22,7 @@
 // S3M_ROOT, default ../sims-3-modernization next to this repo.
 import assert from 'node:assert/strict';
 import { join, resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const S3M = resolve(process.env.S3M_ROOT ?? join(import.meta.dirname, '..', '..', 'sims-3-modernization'));
 const rt = await import(pathToFileURL(join(S3M, 'tools', 'rtdata-decode.ts')).href);
@@ -122,8 +122,10 @@ function selfCheck() {
   console.log(`seam-band self-check: PASS (${n} checks)`);
 }
 
-const [cmd, ...a] = process.argv.slice(2);
-if (cmd === '--self-check') selfCheck();
+// CLI only when run directly: tools/lr-cut.ts imports chooseBand from here.
+const [cmd, ...a] = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url) ? process.argv.slice(2) : ['--imported'];
+if (cmd === '--imported') { /* imported as a module */ }
+else if (cmd === '--self-check') selfCheck();
 else if (cmd === 'choose') {
   const opt = (k: string, d?: string) => { const i = a.indexOf(k); return i >= 0 ? a[i + 1] : d; };
   const [ox, oz] = (opt('--offset') ?? '').split(',').map(Number);

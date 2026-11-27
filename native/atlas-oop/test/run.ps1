@@ -42,7 +42,9 @@ try {
   Cl 'x86' "$common /LD /Fets3native.asi `"$here/ts3native_stub.cpp`""
   Cl 'x86' "$common /DATLAS_OOP_TEST /Feroundtrip.exe `"$here/roundtrip.cpp`" `"$atlas/oop.cpp`" advapi32.lib"
   $fail=0
-  & '.\unit.exe' (Join-Path $OutDir 'atlas-oop.dll') (Join-Path $OutDir 'unit-work')
+  & node (Join-Path $here '../../../tools/lr-cut.ts') fixture (Join-Path $OutDir 'fixture.lrts') 2>$null | Out-Null
+  if($LASTEXITCODE -ne 0){throw 'tools/lr-cut.ts fixture failed'}
+  & '.\unit.exe' (Join-Path $OutDir 'atlas-oop.dll') (Join-Path $OutDir 'unit-work') (Join-Path $OutDir 'fixture.lrts')
   if($LASTEXITCODE -ne 0){$fail++}
   foreach($m in 'full','off','noapex','noplugin','badhash','nots3native','noscript','late','worldup'){
     & '.\roundtrip.exe' $m (Join-Path $OutDir 'oop_host.exe') (Join-Path $OutDir "rt-$m")

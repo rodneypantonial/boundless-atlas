@@ -32,6 +32,8 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <queue>
+#include <math.h>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -85,6 +87,7 @@ double Us() { LARGE_INTEGER c, f; QueryPerformanceCounter(&c); QueryPerformanceF
 
 #include "terrain.inl"
 #include "paint.inl"
+#include "longroute.inl"
 
 // The final path of an open handle (GetFinalPathNameByHandleW, without the "\\?\" prefix). Empty: unknown.
 std::wstring FinalPath(HANDLE f) {
@@ -103,7 +106,7 @@ void SetRoot(const wchar_t* r) {
   wchar_t root[kAoPath];
   memcpy(root, r, sizeof root);
   root[kAoPath - 1] = 0;  // a copy, terminated: the request is shared memory
-  g_root = root, g_rootFinal.clear();
+  g_root = root, g_rootFinal.clear(), g_lr.dir.clear();
   const size_t n = g_root.size();
   if (n < 16 || root[1] != L':' || wcsstr(root, L"..") || _wcsicmp(root + n - 14, L"\\ts3native\\lw\\")) return;
   HANDLE d = CreateFileW(root, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
@@ -111,6 +114,10 @@ void SetRoot(const wchar_t* r) {
   g_rootFinal = FinalPath(d);
   CloseHandle(d);
   if (!g_rootFinal.empty() && g_rootFinal.back() != L'\\') g_rootFinal += L'\\';
+  if (!g_rootFinal.empty()) {  // long-route tile files (docs/046 §4.9, G-655)
+    const uint32_t swept = LrSetDir(g_root, g_api ? g_api->gamePid : GetCurrentProcessId());
+    Line("lrdir", "long-route tile files: %S, %u stale folder(s) of ended games removed", g_lr.dir.empty() ? L"NONE (every put refused)" : g_lr.dir.c_str(), swept);
+  }
 }
 
 // A page path we accept: absolute, under the Hello root (prefix), no "..", file name <lotid16>-<gen8>.page of this key.
@@ -262,6 +269,53 @@ bool Enqueue(const AoPage& p, bool verify, const AoVerifyIn* want, const uint64_
   return true;
 }
 
+// Long-route store Load (op 29, docs/046 LR-4): one thread of its own reads the LRS1 file and builds every tile's graph
+// outside g_mu, then places them under it. A path we accept: under the Hello root, no "..", ending in .lrts.
+std::condition_variable g_lrCv;
+bool LrPathOk(const wchar_t* p) {
+  const size_t n = wcsnlen(p, kAoPath);
+  return n > 6 && n < kAoPath && p[1] == L':' && !wcsstr(p, L"..") && !g_rootFinal.empty() && n > g_root.size() &&
+         !_wcsnicmp(p, g_root.c_str(), g_root.size()) && !_wcsicmp(p + n - 5, L".lrts");
+}
+DWORD WINAPI LrWorker(LPVOID) {
+  for (;;) {
+    std::wstring path;
+    uint32_t gen;
+    {
+      std::unique_lock<std::mutex> lk(g_mu);
+      g_lrCv.wait(lk, [] { return !g_lr.loadPath.empty(); });
+      path.swap(g_lr.loadPath);
+      gen = g_lr.loadGen, g_lr.loadBusy = true;
+    }
+    const double t0 = Us();
+    std::vector<BYTE> file;
+    std::vector<std::vector<uint8_t>> parts;
+    bool moved = false;
+    const char* why = "read failed";
+    // shortcut: ReadFileAll caps a file at 256 MB (about 1,400 tiles); stream the store by tile once worlds need more
+    const bool ok = ReadFileAll(path, file, &moved) && LrSplit(file, parts, &why);
+    std::vector<BYTE>().swap(file);
+    std::vector<LrTile> built;
+    uint32_t bad = 0;
+    for (auto& p : parts) {
+      LrTile t;
+      t.bytes = std::move(p);
+      const char* w = nullptr;
+      if (LrBuild(t, &w)) built.push_back(std::move(t));
+      else bad++, why = w;
+    }
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_lr.loadBusy = false;
+    if (gen != g_lr.loadGen) continue;  // a newer Load, a Drop all or a world quit came meanwhile: this result is stale
+    for (auto& t : built) LrPlace(std::move(t));
+    g_lr.loaded += (uint32_t)built.size(), g_lr.bad += bad;
+    g_lr.loadMs = (uint32_t)((Us() - t0) / 1000);
+    g_lr.state = ok ? kLrReady : kLrBad;
+    Line("lrload", "long-route store %S: %s, %u tiles, %u refused%s%s, %u ms", path.c_str(), ok ? "loaded" : "NOT loaded", (unsigned)built.size(), bad,
+         bad || !ok ? ": " : "", bad || !ok ? (moved ? "path moved below the root" : why) : "", g_lr.loadMs);
+  }
+}
+
 int32_t IdHits(const Entry& e) {
   if (e.ids.empty()) return -1;
   int32_t n = 0;
@@ -306,6 +360,17 @@ bool Handle(uint32_t op, uint32_t arg, uint8_t* io, uint32_t inLen, uint32_t* ou
   if (!g_hello) return false;  // every other op needs a matching Hello first
   if (op >= kAoTerBegin && op <= kAoTerEnd) return TerHandle(op, io, inLen, outLen, cap);
   if (op >= kAoPaintPut && op <= kAoPaintForget) return PaintHandle(op, io, inLen, outLen, cap);
+  if (op == kAoLrLoad) {
+    if (inLen < kAoPath * sizeof(wchar_t)) return false;
+    wchar_t p[kAoPath];
+    memcpy(p, io, sizeof p);
+    p[kAoPath - 1] = 0;  // a copy, terminated: the request is shared memory
+    if (!LrPathOk(p)) { Line("lrpath", "long-route store path refused (not an .lrts under the page root): %S", p); return false; }
+    g_lr.loadPath = p, g_lr.state = kLrLoading, g_lr.loadGen++;
+    g_lrCv.notify_one();
+    return true;
+  }
+  if (op >= kAoLrPut && op <= kAoLrGet) return LrHandle(op, arg, io, inLen, outLen, cap);
   if (op == kAoPrepare) {
     AoPrepareIn h;
     if (inLen < sizeof h) return false;
@@ -388,6 +453,7 @@ bool Handle(uint32_t op, uint32_t arg, uint8_t* io, uint32_t inLen, uint32_t* ou
       g_ter.shape.gen = 0;
       if (!g_ter.busy) TerFree(); else g_ter.state = kAoTerNone;
       PaintFree();
+      LrFree();  // a Load still reading finds its generation gone and drops its result
     }
     g_ctr.cacheMb = (uint32_t)(g_cacheBytes >> 20), g_ctr.cachePages = (uint32_t)g_cache.size();
     return true;
@@ -419,6 +485,9 @@ extern "C" __declspec(dllexport) uint32_t ApexOopPluginInit(const ApexOopHostApi
   if (!t) return 0;
   CloseHandle(t);
   t = CreateThread(nullptr, 0, FdWorker, nullptr, 0, nullptr);  // far description store: every file operation (docs/045 §3.8)
+  if (!t) return 0;
+  CloseHandle(t);
+  t = CreateThread(nullptr, 0, LrWorker, nullptr, 0, nullptr);  // long-route store loads (docs/046 LR-4)
   if (!t) return 0;
   CloseHandle(t);
   {

@@ -5,9 +5,10 @@
 #include <stdint.h>
 
 static const uint32_t kAtlsTag = 0x534C5441;       // 'ATLS'
-static const uint32_t kAtlasOopProto = 5;          // bump on any change below (2: Hello carries the page root, Forget all, erased; 3-4: the
-                                                   // terrain and paint stores of feature/terrain-tile-pager-1126, ops 9-18; 5: far description store ops 19-27)
-static const uint32_t kAtlasOopPluginVersion = 4;  // 2-3: the tile pager's (protocol 3-4); 4: far description store (protocol 5, docs/045 §3.8)
+static const uint32_t kAtlasOopProto = 6;          // bump on any change below (2: Hello carries the page root, Forget all, erased; 3: terrain store ops 9-15; 4: paint ops 16-18;
+                                                   // 5: far description store ops 19-27; 6: long-route tile store ops 28-33, docs/046 LR-2 / LR-4)
+static const uint32_t kAtlasOopPluginVersion = 5;  // 2: terrain copy store (protocol 3, docs/044); 3: paint block store (protocol 4, docs/044 TP-6);
+                                                   // 4: far description store (protocol 5, docs/045 §3.8); 5: long-route tiles and tile graph (protocol 6)
 
 enum AtlasOp : uint32_t {
   kAoHello = 0,    // AoHelloIn -> AoHelloOut
@@ -44,8 +45,15 @@ enum AtlasOp : uint32_t {
   kAoFdList = 25,    // AoFdIn (key, offset = first row) -> AoFdListOut + rows AoFdRow[n]
   kAoFdCommit = 26,  // AoFdIn (key = from, group = to) -> nothing; on the fd thread: flush to host\, Save As copy to the new key's host\ (poll FdStatus)
   kAoFdQuit = 27,    // AoFdIn (arg 1: stand down until the next FdHello) -> nothing; drops the store from memory (world quit, fallback)
-  // 28-33 reserved: long-route tiles (see the registry below). Never reuse them.
-  kAoLastOp = kAoFdQuit,   // the highest op this header defines; a merge that adds ops moves it
+  // Long-route tile store and tile graph (docs/046 LR-2, LR-4; tile format LRT1 in tools/lr-cut.ts): routing tiles of
+  // 512 m that left the live window (or were cut offline), and the coarse route over them. Keyed by world tile (tx, tz).
+  kAoLrPut = 28,     // AoLrPutIn + bytes (one piece of a tile; offset 0 starts it) -> AoLrAck; the tile goes in on its last piece
+  kAoLrLoad = 29,    // wchar_t path[kAoPath] of an LRS1 store under the page root -> nothing; read on the plugin's thread (poll LrStatus)
+  kAoLrStatus = 30,  // nothing -> AoLrStatus
+  kAoLrRoute = 31,   // AoLrRouteIn -> AoLrRouteOut + AoLrHop[count]
+  kAoLrDrop = 32,    // AoLrKey -> nothing; arg 1: every tile (world quit drops them too, through Forget all)
+  kAoLrGet = 33,     // AoLrGetIn -> AoLrGetOut + up to one payload of the tile's bytes from offset (LR-3's enter reads a tile back)
+  kAoLastOp = kAoLrGet,   // the highest op this header defines; a merge that adds ops moves it
 };
 
 // Protocol and op registry (F23, docs/030 G-639, docs/025 §4.3.1): one number per store, given out on main so branches
@@ -55,7 +63,7 @@ enum AtlasOp : uint32_t {
 //   region pages          1-2       0-8     1
 //   tile pager            3-4       9-18    2-3   (on main)
 //   far description       5         19-27   4     (on main 0.3.18)
-//   long route            6         28-33   5     (feature/long-route-build-1127)
+//   long route            6         28-33   5     (on main 0.3.18)
 static const uint32_t kAoProtoTilePager = 4, kAoProtoFarDesc = 5, kAoProtoLongRoute = 6;
 static const uint32_t kAoFarDescFirst = 19, kAoFarDescLast = 27, kAoLongRouteFirst = 28, kAoLongRouteLast = 33;
 static const uint32_t kAoPluginFarDesc = 4, kAoPluginLongRoute = 5;
@@ -161,3 +169,21 @@ static const uint32_t kAoFdMaxRecord = 8u << 20;  // FarDescCore.kMaxRecordBytes
 
 static_assert(sizeof(AoFdHelloIn) == 16 + kAoPath * 2 && sizeof(AoFdHelloOut) == 16 + kAoFdSession * 2 && sizeof(AoFdIn) == 32 && sizeof(AoFdAck) == 16, "atlas oop: one layout for x86 and x64");
 static_assert(sizeof(AoFdGetOut) == 16 && sizeof(AoFdListOut) == 16 && sizeof(AoFdRow) == 16 && sizeof(AoFdStatus) == 104, "atlas oop: one layout for x86 and x64");
+
+// Long-route tile store (docs/046 LR-2, LR-4). World tiles of 16 x 16 chunks (512 m); positions in world metres.
+static const uint32_t kLrTileMagic = 0x3154524C, kLrStoreMagic = 0x3153524C, kLrHead = 32, kLrLink = 12, kLrSide = 16;
+enum AoLrMode : uint32_t { kLrWalk = 0, kLrCar = 1, kLrModes = 2 };
+enum AoLrState : uint32_t { kLrNone = 0, kLrLoading, kLrReady, kLrBad };
+enum AoLrFound : uint32_t { kLrNoRoute = 0, kLrPath, kLrDirect, kLrNoTile, kLrNoWaypoint, kLrCapped, kLrBadMode };
+struct AoLrPutIn { int32_t tx, tz; uint32_t epoch, total, offset, reserved; };
+struct AoLrAck { uint32_t state, hash, tiles, reason; };       // state 1: piece taken, 2: tile stored (hash = its FNV-1a), 0: refused
+struct AoLrKey { int32_t tx, tz; };
+struct AoLrStatus { uint32_t state, tiles, entrances[kLrModes], loadMs, loaded, bad, queries, worstQueryUs, hostMb; };
+struct AoLrRouteIn { uint32_t mode, maxHops; float sx, sz, gx, gz; };
+struct AoLrRouteOut { uint32_t found, count, expanded, us; float cost; uint32_t reserved; };
+struct AoLrHop { int32_t tx, tz; float x, z; };              // an entrance on the way, in order
+struct AoLrGetIn { int32_t tx, tz; uint32_t offset, reserved; };
+struct AoLrGetOut { uint32_t total, hash, epoch, count; };    // count: bytes that follow; total 0: no such tile
+static_assert(sizeof(AoLrPutIn) == 24 && sizeof(AoLrAck) == 16 && sizeof(AoLrKey) == 8 && sizeof(AoLrStatus) == 40, "atlas oop: one layout for x86 and x64");
+static_assert(sizeof(AoLrRouteIn) == 24 && sizeof(AoLrRouteOut) == 24 && sizeof(AoLrHop) == 16, "atlas oop: one layout for x86 and x64");
+static_assert(sizeof(AoLrGetIn) == 16 && sizeof(AoLrGetOut) == 16, "atlas oop: one layout for x86 and x64");
