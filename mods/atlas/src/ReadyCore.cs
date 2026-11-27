@@ -50,6 +50,17 @@ namespace Atlas
         // leaves its task off (switch off, group missing) is not listed. Returns the names now running ("" none) and
         // the Guard texts of the Starts that threw (null none). Running tasks are never restarted.
         public delegate bool Check();
+
+        // "Ran in this world" for a once-per-world load step (docs/052 §4.1): kept against the world's own object (the
+        // world lot, a new object at every load), not a bool, so a world whose quit and load-start handlers were both cut
+        // still counts as new. Weak: never keeps a quit world alive. A null world (not known) never counts as ran.
+        public sealed class OncePerWorld
+        {
+            System.WeakReference mWorld;
+            public bool Ran(object world) { return world != null && mWorld != null && ReferenceEquals(mWorld.Target, world); }
+            public void Mark(object world) { mWorld = world == null ? null : new System.WeakReference(world); }
+            public void Clear() { mWorld = null; }
+        }
         // The steps Instantiator.Fallback runs, in this order (its Check and Step arrays follow it): every task start and
         // every once-per-world load step of the load-finished handler that a cut multicast would skip.
         public static readonly string[] kFallback = { "p1 task", "rings task", "rebase task", "long route task", "houseboat" };

@@ -175,7 +175,9 @@ itself. [Inferred: the handler did not run to its first try.]
     `ReadyCore.StartMissing`. Running tasks are never restarted.
   - Since 0.3.20 (pkg `cf8c1815`) the list (`ReadyCore.kFallback`) also holds the houseboat load step (docs/057: the
     `atlas:houseboat` line and the FarDock start). Its check is "ran in this world": `HouseboatGuard.Loaded`, set by
-    `OnLoadFinished` (which now runs once per world) and cleared at world load start and quit.
+    `OnLoadFinished` (which now runs once per world) and cleared at world load start and quit. The flag is kept against
+    the world lot (`ReadyCore.OncePerWorld`, a weak reference; a new object at every load), so a world whose quit and
+    load-start handlers were both cut still runs the step.
   - It names the tasks that run afterwards:
     `atlas: world load: started by fallback (<why>): p1 task, ...`. The same text goes into `taskWhy` when the p1
     task was one of them.

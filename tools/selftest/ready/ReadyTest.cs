@@ -72,6 +72,21 @@ static class ReadyTest
         Check(started == "houseboat" && hbRuns == 1, "houseboat step skipped by a cut multicast: the fallback runs it and names it");
         started = ReadyCore.StartMissing(new string[] { "houseboat" }, new ReadyCore.Check[] { hbCheck }, new ReadyCore.Step[] { hbStep }, out errs);
         Check(started == "" && hbRuns == 1, "houseboat step ran by the handler: the fallback does not run it again");
+
+        // OncePerWorld: keyed on the world's own object, so a new world counts as new with quit and load start both cut
+        ReadyCore.OncePerWorld once = new ReadyCore.OncePerWorld();
+        object w1 = new object(), w2 = new object();
+        Check(!once.Ran(w1), "a new world has not run the step");
+        once.Mark(w1);
+        Check(once.Ran(w1), "the same world: ran");
+        Check(!once.Ran(w2), "the next world with quit and load start both cut (no Clear): not ran, the step runs again");
+        once.Mark(w2);
+        Check(once.Ran(w2) && !once.Ran(w1), "marked for the next world only");
+        once.Clear();
+        Check(!once.Ran(w2), "Clear at quit / load start: not ran");
+        once.Mark(null);
+        Check(!once.Ran(null), "an unknown world (null) never counts as ran");
+        GC.KeepAlive(w1);
         Console.WriteLine("ready selftest: " + (sFails == 0 ? "PASS" : "FAIL") + " (" + sChecks + " checks, " + sFails + " failed)");
         return sFails == 0 ? 0 : 1;
     }
