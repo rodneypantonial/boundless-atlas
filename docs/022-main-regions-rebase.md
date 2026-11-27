@@ -2128,7 +2128,31 @@ Claims:
 - V-022-146 The Distribute stop message is a synchronous Send on the main server, and the main server's AddHandler sites register 160 constant ids, no wildcard.
 - V-022-147 The four raycast callers that take a hit record are passed stack locals by their only outer callers.
 - I-022-93 No EA job-thread code reaches the physics realm readers (G-627).
-- I-022-94 `0x8321F0` (discourage footprints) passes the unchanged script points to the setter, and `0x8369A0` builds lot polygons in world space or `0x6376D0` always inserts the footprint (G-628).
+- I-022-94 `0x8369A0` builds lot polygons in world space, or `0x666C50` always takes a lot footprint from `0x831710` (G-628; the `0x8321F0` half is closed by V-022-150, §8.8.21).
+
+#### 8.8.21 Gap sweep 3: effect data scan, the discourage footprint polygon, refused lot inserts (branch `feature/rebase-gap-sweep2-1127`, 2026-11-27)
+
+Static work only. The effect resources were read from the Steam install, read-only: `game-copy` holds no effect packages. No EA data is in git; the tool prints counts.
+
+**G-629, effect data scan.**
+- Swarm stores the Distribute stop id big-endian. The definition reader `0x8CE180` reads +0x124 with `0x4DD700`, whose flag 0 means byte swap.
+- `tools/fx-message-scan.ts` (`--self-check` on fakes) takes the 160 listened ids from `TS3W.exe` itself (the imm32 of the 44 constant AddHandler pushes and the 13 id tables of §8.8.20), then scans every effect resource (type `0xEA5118B0`) of every FullBuild / DeltaBuild package under the game root. It counts any occurrence of an id, at any offset and in either byte order.
+- Result (2026-11-27): 66 packages, 2 effect resources (`FullBuild0` and `DeltaBuild0` of the base game; the packs carry none of their own), 22.7 MB decompressed, **0 hits**. No effect definition names a message that a main-server handler listens to, so the Distribute stop message reaches no listener, and `FxRestartQuiet` only suppresses a send that nobody receives [verified for the handlers in the §8.8.20 census].
+- Still open: handlers that register through a cached server pointer, not right after the getter, were not followed.
+
+**G-628, which polygon `0x8321F0` passes.**
+- `0x8321F0` is called with an object's stored local polygon: `0x834370`, below the AddDiscourageFootprint icall, first turns the script's world points into object-local ones and stores them, and the object footprint updates `0x8334A0` .. `0x834860` reuse them.
+- Each point (x, 0, z) is rotated by the matrix `0x82AAE0` builds from the object's world transform (`0x958EE0`), and the object's position is added (`0x8325DF` .. `0x832612`). The result is written into the same buffer that goes to the setter (`0x8327B1`). So the cache is world space [verified].
+- What happens when the lot planner refuses a lot footprint:
+  - `0x6376D0` takes the footprint only when its lot entry exists (`0x62F8A0`) and the tree insert `0x666C50` accepts it. A null footprint, or a lot whose tree has no node (+0x48 <= 0), takes the `0x665C50` path instead.
+  - `0x831710` looked up the same lot entry under the same lock before building, so the missing-entry refusal does not apply [inferred: same table].
+  - If the insert still did not take the footprint, it would stay count 0 with `0x8369A0`'s polygons, whose frame was not read. That case was not reached statically, so `LooseCheck` is not widened (I-022-94 narrowed to this case).
+
+Claims:
+
+- V-022-148 The Distribute stop id is read big-endian (`0x8CE180`, `0x4DD700` flag 0).
+- V-022-149 The base game's effect resources contain none of the 160 ids listened to on the main message server, in either byte order.
+- V-022-150 `0x8321F0` writes object-local points moved to world space (rotation from `0x958EE0` / `0x82AAE0`, plus the object position) into the count-0 cache.
 
 ### 8.9 Routing tiles beyond the live window (design, Rodney 2026-11-26; not built)
 
