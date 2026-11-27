@@ -7,6 +7,11 @@ static int g_wrFkRefs, g_wrFkUnrefs, g_wrFkBefore, g_wrFkAfter;
 static void FkWrRef(DWORD) { g_wrFkRefs++; }
 static void FkWrUnref(DWORD) { g_wrFkUnrefs++; }
 static void FkWrBefore() { g_wrFkBefore++; }
+static DWORD g_wrFkNewIdx;
+static DWORD FkPondNew(DWORD, DWORD idx) {   // EA's create path stand-in: a pond at its world-file seed (100, 40)
+  g_wrFkNewIdx = idx; BYTE* pd = (BYTE*)_aligned_malloc(0x600, 16); memset(pd, 0, 0x600); const DWORD p = (DWORD)(DWORD_PTR)pd;
+  RF(p + 0x230) = 100.0f; RF(p + 0x234) = 40.0f; RF(p + 0x524) = 80.0f; RD(p + 0x21C) = 80; RD(p + 0x224) = 120; return p;
+}
 static void FkWrAfter() { g_wrFkAfter++; }
 static DWORD __fastcall FkPondLoad(DWORD pond, DWORD, DWORD x, DWORD z, DWORD ok) {   // 0xB63340 stand-in: the pond's seed
   RF(pond + 0x230) = (float)(int)x; RF(pond + 0x234) = (float)(int)z; return ok;
@@ -119,21 +124,46 @@ static void SelfCheckWr() {
     const DWORD c = RD(A32(a.vec) + 4 * 5); RD(c + 4) += 256; Chk(WrScan(why, sizeof why) == 1 && !strncmp(why, "cell slot 5", 11), "wr H2: a cell off its slot fails the scan"); RD(c + 4) -= 256;
     RD(A32(rn) + 0x34) = A32(rlist) + 8; RD(A32(rlist) + 4) = A32(e1); Chk(WrScan(why, sizeof why) >= 1, "wr H2: a held road back in a list fails the scan"); RD(A32(rn) + 0x34) = A32(rlist) + 4; }
   { R9Cell c[2]; memset(c, 0, sizeof c); c[0].sx = 1024; c[1].sx = 0;
-    Chk(!WrHeldEnters(c, 1, 4) && WrHeldEnters(c, 2, 4), "wr rule 4: R-9 sees a held road in an entered source (r9-held-content), not elsewhere"); }
+    Chk(!WrHeldEnters(c, 1, 4) && WrHeldEnters(c, 2, 4), "wr rule 4: R-9 sees a held road in an entered source (re-entry), not elsewhere"); }
   // ponds at H1b: the pond hook after a restore
   { BYTE* pd = (BYTE*)TtZ(0x600); const DWORD p = A32(pd);
     RF(p + 0x230) = 300.0f; RF(p + 0x234) = 40.0f; RF(p + 0x524) = 280.0f; RD(p + 0x21C) = 280; RD(p + 0x224) = 320;
     const LONG sh0 = g_wrPondsShifted;
-    Chk(WrPondLoaded(p) == 1 && RF(p + 0x230) == 44.0f && RF(p + 0x524) == 24.0f && (int)RD(p + 0x21C) == 24 && (int)RD(p + 0x224) == 64 && g_wrPondsShifted == sh0 + 1,
+    Chk(WrPondLoaded(p, 7) == 1 && RF(p + 0x230) == 44.0f && RF(p + 0x524) == 24.0f && (int)RD(p + 0x21C) == 24 && (int)RD(p + 0x224) == 64 && g_wrPondsShifted == sh0 + 1,
         "wr H1b: a pond in the box moves by S (seed, lookup rect, int rect)");
     RF(p + 0x230) = 100.0f; g_wrFkRefs = g_wrFkUnrefs = 0;
-    Chk(WrPondLoaded(p) == 0 && g_wrFkRefs == 1 && g_wrFkUnrefs == 1 && g_wr.nHeld == 2 && g_wr.held[1].kind == 'p' && g_wr.held[1].x == 100, "wr H1b: a pond leaving the box is not instantiated (EA's AddRef / Release) and held");
+    Chk(WrPondLoaded(p, 7) == 0 && g_wrFkRefs == 1 && g_wrFkUnrefs == 1 && g_wr.nHeld == 2 && g_wr.held[1].kind == 'p' && g_wr.held[1].x == 100, "wr H1b: a pond leaving the box is not instantiated (EA's AddRef / Release) and held");
     g_wrPondCallee = A32((void*)FkPondLoad); DWORD edi = 0;
     Chk(WrFkPondCall(p, 300, 40, 1, &edi) == 1 && edi == p && RF(p + 0x230) == 44.0f, "wr H1b thunk: a kept pond: true, edi kept");
     Chk(WrFkPondCall(p, 100, 40, 1, &edi) == 0 && edi == 0, "wr H1b thunk: a dropped pond: false and edi 0 (EA frees nothing, stores nothing)");
     const LONG sh1 = g_wrPondsShifted;
     Chk(WrFkPondCall(p, 300, 40, 0, &edi) == 0 && edi == p && g_wrPondsShifted == sh1, "wr H1b thunk: EA's failed load passes through untouched");
     g_wrPondCallee = sPond; g_wr.nHeld = 1; _aligned_free(pd); }
+  // ---- R-9 re-entry of held content (G-620): the held road and a held pond come back when their source enters ----
+  { BYTE* pvec = (BYTE*)TtZ(16); RD(A32(wm) + 0x100) = A32(pvec); RD(A32(wm) + 0x104) = A32(pvec); RD(A32(wm) + 0x108) = A32(pvec) + 16;
+    WrHeldAdd('p', 0, 0, 100.0f, 40.0f, 0, 7);
+    { char t[64]; Chk(WrHeldText(t, sizeof t) > 0 && !strcmp(t, "r:100:40 p:100:40:7"), "wr map: a held pond keeps its world-file index"); }
+    g_wrPondNew = FkPondNew; g_wrFkNewIdx = 0; g_wrFkRefs = g_wrFkUnrefs = 0;
+    const int t0 = g_ttShift[0]; g_ttShift[0] = 0;   // a later slide back by +256 lets region (0, 0) column 0 enter again
+    R9Cell c[1]; memset(c, 0, sizeof c); c[0].sx = 0; c[0].sz = 0; const char* why = NULL;
+    RD(A32(wm) + 0x108) = A32(pvec);   // no room for a pond
+    Chk(WrReenterPlan(c, 1, 256, 0, &why) == -1 && why && !strcmp(why, "r9-held-pond-room"), "r9 re-entry: no room in EA's pond vector refuses before any write");
+    RD(A32(wm) + 0x108) = A32(pvec) + 16;
+    R9Cell away[1]; memset(away, 0, sizeof away); away[0].sx = 768;
+    Chk(WrReenterPlan(away, 1, 256, 0, &why) == 0 && g_wr.nPlan == 0, "r9 re-entry: held content outside the entered sources stays held");
+    Chk(WrReenterPlan(c, 1, 256, 0, &why) == 0 && g_wr.nPlan == 2, "r9 re-entry: the held road and pond in the entered source are planned");
+    Chk(WrReenter() == 1 && g_wr.nHeld == 0 && g_wr.nRe == 2, "r9 re-entry: both came back, nothing held");
+    const DWORD np = RD(A32(pvec));
+    Chk(RD(A32(rn) + 0x34) == A32(rlist) + 8 && RD(A32(rlist) + 4) == A32(e1) && RF(A32(e1) + 0x30) == 356.0f && RF(A32(e1) + 0x10) == 356.0f,
+        "r9 re-entry: the road is back in its RN list at its world-file place plus the shift (100 + 256), recomputed");
+    Chk(g_wrFkNewIdx == 7 && RD(A32(wm) + 0x104) == A32(pvec) + 4 && np && RF(np + 0x230) == 356.0f && g_wrFkRefs == 1,
+        "r9 re-entry: the pond is made EA's way from its world-file index, shifted, AddRef'd and stored in WM+0x100");
+    WrReenterUndo();
+    Chk(RD(A32(rn) + 0x34) == A32(rlist) + 4 && RF(A32(e1) + 0x30) == 100.0f && RD(A32(wm) + 0x104) == A32(pvec) && g_wrFkUnrefs == 1 && g_wr.nHeld == 2,
+        "r9 re-entry rollback: road out of its list at the world-file place, pond released, both held again");
+    g_ttShift[0] = t0; g_wrPondNew = EaWrPondNew; _aligned_free((void*)(DWORD_PTR)np);
+    for (int i = 0; i < g_wr.nHeld; i++) if (g_wr.held[i].kind == 'r') { g_wr.held[0] = g_wr.held[i]; break; }
+    g_wr.nHeld = 1; RD(A32(wm) + 0x100) = RD(A32(wm) + 0x104) = RD(A32(wm) + 0x108) = 0; _aligned_free(pvec); }
   { char t[64]; Chk(WrHeldText(t, sizeof t) > 0 && !strcmp(t, "r:100:40"), "wr map: the held list as written to the sidecar"); }
   // world quit: the held road goes back into its list (EA's teardown frees it)
   WrQuit();

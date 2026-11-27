@@ -2003,7 +2003,7 @@ builders are shared, not forked: `EnumCells`, `EnumRoads`, `PondItems` (now fact
 at `0xC6D33A`, from the moved inputs), so `TtShape` lets that pass while `g_wrLoading` is set. A live slide still
 refuses `r8-needs-gridkeys`. Self-checks "wr live" confirm both, and that a live run still calls the camera hooks.
 
-**Hook sites** [verified, capstone on the Steam 1.67 copy; byte checks of all 14 sites at Boot, all three patches or
+**Hook sites** [verified, capstone on the Steam 1.67 copy; byte checks of all 17 sites at Boot (the three pond create sites added with the re-entry builder), all three patches or
 none, only before the first world load]:
 - H1 `0xC6D16E` `68 D0 22 C6 00`: the push of world init `0xC622D0` (thiscall, `ret 8`, main thread). The thunk runs
   EA's world init, then the restore. Nothing from the save is in the lists yet.
@@ -2048,8 +2048,21 @@ shift are content of a leaving strip:
 - not instantiated: the pond is destroyed EA's way; the road element is taken out of its RN list and put back at world
   quit, so EA's teardown frees it;
 - recorded in the sidecar map and in `g_wr.held`;
-- rebuilt only through R-9 when their region enters the window again. Until R-9 has a road and pond builder, `R9Gate`
-  refuses such a slide with `r9-held-content`.
+- rebuilt only through R-9 when their region enters the window again.
+
+**R-9 re-entry of held content (built, offline only).** `R9Gate` plans every held entry whose world-file key point
+lies in the source rect of an entered cell (`WrReenterPlan`): roads need their element (still allocated, only out of
+the RN list since H1), an exact step and room in their RN list; ponds need the three EA create sites to match and room
+in WM+0x100. A failed plan refuses before any write (`r9-held-road-lost`, `r9-held-binade`, `r9-held-road-list`,
+`r9-held-road-room`, `r9-held-pond-sites`, `r9-held-pond-lost`, `r9-held-pond-room`, `r9-held-too-many`). In the strip
+step, after the cells are built and checked, `WrReenter` puts each road element back into its list and shifts it by
+the terrain shift after the step with the slide's own `Apply` (EA's recompute through `g_elemFix`), and makes each pond
+EA's way: PostLoadInit's own create path (heap alloc `0x4E3F90` with size 0x550 and tag `0x1079974`, ctor `0xB605E0`
+on WM, load `0xB63340` with the pond's world-file index, WM+0x80 and WM+0x43 == 0, AddRef, the WM+0x100 store), then
+`PondItems` + `Apply`. The held pond records carry that index (sidecar `p:x:z:idx`). A failed step undoes the re-entry
+before R9Undo (`WrReenterUndo`: roads out of their list again at their world-file place, rebuilt ponds released, all
+held again). Not repeated: EA's terrain water registration of a pond (G-617). 8 offline checks "r9 re-entry"; one
+mutation caught.
 
 Road detach rests on the inferred road element layout, so with InferredSlots=0 such a road refuses the restore. A live
 slide cannot write such a save today, because a live one-way slide refuses when the dropped column is occupied (below),

@@ -848,6 +848,7 @@ static int RollbackBody() {
   RunState& r = g_r; int wrote = 0;
   // R-9 first: the cells that wrapped in, rebuilt EA's way at their place after R-8's add (main thread), with pass P and
   // the snapshot re-pointed at their new shapes; then the snapshot, R-8 and the rest as for any run
+  WrReenterUndo();   // window restore: held roads and ponds that came back in the strip step are held again
   const int r9Back = g_r9.built ? R9Undo() : 1;
   // scene models go back through EA's writer below (it skips a matrix equal to the one stored)
   for (int i = 0; i < g_nSnap; i++) if (g_snap[i].holder != H_MODEL && RD(g_snap[i].addr) != g_snap[i].old) { RD(g_snap[i].addr) = g_snap[i].old; wrote++; }

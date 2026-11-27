@@ -33,10 +33,10 @@
 // wr-cells, wr-roads-shape, wr-bridges, wr-road-out-of-box (InferredSlots=0), wr-road-outside-box, wr-r8, wr-binade,
 // wr-physics-root, wr-strip, wr-world-lot-tree, wr-memory.
 //
-// Roads and ponds whose world-file key point leaves the box after S (rule, docs/022 §8.8.18, Rodney to confirm): as
+// Roads and ponds whose world-file key point leaves the box after S (rule, docs/022 §8.8.18, Rodney confirmed 2026-11-27): as
 // content of a leaving strip, not instantiated (pond destroyed EA's way, road element taken out of its RN list and put
 // back at world quit), recorded in the sidecar map, and brought back only through R-9 when their region enters the
-// window: until R-9 has a road and pond builder, R9Gate refuses that slide (r9-held-content). Road detach rests on an
+// window: R-9's strip step re-enters them (WrReenter at the end of this file; R9Gate plans it). Road detach rests on an
 // inferred layout (InferredSlots=1); without it such a road refuses the restore.
 //
 // World-lot tree (UH-1): at H1 no save content is pinned, so the tree's vanilla origin (floor(rect - c)) covers the
@@ -54,10 +54,11 @@ static DWORD g_wrPondCallee = 0x00B63340, g_wrInitCallee = 0x00C622D0, g_wrEvent
 static const DWORD aWrGuid = 0x00742D00, kWrPondVt = 0x0106DDF0;
 static LONG g_wrLoads, g_wrRestored, g_wrPlain, g_wrRefused, g_wrFailed, g_wrPondsShifted, g_wrPondsDropped, g_wrRoadsHeld, g_wrRoadsBack, g_wrScans, g_wrScanBad;
 static const int kWrHeldCap = 256;
-struct WrHeld { char kind; DWORD p; WORD list; int x, z; };   // kind 'r' road (p = element, list = RN offset), 'p' pond (p = 0)
+struct WrHeld { char kind; BYTE a; DWORD p, idx; WORD list; int x, z; };   // kind 'r' road (p = element, list = RN offset, a = road kind), 'p' pond (p = 0, idx = its world-file index)
 static struct WrState {
   int done, S[2], cols, rows, nHeld, pondSeq, inexact; long epoch; char key[20]; DWORD owner, wm, rn; Win box;
   WrHeld held[kWrHeldCap];
+  int nRe, plan[kWrHeldCap], nPlan; float reT[2]; WrHeld re[kWrHeldCap];   // R-9 re-entry: planned held entries, the ones re-entered (undo), target shift
 } g_wr;
 static int g_wrPlantOn, g_wrPlant[2];
 static void (*g_wrRef)(DWORD obj);     // EA's AddRef / Release through the pond vtable (fakes in the self-check)
@@ -80,6 +81,9 @@ static const WrSite kWrSite[] = {
   { 0xB63340, 6, { 0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF0 }, "pond load entry" },
   { 0x78F2B0, 7, { 0x83, 0xEC, 0x44, 0x8B, 0x44, 0x24, 0x4C }, "world event entry" },
   { 0x742D00, 8, { 0x56, 0xE8, 0xAA, 0x65, 0x02, 0x00, 0x8B, 0xF0 }, "GetCurrentGameGuid_Impl" },
+  { 0x4E3F90, 8, { 0x8B, 0x44, 0x24, 0x0C, 0x8B, 0x4C, 0x24, 0x04 }, "heap alloc (pond re-entry)" },
+  { 0xC6AF92, 8, { 0x68, 0x74, 0x99, 0x07, 0x01, 0x68, 0x50, 0x05 }, "pond alloc tag 0x1079974, size 0x550" },
+  { 0xB605E0, 5, { 0x53, 0x56, 0x33, 0xDB, 0x53 }, "pond ctor entry" },
   { 0x106DDF0, 8, { 0xC0, 0x44, 0x50, 0x00, 0x20, 0x27, 0x69, 0x00 }, "pond vtable AddRef 0x5044C0, Release 0x692720" } };
 static const int kWrSiteN = (int)(sizeof kWrSite / sizeof kWrSite[0]);
 
@@ -112,7 +116,8 @@ static int WrSlotsLive(char* out, size_t cap, DWORD owner, int cols, int rows) {
 static int WrHeldText(char* out, size_t cap) {
   size_t o = 0; out[0] = 0;
   for (int i = 0; i < g_wr.nHeld; i++) {
-    int n = _snprintf(out + o, cap - o, "%s%c:%d:%d", o ? " " : "", g_wr.held[i].kind, g_wr.held[i].x, g_wr.held[i].z);
+    const WrHeld& h = g_wr.held[i];
+    int n = h.kind == 'p' ? _snprintf(out + o, cap - o, "%sp:%d:%d:%lu", o ? " " : "", h.x, h.z, h.idx) : _snprintf(out + o, cap - o, "%s%c:%d:%d", o ? " " : "", h.kind, h.x, h.z);
     if (n < 0 || (size_t)n >= cap - o) return -1;
     o += (size_t)n;
   }
@@ -250,9 +255,9 @@ static void WrOnLoadEntry() {
 // ---- the restore: one-way slide of the world-file subset by S (main thread, end of world init) ----
 struct WrIn { DWORD wm, rw, owner, realm, rn; Win box; int S[2]; long epoch; };
 static const char* g_wrWhy;
-static void WrHeldAdd(char kind, DWORD p, WORD list, float x, float z) {
+static void WrHeldAdd(char kind, DWORD p, WORD list, float x, float z, BYTE a = 0, DWORD idx = 0) {
   if (g_wr.nHeld >= kWrHeldCap) return;
-  WrHeld& h = g_wr.held[g_wr.nHeld++]; h.kind = kind; h.p = p; h.list = list; h.x = (int)UhFloor(x); h.z = (int)UhFloor(z);
+  WrHeld& h = g_wr.held[g_wr.nHeld++]; h.kind = kind; h.p = p; h.list = list; h.a = a; h.idx = idx; h.x = (int)UhFloor(x); h.z = (int)UhFloor(z);
 }
 // 1 restored; -1 refused before any write (g_wrWhy); -2 failed and rolled back; -3 failed, rollback incomplete (damaged)
 static int WrRestore(const WrIn& in) {
@@ -348,7 +353,7 @@ static int WrRestore(const WrIn& in) {
   for (int i = 0; i < nHeldRoads; i++) {
     SlotRef s[kMaxSlots]; Slots(held[i], s);
     const WORD list = (WORD)(held[i].id >> 32);
-    if (WrVecDel(in.rn + list, held[i].p)) { WrHeldAdd('r', held[i].p, list, KeyF(s[0]), KeyF(s[1])); g_wrRoadsHeld++; }
+    if (WrVecDel(in.rn + list, held[i].p)) { WrHeldAdd('r', held[i].p, list, KeyF(s[0]), KeyF(s[1]), (BYTE)held[i].a); g_wrRoadsHeld++; }
   }
   if (nHeldRoads) RoadsDirty(in.rn);
   free(P); free(T); free(held); free(g_snap); g_snap = NULL; g_capSnap = g_nSnap = 0; memset(&r, 0, sizeof r); R9Free();
@@ -421,18 +426,18 @@ static DWORD __fastcall WrInitThunk(DWORD self, DWORD, DWORD a, DWORD b) {
 }
 
 // H1b: one pond, right after EA loaded it from the world file and before EA stores it. 1 keep, 0 not instantiated
-static int __cdecl WrPondLoaded(DWORD pond) {
+static int __cdecl WrPondLoaded(DWORD pond, DWORD idx) {
   if (!g_wr.done) return 1;
   __try {
-    const int cnt = PondItems(pond, (DWORD)g_wr.pondSeq, NULL, 0, 0);
+    const int cnt = PondItems(pond, idx, NULL, 0, 0);
     Item* it = cnt > 0 ? (Item*)calloc(cnt, sizeof(Item)) : NULL;
-    const int n = it ? PondItems(pond, (DWORD)g_wr.pondSeq++, it, cnt, 0) : -1;
+    const int n = it ? PondItems(pond, idx, it, cnt, 0) : -1;
     if (n <= 0) { free(it); SetDamaged("wr-pond-shape: a pond of unknown shape stays at the origin frame"); return 1; }
     SlotRef s[kMaxSlots]; Slots(it[0], s);
     const float kx = KeyF(s[0]), kz = KeyF(s[1]), dx = (float)g_wr.S[0], dz = (float)g_wr.S[1];
     if (!In(g_wr.box, Sh(kx, dx), Sh(kz, dz))) {
       if (RD(pond) != kWrPondVt && g_wrRef == EaWrRef) { free(it); SetDamaged("wr-pond-shape: pond vtable"); return 1; }
-      WrHeldAdd('p', 0, 0, kx, kz);
+      WrHeldAdd('p', 0, 0, kx, kz, 0, idx);
       g_wrRef(pond); g_wrUnref(pond);   // EA's own count: 0 -> 1 -> 0 runs the pond's destructor (vt +8)
       g_wrPondsDropped++; free(it);
       Log("window restore H1b: pond at (%g, %g) leaves the box after the shift: not instantiated, held", kx, kz);
@@ -457,9 +462,10 @@ static __declspec(naked) void WrPondThunk() {
     test al, al
     jz done
     push eax
+    push dword ptr [esp + 8]
     push ecx
     call WrPondLoaded
-    add esp, 4
+    add esp, 8
     test eax, eax
     pop eax
     jnz done
@@ -552,4 +558,103 @@ static void WrBoot(const wchar_t* ini) {
   }
   if (why) { g_wrOn = 0; Log("window restore off: sites %d/%d, needs %s", ok, kWrSiteN, why); return; }
   Log("window restore: WindowRestore=1, sites %d/%d, H1 0xC6D16E H1b 0xC6AFCD H2 0xC6D3E4 patched; held roads %s", ok, kWrSiteN, g_inferred ? "detached (InferredSlots=1)" : "refuse the restore (InferredSlots=0)");
+}
+
+// ---- R-9 re-entry of held roads and ponds (G-620, Rodney 2026-11-27: held outside the window, rebuilt on re-entry) ----
+// A held entry whose world-file key point lies in the source rect of an entered cell comes back in R-9's strip step
+// (main thread, after the cells are built), at its world-file place plus the terrain shift after the step:
+//   road: the element is still allocated (only out of its RN list since H1), so it goes back into its list and is
+//     shifted with the slide's own Apply (EA's recompute through g_elemFix). Its connections are pointers into
+//     elements that were never freed, so the graph is the one EA built [inferred, G-616].
+//   pond: EA's own create path of PostLoadInit (0xC6AF8A..0xC6B032): heap alloc 0x4E3F90 (0x550, tag 0x1079974),
+//     ctor 0xB605E0 (WM), load 0xB63340 (world-file index, WM+0x80, WM+0x43 == 0), AddRef, then the WM+0x100 store;
+//     shifted with PondItems + Apply. The terrain water registration EA does later in PostLoadInit is not repeated
+//     (unmapped as for a live slide, G-617).
+// The gate plans (exact step, room in the lists); a failed step rolls the re-entry back first (WrReenterUndo).
+static DWORD EaWrPondNew(DWORD wm, DWORD idx) {
+  const DWORD mem = ((DWORD(__cdecl*)(DWORD, DWORD, DWORD, DWORD, DWORD, DWORD))(DWORD_PTR)0x004E3F90)(0x550, 0x01079974, 0, 0, 0, 0);
+  if (!mem) return 0;
+  const DWORD pd = ((DWORD(__fastcall*)(DWORD, DWORD, DWORD))(DWORD_PTR)0x00B605E0)(mem, 0, wm);
+  const BYTE ok = (BYTE)((DWORD(__fastcall*)(DWORD, DWORD, DWORD, DWORD, DWORD))(DWORD_PTR)g_wrPondCallee)(pd, 0, idx, RD(wm + 0x80), *(volatile BYTE*)(DWORD_PTR)(wm + 0x43) == 0);
+  if (!ok) { g_wrRef(pd); g_wrUnref(pd); return 0; }   // EA's count 0 -> 1 -> 0 destroys it
+  return pd;
+}
+static DWORD (*g_wrPondNew)(DWORD wm, DWORD idx) = EaWrPondNew;
+static LONG g_wrReRoads, g_wrRePonds, g_wrReUndone;
+static const Win kWrAll = { -1.0e9f, 1.0e9f, -1.0e9f, 1.0e9f };
+static Item WrRoadItem(const WrHeld& h) { Item it; memset(&it, 0, sizeof it); it.p = h.p; it.a = h.a; it.holder = H_ROAD; return it; }
+static bool WrInEntered(const WrHeld& h, const R9Cell* c, int n) {
+  for (int i = 0; i < n; i++) if (h.x >= c[i].sx && h.x < c[i].sx + 256 && h.z >= c[i].sz && h.z < c[i].sz + 256) return true;
+  return false;
+}
+// R9Gate, before any write: 0 nothing held enters or every entering entry can come back; < 0 refused (reason in *why)
+static int WrReenterPlan(const R9Cell* c, int n, int dx, int dz, const char** why) {
+  g_wr.nPlan = 0; g_wr.nRe = 0; *why = NULL;
+  g_wr.reT[0] = (float)(g_ttShift[0] + dx); g_wr.reT[1] = (float)(g_ttShift[1] + dz);
+  int roads[12] = { 0 }, ponds = 0;
+  for (int h = 0; h < g_wr.nHeld; h++) {
+    const WrHeld& e = g_wr.held[h];
+    if (!WrInEntered(e, c, n)) continue;
+    if (e.kind == 'r') {
+      if (!e.p || !g_wr.rn) { *why = "r9-held-road-lost"; return -1; }
+      Item it = WrRoadItem(e); Pre pr; memset(&pr, 0, sizeof pr);
+      Precheck(&it, 1, kWrAll, g_wr.reT[0], g_wr.reT[1], -1, &pr);
+      if (pr.inexact) { *why = "r9-held-binade"; return -1; }
+      int l = 0; while (l < 12 && kRoadLists[l] != e.list) l++;
+      if (l == 12) { *why = "r9-held-road-list"; return -1; }
+      roads[l]++;
+    } else {
+      if (g_wrPondNew == EaWrPondNew && g_wrSites != 3) { *why = "r9-held-pond-sites"; return -1; }
+      if (!g_wr.wm) { *why = "r9-held-pond-lost"; return -1; }
+      ponds++;
+    }
+    if (g_wr.nPlan >= kWrHeldCap) { *why = "r9-held-too-many"; return -1; }
+    g_wr.plan[g_wr.nPlan++] = h;
+  }
+  for (int l = 0; l < 12; l++) if (roads[l] && RD(g_wr.rn + kRoadLists[l] + 4) + 4 * roads[l] > RD(g_wr.rn + kRoadLists[l] + 8)) { *why = "r9-held-road-room"; return -1; }
+  if (ponds && RD(g_wr.wm + 0x104) + 4 * ponds > RD(g_wr.wm + 0x108)) { *why = "r9-held-pond-room"; return -1; }
+  return 0;
+}
+// R9Step after the cells (main thread): 1 every planned entry back; 0 a failure (the rollback undoes what came back)
+static int WrReenter() {
+  int roads = 0;
+  for (int k = 0; k < g_wr.nPlan; k++) {
+    WrHeld& e = g_wr.held[g_wr.plan[k]];
+    WrHeld back = e;
+    if (e.kind == 'r') {
+      if (!WrVecAdd(g_wr.rn + e.list, e.p)) return 0;
+      Apply(WrRoadItem(e), kWrAll, g_wr.reT[0], g_wr.reT[1]); roads++; g_wrReRoads++;
+    } else {
+      const DWORD pd = g_wrPondNew(g_wr.wm, e.idx);
+      if (!pd) { Log("R-9 re-entry: pond %lu not loaded by EA", e.idx); return 0; }
+      const int cnt = PondItems(pd, e.idx, NULL, 0, 0);
+      Item* it = cnt > 0 ? (Item*)calloc(cnt, sizeof(Item)) : NULL;
+      if (!it || PondItems(pd, e.idx, it, cnt, 0) != cnt) { free(it); g_wrRef(pd); g_wrUnref(pd); return 0; }
+      for (int i = 0; i < cnt; i++) Apply(it[i], kWrAll, g_wr.reT[0], g_wr.reT[1]);
+      free(it);
+      g_wrRef(pd);
+      if (!WrVecAdd(g_wr.wm + 0x100, pd)) { g_wrUnref(pd); return 0; }
+      back.p = pd; g_wrRePonds++;
+    }
+    g_wr.re[g_wr.nRe++] = back;
+    e.kind = 0;   // no longer held
+  }
+  int o = 0; for (int h = 0; h < g_wr.nHeld; h++) if (g_wr.held[h].kind) g_wr.held[o++] = g_wr.held[h];
+  g_wr.nHeld = o; g_wr.nPlan = 0;
+  if (roads) RoadsDirty(g_wr.rn);
+  if (g_wr.nRe) Log("R-9 re-entry: %d held roads and ponds back at shift (%g, %g), %d still held", g_wr.nRe, g_wr.reT[0], g_wr.reT[1], g_wr.nHeld);
+  return 1;
+}
+// rollback (before R9Undo): what came back is held again, at the world-file place
+static void WrReenterUndo() {
+  int roads = 0;
+  for (int k = g_wr.nRe - 1; k >= 0; k--) {
+    WrHeld e = g_wr.re[k];
+    if (e.kind == 'r') { Apply(WrRoadItem(e), kWrAll, -g_wr.reT[0], -g_wr.reT[1]); WrVecDel(g_wr.rn + e.list, e.p); roads++; }
+    else { WrVecDel(g_wr.wm + 0x100, e.p); g_wrUnref(e.p); e.p = 0; }   // EA's count back to 0 destroys the rebuilt pond
+    if (g_wr.nHeld < kWrHeldCap) g_wr.held[g_wr.nHeld++] = e;
+    g_wrReUndone++;
+  }
+  if (roads) RoadsDirty(g_wr.rn);
+  g_wr.nRe = 0;
 }

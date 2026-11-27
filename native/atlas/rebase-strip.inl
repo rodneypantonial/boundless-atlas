@@ -207,7 +207,9 @@ static bool R9InLeaving(int cols, int rows, int dx, int dz, int x, int z) {
 }
 
 // Gate (sim thread, before any write, after R-8's gate): 1 ready, 0 off / not needed, -1 refused (logged).
-static int WrHeldEnters(const R9Cell* c, int n, int cols);   // rebase-wr.inl: 0 when nothing is held
+static int WrReenterPlan(const R9Cell* c, int n, int dx, int dz, const char** why);   // rebase-wr.inl: held roads and ponds that enter
+static int WrReenter();
+static void WrReenterUndo();
 #include "rebase-strip-grid.inl"
 #include "rebase-strip-move.inl"
 static bool R9GridLive() { return !g_r9GridTest || g_r9gTest; }   // the grid half runs (live, or the grid self-check)
@@ -233,7 +235,7 @@ static int R9Gate(const Item* L, int nL, int dx, int dz, int oneWay) {
   }
   if (s.lots) R9_NO("r9-lot-in-leaving-strip");
   for (int i = 0; i < s.n; i++) if (s.c[i].sx < 0 || s.c[i].sz < 0 || s.c[i].sx > 0xFF00 || s.c[i].sz > 0xFF00) R9_NO("r9-source-range");
-  if (WrHeldEnters(s.c, s.n, s.cols)) R9_NO("r9-held-content");   // window restore: a road or pond held at load sits in an entered source (no R-9 road / pond builder)
+  { const char* hw = NULL; if (WrReenterPlan(s.c, s.n, dx, dz, &hw) < 0) R9_NO(hw); }   // window restore: held roads and ponds in an entered source come back (G-620)
   for (int i = 0; i < s.n; i++) {   // the keys EA will ask for: descriptor 0x033B2B66, geometry for both LOD flags
     const DWORD lo = (DWORD)((s.c[i].sz << 16) + s.c[i].sx);
     s.need += 3;

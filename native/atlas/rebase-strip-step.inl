@@ -36,8 +36,9 @@ static int R9Check() {
 }
 // The step itself (main thread, one slice): 1 built and checked.
 static int R9Step() {
-  const int built = R9Build(), bad = R9Check();
+  const int built = R9Build(), bad = R9Check(), re = built && !bad ? WrReenter() : 0;
   Log("R-9 step: %d cells built, %d differ from the plan%s", g_r9.built, bad, built && !bad ? "" : ": FAIL (rollback rebuilds the cells that wrapped in)");
   if (built && !bad && g_r9gN) R9HashStrip();   // the window half of the live comparison (tools/strip-compare.ts)
-  return built && !bad;
+  if (built && !bad && !re) Log("R-9 FAIL re-entry of held roads and ponds (rollback)");
+  return built && !bad && re;
 }
