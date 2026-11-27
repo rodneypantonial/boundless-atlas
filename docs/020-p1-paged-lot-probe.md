@@ -316,3 +316,33 @@ the farthest lot. The queue runs the three picks, two cycles each: six page-ins,
 and the warm second cycle. The memory reuse line is now per lot (three lines). The numbers are recorded, not gated.
 
 Not timed: page-out (not asked for), and `begin` / `end` when another module has changed the two slots.
+
+## 11. Seed TargetException with ts3fixes (G-685, 2026-11-27)
+
+First EA 1.69 in-game run of the port (`e4b1df1`): the native half passed (sites 446/446, P1 self-check 32/32, 92 lots),
+then `out` logged `tokens seed threw TargetException: Unable to invoke an invalid target.` and wrote the page
+without tokens (lot untouched, as designed).
+
+- **Cause [verified, source + metadata]:** `Put` called `ScriptCore.ReferenceHashtable.Add(object, int)` (the writer's
+  `mVisited`) with `MethodInfo.Invoke`. ts3fixes swaps that method (RefTable.cs, the fastreftable hooks; the swaps are
+  in whether the switch is on or off, the switch only gates the table conversion), and Mono's invoke checks the target
+  against the swapped-in hook class. Any game with ts3fixes loaded fails the same way, Steam too. `AddObject` ran first
+  (not swapped), so the first token record was written but never mapped.
+- **Not an edition difference [verified, metadata of both ScriptCore.dll copies]:** `LoadSaveManager.mObjectGroupWriter`
+  is `ScriptCore.PersistWriter` and `PersistWriter.mVisited` is `ScriptCore.ReferenceHashtable` on Steam 1.67 and EA
+  1.69; each has one `Add(object, int)` and one `int AddObject(object)`, the same signatures. `ReferenceHashtable` is
+  internal, `PersistWriter` and `AddObject` are public.
+- **Fix:** `Seed` reads the writer as `ScriptCore.PersistWriter` and calls `AddObject` directly (compiled call, no
+  reflection). `Add` is looked up with its exact signature on the field's declared type, checked with
+  `DeclaringType.IsInstanceOfType(visited)` (a mismatch fails with a message naming both types), and bound once per seed
+  as a delegate. A delegate call runs a swapped body like EA's own callers: ts3fixes' egg-spot-check passed in game
+  through exactly that path (sims3-modernization docs/508). `Role.CreateRole` (FarDesc townie site, static, swapped by
+  ts3fixes DoorGen.cs) moved from `Invoke` to a delegate too.
+- **Check:** `node tools/swap-target-check.ts` (and `--self-check`, 11 rules). Every `GetMethod` / `GetProperty` lookup in
+  `mods/atlas/src` on a listed ts3fixes swap target (`docs/data/ts3fixes-swap-targets.txt`, 1043 `Type::Method` rows
+  from sims3-modernization `docs/data/swap-stack-audit.csv`, `--refresh <csv>`) needs a `swap-safe:` note and must never
+  reach `.Invoke` / `.GetValue` / `.SetValue`, or a `not-swapped:` note naming the real type. Run on the old sources it
+  flags both sites above. Today: 4 lookups, all ok (Freeze's alarm-queue lookups are `Sims3.Collections.PriorityQueue`,
+  which ts3fixes does not swap [verified, metadata]).
+- Shortcut: a regex scan per file; a lookup built across helpers, or a MethodInfo from `GetMethods()`, is not seen.
+- Not run in game yet: the rerun of the EA job on the rebuilt package is the proof.

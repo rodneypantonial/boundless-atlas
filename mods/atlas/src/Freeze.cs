@@ -297,7 +297,7 @@ namespace Atlas
             fTimerHandle = tt.GetField("Handle"); fTimerOwner = tt.GetField("ObjectRef");
             pTimerRepeating = tt.GetProperty("Repeating"); pTimerUnit = tt.GetProperty("UnitOfTime"); pTimerCleared = tt.GetProperty("Cleared");
             Type q = fQueue.FieldType;
-            pQueueCount = q.GetProperty("Count"); pQueueItem = q.GetProperty("Item"); mQueueRemoveAt = q.GetMethod("RemoveAt"); mQueueAdd = q.GetMethod("Add", new Type[] { typeof(long), typeof(object) });
+            pQueueCount = q.GetProperty("Count"); pQueueItem = q.GetProperty("Item"); mQueueRemoveAt = q.GetMethod("RemoveAt"); mQueueAdd = q.GetMethod("Add", new Type[] { typeof(long), typeof(object) }); // not-swapped: q is Sims3.Collections.PriorityQueue (mTimerQueue field type), no ts3fixes swap on it
             if (fTimerDeadline == null || fTimerCallback == null || pQueueCount == null || pQueueItem == null || mQueueRemoveAt == null || mQueueAdd == null)
                 { fQueue = null; throw new MissingFieldException("AlarmManager timer layout"); }
             return true;
