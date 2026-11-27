@@ -2410,6 +2410,84 @@ Claims:
 - V-022-149 The base game's effect resources contain none of the 160 ids listened to on the main message server, in either byte order.
 - V-022-150 `0x8321F0` writes object-local points moved to world space (rotation from `0x958EE0` / `0x82AAE0`, plus the object position) into the count-0 cache.
 
+#### 8.8.22 Sea in the window (branch `feature/rebase-pond-surface-1127`, 2026-11-27; built, default off, no game run)
+
+Rodney 2026-11-27: window and stitch the sea like terrain instead of only gating it.
+
+**How EA holds the sea (static).**
+- The sea is per-tile, not one mesh [verified]. The sea object at WM+0x60 (vtable `0x10739D8`, ctor `0xC0DE20`, made at
+  world init `0xC623E6`) keeps a vector of tiles at sea+0x2C8 / +0x2CC. There are max(1, size / 256) tiles per axis of
+  256 m (64 for 2048 m, 1024 for 8192 m), plus 4 horizon tiles reaching 4000 m past each edge (`0xC0E866`).
+- Tile rects come only from the world bounds WM+0xB4..+0xC0 (`0xC0E820`, `0xC0BB60` at `Sea_PostLoad` `0xC0DD40`) [verified].
+  Tile fields: rect floats +0x220..+0x22C, horizon byte +0x250, water level +0x21C, G at +0x2EC0.
+- Each tile's surface is built from the terrain at PostLoadInit by the pond writer: grid init `0xB62900`, then `0xB61E50`,
+  then `0xB60970`. So vertices are world positions in the same quarter-metre shorts [verified]. The file record
+  `0xB074ACE6` gives the sea level; its tile mesh is rebuilt at every load [verified branch `0xC0EF60`].
+- Readers: the GPU draw (tile effect, no per-tile matrix seen [inferred]), the dirty-rect rebuild `Sea_RebuildRect`
+  `0xC0B550`, and the World Builder save `0xC0E4C0`. The routing water grid reads only the sea level (`0xC61670`) [verified].
+  Swim, boat, fishing, camera and sound were not read; they are expected to use the sea level [inferred].
+- Atlas native touched none of it before this (no WM+0x60 reads) [verified grep]. No pager pages or shifts it.
+
+**Design.**
+- Residency: the resident tiles are already the live window's. The bounds are the window's, in window-local
+  coordinates, because EA lays the tiles out from them. The far sea is the sea level plus the far terrain, so nothing
+  is held as data.
+- What a slide breaks: the terrain moves by d under fixed tiles, which keep the old terrain's depth, shore and normals.
+- `SeaStep` runs in the R-9 strip step (main thread, sim thread parked), after the re-entry. With EA's own per-tile
+  rebuild `0xC0E670` (thiscall tile, int rect* non-null, `ret 4`, the call `0xC0B550` makes), it rebuilds every tile
+  whose surface can change:
+  - a tile with vertices now;
+  - a main tile whose source (the tile at its rect minus d) has vertices, or lies outside the window (the entering strip);
+  - the 4 horizon tiles, which read the edge terrain.
+
+  A land tile whose source is land has no vertices before or after, so it is skipped.
+- The result equals EA's own build at the next load of the shifted world. Seams follow the terrain, which the world
+  tool stitches.
+- A failed or faulting tile rebuild fails the step. The rollback (`SeaUndo`, after R-8's tables are back) rebuilds the
+  same tiles from the old terrain, and marks damaged if that fails. `FreeRun` ends the record (`SeaRunEnd`).
+- Switch `[Rebase] SeaWindow=0` (needs StripBuild=1). It is off by itself when one of four sites differs: `0xC0E670`,
+  its null test `0xC0E679`, and the calls `0xC0E6E5` -> `0xB62900` and `0xC0E71E` -> `0xB61E50`.
+- Log: `sea step: N of M tiles rebuilt for the shift (dx, dz) in T ms` and `sea counters at world quit: ...`.
+- Cost: one tile rebuild per water tile touched; a sea-heavy 8192 m window may rebuild hundreds. The log line measures it.
+- Residency and the houseboat strip (docs/057): `SeaStep` makes, frees, moves and reorders no tile; the tile list and
+  every rect stay, and a rebuilt tile's buffer is replaced inside the one main-thread step, so the sea stays drawn.
+  The houseboat lot's reserved strip past the far z edge (WM+0xC0 + 8, 2048 m deep, z 8200-10240 m in an 8192 m world)
+  lies under the far-z horizon tile. That tile is rebuilt in place by EA's writer, as at load, so the sea under a
+  sailing hull stays resident. No lot, object or hull is touched. That strip is inside G-681's horizon wrap (z past
+  8191.5 m), which the clamp fix there must keep in view: clamping the horizon would drop the sea under the strip.
+- Window restore needs none of this: H1 runs before PostLoadInit, which builds every tile from the already shifted
+  terrain.
+
+**Range backstop.**
+- A step counts tiles whose rect reaches outside [-8192.5, 8191.5) m (`sea step: N tiles reach outside ...`). A slide
+  cannot change it, because the layout depends on the bounds only.
+- New gap G-681: horizon tiles wrap in every world or window wider than 4191.5 m (8192 + 4000 = 12192 m). The main
+  tiles of an 8192 m world reach 8192 m, whose rounding gives 32768, which wraps.
+- Proposed fix: clamp the tile rects into the range after `Sea_UpdateBounds` `0xC0BB60` (a hook on its call in
+  `0xC0DD40`), before the build `0xC0DC60`. The horizon then ends at 8191 m and -8192 m.
+- `tools/world-empty.ts` warns `sea outside short range` once for a whole-loaded world with a sea record past that size.
+  It does not refuse.
+
+Self-check: 674 checks, 0 failed (the new "sea" checks run on a fake sea of 4 main tiles and 1 horizon tile).
+Five of six mutations were caught: own count ignored, source count ignored, rollback builds nothing, run end keeps
+the set, failure ignored. "Horizon not forced" is equivalent: a horizon tile has no main-tile source, so it is
+rebuilt anyway. The `world-empty.ts` sea warning has its own self-check (4096 m none, 4608 m horizon, 8192 m both,
+no sea record none).
+
+Claims:
+- V-022-151 The sea at WM+0x60 is a vector of tiles (sea+0x2C8 / +0x2CC). Main tiles are 256 m from the world bounds
+  WM+0xB4..+0xC0; there are 4 horizon tiles 4000 m past each edge. Tile rect floats are at +0x220..+0x22C, the horizon
+  byte at +0x250 (`0xC0DE20`, `0xC0E820`, `0xC0BB60`).
+- V-022-152 Sea tile surfaces are built from the terrain at every load by `0xB62900` + `0xB61E50` (`0xC0EF30`,
+  `0xC0E670`), so vertices are quarter-metre shorts like ponds'. The `0xB074ACE6` mesh is overwritten.
+- V-022-153 `0xC0E670` (thiscall tile, int rect*, `ret 4`) rebuilds one tile and tests only that the rect pointer is not
+  null; `Sea_RebuildRect` `0xC0B550` calls it for every tile overlapping a dirty rect.
+- I-022-95 A tile whose source has no vertices and that has none itself gets none from a rebuild after the slide (land
+  stays land), so skipping it is exact.
+- I-022-96 Calling `0xC0E670` on the main thread in the R-9 step (sim thread parked) is as safe as EA's own call from
+  `WorldManager_Update`.
+- I-022-97 Gameplay water queries (swim, boat, fishing, camera, sound) read the sea level, not tile vertices.
+
 ### 8.9 Routing tiles beyond the live window (design, Rodney 2026-11-26; not built)
 
 Framing: the 16-bit routing chunk id (shorelineMap key `chunk << 16 | wp`, §8.8.12; the lot portal's 14 stored bits,

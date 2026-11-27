@@ -861,6 +861,7 @@ static int RollbackBody() {
   for (int i = 0; i < g_nSnap; i++) if (g_snap[i].holder != H_MODEL && RD(g_snap[i].addr) != g_snap[i].old) { RD(g_snap[i].addr) = g_snap[i].old; wrote++; }
   for (int i = 0; i < r.n[PS_T]; i++) if (r.items[PS_T][i].holder == H_CELL) R7Moved(r.items[PS_T][i].p);   // R-7: the side table follows
   if (g_ttActive) TtUndo(r.d);   // R-8: tables, models and the terrain shift back (cells came back with the snapshot)
+  SeaUndo();   // G-680: the sea tiles the step rebuilt, again from the old terrain
   int ok = 1;
   if (r.rt.R && r.rt.tabCopy && RD(r.rt.R + 8)) {
     if (g_lockEnter && g_lockEnter(r.rt.lock) <= 0) ok = 0;
@@ -953,6 +954,7 @@ static void Chk(bool ok, const char* what) { g_checks++; if (!ok) { g_fails++; L
 #include "rebase-strip-grid-check.inl"
 #include "rebase-uh-check.inl"
 static void SelfCheckWr();   // rebase-wr-check.inl (included with rebase-wr.inl before Session)
+static void SelfCheckSea();  // rebase-sea-check.inl
 #include "rebase-gaps-check.inl"
 static double g_fakeT;
 static double FakeNow() { return g_fakeT += 0.01; }   // 0.01 ms per read
@@ -1235,6 +1237,7 @@ static bool SelfCheck() {
     SelfCheckR9Grid();
     SelfCheckUh();
     SelfCheckWr();
+    SelfCheckSea();
     SelfCheckGs();
     g_seamTaken = c0; g_seamRestored = c1; g_seamDropped = c2; g_seamUndone = c3; }
 
@@ -1804,7 +1807,7 @@ static int DrainImpl(int op) {
     R9DbDrop("world quit");
     TtReset("world quit");
     UhFrameClear("world quit"); UhCounters("world quit");
-    WrQuit();
+    WrQuit(); SeaCounters("world quit");
     return live;
   }
   if (!op) {
@@ -1830,7 +1833,7 @@ static int DrainImpl(int op) {
 
 static void WrRunEnd();   // rebase-wr.inl: this run's re-entry record ends with it (F2)
 static void FreeRun() {
-  WrRunEnd();
+  WrRunEnd(); SeaRunEnd();
   for (int i = 0; i < 6; i++) { free(g_items[i]); g_items[i] = NULL; }
   free(g_snap); g_snap = NULL; g_capSnap = g_nSnap = 0;
   free(g_r.rt.tmp); free(g_r.rt.tabCopy); free(g_r.rt.idxCopy); free(g_r.rt.cnt);
@@ -1841,6 +1844,8 @@ static void FreeRun() {
 static int R9SplitShapes(RunState& r, const Win& win, float dx, float dz);   // G-621, below
 #include "rebase-wr.inl"
 #include "rebase-wr-check.inl"
+#include "rebase-sea.inl"
+#include "rebase-sea-check.inl"
 
 // G-621: with R-9 ready the leaving cells' physics shapes are freed by R-9's teardown and replaced by the build, so
 // they are not shifted (a shift would push them out of the physics root, a drop). They go to the end of pass P, out of
@@ -2300,6 +2305,7 @@ static DWORD WINAPI Boot(LPVOID) {
     R7Install();
     UhBoot(ini, Readable);
     WrBoot(ini);
+    SeaBoot(ini, Readable);
   }
   static const AtlasIcall kIcs[] = {
     { "Atlas.RebaseNative::Version", (const void*)IcVersion }, { "Atlas.RebaseNative::Log", (const void*)IcLog },
