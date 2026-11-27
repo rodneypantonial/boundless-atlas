@@ -212,7 +212,7 @@ namespace Atlas
             ulong next = Predict.Next(out pwhy);       // no reactive reason: the planner's head lot, budgeted (speculative)
             if (next == 0 || BackedOff(next, now)) return;
             int prc; string pline = PageIn(next, pwhy, out prc);
-            Failed(next, pwhy, prc, pline, now);
+            Failed(next, sInFlightWhy, prc, pline, now);
         }
 
         static bool BackedOff(ulong id, ulong now) { Fail f; return sFails.TryGetValue(id, out f) && now < f.next; }
@@ -227,7 +227,7 @@ namespace Atlas
             f.next = now + (ulong)Math.Min(300000000.0, 5000000.0 * Math.Pow(2, Math.Min(f.n - 1, 6)));
             if (rc != f.lastRc) Say(line + " failures=" + f.n);
             f.lastRc = rc;
-            bool household = why != "edit town" && why != "build mode" && why != "camera near" && why != "future world" && why != "command" && !Predict.Speculative(why);
+            bool household = PredictCore.HouseholdReason(why);
             if (f.n >= 3 && household && !f.noticed)
             {
                 f.noticed = true;
@@ -258,6 +258,7 @@ namespace Atlas
             finally { foreach (KeyValuePair<Lot, bool> kv in locks) kv.Key.BuildBuyEnabledOnLot = kv.Value; }
         }
 
+        static string sInFlightWhy;
         static string PageIn(ulong id, string why, out int rc)
         {
             double tickBase = 0;
@@ -265,7 +266,8 @@ namespace Atlas
             tickBase /= 5;
             ulong t0 = Native.Micros();
             uint wantN = Native.BornExpect(id, 0), wantC = Native.BornExpect(id, 1), wantW = Native.BornExpect(id, 2);
-            int count = 0, steps = 0; uint census = 0, worth = 0; bool ok = false, hurried = false, predict = Predict.On();
+            int count = 0, steps = 0; uint census = 0, worth = 0; bool ok = false, hurried = false;
+            PredictCore.InFlight fl = Predict.On() ? new PredictCore.InFlight(why, 0) : null;
             rc = -40;
             try
             {
@@ -276,7 +278,12 @@ namespace Atlas
                     bool saving = false;
                     try { saving = Sims3.Gameplay.UI.Responder.Instance.OptionsModel.SaveGameInProgress; } catch (Exception) { saving = true; }
                     if (saving) Native.LoadAHurry("a save is starting");
-                    else if (!hurried && predict && Predict.Hurry(why, (Native.Micros() - t0) / 1000.0)) { hurried = true; Native.LoadAHurry("predict: household wait"); }
+                    else if (fl != null && !hurried)
+                    {
+                        double nowMs = (Native.Micros() - t0) / 1000.0;
+                        Predict.Recheck(fl, id, nowMs);
+                        if (Predict.Hurry(fl, nowMs)) { hurried = true; Native.LoadAHurry("predict: household wait"); }
+                    }
                     rc = Native.LoadAStep(); steps++;
                 }
                 if (rc == 0)
@@ -289,6 +296,8 @@ namespace Atlas
             }
             finally
             {
+                if (fl != null) why = fl.Why;                  // promoted in place: the line and Failed see the household reason
+                sInFlightWhy = why;
                 if (rc == 1) { Native.LoadAAbort(); rc = -32; }
                 count = Native.BornDone(id, rc, ok ? 1 : 0);
             }

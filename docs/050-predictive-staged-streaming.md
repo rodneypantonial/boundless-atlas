@@ -475,8 +475,10 @@ most of the gain (dense-drive 300 lot-seconds); 60 s adds waste for little. Defa
 
 - AsyncLoader resource prefetch (G-641): the read-ahead warms the file cache without an EA call.
 - Tick sampling for the frame-target gate: no per-tick hook in the script half; loader A paces its own slices.
-- Hurry of a speculative page-in that a household Sim then needs: it finishes at loader A's pace (0.2-5 s); the next
-  Born tick sees the Sim's reason only after it.
+- (closed 2026-11-27) A speculative page-in in flight that a household Sim then needs is promoted in place
+  (`PredictCore.InFlight`, `Predict.Recheck` in `Born.PageIn`): its reason becomes the household reason, `HurryMs`
+  counts from the promotion, the page-in line and back-off see the household reason; `atlas:stream promote lot=0x..
+  why=..` and `promoted` in the summary.
 - Demotion actuators for the retention policy (§13): no live page-out of a born lot exists; the gate and its log lines
   are live, the demotion order is in the core with its checks.
 

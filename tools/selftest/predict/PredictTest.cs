@@ -113,6 +113,16 @@ static class PredictTest
         Check(PredictCore.Hurry(true, 2000, 2000) == 1 && PredictCore.Hurry(true, 1999, 2000) == 0 && PredictCore.Hurry(false, 99999, 2000) == 0
             && PredictCore.Hurry(true, 0, 0) == 1 && PredictCore.Hurry(true, -1, 0) == 0, "hurry: household waits only, at the threshold");
 
+        // ---- in-flight promotion: a speculative page-in a household Sim then needs ----
+        PredictCore.InFlight f = new PredictCore.InFlight("predict C1 route ttv=9.0", 0);
+        Check(!f.Hurry(5000, 2000), "speculative in flight: never hurried");
+        Check(!f.Promote("camera near", 400) && !f.Promote(null, 400) && !f.Promote("predict C2 camera ttv=1.0", 400) && f.Why.StartsWith("predict"), "camera, empty or speculative reasons do not promote");
+        Check(f.Promote("household route", 500) && f.Why == "household route" && f.Promoted, "household need promotes in place");
+        Check(!f.Hurry(2400, 2000) && f.Hurry(2500, 2000), "HurryMs counts from the promotion");
+        Check(!f.Promote("household target", 900) && f.Why == "household route", "promotes once");
+        PredictCore.InFlight h = new PredictCore.InFlight("household route", 0);
+        Check(!h.Promote("household target", 100) && h.Hurry(2000, 2000), "household page-in: no promotion, hurried from its start");
+
         // ---- keep, don't drop ----
         PredictCore.Retention ret = new PredictCore.Retention();
         List<PredictCore.Item> items = new List<PredictCore.Item>();

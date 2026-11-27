@@ -59,7 +59,7 @@ namespace Atlas
         static int sHeadroom = -1;
         static ulong sHeadroomUs, sSummaryUs, sCamUs;
         static float sCamX, sCamZ;
-        static int sPlans, sReactive, sSpeculative, sDeferredMem, sDeferredBudget, sHurries, sCancelled, sFaults;
+        static int sPlans, sReactive, sSpeculative, sDeferredMem, sDeferredBudget, sHurries, sCancelled, sFaults, sPromoted;
 
         static void Say(string line) { PagedLots.Say(line); }
 
@@ -85,14 +85,25 @@ namespace Atlas
         public static bool Speculative(string why) { return why != null && why.StartsWith("predict"); }
 
         // PS-5 hurry: a household reason waiting at least HurryMs
-        public static bool Hurry(string why, double waitedMs)
+        // PS-5 hurry: a household reason waiting at least HurryMs (from the promotion for a promoted speculative page-in)
+        public static bool Hurry(PredictCore.InFlight f, double nowMs)
         {
-            bool household = why != null && !Speculative(why) && why != "edit town" && why != "build mode" && why != "camera near" && why != "command";
-            int ms = Native.StreamCfg(3);
-            if (PredictCore.Hurry(household, waitedMs, ms) == 0) return false;
+            if (!f.Hurry(nowMs, Native.StreamCfg(3))) return false;
             sHurries++;
-            if (sLim.Take("hurry", kLines)) Say("atlas:stream hurry waited=" + waitedMs.ToString("F0") + " ms why=" + why);
+            if (sLim.Take("hurry", kLines)) Say("atlas:stream hurry waited=" + (nowMs - f.StartMs).ToString("F0") + " ms why=" + f.Why + (f.Promoted ? " (promoted)" : ""));
             return true;
+        }
+
+        // a speculative page-in in flight that a household Sim now needs becomes a household page-in in place
+        public static void Recheck(PredictCore.InFlight f, ulong id, double nowMs)
+        {
+            if (f.Promoted || PredictCore.HouseholdReason(f.Why)) return;
+            string hh;
+            try { Lot lot = PagedLots.Find(id); hh = lot == null ? null : PagedLots.HouseholdRefusal(lot) ?? PagedLots.HurryReason(lot, Native.FarM()); }
+            catch (Exception e) { hh = "check threw " + e.GetType().Name + " (unknown scope)"; }
+            if (!f.Promote(hh, nowMs)) return;
+            sPromoted++;
+            if (sLim.Take("promote", kLines)) Say("atlas:stream promote lot=0x" + id.ToString("X16") + " why=" + hh);
         }
 
         static int ViewerId(ulong objectId)
@@ -274,7 +285,7 @@ namespace Atlas
             if (!force && now - sSummaryUs < 60000000) return;
             sSummaryUs = now;
             Say("atlas:stream summary-script plans " + sPlans + " reactive " + sReactive + " speculative " + sSpeculative + " deferred-memory " + sDeferredMem + " deferred-budget " + sDeferredBudget
-                + " cancelled " + sCancelled + " hurries " + sHurries + " epochs " + sPlanner.Epochs + " stale " + sPlanner.Stale + " faults " + sFaults + " viewers " + sPlanner.ViewerCount
+                + " cancelled " + sCancelled + " hurries " + sHurries + " promoted " + sPromoted + " epochs " + sPlanner.Epochs + " stale " + sPlanner.Stale + " faults " + sFaults + " viewers " + sPlanner.ViewerCount
                 + " ids " + sViewerIds.Count + " warmed " + sWarmed.Count + " lots " + sPlanner.LotCount + " largest-free " + sHeadroom + " MB suppressed " + sLim.Suppressed
                 + " | native queued " + Native.StreamCount(0) + " warmed " + Native.StreamCount(4) + " read " + Native.StreamCount(8) + " KB capped " + Native.StreamCount(6)
                 + " refused " + Native.StreamCount(5) + " index " + Native.StreamCount(9) + " entries " + Native.StreamCount(10) + " KB");
@@ -287,7 +298,7 @@ namespace Atlas
             try { Summary(true); } catch (Exception) { }
             sPlanner.Clear(); sViewerIds.Clear(); sWarmed.Clear(); sLim.Clear(); sHead = null;
             sHeadroom = -1; sHeadroomUs = sSummaryUs = sCamUs = 0; sWasDemoting = false; sRetain.Demoting = false;
-            sPlans = sReactive = sSpeculative = sDeferredMem = sDeferredBudget = sHurries = sCancelled = sFaults = 0;
+            sPlans = sReactive = sSpeculative = sDeferredMem = sDeferredBudget = sHurries = sCancelled = sFaults = sPromoted = 0;
             try { if (AtlasNative.Has(AtlasNative.kStream)) Native.StreamQuit(); } catch (Exception) { }
             sStarted = false;
         }

@@ -232,6 +232,27 @@ namespace Atlas
             return householdWaits && waitedMs >= 0 && waitedMs >= hurryMs ? 1 : 0;
         }
 
+        // A page-in reason that is a household wait: not speculative ("predict ..."), not a camera, mode or command reason.
+        public static bool HouseholdReason(string why)
+        {
+            return why != null && !why.StartsWith("predict") && why != "edit town" && why != "build mode" && why != "camera near"
+                && why != "future world" && why != "command";
+        }
+
+        // One page-in in flight. A speculative one that a household Sim then needs is promoted in place: its reason becomes
+        // the household reason and the HurryMs clock starts at the promotion (the household wait starts then).
+        public sealed class InFlight
+        {
+            public string Why; public double StartMs; public bool Promoted;
+            public InFlight(string why, double nowMs) { Why = why; StartMs = nowMs; }
+            public bool Promote(string householdWhy, double nowMs)
+            {
+                if (Promoted || HouseholdReason(Why) || !HouseholdReason(householdWhy)) return false;
+                Why = householdWhy; StartMs = nowMs; Promoted = true; return true;
+            }
+            public bool Hurry(double nowMs, int hurryMs) { return PredictCore.Hurry(HouseholdReason(Why), nowMs - StartMs, hurryMs) == 1; }
+        }
+
         // ---- keep, don't drop (Rodney 2026-11-27, docs/050 §13) ----
         // Every household location stays at full detail while memory allows. Demotion starts only when the free
         // headroom (largest free block plus what the heaps can reuse, docs/049 §5) falls below TriggerMB, runs in slices
