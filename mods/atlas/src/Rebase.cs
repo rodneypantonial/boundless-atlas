@@ -173,7 +173,7 @@ namespace Atlas
             string why = SaveBracket.RegisterGate("rebase", 20, delegate(string kind, LoadSaveFileInfo info, bool travelling)
             {
                 sSaveKey = null;   // a line pending from a save a later gate refused is never committed
-                if (RebaseNative.Damaged() == 0) return WindowGate(kind, info);
+                if (RebaseNative.Damaged() == 0) return kind == "travel-start" ? 0u : WindowGate(kind, info);   // a trip writes no sidecar line
                 if (kind == "save")
                 {
                     Say("save refused by the gate: the session is damaged (an earlier fault or a failed rollback)");

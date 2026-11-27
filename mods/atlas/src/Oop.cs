@@ -91,7 +91,7 @@ namespace Atlas
             bool same = !travel && SameFile(info);
             int r;
             try { r = Native.OopSaveOk(same ? 0 : 1); }
-            catch (Exception) { return 0; }
+            catch (Exception e) { AtlasNative.Say("atlas:oop save refused (" + kind + "): the save check threw " + e.GetType().Name); return SaveBracket.kRefuseCode; }   // F9 (G-635): no answer is no yes
             if (r == 0) return 0;
             if (!travel) Show("Boundless Atlas: region streaming stopped this session, so a save to a new file cannot copy its region pages. Save under the current name, then restart the game.");
             AtlasNative.Say("atlas:oop save refused (" + kind + ", " + (travel ? "travel" : "new file " + (info != null ? info.ID : "?")) + "): host lost");

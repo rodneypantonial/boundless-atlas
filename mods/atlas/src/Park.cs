@@ -522,7 +522,8 @@ namespace Atlas
         internal static uint SaveGate(string kind, LoadSaveFileInfo info, bool travelling)
         {
             sSaveId = info != null ? info.ID : null;
-            if (info != null && DamagePending())
+            bool refusable = info != null || kind == "travel-start";   // a trip refuses where its travel save could not (F7)
+            if (refusable && DamagePending())
             {
                 cSaveRefused++;
                 foreach (ParkCore.Place d in sDamage.Values)
@@ -534,7 +535,7 @@ namespace Atlas
                 string miss;
                 try { Reassert(p); miss = ParkMiss(p); } catch (Exception e) { miss = "read " + e.GetType().Name; }
                 if (miss == null) continue;
-                if (info == null) { cTravelUnchecked++; Say("atlas:park save-unrefusable sim " + p.Id + " (" + kind + "): " + miss); continue; }
+                if (!refusable) { cTravelUnchecked++; Say("atlas:park save-unrefusable sim " + p.Id + " (" + kind + "): " + miss); continue; }
                 cSaveRefused++;
                 Say("atlas:park save-refused sim " + p.Id + " (" + kind + "): " + miss + "; the park cannot be undone exactly, EA's save failed dialog");
                 return SaveBracket.kRefuseCode;

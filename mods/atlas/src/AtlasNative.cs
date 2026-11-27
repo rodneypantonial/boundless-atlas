@@ -169,6 +169,11 @@ namespace Atlas
         }
 
         public static void Say(string line) { if (Has(kLog)) { try { Log(line); } catch (Exception) { } } }
+        // one player-visible system notice (EA's StyledNotification), never throws
+        public static void Notice(string text)
+        {
+            try { Sims3.UI.StyledNotification.Show(new Sims3.UI.StyledNotification.Format(text, Sims3.UI.StyledNotification.NotificationStyle.kSystemMessage)); } catch (Exception) { }
+        }
     }
 
     // The shared household predicate (sims3-modernization Fixes.HouseholdExempt / PlayerSims.cs rule): true for every Sim the
