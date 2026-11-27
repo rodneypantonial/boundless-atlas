@@ -297,7 +297,7 @@ What is still missing before the carried files can be seen in CAW or the game:
    `tools/world-gen.ts` already writes world packages).
 2. The joined paint header, which needs the per-cell block decoded (CAW loader `0x101FA0F0`, docs/005 §3) or a
    test of whether CAW rebuilds that block when it is left out.
-3. Object transforms (CAW layer saver `0x1006D310`, docs/005) and the lot record tail.
+3. Object transforms (CAW layer saver `0x1006D310`, docs/005) and the lot record tail. **Transforms decoded and whole-lot move built (docs/063, 2026-11-28)**; wiring into `carry` is docs/063 §8.
 4. One CAW open of the result, then a routing rebuild.
 
 ## 4. Risks

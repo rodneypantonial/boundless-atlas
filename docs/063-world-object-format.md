@@ -1,0 +1,221 @@
+# 063. Lot contents in a world file: where objects live, their transforms, moving a whole lot (2026-11-28)
+
+Goal: let the stitcher (docs/004) copy whole lots (buildings, furniture, trees, decor) into a stitched world at a new
+offset, instead of the empty CAW lots it places today. This doc answers where the objects of a lot are stored,
+which fields hold world positions, what else must be rewritten when a lot moves, and whether anything blocks it.
+
+Static work only: file decodes of the shipped and downloaded worlds in the ignored `game-copy/worlds/` of the
+sims3-modernization checkout, the Ghidra project of `TS3W.exe` (Steam 1.67) in that checkout, and one community
+format note. No CAW or game run (a household soak held the machine). No EA file, decompiled code or creator file is in
+this repo.
+
+Tags: **[verified]** = read from the files or the disassembly by this pass; **[community]** = stated by an outside
+source, not checked; **[inferred]**.
+
+Worlds read (8): EA copies Sunset Valley, Bridgeport, Isla Paradiso; MTS copies Setra, Great Sunset Valley, Isla
+Paradiso Bridges, Champs Les Sims Empty, (Bigger) Builder's Island; plus our `AtlasCawFlat_4096` and
+`AtlasCawStitched_4096`. 790 lots, 1,129 object lists.
+
+## 0. Short answer
+
+1. **Objects live in the world package, per lot.** Every lot has its own object list (`0x4D1A5589`, instance = lot
+   id) next to its lot record and about 35 other resources under the same instance. Layer objects (trees, street
+   decor) have their own lists under the layer instance. In CAW source form the same resources sit in
+   `Lots/*.lot` and `Layers/*.layer`, which `world-pack.ts` merges into the package [verified].
+2. **World positions are in four places per lot:** the lot record (corner x, y, z), the object list (lot block +
+   every placed root + tree instance matrices), the lot point list `0x0DC1E525`, and the lot routing `0x046A7235`.
+   Every other per-lot resource is lot-local [verified scan, §3].
+3. **Nothing blocks copying a whole lot.** No checksum, hash or signature covers lot data. The object list has
+   three internal offsets, which the encoder recomputes. Lot ids (463) and object ids (49,134) are unique across the
+   four stitch worlds, so nothing is re-keyed. The one position-bearing resource not decoded, lot routing, is dropped
+   and rebuilt: the game's loader accepts a lot without it [verified], and CAW rebuilds routing anyway (stitcher
+   rule, docs/004 §3.3). The open point is a proof run that the rebuild covers the lot (§6, Q-063-1). That is a test
+   to run, not a hard stop.
+4. **Built:** `tools/world-objects.ts` decodes the object list fully enough to encode it back byte for byte
+   (1,129 of 1,129 lists in 11 worlds), moves tree instances and the lot block, and adds `translateLot` (move every
+   resource of one lot by dx, dy, dz). Self-checks in §7.
+
+## 1. Prior art
+
+| Source | What it gives | Use |
+|---|---|---|
+| sims-3-bevy `docs/formats/world.md` (https://github.com/Eamo5/sims-3-bevy, read 2026-11-28, no licence: read and cite only) | Object list header with the lot block (lot x, y, z, heading, NOBJ offset, section length); component hashes (FNV32 of the name) and their fixed data order; tree instance matrices; lot record fields; `0x046A7235` starts with world-to-lot and lot-to-world matrices; "positions are world space" | [community]; every field we use was checked on file (§2) |
+| s3pi family (s3 docs/24 §6) | resource wrappers (OBJD, RCOL, GEOM); no world object list wrapper found | not needed here |
+| Atlas docs/004 §3.7, docs/047 §8.2 | lot record, layer lists, the record head and transform of `0x4D1A5589` | extended here |
+| Atlas docs/013, docs/020 | script component layout, key table `0x05ED1226` group `0xF0B54D` per list | used as is |
+| s3 docs/25, docs/26, docs/91 | save writers per lot (`0xAB1E60`, `0xAC5E30`, `0xAB49C0`), `0x046A7235` = lot routing (footprints, quadtrees), loader `0x82CA10` | used as is, loader re-read §6 |
+
+Where the community note and the files disagree, the files win:
+
+- **Slotted children are local, not world space.** The note says a child's location is still world space. In
+  Sunset Valley, Bridgeport, Isla Paradiso and Setra all 5,830 children hold small local offsets and none sits near
+  its parent's world position [verified].
+- **Lot block +20 is not a constant 0x1C.** It is the byte count from the `NOBJ` tag to the end of the resource:
+  28 in most lists, 5,532 in one Bridgeport list [verified, every list].
+
+## 2. Object list `0x4D1A5589`
+
+Little-endian. Offsets are from the start of the resource unless named.
+
+| Part | Layout | Tag |
+|---|---|---|
+| Head | u32 20, u32 1, u32 `0x02DC343F`, u32 K, K x 12 bytes (catalog instance + hash), u32 M, M x (u32 type, u32 c, c x 12 bytes) | [verified] docs/047 V-047-8 |
+| Lot block (32 bytes) | f32 x, y, z, heading; u32 absolute offset of the `NOBJ` tag; u32 bytes from `NOBJ` to the end; i32 flag (-1; 0 in two lists); u32 object section length (u32 count + records) | [verified] all 1,129 lists: tag found, offsets match the size; x, y, z, heading equal the lot record in 734 of 760 lot lists (the other 26 below); zeros in all 135 layer lists |
+| Object section | u32 count, then count records back to back | [verified] |
+| Gap | from the section end to `NOBJ`: component table, not decoded | copied |
+| NOBJ block | not decoded | copied |
+| Record | u64 object id, u32 10, u32 n, n x u32 component hash, 3 x u16 key-table index, then the components in a fixed order | [verified] docs/047 |
+| Location + transform | first data block when the record has a transform: f32 x, y, z (world), f32 qx, qy, qz, qw, u64 parent id; a slotted child adds u32 slot hash + u16 [community] | [verified] |
+| Script `0x23177498` | u32 6, u32 name length (0 or 8..256), ASCII class name, 9 bytes | [verified] (length 0 seen in five Isla Paradiso lists) |
+| Physics `0x1A8FEB14` | u8 | [verified] by the tree walk below landing on valid matrices |
+| Tree `0xC602CD31` | u16, u32, u32 n, n x (f32 m[16] row-major with row 3 = world x, y, z, 1; f32 scale) | [verified] 37,216 instances (12,854 in lot lists, 24,362 in layer lists), every matrix has (0, 0, 0, 1) in its last column |
+
+Lot block mismatch: 25 Great Sunset Valley lots and one Champs Les Sims lot hold a lot block that differs from
+their lot record by 0.004-89 m (creator edits). A move adds the same delta to both, so this needs no rule.
+
+**No other world position in an object record.** Scan: every f32 triple (x, ?, z) within 100 m of the lot, in every
+record of every lot list of Sunset Valley, outside the transform slot. All 2,187 hits are tree instance matrices;
+none sits in the model, script, slot, lighting, visual state, footprint or audio data, and none in the gap or the
+NOBJ block [verified]. After a move, a byte-by-byte scan of all 790 moved lots finds no f32 pair of the old lot
+rectangle left in any object list [verified, §7]. This answers docs/047 I-047-8 / gap G-538 for lot and layer
+lists: only the tree component held positions, and it moves now.
+
+Bug fixed on the way: `shiftObjectList` (stitcher `carry` step 6, `world-regions split`, `world-window`) moved the
+roots but not their tree instances, and not the lot block of a lot list. Moved layers therefore left their
+instanced plants and trees at the source position.
+
+## 3. The other resources of a lot
+
+36 resource types share a lot's instance in the 8 worlds (EA pack types included). Each was scanned for world x / z
+(f32 pairs inside or near the lot, every byte offset) and for absolute heights (f32 within 0.5 m of the lot height
+against a control height 37.3 m off).
+
+| Type (group) | What | World position | Move |
+|---|---|---|---|
+| `0xD063545B` | lot record: corner x, y, z, rotation, size, names, type | yes: corner | add dx, dy, dz [verified docs/004 V-004-12] |
+| `0x4D1A5589` | object list | yes (§2) | §2 |
+| `0x0DC1E525` | lot point list, written by `0xB660F0` from the lot layer save `0xAC5E30` (entry writer `0xB64910`); u32 1, u32 n, n x 76 bytes: 5 x u32 (lot cell, level, ...), f32 height, 8 x u32, u64, f32 x, y, z | yes: x, y, z at +64 and an absolute height at +20 | add dx at +64, dz at +72, dy at +20 and +68 [verified write order; files: 35 entries in the EA and MTS worlds, 33 within 2 m of their lot, all 35 with the height at +20 within 1 m of y; meaning of the entry inferred: per-cell points of a lot] |
+| `0x046A7235` | lot routing: levels, footprint membership, quadtrees (s3 docs/25 §2); starts with the lot-to-world matrices [community] and holds world-space (x, z) points in 90-byte records next to lot-local grid values [verified, Sunset Valley lot `6C11001D6BAE29A0`: 70 points] | yes, mixed with lot-local data, not decoded | dropped, rebuilt (§6) |
+| `0x07CD07EC` | front door: object ids [community size + verified 24 bytes] | no | copy |
+| `0x312E7545` (5 groups), `0xB1422971`, `0xF12E5E12` | walls and wall sides | no: integer lot grid | copy |
+| `0xB125533A` (14 groups), `0x05FF6BA4`, `0x05FF3549`, `0x060E1826`, `0x0553EAD4` | per-level lot grids (floors, terrain paint, water) sized by the lot | no | copy |
+| `0x06DC847E` (groups `0xD4DAA4`..`0xD4DAAF`, `0xC267B3`) | per-level lot grids (257 x 257 or 241 x 241) | no | copy |
+| `0x0563919E` | wall / floor compositor | no | copy |
+| `0x01661233`, `0x00B2D882` | lot imposter models and textures (docs/021) | no world x / z (values are lot-local) | copy; rebuilt by the game when the lot is flagged (s3 docs/25 step b) |
+| `0xD84E7FC5`, `0xD84E7FC6` | PNG thumbnails | no | copy |
+| `0x05ED1226` (group 0 and `0xF0B54D`) | key tables of the lot's building and object list | no | copy |
+| the rest (`0x11E32896` roofs, `0x04A09283` stairs, `0x913381F2`, `0x04F66BCC` fireplaces, `0x05512255`, pack types) | small lot-local records | no | copy |
+
+The scan left 1-2 chance matches per world in lot-local grids after a move (e.g. one in `0x06DC847E` over 92 Sunset
+Valley lots); they are unaligned noise, not fields.
+
+Heights: lifting a quadrant by dy (sea level, docs/004) lifts the terrain under the lot by the same dy. Lot grids
+hold lot-local or relative heights (no absolute heights found outside the four position-bearing types), so they need
+no change [inferred from the scan; a value equal to the lot height by chance would look the same].
+
+## 4. World-level references to a lot
+
+A scan of every world-level resource for the 64-bit lot ids (5 worlds):
+
+| Resource | Holds | Effect of a move |
+|---|---|---|
+| `0x03D86EA4` layer headers | lot ids of the layer's lots | carried by the stitcher (docs/004 step 6); ids unchanged |
+| `0x9063660D` paint header (one per world) | lot ids inside the per-cell block that is not decoded (docs/004 §3.7) | the stitcher does not join this block yet; CAW writes it on save [inferred] |
+| `0x06B981ED` script stream, instance 1 | lot ids in world-level managed data | not carried (CAW writes the stitched world's own); its f32 hits on lots are a sorted float table, not positions [verified pattern] |
+
+No world-level resource holds a lot's position, size or a hash of its data [verified for x / z by the f32 scans;
+inferred for anything not a float]. The world lot list is the set of lot records (docs/004 §3.1).
+
+## 5. Hashes, checksums, CAW-only caches
+
+- **No checksum or signature.** DBPF 2.0 packages carry no checksum; ours load in the game already (docs/017 packed
+  CAW saves). Our reader in `world-stitch.ts` reads no CRC field because there is none.
+- **Internal offsets:** only the object list's lot block (NOBJ offset, tail length, section length).
+  `encodeObjectList` recomputes them; a move keeps every size, so they come out equal.
+- **Id spaces:** lot id = resource instance, object id = record id. Both stay; no clash in the four stitch worlds
+  (463 lot ids, 49,134 object ids). Key-table indices are local to the list's own `0x05ED1226`, so a list moves whole
+  with its table (docs/047 §8.3).
+- **Derived data that must be rebuilt, not rewritten:** lot routing `0x046A7235`, world routing, the 4 m grid and
+  terrain cells (docs/004 §3.4). The imposter is rebuilt when the lot is flagged (s3 docs/25 step b); carried
+  imposters show the source building, which is now right because the building comes along.
+
+## 6. Lot routing: drop and rebuild
+
+- **The loader accepts a lot without it [verified].** `RoutingWorld_LoadLotData 0x82CA10` (only caller: lot routing
+  load `0xAB4920`) opens `0x07CD07EC` and then `0x046A7235` with `0x7D8310`; when the open fails it reads nothing,
+  clears the world flag `+0x977` and returns success. A version below 5 is also skipped with success.
+- **The game has a per-lot rebuild [verified].** `RoutingWorld_RebuildLot 0x82B810` has four callers: the footprint
+  save `0x63C690` and `0x82C820` (when the lot's routing is stale, s3 docs/25 §2), `0x657390`, and the world
+  finish-load loop `0xC6BCC0`, which walks a "World/WorldManager/DirtyLots" set and rebuilds each lot in it.
+- **Not shown:** that a lot loaded without `0x046A7235` joins that dirty set, and that CAW's `RebuildRoutingData`
+  (harness `routing` op, docs/009) writes the lot resource again. Both are [inferred]; Q-063-1 is the run that
+  closes them.
+- Fallback if the run fails: decode `0x046A7235` far enough to move it (the two matrices at the start and the
+  world-space points of the 90-byte records). That is decode work, not a hard stop.
+
+## 7. Tool and self-checks
+
+`tools/world-objects.ts` (branch `feature/world-object-transforms-1128`):
+
+- `parseObjectList` reads the lot block, record ends and tree instances and checks the three offsets; `encodeObjectList` writes the list back from the decoded fields plus the undecoded bytes, recomputing the offsets (records may be dropped).
+- `shiftObjectList` moves the lot block (lot lists only), the placed roots and their tree instances; children and
+  not-placed roots stay.
+- `shiftLotPoints` moves `0x0DC1E525`.
+- `translateLot(res, dx, dy, dz)` moves one lot: record, object list, lot points; drops `0x046A7235` (returned as
+  `dropped`); copies the lot-local types of §3; refuses any other type and any resource of another instance.
+- `--self-check` (synthetic): decode + encode identity, lot block and tree moves, record drop, translate and back,
+  refusals (bad offsets, bad tree matrix, unknown type, foreign instance). `world-stitch.ts --self-check` (which runs
+  the regions and window checks) passes unchanged.
+- `roundtrip <world>...` (local files): every object list decoded and encoded, every lot translated by
+  (+2048, +19.5, -1024) and back, and the moved lot scanned for old positions.
+
+| World | Object lists byte-identical | Lots there and back | Tree instances moved | Old position left |
+|---|---|---|---|---|
+| Sunset Valley | 134 / 134 | 92 / 92 | 2,187 | 1 chance match (lot grid) |
+| Bridgeport | 97 / 97 | 82 / 82 | 985 | 1 chance match |
+| Isla Paradiso | 139 / 139 | 119 / 119 | 1,888 | 3 chance matches |
+| Setra | 146 / 146 | 131 / 131 | 3,867 | none |
+| Great Sunset Valley | 212 / 212 | 169 / 169 | 2,127 | 2 chance matches |
+| Isla Paradiso Bridges | 121 / 121 | 101 / 101 | 1,800 | 1 chance match |
+| Champs Les Sims Empty | 68 / 68 | 62 / 62 | 0 | none |
+| AtlasCawFlat_4096 | 6 / 6 | 4 / 4 | 0 | none |
+| (Bigger) Builder's Island, AtlasCawStitched_4096, Champs Les Sims CAW source | 5 / 5, 1 / 1, 0 / 0 | no lots | - | - |
+
+"There and back" compares every byte; moved floats may differ in the last f32 bit (under 1 mm).
+
+## 8. Wiring it into the stitcher (next)
+
+1. **Carry lots whole in `carry`:** for each kept row of `lots.csv`, collect every resource under the lot id from its
+   source world and call `translateLot` with the quadrant offset and the sea lift. Write them as `res/` files like
+   step 6, plus the imposter keys of step 7 (no id map needed: the lot ids are kept).
+2. **Stop placing those lots in CAW:** the `lots` op of `stitched-4096-lots.json` creates empty lots with new ids;
+   carried lots keep the source ids. The pack step puts the carried resources into the CAW save, then one CAW open,
+   `RebuildRoutingData`, save (docs/004 §3.3).
+3. **Proof run (Q-063-1), one CAW job + one game job:** one moved lot of Sunset Valley in `AtlasCawFlat_4096`:
+   pack, CAW open, routing rebuild, save; check that the save holds `0x046A7235` for the lot again and the objects
+   stand where the scan expects; then load in the game and route a Sim onto the lot.
+4. The two drop-seam lots and lots over a seam band stay empty CAW lots as today.
+
+## 9. Claims
+
+| id | Claim | Tag |
+|---|---|---|
+| V-063-1 | Lot block of `0x4D1A5589` = f32 x, y, z, heading, u32 NOBJ offset, u32 NOBJ-to-end length, i32 flag, u32 section length; zeros in layer lists | verified (1,129 lists) |
+| V-063-2 | Tree component instances: row-major 4 x 4 with world position in row 3, f32 scale, 68 bytes each, reached after location / transform, script and physics | verified (37,216 instances, 10 worlds) |
+| V-063-3 | No world x / z in object records other than location and tree; none in the gap or NOBJ block | verified (scan before and after a move) |
+| V-063-4 | Decode + encode is byte-identical on every object list of 11 worlds; translate + back restores every lot | verified (`roundtrip`) |
+| V-063-5 | `0x0DC1E525` layout and writer (`0xB660F0` from `0xAC5E30`, entries `0xB64910`); world x, y, z at +64, absolute height at +20 | verified (write order + files) |
+| V-063-6 | `0x82CA10` returns success and reads nothing when `0x046A7235` is missing; `0x82B810` is called from the world finish-load dirty-lot loop `0xC6BCC0` | verified (decompile, xrefs) |
+| V-063-7 | Slotted children hold local offsets, not world positions | verified (5,830 children, 4 worlds); differs from the community note |
+| V-063-8 | Lot ids and object ids are unique across the four stitch worlds | verified (463, 49,134) |
+| I-063-1 | A lot loaded without `0x046A7235` is rebuilt (dirty set or CAW `RebuildRoutingData`) | inferred; Q-063-1 |
+| I-063-2 | Lot grids hold lot-local or relative heights only | inferred (scan) |
+| I-063-3 | CAW writes the per-cell block of `0x9063660D` (lot ids) on save | inferred |
+
+## 10. Open questions
+
+| # | Question | Closed by |
+|---|---|---|
+| Q-063-1 | Does CAW `RebuildRoutingData` (or the game's dirty-lot pass) write `0x046A7235` for a lot that arrived without it? | §8 item 3, one CAW job |
+| Q-063-2 | Meaning of the `0x0DC1E525` entry fields other than the position and height | not needed to move a lot |
+| Q-063-3 | Records whose tree component follows a model or animation block (none seen): the walk refuses them | refusal by design; decode if a pack shows one |
