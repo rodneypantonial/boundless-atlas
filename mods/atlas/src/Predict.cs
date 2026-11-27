@@ -52,7 +52,7 @@ namespace Atlas
         static readonly PredictCore.Budget sBudget = new PredictCore.Budget();
         static readonly PredictCore.Retention sRetain = new PredictCore.Retention();
         static readonly PredictCore.Limiter sLim = new PredictCore.Limiter();
-        static readonly Dictionary<ulong, int> sViewerIds = new Dictionary<ulong, int>();
+        static readonly PredictCore.Ids sViewerIds = new PredictCore.Ids();
         static readonly Dictionary<ulong, bool> sWarmed = new Dictionary<ulong, bool>();
         static PredictCore.Pick sHead;
         static bool sStarted, sWasDemoting;
@@ -81,6 +81,19 @@ namespace Atlas
             catch (Exception) { return false; }
         }
 
+        // live, unpaused play with no rebase running (pause / CAS / build / menu gating; review F4, F12)
+        public static bool Allowed()
+        {
+            bool live, paused, cas, build;
+            try
+            {
+                live = Sims3.Gameplay.GameStates.IsLiveState; cas = Sims3.Gameplay.GameStates.IsCasState; build = Sims3.Gameplay.GameStates.IsBuildBuyLikeState;
+                paused = Sims3.Gameplay.Gameflow.CurrentGameSpeed == Sims3.SimIFace.Gameflow.GameSpeed.Pause;
+            }
+            catch (Exception) { return false; }
+            return PredictCore.SpeculativeAllowed(live, paused, cas, build, Rebase.Busy);
+        }
+
         // the why strings of speculative page-ins start with "predict": Born counts them as not household
         public static bool Speculative(string why) { return why != null && why.StartsWith("predict"); }
 
@@ -106,12 +119,7 @@ namespace Atlas
             if (sLim.Take("promote", kLines)) Say("atlas:stream promote lot=0x" + id.ToString("X16") + " why=" + hh);
         }
 
-        static int ViewerId(ulong objectId)
-        {
-            int id;
-            if (!sViewerIds.TryGetValue(objectId, out id)) { id = sViewerIds.Count + 1; sViewerIds[objectId] = id; }
-            return id;
-        }
+        static int ViewerId(ulong objectId) { return sViewerIds.Get(objectId); }
 
         static ulong LotOf(IGameObject o)
         {
@@ -204,8 +212,8 @@ namespace Atlas
                     AddSim(sim, kind, born);
                 }
                 List<ulong> gone = new List<ulong>();
-                foreach (ulong oid in sViewerIds.Keys) if (!seen.ContainsKey(oid)) gone.Add(oid);
-                foreach (ulong oid in gone) { sPlanner.Forget(sViewerIds[oid]); sViewerIds.Remove(oid); }
+                foreach (ulong oid in sViewerIds.Keys()) if (!seen.ContainsKey(oid)) gone.Add(oid);
+                foreach (ulong oid in gone) { int vid; if (sViewerIds.Remove(oid, out vid)) sPlanner.Forget(vid); }
                 AddCamera();
                 foreach (ulong id in born.Keys)
                 {
@@ -252,7 +260,7 @@ namespace Atlas
         public static ulong Next(out string why)
         {
             why = null;
-            if (sHead == null) return 0;
+            if (sHead == null || !Allowed()) return 0;
             ulong now = Native.Micros();
             if (Native.StreamCfg(7) == 1)
             {

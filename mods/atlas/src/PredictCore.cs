@@ -232,6 +232,25 @@ namespace Atlas
             return householdWaits && waitedMs >= 0 && waitedMs >= hurryMs ? 1 : 0;
         }
 
+        // Speculative work (planning, read-ahead, speculative page-ins) only in live, unpaused play with no rebase running:
+        // pause / CAS / build / menu gating (s3 rule) and review F4, F12.
+        public static bool SpeculativeAllowed(bool live, bool paused, bool cas, bool build, bool rebaseBusy)
+        {
+            return live && !paused && !cas && !build && !rebaseBusy;
+        }
+
+        // Viewer ids: monotonic, never reused after a viewer goes (review F19); Clear at world quit.
+        public sealed class Ids
+        {
+            readonly Dictionary<ulong, int> mIds = new Dictionary<ulong, int>();
+            int mNext;
+            public int Count { get { return mIds.Count; } }
+            public int Get(ulong key) { int id; if (!mIds.TryGetValue(key, out id)) { id = ++mNext; mIds[key] = id; } return id; }
+            public bool Remove(ulong key, out int id) { return mIds.TryGetValue(key, out id) && mIds.Remove(key); }
+            public List<ulong> Keys() { return new List<ulong>(mIds.Keys); }
+            public void Clear() { mIds.Clear(); mNext = 0; }
+        }
+
         // A page-in reason that is a household wait: not speculative ("predict ..."), not a camera, mode or command reason.
         public static bool HouseholdReason(string why)
         {

@@ -177,7 +177,7 @@ namespace Atlas
         // every poll loop: Edit Town and build mode at once, the approach rule once a second (Native.Micros)
         public static void Tick()
         {
-            if (Count() <= 0 || GameStates.IsTravelling) return;
+            if (Count() <= 0 || GameStates.IsTravelling || Rebase.Busy) return;   // no page-in while a rebase moves the world (F4)
             if (GameStates.IsEditTownState) { PageAll("edit town"); return; }
             if (GameStates.IsBuildBuyLikeState) { PageAll("build mode"); return; }
             ulong now = Native.Micros();
@@ -187,6 +187,7 @@ namespace Atlas
             float far = Native.FarM();
             Vector3 cam = CameraController.GetTarget();
             bool predict = Predict.On();                       // [Stream] Predict=1 (docs/050): reactive reasons in the planner's order
+            if (predict && !Predict.Allowed()) predict = false;   // paused: the reactive rule only, no planning (F12)
             List<ulong> order = predict ? Predict.Plan(far) : null;
             int count = predict ? order.Count : Native.BornCount();
             for (int i = 0; i < count; i++)

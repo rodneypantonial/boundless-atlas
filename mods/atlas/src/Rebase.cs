@@ -105,6 +105,8 @@ namespace Atlas
     {
         static string sQueued, sResult, sCommand;
         static bool sBusy;
+        // a rebase command queued or running: born page-ins and the predictor wait (review F4)
+        public static bool Busy { get { return sBusy || sQueued != null; } }
 
         public static void Say(string line) { if (AtlasNative.Has(AtlasNative.kRebase)) { try { RebaseNative.Log(line); } catch (Exception) { } } }
 

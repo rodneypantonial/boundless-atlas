@@ -113,6 +113,21 @@ static class PredictTest
         Check(PredictCore.Hurry(true, 2000, 2000) == 1 && PredictCore.Hurry(true, 1999, 2000) == 0 && PredictCore.Hurry(false, 99999, 2000) == 0
             && PredictCore.Hurry(true, 0, 0) == 1 && PredictCore.Hurry(true, -1, 0) == 0, "hurry: household waits only, at the threshold");
 
+        // ---- review F4, F12: speculative work only in live, unpaused play with no rebase ----
+        Check(PredictCore.SpeculativeAllowed(true, false, false, false, false), "gate: live play allows");
+        Check(!PredictCore.SpeculativeAllowed(true, true, false, false, false) && !PredictCore.SpeculativeAllowed(true, false, true, false, false)
+            && !PredictCore.SpeculativeAllowed(true, false, false, true, false) && !PredictCore.SpeculativeAllowed(false, false, false, false, false)
+            && !PredictCore.SpeculativeAllowed(true, false, false, false, true), "gate: paused, CAS, build, menus (not live), rebase busy all refuse");
+
+        // ---- review F19: viewer ids never reused ----
+        PredictCore.Ids ids = new PredictCore.Ids();
+        int ia = ids.Get(100), ib = ids.Get(200), gone;
+        Check(ids.Remove(100, out gone) && gone == ia && ids.Get(200) == ib, "ids: remove returns the id, others keep theirs");
+        int ic = ids.Get(300);
+        Check(ic != ib && ic != ia && ids.Get(100) != ia && ids.Count == 3, "ids: a new viewer after a removal gets a fresh id");
+        ids.Clear();
+        Check(ids.Count == 0 && ids.Get(5) == 1, "ids: clear at world quit");
+
         // ---- in-flight promotion: a speculative page-in a household Sim then needs ----
         PredictCore.InFlight f = new PredictCore.InFlight("predict C1 route ttv=9.0", 0);
         Check(!f.Hurry(5000, 2000), "speculative in flight: never hurried");
