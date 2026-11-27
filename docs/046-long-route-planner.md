@@ -619,9 +619,18 @@ only meets goals that EA's own bounds test already rejects, and T-L1 needs a win
   It pushes through `LongRouteNative.NpcSet(ulong[], n)` (internal-call group 13; the native side checks the array's
   `max_length` and memory) on every tick whose signature (active household id and size, selected Sim) changed, and at
   least every 500 ms of real time. The native side treats a set older than 2 s as none, so a paused, stopped or faulted
-  script half leaves every follower passing. Window left open: a Sim that joins the household mid-tick stays in the set
-  until the next tick boundary [inferred: such a Sim plans a far route in that same tick only through EA's own
-  move-in flow, not checked]. LR-6 itself (legs) is still not built; the guard now refuses NPCs' all-far plans when
+  script half leaves every follower passing. Household joins are exact on EA's evented paths (round 3): the task
+  listens to `Household.HouseholdSimsChanged` (`kSimAdded`) on the active household and to `kEventSimSelected` and
+  `kHouseholdSelected` (re-binding the household listener). Each handler names the joined Sims (the selected Sim, the new
+  active household's actors) through `LongRouteNative.HhJoin(ulong)` and pushes at once, synchronously inside EA's call
+  [verified in the decompile: `Household.Add` fires `kSimAdded` after `OnHouseholdChanged`; `PlumbBob` sends both
+  selection events inside `SelectActor`]. Native side: a 64-entry household delta; a follower in it passes for 2 s
+  whatever the set says (`lrHhPassed`), so a push built before `Household.ActiveHousehold` (= `Sim.ActiveActor.Household`)
+  settles cannot refuse it; pushes keep the delta, world quit clears it. Not evented: `AddSilent` / `AddTemporary` into
+  the active household, only `GameStates` travel fix-up (during load, before the task starts) and
+  `GameplayMovingModel` (the moving dialog) [inferred: no Sim routes then]; the per-tick signature (household size)
+  catches them. Every other silent add targets an NPC, tourist, alien, mermaid, pet-pool or new household, which are
+  NPC scope anyway. No native household read exists. LR-6 itself (legs) is still not built; the guard now refuses NPCs' all-far plans when
   `Guard=1`.
 - **G-655, tiles on disk (built).** The host writes every tile it stores to `<page root>lr\host-<game pid>\<tx8><tz8>.lrt`
   (`.tmp` then a rename, no flush) before the Put ack says stored (reason 4 when the write fails: the slot stays live).
@@ -631,6 +640,10 @@ only meets goals that EA's own bounds test already rejects, and T-L1 needs a win
   is lost. Not built: promotion to `save\`. Long-route tiles are session state: at load the window starts whole and far
   routing comes from the offline LRS1 store (LR-9), so nothing would read a saved tile, and the native side has no save
   key (far-desc gets it from the script half). It is registered in G-655 with that reason.
+
+Checks (household delta, round 3): `test-longroute/build.cmd` PASS 102 (adds: a joined NPC passes while the set still
+names it, the other NPC is still refused, a re-push keeps the delta, an expired entry lets the set decide, the ring
+wraps, world quit clears the delta); `atlas.asi` and `build-mod.ts` build.
 
 Checks (after G-654 / G-655): `test-longroute/build.cmd` PASS 95 (adds: stored = on disk, read after a host loss from the
 file, a changed file and a missing file refused, Drop all deletes, no folder refuses the Put, stale folder swept,

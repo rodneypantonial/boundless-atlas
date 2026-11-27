@@ -402,10 +402,27 @@ int main(int argc, char** argv) {
     CHECK(IcLrNpcSet((const BYTE*)&arr, 0) == 0 && !Npc(0x42ull));                                  // empty push clears
     AtlasLrNpcSet(npcs, 2);
   }
+  {  // round 3: household delta. A Sim EA's event named as joined passes at once, even while a push still names it NPC
+    CHECK(Npc(0x0000000500000007ull) && Npc(0x0000000900000001ull));
+    const LONG joins = c_hhJoins;
+    CHECK(IcLrHhJoin(0x0000000500000007ull) == 1 && c_hhJoins == joins + 1);
+    vec(0, 1, v);
+    const int pc = g_planCalls;
+    const LONG un = c_unrouted, hp = c_hhPassed;
+    CHECK(Guard(world, NULL, list, 0, (DWORD)(DWORD_PTR)v, 0, 0, 0, 0, 0, 7, 5) && g_planCalls == pc + 1 && c_unrouted == un && c_hhPassed == hp + 1);
+    CHECK(!Guard(world, NULL, list, 0, (DWORD)(DWORD_PTR)v, 0, 0, 0, 0, 0, 1, 9) && c_unrouted == un + 1);  // the other NPC: still refused
+    AtlasLrNpcSet(npcs, 2);  // a stale-built push naming it again: the delta still holds
+    CHECK(!Npc(0x0000000500000007ull) && Npc(0x0000000900000001ull));
+    g_hhAt[(g_hhNext - 1) & 63] = GetTickCount() - 3000;  // past kHhKeepMs: the set decides again
+    CHECK(Npc(0x0000000500000007ull));
+    for (int i = 0; i < 64; i++) AtlasLrHhJoin(0x100ull + i);  // the ring wraps: the oldest drops, the newest holds
+    CHECK(g_hh[(g_hhNext - 1) & 63] == 0x13Full && g_hhNext >= 65);
+    AtlasLrHhJoin(0x0000000900000001ull);
+  }
   AtlasLongRouteWorldQuit();
-  CHECK(!Npc(0x0000000500000007ull) && !g_held[3 * 16 + 2].held);  // world quit: NPC set and held records cleared
+  CHECK(!Npc(0x0000000500000007ull) && !g_held[3 * 16 + 2].held && g_hhNext == 0 && !g_hh[0]);  // world quit: NPC set, delta, held cleared
   vec(0, 1, v);
-  CHECK(Guard(world, NULL, list, 0, (DWORD)(DWORD_PTR)v, 0, 0, 0, 0, 0, 0, 0) && g_planCalls == 5 && !g_anyNotLive);  // world quit: every slot live
+  CHECK(Guard(world, NULL, list, 0, (DWORD)(DWORD_PTR)v, 0, 0, 0, 0, 0, 0, 0) && g_planCalls == 6 && !g_anyNotLive);  // world quit: every slot live
   AtlasLrSlotLive(16, 0, false);
   CHECK(!g_anyNotLive);  // a slot past the 16 x 16 window is ignored
   const BYTE good[5] = {0xE8, 0xFA, 0xB8, 0x0C, 0x00}, other[5] = {0xE8, 0x00, 0x00, 0x00, 0x00};

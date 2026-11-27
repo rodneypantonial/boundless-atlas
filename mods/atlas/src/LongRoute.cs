@@ -4,7 +4,11 @@
 // set by its ObjectGuid; the guard refuses a plan with only far goals for those followers alone. Pushed on every tick
 // whose selected Sim, active household or household size changed, and at least every 500 ms of real time while the sim
 // runs; the native half ignores a set older than 2 s (a paused or stopped script half: every follower passes).
-// Household rule: a Sim joining the household drops out at the next tick boundary (the change test runs every tick).
+// Household rule, exact on EA's evented paths (round 3): Household.HouseholdSimsChanged kSimAdded on the active household,
+// kEventSimSelected and kHouseholdSelected each name the joined Sims to the native household delta (HhJoin: they pass for
+// 2 s whatever a push says) and push at once, synchronously in EA's call, before EA's code returns to any route plan.
+// EA's silent adds into the active household (AddSilent/AddTemporary: GameStates travel fix-up during load, the moving
+// dialog) are caught by the per-tick signature (NumMembers) [inferred: neither runs while Sims route].
 using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
@@ -12,6 +16,8 @@ using Sims3.Gameplay;
 using Sims3.Gameplay.Actors;
 using Sims3.Gameplay.CAS;
 using Sims3.Gameplay.Core;
+using Sims3.Gameplay.EventSystem;
+using Sims3.Gameplay.Interfaces;
 using Sims3.SimIFace;
 
 namespace Atlas
@@ -20,6 +26,7 @@ namespace Atlas
     {
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int GuardOn();
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int NpcSet(ulong[] ids, int n);
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int HhJoin(ulong id);
     }
 
     public class LongRouteTask : Task
@@ -39,6 +46,73 @@ namespace Atlas
             try { if (LongRouteNative.GuardOn() != 1) return; } catch (Exception) { return; }
             sInstance = new LongRouteTask();
             Simulator.AddObject(sInstance);
+            try
+            {
+                sSel = EventTracker.AddListener(EventTypeId.kEventSimSelected, OnSelected);
+                sHhSel = EventTracker.AddListener(EventTypeId.kHouseholdSelected, OnHouseholdSelected);
+                Bind(Household.ActiveHousehold);
+            }
+            catch (Exception) { }  // the per-tick push still runs
+        }
+
+        static EventListener sSel, sHhSel;
+        static Household sBound;
+
+        static void Bind(Household h)
+        {
+            if (sBound == h) return;
+            if (sBound != null) sBound.HouseholdSimsChanged -= OnMembers;
+            sBound = h;
+            if (h != null) h.HouseholdSimsChanged += OnMembers;
+        }
+
+        static void Join(Sim s)
+        {
+            if (s != null) LongRouteNative.HhJoin(s.ObjectId.Value);
+        }
+
+        static void JoinAll(Household h)
+        {
+            if (h == null) return;
+            foreach (Sim s in h.AllActors) Join(s);
+        }
+
+        // EA's events, in EA's call: name the joined Sims, then push (a push built before ActiveHousehold settles is
+        // covered by the delta)
+        static void OnMembers(HouseholdEvent ev, IActor member, Household oldHousehold)
+        {
+            try { if (ev == HouseholdEvent.kSimAdded) Join(member as Sim); PushNow(); } catch (Exception) { }
+        }
+
+        static ListenerAction OnSelected(Event e)
+        {
+            try
+            {
+                Sim s = e.Actor as Sim;
+                Join(s);
+                if (s != null) { JoinAll(s.Household); Bind(s.Household); }
+                PushNow();
+            }
+            catch (Exception) { }
+            return ListenerAction.Keep;
+        }
+
+        static ListenerAction OnHouseholdSelected(Event e)
+        {
+            try
+            {
+                HouseholdUpdateEvent hu = e as HouseholdUpdateEvent;
+                if (hu != null) { JoinAll(hu.Household); Bind(hu.Household); }
+                PushNow();
+            }
+            catch (Exception) { }
+            return ListenerAction.Keep;
+        }
+
+        static void PushNow()
+        {
+            LongRouteTask t = sInstance;
+            if (t != null && t.mRunning) { t.Push(); t.mSig = Signature(); t.mPushedAt = System.Environment.TickCount; }
         }
 
         public static void Halt()
@@ -46,6 +120,14 @@ namespace Atlas
             if (sInstance == null) return;
             sInstance.mRunning = false;
             sInstance = null;
+            try
+            {
+                if (sSel != null) EventTracker.RemoveListener(sSel);
+                if (sHhSel != null) EventTracker.RemoveListener(sHhSel);
+                Bind(null);
+            }
+            catch (Exception) { }
+            sSel = sHhSel = null;
             try { LongRouteNative.NpcSet(new ulong[0], 0); } catch (Exception) { }  // world quit clears it natively too
         }
 

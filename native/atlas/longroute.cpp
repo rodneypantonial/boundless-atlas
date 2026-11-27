@@ -337,11 +337,31 @@ void AtlasLrNpcSet(const uint64_t* ids, int n) {
   ReleaseSRWLockExclusive(&g_npcLock);
   free(old);
 }
+// Household delta (round 3): Sims the script half saw join the active household or get selected, from EA's events at
+// once (LongRoute.cs). Each passes for kHhKeepMs whatever the set says, so a push built before EA updated
+// Household.ActiveHousehold cannot refuse it; by then the per-tick push holds the settled state. Kept across pushes, a
+// ring of 64 (a household switch names at most 10 Sims), cleared at world quit.
+static uint64_t g_hh[64];
+static DWORD g_hhAt[64];
+static LONG g_hhNext;
+static volatile LONG c_hhJoins, c_hhPassed;
+static const DWORD kHhKeepMs = 2000;
+void AtlasLrHhJoin(uint64_t id) {
+  AcquireSRWLockExclusive(&g_npcLock);
+  const int i = g_hhNext++ & 63;
+  g_hh[i] = id, g_hhAt[i] = GetTickCount();  // id 0 (no ObjectGuid) marks a free slot
+  ReleaseSRWLockExclusive(&g_npcLock);
+  InterlockedIncrement(&c_hhJoins);
+}
 static bool Npc(uint64_t id) {
   if (GetTickCount() - (DWORD)g_npcAt > kNpcFreshMs) return false;  // stale: every follower passes
   AcquireSRWLockShared(&g_npcLock);
-  const bool hit = g_npcN && bsearch(&id, g_npc, (size_t)g_npcN, sizeof id, CmpU64) != NULL;
+  bool hit = g_npcN && bsearch(&id, g_npc, (size_t)g_npcN, sizeof id, CmpU64) != NULL, joined = false;
+  const DWORD now = GetTickCount();
+  for (int i = 0; hit && i < 64; i++)
+    if (id && g_hh[i] == id && now - g_hhAt[i] <= kHhKeepMs) hit = false, joined = true;
   ReleaseSRWLockShared(&g_npcLock);
+  if (joined) InterlockedIncrement(&c_hhPassed);  // in the set, but joined the household since: EA's own plan
   return hit;
 }
 
@@ -360,6 +380,7 @@ static int __cdecl IcLrNpcSet(const BYTE* arr, int n) {
   AtlasLrNpcSet((const uint64_t*)(arr + 16), n);
   return n;
 }
+static int __cdecl IcLrHhJoin(uint64_t id) { AtlasLrHhJoin(id); return 1; }
 
 typedef bool(__fastcall* PlanLockedFn)(void* world, void* edx, DWORD list, DWORD starts, DWORD goals, DWORD a4, DWORD a5, DWORD a6, DWORD a7, DWORD a8, DWORD a9, DWORD a10);
 static PlanLockedFn g_planLocked = (PlanLockedFn)(DWORD_PTR)0x0082C6E0;
@@ -404,8 +425,9 @@ static bool Write(DWORD at, const BYTE* b, int n) {
 
 #include "atlas_icall.h"
 static DWORD WINAPI LrIcBoot(LPVOID) {
-  static const AtlasIcall kIcs[] = { { "Atlas.LongRouteNative::GuardOn", (const void*)IcLrGuardOn }, { "Atlas.LongRouteNative::NpcSet", (const void*)IcLrNpcSet } };
-  if (!AtlasIcallsAdd(kIcGroupLongRoute, "longroute", kIcs, 2)) Log("script calls not registered: every follower passes (no NPC set)");
+  static const AtlasIcall kIcs[] = { { "Atlas.LongRouteNative::GuardOn", (const void*)IcLrGuardOn }, { "Atlas.LongRouteNative::NpcSet", (const void*)IcLrNpcSet },
+                                     { "Atlas.LongRouteNative::HhJoin", (const void*)IcLrHhJoin } };
+  if (!AtlasIcallsAdd(kIcGroupLongRoute, "longroute", kIcs, 3)) Log("script calls not registered: every follower passes (no NPC set)");
   return 0;
 }
 
@@ -450,7 +472,10 @@ void AtlasLongRouteWorldQuit() {
     }
   }
   AtlasLrNpcSet(NULL, 0);
-  Log("world quit: lrUnrouted %ld, lrFarPassed %ld, lrMixed %ld, packs %ld (refused %ld), sent %ld (refused %ld), lrTileLost %ld, lrFileReads %ld", c_unrouted, c_farPassed,
-      c_mixed, c_packs, c_packBad, c_sent, c_sendBad, c_tileLost, c_fileReads);
+  AcquireSRWLockExclusive(&g_npcLock);
+  memset(g_hh, 0, sizeof g_hh), g_hhNext = 0;
+  ReleaseSRWLockExclusive(&g_npcLock);
+  Log("world quit: lrUnrouted %ld, lrFarPassed %ld, lrMixed %ld, packs %ld (refused %ld), sent %ld (refused %ld), lrTileLost %ld, lrFileReads %ld, lrHhJoins %ld, "
+      "lrHhPassed %ld", c_unrouted, c_farPassed, c_mixed, c_packs, c_packBad, c_sent, c_sendBad, c_tileLost, c_fileReads, c_hhJoins, c_hhPassed);
   free(g_tile), g_tile = NULL, g_tileCap = 0;
 }
