@@ -631,6 +631,10 @@ Severity: **GAME** = blocks a game run, **SHIP** = blocks a ship, **NICE** = nic
 | G-647 | 050 §3.1 S3 | region / window lot shell `Lot_Load 0xACF520` cost with its sync renderer create on main | predictiveStream, regions | SHIP | static read (PS-0), then a timer in M-4 | 1 h |
 | G-648 | 050 §4.3, U-1 | slot parenting: where the parent link and slot index are stored and whether create needs the parent first | predictiveStream, P1 | SHIP | static read of the slot / parent component load (PS-0) | 1-2 h |
 | G-649 | 050 §4.4 | decor share of dense-lot page-in time (the "decor later" option) | predictiveStream | NICE | M-2 split by object family (docs/013 families) | in M-2 |
+| G-650 | 045 §8.4 F10 | world quit left the native host client as it was (`g_fdPend`, host mode, the host's copy): fixed, `Quit()` extern called from `OnQuit`, sizes read back 0 (`mhQuitNativeLeft`); never run in game | farDesc | SHIP | queue `atlas-far-desc-1126` quit-to-menu leg: `mhQuitNativeLeft` 0, `quit:` line with ops dropped | in the queue |
+| G-651 | 045 §8.4 F11 | host fallback waited up to 600 s on the sim thread for a busy host; puts waited 2 s over 64 MB pending: fixed (2 s then host lost, put refused rc 10); a host stuck busy for real never produced | farDesc | NICE | fault-injection leg with the host paused (fake host covers it offline) | 1 h |
+| G-652 | 045 §8.4 F18 | by-id lookups returned null during travel and load (`LookupGate`): fixed, both load inline; a load clears the index first. Travel-time load-back never run in game | farDesc | SHIP | test-moves job: evict, travel with a lookup of a stored Sim before the travel save | in the queue |
+| G-653 | 045 §8.4 F18 | by-id holder census (ulong Sim id fields): reviewed per field (121 fields, `docs/data/fd-byid-holders.csv`): 86 find, 21 compare-only, 8 store-only, 6 not Sim ids; no bypass [verified, static]. Census part of the refusal dropped; no soak with `mhEvictLeft` 0 yet, so `Enable=1` still stands down (`FarDescCore.Enable1Refusal`) | farDesc | SHIP | soak with `mhEvictLeft` 0, then lift the refusal | soak |
 
 ## 5. docs/022 kill criteria status (§10)
 

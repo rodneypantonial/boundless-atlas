@@ -1,6 +1,7 @@
 // Offline self-check of the far description store's native half (native/atlas/fardesc.cpp, docs/045 MH-3, MH-8):
 // put / get / drop round trip, key and length refusals, scan, commit (work -> save) and begin (save -> work),
-// a commit cut between its two renames, clean. Runs against a scratch root (FD_TEST_ROOT), never the player's folder.
+// a commit cut between its two renames, clean; the host client against a fake host (pending cap, quit reset, a busy
+// host latched lost after ~2 s). Runs against a scratch root (FD_TEST_ROOT), never the player's folder.
 // Built and run by store.cmd next to this file.
 #define FD_SELFTEST 1
 #include "../../../native/atlas/fardesc.cpp"
@@ -17,6 +18,25 @@ static int g_checks, g_fails;
 static void Check(bool ok, const char* what) { g_checks++; if (!ok) { g_fails++; printf("FAIL %s\n", what); } }
 
 static FakeStr Str(const char* a) { FakeStr s = {}; s.len = (int)strlen(a); for (int i = 0; i < s.len; i++) s.s[i] = (wchar_t)a[i]; return s; }
+static FakeStr sw;
+struct FakeBig { void* vt; void* sync; void* bounds; unsigned int max; unsigned char d[1 << 20]; };
+
+// fake Apex call into the Atlas host: Put acks with a sequence number, durable as set; Status reports busy as set
+static unsigned long long g_fakeSeq, g_fakeDurable;
+static int g_fakeBusy, g_fakeFailPut;
+static uint32_t __cdecl FakeCall(uint32_t, uint32_t op, uint32_t, const void* in, uint32_t inLen, void* out, uint32_t cap, uint32_t* n, uint32_t) {
+  *n = 0;
+  if (op == kAoFdPut) {
+    if (g_fakeFailPut) return kOopFailed;
+    AoFdIn i; memcpy(&i, in, sizeof i);
+    AoFdAck ack = { i.offset + (inLen - sizeof i) == i.total ? ++g_fakeSeq : 0, g_fakeDurable };
+    memcpy(out, &ack, sizeof ack); *n = sizeof ack;
+  } else if (op == kAoFdStatus && cap >= sizeof(AoFdStatus)) {
+    AoFdStatus s = {}; s.state = kAoFdReady; s.epoch = g_fdEpoch; s.durable = g_fakeDurable; s.busy = (uint32_t)g_fakeBusy;
+    memcpy(out, &s, sizeof s); *n = sizeof s;
+  }
+  return kOopOk;
+}
 
 int main() {
   wchar_t root[MAX_PATH];
@@ -70,6 +90,29 @@ int main() {
   // Save As: the work folder of the load key becomes the save of a new key, and play goes on under the new key
   FakeStr key2 = Str("00000000000000f2");
   Check(IcFdCommit(&key, &key2) == 0 && IcFdScan(&key2) == IcFdScan(&key) && IcFdBegin(&key2) == IcFdScan(&key), "Save As: store copied to the new key, saved there");
+  // host client against a fake host (F10, F11): a host that never reports durable, then one stuck busy
+  g_fdHostOn = 0;  // FdHostUp never runs (no Apex exports in the test)
+  pFdCall = FakeCall; g_fdSvc = 1; g_fdEpoch = 1; g_fdIo = (unsigned char*)malloc(kFdIo);
+  g_fdMode = kFdHost; g_fdKey = 0xf1; memcpy(g_fdKeyHex, "00000000000000f1", 17); g_fdFinished = true;
+  static FakeBig big; big.max = sizeof big.d;
+  int puts = 0, rc = 0;
+  while ((rc = IcFdPut(&key, 1000 + puts, &big, (int)sizeof big.d)) == 0 && puts < 100) puts++;
+  Check(rc == 10 && puts == 65 && g_fdPendBytes > kFdPendCap, "over 64 MB not on disk: the next put is refused (rc 10), no wait");
+  Check(IcFdSwitch(&(sw = Str("PendOps"))) == 65 && IcFdSwitch(&(sw = Str("PendKB"))) == 65 * 1024 && IcFdSwitch(&(sw = Str("PendRefused"))) == 1, "pending size counters");
+  g_fakeDurable = 65;  // the host caught up: trimmed at the next put, which goes in
+  Check(IcFdPut(&key, 2000, &big, 100) == 0 && g_fdPendN == 1, "host caught up: put accepted, durable ops trimmed");
+  Check(IcFdQuit() == 1 && g_fdPendN == 0 && g_fdPendBytes == 0 && g_fdMode == kFdFile && g_fdKey == 0
+        && IcFdSwitch(&(sw = Str("Host"))) == 0 && IcFdSwitch(&(sw = Str("PendOps"))) == 0, "quit: kept ops dropped, file store mode, sizes 0");
+  // stand-down of a host that stays busy: at most ~2 s on this thread, then lost; kept ops replayed into work\  .
+  g_fdMode = kFdHost; g_fdKey = 0xf1; g_fakeDurable = 0; g_fakeBusy = 1;
+  Check(IcFdPut(&key, 3000, &a, 3000) == 0, "put to the host");
+  g_fakeFailPut = 1;
+  const DWORD t0 = GetTickCount();
+  rc = IcFdPut(&key, 3001, &a, 100);
+  const DWORD ms = GetTickCount() - t0;
+  Check(ms >= 1900 && ms < 4000 && g_fdLost && IcFdSwitch(&(sw = Str("HostLost"))) == 1, "busy host after a failed put: about 2 s, then lost");
+  Check(rc == 0 && g_fdMode == kFdFellBack && g_fdPendN == 0 && IcFdGetLen(&key, 3000) == 3000 && IcFdGetLen(&key, 3001) == 100, "fallback replayed both puts into the file store");
+  Check(IcFdQuit() == 0 && g_fdMode == kFdFile, "quit after a fallback");
   Check(IcFdClean() == 2 && IcFdScan(&key) == 0, "clean removes the key folders");
   printf("fardesc store selftest: %s (%d checks, %d failed)\n", g_fails ? "FAIL" : "PASS", g_checks, g_fails);
   return g_fails ? 1 : 0;
