@@ -209,6 +209,59 @@ static class Replay
         return res;
     }
 
+    // ---- keep, don't drop: camera-jump wait (docs/050 §13) ----
+    // Three household locations, each with an outer content ring (60 MB, 12 s to restore), render-only data (40 MB, 6 s),
+    // a far stand-in (10 MB, 2 s) and sim-required data (80 MB, never demoted). The camera jumps every 90 s along a fixed
+    // tour for 20 jumps. always-demote: a location the camera leaves drops its outer ring and render data at once. keep:
+    // PredictCore.Retention with headroom h0 minus resident MB. Wait per jump = restore seconds of the arrival location's
+    // demoted items (the loader brings them back one after another). Returns the mean wait in seconds.
+    static float Jumps(bool keep, float h0, out int demotions)
+    {
+        List<PredictCore.Item> items = new List<PredictCore.Item>();
+        int id = 0;
+        for (int loc = 0; loc < 3; loc++)
+        {
+            items.Add(JItem(++id, loc, PredictCore.kOuterRing, 60, 12)); items.Add(JItem(++id, loc, PredictCore.kRenderOnly, 40, 6));
+            items.Add(JItem(++id, loc, PredictCore.kStandIn, 10, 2)); items.Add(JItem(++id, loc, PredictCore.kSimRequired, 80, 0));
+        }
+        PredictCore.Retention ret = new PredictCore.Retention();
+        int[] tour = { 0, 1, 0, 2, 1, 0, 2, 0, 1, 2, 0, 1, 0, 2, 1, 0, 2, 0, 1, 0 };
+        float wait = 0; int cam = 0; demotions = 0;
+        for (int j = 0; j < tour.Length; j++)
+        {
+            long now = j * 90000L;
+            int next = tour[j];
+            foreach (PredictCore.Item it in items)
+            {
+                if (it.Loc == next && it.Demoted) { wait += it.RestoreS; it.Demoted = false; }   // the camera needs it now
+                it.CameraLoc = it.Loc == next;
+                if (it.Loc == next) it.LastViewMs = now;
+            }
+            if (!keep && next != cam)
+                foreach (PredictCore.Item it in items)
+                    if (it.Loc == cam && !it.Demoted && (it.Kind == PredictCore.kOuterRing || it.Kind == PredictCore.kRenderOnly)) { it.Demoted = true; demotions++; }
+            cam = next;
+            if (keep)
+            {
+                for (int slice = 0; slice < 50; slice++)
+                {
+                    List<PredictCore.Item> d = ret.Demote(items, Head(items, h0), now);
+                    demotions += d.Count;
+                    if (!ret.Demoting || d.Count == 0) break;
+                }
+                foreach (PredictCore.Item it in items) it.Likely = it.LastViewMs;       // most recently viewed: most likely back
+                ret.Promote(items, Head(items, h0));
+            }
+        }
+        return wait / tour.Length;
+    }
+    static PredictCore.Item JItem(int id, int loc, int kind, float mb, float restore)
+    {
+        PredictCore.Item i = new PredictCore.Item(); i.Id = id; i.Loc = loc; i.Kind = kind; i.AddrMB = mb; i.FreeMs = 2; i.RestoreS = restore; i.Household = true;
+        return i;
+    }
+    static float Head(List<PredictCore.Item> items, float h0) { float h = h0; foreach (PredictCore.Item it in items) if (!it.Demoted) h -= it.AddrMB; return h; }
+
     // ---- files ----
 
     static List<Row> ReadTracks(string path)
@@ -299,6 +352,16 @@ static class Replay
             if (pr.HhWaitS > re.HhWaitS) { Console.WriteLine("FAIL " + name + ": predict waits longer for household lots"); fails++; }
             if (name == "dense-drive" && !(pr.HhWaitS < re.HhWaitS)) { Console.WriteLine("FAIL dense-drive: predict does not cut the household wait"); fails++; }
             if (!(pr.CamImposterS < re.CamImposterS)) { Console.WriteLine("FAIL " + name + ": predict does not cut the imposter time"); fails++; }
+        }
+        foreach (float h0 in new float[] { 2100f, 1800f, 1650f })
+        {
+            int dk, da;
+            float wk = Jumps(true, h0, out dk), wa = Jumps(false, h0, out da);
+            Console.WriteLine(string.Format(Inv, "jumps h0 {0,5:0} MB  keep: mean wait {1,5:0.0} s, demotions {2,3}   always-demote: mean wait {3,5:0.0} s, demotions {4,3}", h0, wk, dk, wa, da));
+            // 1650 MB cannot reach the resume mark: keep stops at the trigger instead (PredictCore.Retention.Demote)
+            if (check && wk > wa) { Console.WriteLine("FAIL jumps h0 " + h0 + ": keep waits longer than always-demote"); fails++; }
+            if (check && h0 >= 1700f && !(wk < wa)) { Console.WriteLine("FAIL jumps h0 " + h0 + ": keep does not cut the jump wait"); fails++; }
+            if (check && h0 >= 2100f && wk != 0f) { Console.WriteLine("FAIL jumps h0 " + h0 + ": keep must not wait with ample memory"); fails++; }
         }
         if (check) Console.WriteLine("predict replay self-check: " + (fails == 0 ? "PASS" : "FAIL") + ", " + fails + " failed");
         return fails == 0 ? 0 : 1;

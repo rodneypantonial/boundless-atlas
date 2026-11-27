@@ -232,6 +232,99 @@ namespace Atlas
             return householdWaits && waitedMs >= 0 && waitedMs >= hurryMs ? 1 : 0;
         }
 
+        // ---- keep, don't drop (Rodney 2026-11-27, docs/050 §13) ----
+        // Every household location stays at full detail while memory allows. Demotion starts only when the free
+        // headroom (largest free block plus what the heaps can reuse, docs/049 §5) falls below TriggerMB, runs in slices
+        // of at most SliceMs of main-thread time, and stops at ResumeMB (at TriggerMB when the candidates cannot reach ResumeMB). Order: outer content rings of the locations
+        // viewed longest ago, then render-only data of non-camera locations (down to sim-only), then far stand-ins.
+        // Sim-required data of a household location is never a candidate, nor is anything that frees no address space
+        // in this process (script objects: the Mono heap never shrinks; data in the 64-bit host or bridge). Within a
+        // rank, the most address space per main-thread ms of the location viewed longest ago goes first. Promotion runs
+        // when headroom is ResumeMB + PromoteMarginMB or more: the most likely next camera targets first.
+        public const int kOuterRing = 0, kRenderOnly = 1, kStandIn = 2, kSimRequired = 3;
+
+        public sealed class Item
+        {
+            public int Id, Loc, Kind;
+            public bool Household, CameraLoc;   // the location holds a household Sim / is where the camera is
+            public float AddrMB;                 // address space it returns to this process when demoted (0: script, host, bridge)
+            public float FreeMs, RestoreS;       // main-thread ms to demote; loader seconds to promote again
+            public long LastViewMs;              // the camera was last at its location
+            public float Likely;                 // promotion order: larger = more likely the next camera target
+            public bool Demoted;
+        }
+
+        public sealed class Retention
+        {
+            public float TriggerMB = 1200f, ResumeMB = 1400f, PromoteMarginMB = 150f, SliceMs = 4f;
+            public bool Demoting;
+            public int Slices, Demotions, Promotions, Refused;
+
+            public static bool Candidate(Item it)
+            {
+                if (it.Demoted || it.AddrMB <= 0f) return false;
+                if (it.Kind == kSimRequired) return false;                     // sim-required data: never by this policy
+                if (it.CameraLoc) return false;                                // the camera's location is being viewed: keeps all
+                return true;
+            }
+
+            // one slice: the items to demote now (marked Demoted), given the measured headroom
+            public List<Item> Demote(List<Item> items, float headroomMB, long nowMs)
+            {
+                List<Item> r = new List<Item>();
+                if (!Demoting && headroomMB < TriggerMB) Demoting = true;
+                if (Demoting && headroomMB >= ResumeMB) Demoting = false;
+                if (!Demoting) return r;
+                List<Item> c = items.FindAll(Candidate);
+                c.Sort(delegate(Item a, Item b)
+                {
+                    if (a.Kind != b.Kind) return a.Kind.CompareTo(b.Kind);
+                    double sa = Score(a, nowMs), sb = Score(b, nowMs);
+                    return sa != sb ? sb.CompareTo(sa) : a.Id.CompareTo(b.Id);
+                });
+                // the resume mark when the candidates can reach it, else only the trigger: demoting data that cannot
+                // reach the resume mark anyway would cost a later wait for nothing
+                float reach = headroomMB; foreach (Item it in c) reach += it.AddrMB;
+                float target = reach >= ResumeMB ? ResumeMB : TriggerMB;
+                float ms = 0f, free = headroomMB;
+                foreach (Item it in c)
+                {
+                    if (free >= target) break;
+                    if (r.Count > 0 && ms + it.FreeMs > SliceMs) break;
+                    it.Demoted = true; r.Add(it); ms += it.FreeMs; free += it.AddrMB; Demotions++;
+                }
+                if (r.Count > 0) Slices++;
+                if (free >= target) Demoting = false;
+                return r;
+            }
+
+            // address space per main-thread ms, times the age of the last view in minutes (+1)
+            public static double Score(Item it, long nowMs)
+            {
+                double age = Math.Max(0, nowMs - it.LastViewMs) / 60000.0;
+                return it.AddrMB / Math.Max(0.1, it.FreeMs) * (1.0 + age);
+            }
+
+            // promotion: demoted items, most likely first, while headroom stays at or above ResumeMB after each
+            public List<Item> Promote(List<Item> items, float headroomMB)
+            {
+                List<Item> r = new List<Item>();
+                if (Demoting || headroomMB < ResumeMB + PromoteMarginMB) return r;
+                List<Item> d = items.FindAll(delegate(Item it) { return it.Demoted; });
+                d.Sort(delegate(Item a, Item b) { return a.Likely != b.Likely ? b.Likely.CompareTo(a.Likely) : a.Id.CompareTo(b.Id); });
+                float free = headroomMB;
+                foreach (Item it in d)
+                {
+                    if (free - it.AddrMB < ResumeMB) { Refused++; continue; }
+                    it.Demoted = false; r.Add(it); free -= it.AddrMB; Promotions++;
+                }
+                return r;
+            }
+
+            // speculative page-ins create script objects (Mono high-water for good): none while demoting or near the trigger
+            public bool AllowsSpeculative(float headroomMB) { return !Demoting && headroomMB >= TriggerMB + PromoteMarginMB; }
+        }
+
         // log limiter: the first n lines per code, then counted
         public sealed class Limiter
         {

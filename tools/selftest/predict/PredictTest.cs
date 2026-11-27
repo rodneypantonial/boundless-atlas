@@ -19,6 +19,12 @@ static class PredictTest
         PredictCore.Viewer v = Sim(id, kind, x, z); v.Routing = true; v.DestX = dx; v.DestZ = dz; v.Remaining = remaining; v.Speed = speed; return v;
     }
 
+    static PredictCore.Item Item(int id, int loc, int kind, float mb, float ms, long lastView, bool camera)
+    {
+        PredictCore.Item i = new PredictCore.Item(); i.Id = id; i.Loc = loc; i.Kind = kind; i.AddrMB = mb; i.FreeMs = ms; i.RestoreS = mb / 10f;
+        i.LastViewMs = lastView; i.CameraLoc = camera; i.Household = true; return i;
+    }
+
     static int Main()
     {
         // ---- TTV and ETA ----
@@ -106,6 +112,42 @@ static class PredictTest
         Check(b.TryAtomic(1, 0) && !b.TryAtomic(1, 0) && !b.TryAtomic(2, 0.5f) && b.TryAtomic(3, 0), "one atomic step per tick, never after slices");
         Check(PredictCore.Hurry(true, 2000, 2000) == 1 && PredictCore.Hurry(true, 1999, 2000) == 0 && PredictCore.Hurry(false, 99999, 2000) == 0
             && PredictCore.Hurry(true, 0, 0) == 1 && PredictCore.Hurry(true, -1, 0) == 0, "hurry: household waits only, at the threshold");
+
+        // ---- keep, don't drop ----
+        PredictCore.Retention ret = new PredictCore.Retention();
+        List<PredictCore.Item> items = new List<PredictCore.Item>();
+        // location 1: camera, viewed now; location 2: viewed 10 min ago; location 3: viewed 2 min ago
+        items.Add(Item(1, 1, PredictCore.kOuterRing, 40, 1, 0, true));
+        items.Add(Item(2, 1, PredictCore.kRenderOnly, 30, 1, 0, true));
+        items.Add(Item(3, 1, PredictCore.kSimRequired, 50, 1, 0, true));
+        items.Add(Item(4, 2, PredictCore.kOuterRing, 40, 1, -600000, false));
+        items.Add(Item(5, 2, PredictCore.kRenderOnly, 30, 1, -600000, false));
+        items.Add(Item(6, 2, PredictCore.kSimRequired, 50, 1, -600000, false));
+        items.Add(Item(7, 3, PredictCore.kOuterRing, 40, 1, -120000, false));
+        items.Add(Item(8, 3, PredictCore.kStandIn, 10, 1, -120000, false));
+        items.Add(Item(9, 3, PredictCore.kOuterRing, 0, 1, -120000, false));   // lives in the host: frees nothing here
+        items.Add(Item(10, 2, PredictCore.kStandIn, 100, 1, -600000, false));
+        Check(ret.Demote(items, 1500, 0).Count == 0 && !ret.Demoting, "above the trigger: keep everything");
+        List<PredictCore.Item> s1 = ret.Demote(items, 1150, 0);
+        Check(s1.Count == 2 && s1[0].Id == 4 && s1[1].Id == 7 && !ret.Demoting, "resume out of reach (1150 + 220 < 1400): stop at the trigger, oldest view first");
+        items[3].Demoted = items[6].Demoted = false;
+        List<PredictCore.Item> s2 = ret.Demote(items, 1190, 0);
+        Check(s2.Count == 4 && s2[0].Id == 4 && s2[1].Id == 7 && s2[2].Id == 5 && s2[3].Id == 10 && !ret.Demoting, "resume reachable: outer rings, render data, then the stand-in with the best MB x age, up to the resume mark");
+        items[3].Demoted = items[6].Demoted = items[4].Demoted = items[9].Demoted = false;
+        ret.SliceMs = 2;
+        List<PredictCore.Item> s3 = ret.Demote(items, 1190, 0);
+        Check(s3.Count == 2 && ret.Demoting, "a 2 ms slice stops after two items, still demoting");
+        List<PredictCore.Item> s4 = ret.Demote(items, 1270, 0);
+        Check(s4.Count == 2 && s4[0].Id == 5 && s4[1].Id == 10 && !items[7].Demoted && !ret.Demoting, "next slice: render data, then the big old stand-in; the small one stays");
+        Check(!items[0].Demoted && !items[1].Demoted && !items[2].Demoted && !items[5].Demoted && !items[8].Demoted, "never: sim-required, the camera's location, host data");
+        Check(ret.Demote(items, 1400, 0).Count == 0 && !ret.Demoting, "at the resume mark: nothing to do");
+        Check(!ret.AllowsSpeculative(1300) && ret.AllowsSpeculative(1400), "no speculative script objects near the trigger");
+        items[3].Likely = 1; items[6].Likely = 5;   // camera most likely to location 3, then 2 (ids 7 and 4)
+        Check(ret.Promote(items, 1500).Count == 0, "below resume + margin: no promotion");
+        List<PredictCore.Item> up = ret.Promote(items, 1600);
+        Check(up.Count >= 1 && up[0].Id == 7 && up.TrueForAll(delegate(PredictCore.Item x) { return !x.Demoted; }), "promotion: the likeliest camera target first");
+        float after = 1600; foreach (PredictCore.Item x in up) after -= x.AddrMB;
+        Check(after >= ret.ResumeMB, "promotion stops before headroom falls under resume");
 
         PredictCore.Limiter l = new PredictCore.Limiter();
         int taken = 0; for (int i = 0; i < 9; i++) if (l.Take("pick", 5)) taken++;
