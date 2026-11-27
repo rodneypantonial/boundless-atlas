@@ -992,3 +992,17 @@ Staged (s3): `game-copy/atlas-main20c-1127/` (`atlas.asi`
   text should say "stage \"\" = Atlas.Instantiator's static constructor never ran (docs/052 §4.2)".
 - With Oop=1, `fd` and `longroute` now wait for the registry release (were decided off before it): a job that needs
   them waits past the world load start, as for rebase.
+
+### 16.10 bugfix/atlas-assembly-tunable-1127 on main (0.3.21, script half only)
+
+Root cause of "no script-half line, whatever the Oop setting" (docs/052 §4.3): AtlasMod had no `[assembly: Tunable]`,
+so EA's `TuningControl.TuneAssemblies` skipped it and never ran `Atlas.Instantiator`. Added `mods/atlas/src/AssemblyInfo.cs`;
+`tools/build-mod.ts` refuses without it; `atlas:script init failed: <type> (step <step>): ...` for a class that fails to
+load or initialise. atlas.asi unchanged (0.3.21, `0943acb6...`). Node self-checks all PASS (ready 115); rundll32 as §16.9.
+
+Staged (s3): `game-copy/mod-sets/atlas-main20d-1127/` (`atlas.package` sha in set.json, pkg=6ca205e2); asi and
+atlas-oop.dll stay `game-copy/atlas-main20c-1127/`.
+
+Repin facts: as §16.9.1 with `atlas:script pkg=6ca205e2 (script half loadA-4)`. Forbid `^atlas:script init failed: `.
+In ts3native.log, forbid `tuning: broken script mod AtlasMod`. Run with `[IlPatch] ilp_tuneisolate=1` (Enabled=1),
+as m1126b already does: a GetTypes failure in AtlasMod would otherwise stop tuning for every script mod after it.

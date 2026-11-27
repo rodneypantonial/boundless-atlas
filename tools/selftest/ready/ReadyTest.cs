@@ -125,6 +125,19 @@ static class ReadyTest
         Check(oldLog.Count == 1, "old rule: the two script-load lines are lost (the 0.3.20 smoke)");
         Check(newLog.Count == 4 && newLog[0] == "atlas:script pkg=y" && newLog[1] == "atlas:oop script D6 ok at script load" && newLog[3] == "atlas:ready oop group 3 decided", "new rule: both script-load lines written first, then the summary, then the line");
 
+        // docs/052 §4.3: a step that fails on a class load or type initializer gets "atlas:script init failed: <type>"
+        System.Exception thrown;
+        string gf = ReadyCore.Guard("freeze", delegate { throw new TypeInitializationException("Atlas.Freeze", new NullReferenceException("x")); }, out thrown);
+        Check(gf != null && thrown is TypeInitializationException, "Guard hands back the exception");
+        string t = ReadyCore.InitFailText("freeze", thrown);
+        Check(t == "atlas:script init failed: Atlas.Freeze (step freeze): NullReferenceException: x", "type initializer: type, step, inner: " + t);
+        t = ReadyCore.InitFailText("houseboat", new TypeLoadException());
+        Check(t != null && t.StartsWith("atlas:script init failed: ") && t.Contains("(step houseboat): TypeLoadException"), "type load: named as init failed: " + t);
+        t = ReadyCore.InitFailText("seed", new InvalidOperationException("wrapper", new TypeInitializationException("Atlas.SeedSims", null)));
+        Check(t != null && t.StartsWith("atlas:script init failed: Atlas.SeedSims (step seed)"), "found in an inner exception: " + t);
+        Check(ReadyCore.InitFailText("oop", new InvalidOperationException("plain")) == null, "an ordinary throw keeps the Guard line");
+        Check(ReadyCore.Guard("ok", delegate { }, out thrown) == null && thrown == null, "a step that runs: no text, no exception");
+
         Console.WriteLine("ready selftest: " + (sFails == 0 ? "PASS" : "FAIL") + " (" + sChecks + " checks, " + sFails + " failed)");
         return sFails == 0 ? 0 : 1;
     }

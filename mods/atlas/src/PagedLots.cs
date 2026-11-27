@@ -159,8 +159,12 @@ namespace Atlas
 
         static void Step(string when, string what, ReadyCore.Step step)
         {
-            string e = ReadyCore.Guard(what, step);
-            if (e != null) try { AtlasNative.Say("atlas: world " + when + ": " + e); } catch (Exception) { }
+            Exception x;
+            string e = ReadyCore.Guard(what, step, out x);
+            if (e == null) return;
+            // AtlasNative only (no other Atlas class), so a class whose type initializer failed still gets its line
+            string init = ReadyCore.InitFailText(what, x);
+            try { AtlasNative.Say(init ?? "atlas: world " + when + ": " + e); } catch (Exception) { }
         }
 
         // Script half build id (tools/build-mod.ts hashes the sources): one line per session, said at script load; Say keeps

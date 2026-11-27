@@ -256,6 +256,32 @@ the registry stayed held and rebase never registered. Static and log reads only,
   `""`, the constructor still never ran: the tuning loader did not run `Atlas.Instantiator` at all, and the next step is
   a census of that (ts3native tune-isolate lines for AtlasMod).
 
+### 4.3 Root cause: AtlasMod carried no `[assembly: Tunable]` (bugfix/atlas-assembly-tunable-1127)
+
+The lot-seam jobs of main20-new (Oop=0, pkg `8cda3053`, Baseline-SV live) showed the same thing as §4.2 without the
+region store: rebase native on, `Atlas.Rebase.Start` stays "queued" for 300 s, and atlas.log has no script-half line.
+
+- **Cause [verified, decompiled Sims3GameplaySystems `TuningControl.TuneAssemblies`].** The loop does
+  `if (assembly.GetCustomAttributes(typeof(TunableAttribute), true).Length == 0) continue;` before it reads any type's
+  tuning. Tuning is what touches `Instantiator.kInstantiator` and runs its static constructor. No Atlas source file
+  ever had `[assembly: Tunable]` (git history of `mods/atlas`: no hit) [verified], while ts3fixes, ts3agent and Apex's
+  test agent all carry it. So the game never tuned AtlasMod and never ran `Atlas.Instantiator`: no boot, no world
+  handler, no task, in every Atlas version. It also explains §4.1 and I-052-5 (supersedes the class-init candidate
+  I-052-6). The harness still worked because `reflect_call` reaches `AtlasNative`, `PagedLots` and `Rebase` directly.
+- **The suspects of the coordinator.** `ReadyCore.OncePerWorld` (`System.WeakReference`) and `kFallback` compile
+  against the game's own mscorlib (`/nostdlib` with `game-copy/assemblies`), so the type and members exist [verified by
+  the build]; neither runs before the constructor. Not the cause. Whether b9dd663e logged script lines was not found
+  in the kept logs (none of 24 has one); if it did, that run reached the classes some other way.
+- **Fix.** `mods/atlas/src/AssemblyInfo.cs` with `[assembly: Tunable]`; `tools/build-mod.ts` refuses to build without
+  it. `Instantiator.Step` names a class that fails to load or initialise as `atlas:script init failed: <type> (step
+  <step>): <inner type>: <message>` (`ReadyCore.InitFailText`, through `AtlasNative.Say` only, so the failing class is
+  not on the path); other throws keep `atlas: world <when>: <step> threw ...`. Self-check: `tools/selftest/ready` 115.
+- **Risks for the first run.** This is the first time the script half runs in the game. With every switch at its
+  default the boots only read switches and subscribe handlers. TuneAssemblies now calls `GetTypes()` on AtlasMod: if
+  one Atlas type fails to load there, EA's loop throws and every script mod after AtlasMod loses its tuning, unless
+  ts3native `[IlPatch] ilp_tuneisolate=1` (s3 docs/339) is on; ts3fixes then logs `tuning: broken script mod AtlasMod:
+  ...`.
+
 ## 5. Strip world: the wide paint reader is not on its load path
 
 `atlas-8192-load-strip-8192`: all 7 PaintIndex sites installed, then `paint wide tiles read 0 (largest index 0), read
@@ -288,6 +314,7 @@ fails 0` in 2 min of poses. The thin grow-paint job of the same queue (`atlas-81
 | I-052-3 | `inspect` hung because PollTask never started (startup race) | no "script half ready" line | refuted by the p0fix rerun (groups registered, waiting 0, task false); see §4.1 |
 | I-052-4 | The load-finished handler that starts PollTask and RebaseTask did not run to its start (a subscriber ahead of it threw, or the handler failed to compile) | EA multicast without try; no task line of any kind; Groups p1/born true | inferred; check: next smoke shows `p1: script half ready`, an `atlas: world load:` line (incl. `started by fallback`), or `taskWhy` |
 | I-052-5 | The 0.3.20 smoke's `Instantiator` static constructor never ran its body (no Freeze waiter, no script line in any log since 11-26) | `Groups` waiting 0 with FreezeLeftBehind=1 and ready 1; 24 kept logs; world loaded without a D6 report | inferred; check: `Groups().stage` and `script half first call` on the rerun (§4.2) |
-| I-052-6 | Cause candidate: a class named in the constructor fails to load or initialise when Mono compiles it | Mono class init at compile time; the tuning loader swallows the exception | inferred; check: `atlas: world script load: <step> threw` on the rerun |
+| V-052-6 | Cause: AtlasMod has no `[assembly: Tunable]`, so TuneAssemblies skips it and never runs Atlas.Instantiator | decompiled TuningControl.TuneAssemblies; no hit in mods/atlas history | verified; fixed §4.3 (I-052-5 explained, I-052-6 superseded) |
+| I-052-6 | Cause candidate (superseded by V-052-6): a class named in the constructor fails to load or initialise when Mono compiles it | Mono class init at compile time; the tuning loader swallows the exception | inferred; check: `atlas: world script load: <step> threw` on the rerun |
 | V-052-5 | With Oop=1, groups 11 (far desc) and 13 (long route) register only at the registry release, but ReadyCore.Held left them out | `fardesc.cpp` FdInstall, `longroute.cpp` LrIcBoot inside AtlasLongRouteInstall | verified; fixed §4.2 |
 | V-052-4 | v11+ worlds with the 4 m grid skip the legacy paint reader at load | `0xC2EF4A`, `0xC2C4D0`, strip/thinG files and logs | verified |

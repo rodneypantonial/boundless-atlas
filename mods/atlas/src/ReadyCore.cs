@@ -62,8 +62,34 @@ namespace Atlas
         public delegate void Step();
         public static string Guard(string what, Step step)
         {
+            System.Exception e;
+            return Guard(what, step, out e);
+        }
+        public static string Guard(string what, Step step, out System.Exception thrown)
+        {
+            thrown = null;
             try { step(); return null; }
-            catch (System.Exception e) { return what + " threw " + e.GetType().Name + ": " + e.Message; }
+            catch (System.Exception e) { thrown = e; return what + " threw " + e.GetType().Name + ": " + e.Message; }
+        }
+
+        // A step that failed because a class could not load or initialise: "atlas:script init failed: <type> (step
+        // <what>): <inner type>: <message>", else null (an ordinary throw keeps the Guard line).
+        public static string InitFailText(string what, System.Exception e)
+        {
+            for (System.Exception x = e; x != null; x = x.InnerException)
+            {
+                string type = null;
+                System.TypeInitializationException ti = x as System.TypeInitializationException;
+                System.TypeLoadException tl = x as System.TypeLoadException;
+                if (ti != null) type = ti.TypeName;
+                else if (tl != null) type = tl.TypeName;
+                else continue;
+                System.Exception inner = x.InnerException ?? x;
+                string m = inner.Message ?? "";
+                if (m.Length > 200) m = m.Substring(0, 200);
+                return "atlas:script init failed: " + (string.IsNullOrEmpty(type) ? "?" : type) + " (step " + what + "): " + inner.GetType().Name + ": " + m;
+            }
+            return null;
         }
 
         // The fallback start (docs/052 §4.1): for each task that is not running, its Start runs (guarded); a Start that
