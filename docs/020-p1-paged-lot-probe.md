@@ -345,4 +345,21 @@ without tokens (lot untouched, as designed).
   flags both sites above. Today: 4 lookups, all ok (Freeze's alarm-queue lookups are `Sims3.Collections.PriorityQueue`,
   which ts3fixes does not swap [verified, metadata]).
 - Shortcut: a regex scan per file; a lookup built across helpers, or a MethodInfo from `GetMethods()`, is not seen.
-- Not run in game yet: the rerun of the EA job on the rebuilt package is the proof.
+- Second EA run (port `74df8b4`, pkg 74e6f8d9): the new guard refused, `Add(object, int) on Ts3Fixes.Fixes+RefTableHook`.
+  **Cause [verified, ts3fixes Fixes.cs SwapMethod + the in-game line]:** the swap copies the hook method's whole header
+  (class word, signature, code; only the name and, for virtual or non-public originals, the flags and slot stay) over EA's
+  method in place, so the same MethodInfo's `DeclaringType` reads as the hook class. That class word is also what
+  Mono's invoke checks the target against. The hook (`RefTableHook.AddHook`) is an instance method that runs with
+  `this` = the real table and mirrors its fields.
+- **Choice:** keep the closed delegate (`Delegate.CreateDelegate(VisitedAdd, visited, Add)`), the exact path
+  ts3fixes' egg-spot-check passed in game on a swapped instance method (sims3-modernization docs/508: `Fixes.Bind` =
+  `CreateDelegate(type, real object, swapped MethodInfo)`, the hook ran, counter +1). Rejected: a public PersistWriter
+  path (none maps an object to a given index: its public methods are Begin, AddObject, AddGroup, End, Write*, Dispose
+  [verified, metadata]); a public ts3fixes helper (needs an s3 release and a version gate for the same call); the
+  original handle (overwritten in place, nothing to resolve).
+- **Guard:** `SeedBindCore.AddShape` (pure, `tools/selftest/seedbind`, 10 checks) accepts `Add` declared on the field's
+  own type or on `Ts3Fixes.Fixes+RefTableHook` only; anything else refuses with both type names. After the first object,
+  `ContainsKey` (not swapped, invoked) must find it in the real table, else the seed throws "token map not filled" and
+  the page is written without tokens (lot untouched), never with a silently empty map.
+- Not run in game yet: the rerun of the EA job on the rebuilt package is the proof. If the delegate is refused there,
+  the fallback is the ts3fixes public helper.
