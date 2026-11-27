@@ -49,7 +49,7 @@ it; **[community]** = player or modder report. Claims V-049-n / I-049-n (§12); 
   routing on 512 m tiles, the slot stays square. The hitch per step does not shrink (the atom is one lot, sliced
   by loader A), but small squares cut the per-step burst and the overshoot, and let loading follow a Sim's route
   corridor first.
-- **6th split** (§6.5), **decided (Rodney 2026-11-27):** merge the two nearest locations when the merged window
+- **Split over the cap** (§6.5; the 9th location since the cap of 8, G-584), **decided (Rodney 2026-11-27):** merge the two nearest locations when the merged window
   fits in 2048 m, else a world switch with EA's loading screen for the selected Sim's group (docs/022 switch
   mode). Refusing the trip with EA's route-fail is out: it fakes a failure for a household Sim.
 - **Memory** (§9): at the docs/039 content budget middle (~690 MB) five windows fit as 2048 + 4 x 1024 only at the
