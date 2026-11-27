@@ -726,3 +726,33 @@ P3 and R-7 queues stay on atlas-main12, the tile-pager queue on atlas-main11.
 
 Not merged in this window: `feature/far-desc-store-1126` and `feature/far-desc-host-1127` (still being built),
 `research/long-route-planner-1126` (docs/046 §4.7, the G-519 source).
+
+### 16.6 Rebase R-8 / R-9 and UH-1..8 on main (0.3.16)
+
+Merged in a worktree off main `f424c6a`: `feature/rebase-terrain-slide-1127` (R-8 terrain tables, R-9 entered strip,
+tip `7174381`, clean), then `feature/rebase-unmapped-holders-1127` (UH-1..8 and the window-restore census, tip
+`507e3c0`).
+
+Conflicts, all resolved by keeping both sides:
+- `native/atlas/rebase.cpp`: `RB_VERSION` (8 against 7, now 9), the globals, the includes, the RouteApply hooks (R-8
+  `TtGrid`, then `UhApply`), the rollback (`TtGridUndo`, then `UhUndo`), the self-check includes and calls, and the
+  world-quit counters. In `Unmapped()` an entry leaves the list when R-8 maps it (0, 6 with `TerrainSlide`) or UH covers
+  it; the R-9 strip and inferred-slot lines and the UH rest lines follow.
+- `native/atlas/atlas.ini`: the R-8 / R-9 switches, then the UH switches.
+- `docs/index.md` (both clauses on the 022 line) and `docs/022`: R-8 / R-9 keep §8.8.14..§8.8.16.
+
+Renumbered: the UH section was §8.8.16 on its branch and is now **§8.8.17**. Every reference in rebase-uh.inl,
+rebase-uh-check.inl, rebase.cpp, atlas.ini, docs/022, docs/030 and docs/index.md was updated. No gap or claim id
+collided: R-8 / R-9 use up to V-022-87 / I-022-61 and no G-6xx row; UH uses G-600..G-613, V-022-100..112 and
+I-022-70..75.
+
+`RB_VERSION` 9, Atlas 0.3.16.
+
+Checks of the merge (rundll32): rebase 495, P1 30, physics 14, W8192 212, rings 41, ready 12, loader A 20, born 22,
+reader 13. Readable 9. Node: freeze 444, park 64, ready 62, rebasewalk 27, savebracket 18, seedsims 53333. Native
+`/W4 /WX` clean. `atlas.package` built. atlas-oop and the pager oracles are unchanged by both branches and were not
+rerun. Nothing ran in the game.
+
+s3 queues: `atlas-rebase-strip-compare-1127` and `atlas-rebase-strip-build-1127` keep their pins (the test chain is
+running). They need a repin to a staged 0.3.16 set once that chain ends: same R-9 code, plus the UH switches (all off)
+and `RB_VERSION` 9 in the start line.

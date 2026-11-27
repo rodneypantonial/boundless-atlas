@@ -98,7 +98,7 @@
 #include "atlas_icall.h"
 #include <malloc.h>
 
-#define RB_VERSION 8
+#define RB_VERSION 9
 extern const int g_verRb = RB_VERSION;  // atlas.cpp start line
 typedef unsigned __int64 u64;
 typedef void* P;
@@ -148,6 +148,7 @@ struct SlotRef { DWORD addr; BYTE axis, isInt; WORD off; };  // axis 0 = x, 1 = 
 static int g_ttActive;      // R-8 (rebase-tt.inl): terrain tables move this run (TerrainSlide=1, whole-cell step)
 static int g_ttShift[2];    // metres the terrain tables stand shifted (site H subtracts it); 0 at world load
 bool AtlasPaintPagerHolds(const void* blendMap);   // paintpager.cpp: the pager has entries of this map paged
+static int g_uhScene;       // UH-5 (rebase-uh.inl, [Rebase] SceneMaps): SceneModelArray models are left out of V
 // slots of an item; [0] and [1] are its key point (x, z) for the window test
 static int Slots(const Item& it, SlotRef* s) {
   int n = 0;
@@ -418,6 +419,7 @@ static int EnumModels(DWORD som, Item* out, int cap, int* attached) {
       if (++guard > 1000000) return -2;
       DWORD m = node - 8;
       if (RD(m + 0x100)) { (*attached)++; continue; }
+      if (g_uhScene && RD(m) == 0x00FF99D8) { (*attached)++; continue; }   // UH-5: a SceneModelArray follows its instances (writer ignores the matrix)
       if (out) { if (n >= cap) return -3; out[n].p = m; out[n].a = 0; out[n].id = RD(m + 0x10) | (u64)RD(m + 0x14) << 32; out[n].holder = H_MODEL; out[n].ox = RD(m + 0xB0); out[n].oz = RD(m + 0xB8); }
       n++;
     }
@@ -551,6 +553,8 @@ static const char* const kUnmapped[] = {
   "water grid payload trees and the G maps with GridKeys=0 (shorelineMap / blockedNodeMap keys move only with [Rebase] GridKeys=1)",
   // P3: R-3 (seam compaction and the bounds scan) and R-6 (WM+0x46 pending refused live, a rebuilt graph drops the
   // stash) are mapped in rebase-p3.inl; Edit Town is refused by the script half
+  // UH (rebase-uh.inl, §8.8.17): 1 leaves with WorldLotTree=1 + LotEntries=1 (its rest listed by UhLeft), 2 with
+  // FrameBlock=1, 4 with SceneMaps=1; 3 (effects) and 5 (window restore) are hard stops (G-605, G-606)
 };
 static int g_stubsMapped;   // self-check only: the static list counts as mapped
 
@@ -586,6 +590,7 @@ static int PassAt(int dir, int step) { return dir == 0 ? step : PS_N - 1 - step;
 #include "rebase-p3.inl"
 #include "rebase-tt.inl"
 #include "rebase-strip.inl"
+#include "rebase-uh.inl"
 
 // 0 = the routing lock world+0x918 was not taken by its deadline: nothing rotated; 2 = one-way: the seam scan found
 // references the flood or A* would decode into an empty chunk (nothing flooded, the rollback restores); 3 = out of memory
@@ -614,6 +619,7 @@ static int RouteApply(RunState& r, float dx, float dz) {
     } else if (rc == 1 && r.rt.idxN == r.rt.w * r.rt.h) Rotate((DWORD*)(DWORD_PTR)RD(r.rt.R + 0x18), r.rt.tmp, r.rt.w, r.rt.h, dcx, dcz);
     // R-8: G's cells, layer grids and payload trees with the routing table, under the same lock
     if (rc == 1 && moved && g_ttActive) { if (TtGrid(g_tt.G, r.rt.w, dx, dz)) g_tt.gridDone[r.dir] = 1; else rc = 3; }
+    if (rc == 1 && moved && UhApply(r.dir) < 0) rc = 4;   // UH-1..3: world-lot tree, polygons, lot entries (planned at the gate)
     if (moved) RouteAfterMove(r.rt, "Rt");  // G-506, G-519: the table moved (also when the seam scan refuses: the rollback redoes it)
   } __finally { if (g_lockLeave) g_lockLeave(r.rt.lock); }
   return rc;
@@ -667,6 +673,7 @@ static int Slice(double budgetMs) {
         int ra = RouteApply(r, dx, dz);
         if (!ra) { r.abortWhy = "routing-lock-timeout"; Log("ERROR routing lock world+0x918 not taken in 2 s: pass Rt dir %d not run", r.dir); return 0; }
         if (ra == 2) { r.abortWhy = "seam-refs-unsafe"; Log("ERROR seam scan: %d bad references after the clear (%d before the slide), %d aliasing; not flooded", r.seamBad, r.seamBad0, r.seamAlias); return 0; }
+        if (ra == 4) { r.abortWhy = g_uhWhy ? g_uhWhy : "uh"; Log("ERROR pass Rt dir %d: UH %s", r.dir, r.abortWhy); return 0; }
         if (ra == 3) { r.abortWhy = "rt-p3-memory-or-shape"; Log("ERROR pass Rt: seam stash out of memory or a G map of unexpected shape (dir %d)", r.dir); return 0; }
         if (r.oneWay) Log("seam: %d records compacted (%d references into the dropped column stashed), %d restored, bounds scan bad %d (before %d), aliasing %d", r.seamRecs, r.seamRefs, r.seamBack, r.seamBad, r.seamBad0, r.seamAlias);
         else if (r.G) Log("grid keys dir %d: shoreline keys %d, blocked nodes %d re-keyed", r.dir, r.gridShore, r.gridBlocked);
@@ -674,6 +681,7 @@ static int Slice(double budgetMs) {
       }
       else {
         Item* it = r.items[p]; int n = r.n[p], k = 0;
+        if (p == PS_V && r.cursor == 0 && UhFxApply(r.win[r.dir], dx, dz, r.dir, r.oneWay) < 0) { r.abortWhy = "uh6-effects-shape"; Log("ERROR pass V dir %d: effect lists of unexpected shape", r.dir); return 0; }
         g_modelWin = r.win[0]; g_modelBack = r.nDirs == 2 && r.dir == 1;
         while (r.cursor < n) {
           const Item& x = it[r.cursor];
@@ -690,6 +698,11 @@ static int Slice(double budgetMs) {
               r.dir, dx, dz, g_tt.cols * g_tt.rows, g_tt.nModel, g_tt.nRecs, g_tt.tStride * g_tt.tRows, g_tt.nLay, g_ttShift[0], g_ttShift[1]);
         }
         if (p == PS_T && r.cursor >= n) RoadsDirty(r.rn);
+        if (p == PS_V && r.cursor >= n && g_uhScene) {   // UH-5: regional fog records, re-walked here (main-thread map)
+          int f = UhFogShift(RD(kUhSomPP), dx, dz);
+          if (f < 0) { r.abortWhy = f == -2 ? "uh5-fog-binade" : "uh5-fog-shape"; Log("ERROR pass V dir %d: fog map %s", r.dir, r.abortWhy); return 0; }
+          g_uhFog += f; if (r.dir == 0) Log("UH-5 dir %d: fog records shifted %d", r.dir, f);
+        }
         // the way back runs T before O: a bridge recomputed there read its still-moved object, so all bridges are
         // recomputed once more after O of the last direction
         if (p == PS_O && r.cursor >= n && r.nDirs == 2 && r.dir == 1) {
@@ -837,6 +850,7 @@ static int RollbackBody() {
       memcpy((void*)(DWORD_PTR)RD(r.rt.R + 8), r.rt.tabCopy, (size_t)r.rt.w * r.rt.h * 4);
       if (r.oneWay) { int u = SeamUndoRun(r.rt.R); if (u) Log("rollback: seam records written back %d", u); }
       if (g_ttActive && !TtGridUndo(r.rt.w, r.d)) ok = 0;   // R-8 G before the P3 keys (the reverse of the run)
+      if (!UhUndo()) ok = 0;
       for (int d = 1; d >= 0; d--) if (r.gridDone[d] && r.G) { int a, b; if (GridApply(r.G, r.rt.w, r.rt.h, -r.d[d][0], -r.d[d][1], &a, &b)) r.gridDone[d] = 0; else ok = 0; }
       if (r.oneWay && r.cleared) { if (g_flood) g_flood(r.rt.R); r.cleared = 0; }
       else if (r.rt.idxCopy && (int)((RD(r.rt.R + 0x1C) - RD(r.rt.R + 0x18)) / 4) == r.rt.idxN) memcpy((void*)(DWORD_PTR)RD(r.rt.R + 0x18), r.rt.idxCopy, (size_t)r.rt.idxN * 4);
@@ -852,6 +866,8 @@ static int RollbackBody() {
   }
   for (int i = 0; i < r.n[PS_T]; i++) { const Item& it = r.items[PS_T][i]; if ((it.holder == H_ROAD || it.holder == H_BRIDGE) && g_elemFix) { g_elemFix(it.p); roads++; } }
   if (roads) RoadsDirty(r.rn);
+  if (g_uhFx) UhFxUndo(r.oneWay);
+  if (g_uhScene) { int fb = UhFogUndo(RD(kUhSomPP)); if (fb) Log("UH-5 rollback: fog records written back %d", fb); }
   for (int k = 0; k < r.velZeroed; k++) memcpy((void*)(DWORD_PTR)(r.velCam[k] + 0x7E0), r.velOld[k], 32);
   r.velZeroed = 0;
   int shapes = 0, lots = 0;
@@ -883,7 +899,7 @@ static int Unmapped(int otherBodies, int ponds, int stickers, char* out, size_t 
   int n = 0; size_t o = 0; out[0] = 0;
 #define ADD(s) do { if (o < cap) o += _snprintf(out + o, cap - o, "%s%s", n ? "; " : "", s); n++; if (o >= cap) o = cap - 1; } while (0)
   // R-8: with the terrain tables moving, entries 0 (terrain) and 6 (G payload) are mapped; the entered strip is not
-  if (!g_stubsMapped) for (int i = 0; i < (int)(sizeof kUnmapped / sizeof kUnmapped[0]); i++) if (!g_ttActive || (i != 0 && i != 6)) ADD(kUnmapped[i]);
+  if (!g_stubsMapped) for (int i = 0; i < (int)(sizeof kUnmapped / sizeof kUnmapped[0]); i++) if ((!g_ttActive || (i != 0 && i != 6)) && !UhCovers(i)) ADD(kUnmapped[i]);
   if (!g_stubsMapped && g_ttActive) {
     // R-9 (rebase-strip.inl) builds the strip with EA's own per-cell builders once its gate passes; the entry goes only
     // when that build is proved against a world loaded at the shifted origin in a live job (g_r9Proven)
@@ -891,6 +907,7 @@ static int Unmapped(int otherBodies, int ponds, int stickers, char* out, size_t 
       ADD("terrain entered strip: the cells that leave wrap in with the meshes, kd-trees and resource keys of the place they left; R-9 strip build not proved (r9 gate: no source for the entered keys, grid half not built)");
     if (!g_inferred) ADD("G footprint polygons +0x7D0 and the road key list +0xC0 [inferred] (InferredSlots=0)");
   }
+  if (!g_stubsMapped) for (int i = 0; i < (int)(sizeof kUnmapped / sizeof kUnmapped[0]); i++) if (UhCovers(i) && UhLeft(i)) ADD(UhLeft(i));   // UH: what is left of a covered entry
   char b[96];
   if (otherBodies) { _snprintf(b, sizeof b, "%d locomotion bodies of other kinds (paddle boat, simple body)", otherBodies); b[95] = 0; ADD(b); }
   if (ponds) { _snprintf(b, sizeof b, "%d ponds: lookup +0x8C..+0x9C / +0xB8 and the terrain registration", ponds); b[95] = 0; ADD(b); }
@@ -912,6 +929,7 @@ static void Chk(bool ok, const char* what) { g_checks++; if (!ok) { g_fails++; L
 #include "rebase-tt-check.inl"
 #include "rebase-strip-check.inl"
 #include "rebase-strip-grid-check.inl"
+#include "rebase-uh-check.inl"
 static double g_fakeT;
 static double FakeNow() { return g_fakeT += 0.01; }   // 0.01 ms per read
 static int g_fakeReinserts, g_fakeLotMoves, g_fakeLocks;
@@ -1191,6 +1209,7 @@ static bool SelfCheck() {
     SelfCheckTt();
     SelfCheckR9();
     SelfCheckR9Grid();
+    SelfCheckUh();
     g_seamTaken = c0; g_seamRestored = c1; g_seamDropped = c2; g_seamUndone = c3; }
 
   free(objItems); free(shItems); free(lItems); free(g_snap); g_snap = NULL; g_capSnap = 0;
@@ -1749,6 +1768,7 @@ static int DrainImpl(int op) {
     R9Counters("world quit");
     R9DbDrop("world quit");
     TtReset("world quit");
+    UhFrameClear("world quit"); UhCounters("world quit");
     return live;
   }
   if (!op) {
@@ -1777,6 +1797,7 @@ static void FreeRun() {
   free(g_snap); g_snap = NULL; g_capSnap = g_nSnap = 0;
   free(g_r.rt.tmp); free(g_r.rt.tabCopy); free(g_r.rt.idxCopy); free(g_r.rt.cnt);
   memset(&g_r, 0, sizeof g_r);
+  UhFree();
 }
 
 // 1 pass, 0 fail, < 0 refused (nothing written), -99 fault (world may be damaged)
@@ -1878,6 +1899,8 @@ static int Session(int dx, int dz, int oneWay) {
   }
   Log("precheck: exact %d, inexact %d, caught on the way back %d, outside the window %d, physics root %g m, outside the root after the step %d",
       pr.exact, pr.inexact, pr.caught, pr.outside, root, rootOut);
+  // UH (rebase-uh.inl): world-lot tree, its polygons, lot entries; planned and proved here, before any write
+  if (UhGate(rw, wm, R, win, (float)dx, (float)dz, oneWay, r.nDirs, r.items[PS_L], r.n[PS_L]) < 0) return -1;
   if (oneWay) {
     int stickers = 0; for (int i = 0; i < r.n[PS_T]; i++) stickers += r.items[PS_T][i].holder == H_ROAD && r.items[PS_T][i].a == 2;
     R9Gate(r.items[PS_L], r.n[PS_L], dx, dz, oneWay);   // R-9: plan and refusal logged; read-only (the strip stays unmapped unless proved)
@@ -1917,12 +1940,15 @@ static int Session(int dx, int dz, int oneWay) {
   // slices
   InterlockedExchange(&g_job, 0); g_lastFrame = -1; g_sameFrame = 0; g_sliceWorst = 0; g_sliceWorstPass = -1;
   r.camSkip = 0;
+  UhFrameBlock();   // UH-4: no render frame interpolates the old frame ring while the slide runs
   int d = Drive();
+  if (d == 1) UhFrameEnd(0);
   if (d == 1) { Log("RESULT REFUSED main-not-running: frame %ld frozen for %d ms before the first slice; nothing written", Frame(), g_fallbackMs); return -6; }
   // verify; the camera (main-thread state) was compared inside the L slice (AfterL)
   bool ran = r.done && !r.fault && !r.abortWhy && d == 0;
   const int kAllButCam = ((1 << H_N) - 1) & ~(1 << H_CAM);
   int slots = 0, mis = ran ? Verify(kAllButCam | 0x100, &slots) : 0;
+  mis += UhVerify(oneWay, ran, &slots);
   mis += r.camMis; slots += r.camSlots;
   if (ran && !oneWay && r.nDirs == 2) {
     int g1s = 0, g1b = 0; DWORD hR1 = AreaHash(R), hG1 = r.G ? GridHash(r.G, &g1s, &g1b) : 0;
@@ -1961,6 +1987,7 @@ static int Session(int dx, int dz, int oneWay) {
       SeamCommit(); g_shift[0] += dx; g_shift[1] += dz; g_epoch++; g_fp = FpOf(R, w * h); g_fpSet = 1;
       Log("window: shift (%d, %d), epoch %ld, seam stash %d records (taken %ld, restored %ld, dropped %ld)", g_shift[0], g_shift[1], g_epoch, g_nSeam, g_seamTaken, g_seamRestored, g_seamDropped);
     }
+    UhFrameEnd(oneWay != 0);
     Log("RESULT PASS %s step (%d, %d) slots %d", mode, dx, dz, slots); return 1;
   }
   // FAIL: every snapshot value back, as one more slice under the same rules
@@ -1974,6 +2001,7 @@ static int Session(int dx, int dz, int oneWay) {
   if (g_mis - mis0 > 20) Log("MISMATCH and %d more", g_mis - mis0 - 20);
   Log("rollback %s: slots %d, mismatches after %d", rbOk ? "done" : rd == 2 ? "stopped at the ceiling" : r.rbFault ? "faulted" : "incomplete (lock)", rs, left);
   if (!rbOk || left) SetDamaged("rollback did not restore every value");
+  UhFrameEnd(0);
   // a lock not taken by its deadline while the sim thread ran the slice: the main thread may be inside that lock's owner
   if (r.abortWhy && strstr(r.abortWhy, "lock") && r.simSlices) SetDamaged("lock timeout on the sim thread");
   if (r.fault) { Log("RESULT FAIL fault (damaged; do not save)"); return -99; }
@@ -2152,6 +2180,7 @@ static DWORD WINAPI Boot(LPVOID) {
     Log("R-8: TerrainSlide=%d (terrain tables move on whole-cell steps; one-way slides stay refused: entered strip)", g_terrainSlide);
     R9Start();
     R7Install();
+    UhBoot(ini, Readable);
   }
   static const AtlasIcall kIcs[] = {
     { "Atlas.RebaseNative::Version", (const void*)IcVersion }, { "Atlas.RebaseNative::Log", (const void*)IcLog },
