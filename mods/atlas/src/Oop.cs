@@ -53,7 +53,11 @@ namespace Atlas
                 if (wait) AtlasNative.Say("atlas:oop world load start before the oop group was known: no verdict wait this world (the native gate decides at its own D6 / D8)");
                 return; // not known yet (docs/031 §16.2): retried
             }
-            if (!AtlasNative.Has(AtlasNative.kOop)) return; // never call a missing internal call (AtlasNative.cs)
+            if (!AtlasNative.Has(AtlasNative.kOop))
+            {   // never call a missing internal call (AtlasNative.cs); Oop=1 without its calls: the gate refuses saves (G-686)
+                if (!sGateAdded && AtlasNative.Wanted(AtlasNative.kOop)) { sGateAdded = true; sGateWhy = SaveBracket.RegisterGate("oop", 30, SaveGate); AtlasNative.Say("atlas:oop [PagedLots] Oop=1 but " + AtlasNative.Missing(AtlasNative.kOop) + ": saves refused this session"); }
+                return;
+            }
             try { Native.OopState(); }
             catch (Exception) { return; } // Oop=0, no asi, or the calls are not registered yet: nothing swapped
             if (!sGateAdded)
@@ -87,7 +91,7 @@ namespace Atlas
         // SaveBracket gate: 0 = allow, else SaveBracket.kRefuseCode. On a travel save the bracket logs travel-unrefusable.
         public static uint SaveGate(string kind, LoadSaveFileInfo info, bool travelling)
         {
-            if (!AtlasNative.Has(AtlasNative.kOop)) return 0; // never call a missing internal call (icall-guard-check)
+            if (!AtlasNative.Has(AtlasNative.kOop)) return UnregisteredGate("oop", AtlasNative.kOop, "[PagedLots] Oop", kind); // never call a missing internal call (icall-guard-check)
             bool travel = kind == "travel-save";
             if (sBigWorldRefused)
             {
@@ -153,6 +157,21 @@ namespace Atlas
                 case 8: return "no world in memory before the Atlas patches";
                 default: return "unknown";
             }
+        }
+
+        // G-686: a save gate whose group is not registered. Switch off: vanilla, the save is allowed. Switch on (registration
+        // failed): refused with one log line and one notice a session, since the save would lack the state the switch promised.
+        static bool sToldUnregistered;
+        internal static uint UnregisteredGate(string who, int group, string sw, string kind)
+        {
+            if (!GuardCore.SaveRefused(AtlasNative.Has(group), AtlasNative.Wanted(group))) return 0;
+            AtlasNative.Say("atlas:" + who + " save refused (" + kind + "): " + sw + "=1 but " + AtlasNative.Missing(group));
+            if (kind != "travel-save" && !sToldUnregistered)
+            {
+                sToldUnregistered = true;
+                Show("Boundless Atlas: " + sw + " is on but its part of atlas.asi is not loaded this session. Saving is refused so the save is not damaged. Quit without saving and check atlas.log.");
+            }
+            return SaveBracket.kRefuseCode;
         }
 
         static void Show(string text)

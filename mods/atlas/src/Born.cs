@@ -112,7 +112,11 @@ namespace Atlas
 
         public static void WorldLoaded()
         {
-            if (!AtlasNative.Has(AtlasNative.kBorn)) return; // never call a missing internal call (icall-guard-check)
+            if (!AtlasNative.Has(AtlasNative.kBorn))
+            {   // never call a missing internal call (icall-guard-check); BornPaged=1 without its calls: the gate refuses saves (G-686)
+                if (!sHooked && AtlasNative.Wanted(AtlasNative.kBorn)) { sHooked = true; SaveBracket.RegisterGate("born", 35, Gate); }
+                return;
+            }
             int n = Count();
             if (n < 0) return;
             if (!sHooked)
@@ -148,7 +152,7 @@ namespace Atlas
 
         static uint Gate(string kind, LoadSaveFileInfo info, bool travelling)
         {
-            if (!AtlasNative.Has(AtlasNative.kBorn)) return 0; // never call a missing internal call (icall-guard-check)
+            if (!AtlasNative.Has(AtlasNative.kBorn)) return Oop.UnregisteredGate("born", AtlasNative.kBorn, "[PagedLots] BornPaged", kind); // never call a missing internal call (icall-guard-check)
             sSaveTicks = SimClock.CurrentTicks;
             string id = null; try { id = info != null ? info.ID : null; } catch (Exception) { }
             sSaveId = string.IsNullOrEmpty(id) ? SaveId() : id;   // Save As: the new name, not the loaded one
