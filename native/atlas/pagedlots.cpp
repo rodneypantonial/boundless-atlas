@@ -759,8 +759,11 @@ static int Fault(const char* what, const EXCEPTION_POINTERS* x) {
 
 #include "loadera.inl" // loader A, build A of docs/023 §9: compiled here so it shares this file's helpers
 #include "born.inl"    // born paged, docs/036: skip far lots at a first-visit load, page them in from the world file
-// rebase R-9 (docs/022 §8.8.16): a lot born paged in this world and not paged in yet is an empty shell (sim thread)
-bool AtlasLotBornEmpty(u64 id) { return BornFind(g_set, g_setN, id) >= 0; }
+// rebase R-9 (docs/022 §8.8.16): a lot born paged in this world and not paged in yet is an empty shell (sim thread); the
+// lot of the page-in in flight is not (F4, G-632: loader A may still be building it at the old coordinates)
+bool AtlasLotBornEmpty(u64 id) { return id != g_bornReq && BornFind(g_set, g_setN, id) >= 0; }
+// the rebase gate refuses while a born page-in is in flight (F4, G-632)
+bool AtlasBornBusy() { return g_bornReq != 0; }
 #include "streamreader.inl" // our own script stream reader, native half (docs/035)
 
 static int __cdecl IcVersion() { return P1_VERSION; }

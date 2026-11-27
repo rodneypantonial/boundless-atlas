@@ -177,6 +177,7 @@ namespace Atlas
         public static void Tick()
         {
             if (Count() <= 0 || GameStates.IsTravelling) return;
+            if (Rebase.Busy) return;   // F4 (G-632): no page-in while a rebase command runs (its gate also refuses one in flight)
             if (GameStates.IsEditTownState) { PageAll("edit town"); return; }
             if (GameStates.IsBuildBuyLikeState) { PageAll("build mode"); return; }
             ulong now = Native.Micros();

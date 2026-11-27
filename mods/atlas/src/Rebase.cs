@@ -114,6 +114,7 @@ namespace Atlas
     {
         static string sQueued, sResult, sCommand;
         static bool sBusy;
+        internal static bool Busy { get { return sBusy || sQueued != null; } }   // Born.Tick starts no page-in meanwhile (F4, G-632)
 
         public static void Say(string line) { if (AtlasNative.Has(AtlasNative.kRebase)) { try { RebaseNative.Log(line); } catch (Exception) { } } }
 

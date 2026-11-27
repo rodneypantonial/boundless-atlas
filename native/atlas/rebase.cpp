@@ -1736,6 +1736,7 @@ static wchar_t g_s3ini[MAX_PATH];
 static HANDLE g_parkMap; static int g_parkIdleTicks, g_parkOwn;
 
 static int g_monoOn;
+bool AtlasBornBusy();   // pagedlots.cpp: a born page-in is in flight
 static const char* Workers(int* code) {
   *code = 0;
   // with ts3native loaded its ini says which workers run; no ini = unknown = not safe
@@ -1746,6 +1747,7 @@ static const char* Workers(int* code) {
   if (!g_park && ra) { *code = -2; return "route-worker-unparkable"; }
   if (g_park && !g_park->idle) { *code = -4; return "route-worker-busy"; }
   if (MonoBusy()) { *code = -8; return "mono-worker-busy"; }
+  if (AtlasBornBusy()) { *code = -9; return "born-page-in-in-flight"; }   // F4 (G-632): loader A builds that lot at the old coordinates
   return NULL;
 }
 
