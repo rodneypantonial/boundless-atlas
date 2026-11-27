@@ -426,7 +426,17 @@ static SRWLOCK g_icLock = SRWLOCK_INIT;
 static volatile LONG g_icGroups;  // bit per group: all its calls are registered
 static bool g_icProbe;            // Atlas.AtlasNative::Registered is registered (under g_icLock)
 static int IcReady();              // group 0: the registration-complete bits (after the patch registry below)
-static int __cdecl IcRegistered(int group) { return group == 0 ? IcReady() : group > 0 && group < 32 ? (int)((g_icGroups >> group) & 1) : 0; }
+// Registered(100 + group): 1 when the group's own atlas.ini switch is on, read now. The script half fails closed on it: a
+// save while born or the region store is wanted but not registered is refused (G-686). Groups without an entry, and an
+// older atlas.asi (0 for every code >= 32), read as off: the vanilla path.
+static int IcWanted(int group) {
+  const char* key = group == kIcGroupOop ? "Oop" : group == kIcGroupBorn ? "BornPaged" : group == kIcGroupReader ? "OwnReader" : NULL;
+  return key && GetPrivateProfileIntA("PagedLots", key, 0, g_ini) == 1 ? 1 : 0;
+}
+static int __cdecl IcRegistered(int group) {
+  if (group >= 100 && group < 132) return IcWanted(group - 100);
+  return group == 0 ? IcReady() : group > 0 && group < 32 ? (int)((g_icGroups >> group) & 1) : 0;
+}
 // Eight names of the same call: a missing internal call may be tried once per method (docs/031 §12), so the script half
 // spends one name per try and can ask again when it asked before atlas.asi registered (AtlasNative.cs TryProbe).
 static const char* const kIcProbeNames[8] = { "Atlas.AtlasNative::Registered", "Atlas.AtlasNative::Registered1", "Atlas.AtlasNative::Registered2",
@@ -535,6 +545,8 @@ extern "C" void CALLBACK AtlasSelfCheckReady(HWND, HINSTANCE, LPSTR, int) {
   ck(g_icBoots == 0 && (IcRegistered(0) & 1) == 1, "Registered(0) bit 0 once they returned");
   ck(IcRegistered(0) == IcReadyBits(0, g_regState, g_regRan), "Registered(0) = the bit table");
   ck(IcRegistered(-1) == 0 && IcRegistered(32) == 0, "out-of-range group = 0");
+  ck(IcRegistered(100 + kIcGroupP1) == 0 && IcRegistered(100 + kIcGroupRings) == 0, "Registered(100+g): no switch entry = 0");
+  ck(IcRegistered(100 + kIcGroupBorn) == (GetPrivateProfileIntA("PagedLots", "BornPaged", 0, g_ini) == 1 ? 1 : 0), "Registered(100+born) = [PagedLots] BornPaged");
   for (int i = 0; i < 3; i++) if (t[i]) CloseHandle(t[i]);
   CloseHandle(ev);
   Log("atlas:ready self-check %s (%d checks, %d failed)", fails ? "FAIL" : "PASS", checks, fails);

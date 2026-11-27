@@ -629,7 +629,7 @@ namespace Atlas
         internal static Scope BuildScope()
         {
             Scope s = new Scope();
-            s.Active = Sim.ActiveActor; s.Hh = Household.ActiveHousehold; s.Far = Native.FarM();
+            s.Active = Sim.ActiveActor; s.Hh = Household.ActiveHousehold; s.Far = AtlasNative.Has(AtlasNative.kP1) ? Native.FarM() : 0f;
             foreach (Sim sim in Sims3.Gameplay.Queries.GetObjects<Sim>()) if (sim != null && !sim.HasBeenDestroyed) s.Sims.Add(sim);
             if (s.Active == null || s.Hh == null) return s;
             // everything reachable from the household: owned vehicles and boats, placed and carried objects, career, gig
@@ -655,6 +655,7 @@ namespace Atlas
         // null = the lot may be paged; else the reason it is refused. Any doubt or exception refuses.
         internal static string Refusal(Lot lot, Scope s)
         {
+            if (!AtlasNative.Has(AtlasNative.kP1)) return "p1 internal calls not registered"; // never call a missing internal call (icall-guard-check)
             try
             {
                 if (lot == null) return "no such lot";
@@ -742,7 +743,7 @@ namespace Atlas
             if (sLotRect < 0) { try { sLotRect = ReadLotRect() == 1 ? 1 : 0; } catch (Exception) { sLotRect = 0; } }
             return sLotRect == 1;
         }
-        static int ReadLotRect() { return Native.LotRect(); }   // own method: an unbound call fails here, inside the try
+        static int ReadLotRect() { return AtlasNative.Has(AtlasNative.kP1) ? Native.LotRect() : 0; }   // own method: an unbound call fails here, inside the try
 
         static bool On(object o, Lot lot)
         {
@@ -780,6 +781,7 @@ namespace Atlas
 
         static string Inspect()
         {
+            if (!AtlasNative.Has(AtlasNative.kP1)) return "REFUSED " + AtlasNative.Missing(AtlasNative.kP1); // never call a missing internal call (icall-guard-check)
             int native = Native.Inspect();
             Scope s = BuildScope();
             Say("p1 inspect: Sims " + s.Sims.Count + ", routing " + s.Routing.Count + ", household walk " + (s.HouseComplete ? "complete" : "INCOMPLETE") + " reaching " + s.HouseLots.Count + " lots, routing walk " + (s.RouteComplete ? "complete" : "INCOMPLETE") + " reaching " + s.RouteLots.Count + " lots");
@@ -1052,6 +1054,7 @@ namespace Atlas
         // one script tick, in ms: the task yields and comes back on the next tick
         internal static double Tick()
         {
+            if (!AtlasNative.Has(AtlasNative.kP1)) return 0; // never call a missing internal call (icall-guard-check)
             ulong t = Native.Micros();
             Simulator.Sleep(0);
             return (Native.Micros() - t) / 1000.0;
@@ -1059,6 +1062,7 @@ namespace Atlas
 
         static string In()
         {
+            if (!AtlasNative.Has(AtlasNative.kP1)) return "REFUSED " + AtlasNative.Missing(AtlasNative.kP1); // never call a missing internal call (icall-guard-check)
             if (sStage != kDropped) return "REFUSED nothing dropped (stage " + sStage + ")";
             double tickBase = 0;
             for (int i = 0; i < 20; i++) tickBase += Tick();
@@ -1322,6 +1326,7 @@ namespace Atlas
 
         static string Clean()
         {
+            if (!AtlasNative.Has(AtlasNative.kP1)) return "REFUSED " + AtlasNative.Missing(AtlasNative.kP1); // never call a missing internal call (icall-guard-check)
             if (sStage == kWritten || sStage == kDropped) return "REFUSED a page is out (stage " + sStage + "): its file may be the only copy of the lot's objects";
             int n = Native.Clean();
             if (n < 0) return "REFUSED native clean " + n;

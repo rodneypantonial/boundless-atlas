@@ -180,7 +180,7 @@ namespace Atlas
         static string sBootAt = "static-ctor";
 
         static string Mode() { return sEnable == 1 ? "on" : sEnable == 2 ? "shadow" : sEnable == 3 ? "TEST moves" : "off"; }
-        static int SafeSwitch(string n) { try { return FarDescNative.Switch(n); } catch (Exception) { return -1; } }
+        static int SafeSwitch(string n) { if (!AtlasNative.Has(AtlasNative.kFarDesc)) return -1; try { return FarDescNative.Switch(n); } catch (Exception) { return -1; } }
         static int Unhooked() { int n = 0; foreach (bool h in sPickHooked) if (!h) n++; return n; }
 
         static void StandDown(string why)
@@ -766,6 +766,7 @@ namespace Atlas
         static int Evict(Pass p, int group, out ulong gid)
         {
             gid = 0;
+            if (!AtlasNative.Has(AtlasNative.kFarDesc)) return FarDescCore.kGOff; // never call a missing internal call (icall-guard-check)
             bool removing = false;
             int gate = Gate(false);
             if (gate != FarDescCore.kOk) return gate;
@@ -859,6 +860,7 @@ namespace Atlas
         static readonly Dictionary<ulong, ulong> sKept = new Dictionary<ulong, ulong>();
         static void DropKept(List<ulong> sims, ulong keep)
         {
+            if (!AtlasNative.Has(AtlasNative.kFarDesc)) return; // never call a missing internal call (icall-guard-check)
             List<ulong> groups = new List<ulong>();
             foreach (ulong s in sims) { ulong g; if (sKept.TryGetValue(s, out g) && !groups.Contains(g)) groups.Add(g); }
             foreach (ulong s in sims) sKept.Remove(s);  // the new record holds them now
@@ -873,6 +875,7 @@ namespace Atlas
 
         static byte[] ReadRecord(ulong gid)
         {
+            if (!AtlasNative.Has(AtlasNative.kFarDesc)) return null; // never call a missing internal call (icall-guard-check)
             int n = FarDescNative.GetLen(sKey, gid);
             if (n <= 0) return null;
             byte[] b = new byte[n];
@@ -1492,6 +1495,7 @@ namespace Atlas
         // test cleanup: every store folder deleted (native), the index dropped
         public static int TestClean()
         {
+            if (!AtlasNative.Has(AtlasNative.kFarDesc)) return -1; // never call a missing internal call (icall-guard-check)
             if (sEnable < 1) return -1;
             IndexReset();
             try { return FarDescNative.Clean(); } catch (Exception) { return -1; }
