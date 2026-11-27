@@ -28,6 +28,12 @@ const dll = join(out, `${ASSEMBLY}.dll`);
 // Script half build id: the first 8 hex of sha256 over the sources (name + LF-normalised text, sorted), compiled in as
 // Atlas.BuildId.Pkg and logged as "atlas:script pkg=<id>", so a log names the package it ran.
 const csFiles = readdirSync(src).filter(f => f.endsWith('.cs')).sort();
+// EA's TuningControl.TuneAssemblies skips an assembly without [assembly: Tunable]: no tuning, no Instantiator, no script
+// half (docs/052 §4.3). shortcut: a source grep, not a read of the built DLL's attribute table; upgrade if it ever moves.
+if (!csFiles.some(f => /^\[assembly:\s*Tunable\]/m.test(readFileSync(join(src, f), 'utf8')))) {
+  console.error('no [assembly: Tunable] in mods/atlas/src: the game would never tune AtlasMod or run Atlas.Instantiator');
+  process.exit(1);
+}
 const h = createHash('sha256');
 for (const f of csFiles) h.update(f + '\n' + readFileSync(join(src, f), 'utf8').replace(/\r\n/g, '\n') + '\n');
 const PKG_ID = h.digest('hex').slice(0, 8);
