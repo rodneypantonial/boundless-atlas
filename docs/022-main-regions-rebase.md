@@ -1363,6 +1363,8 @@ Claims:
 - I-022-40 the queued FrameDatabase frames carry pre-slide positions for at most two frames after a one-way slide,
   under the black layer; the next published frames carry the moved transforms (pass O). Unmapped: a one-way slide is
   refused while it is.
+  **Too weak** (§8.8.16 UH-4): the render side rewrites models from pre-slide frames until a new frame is
+  published; `FrameBlock=1` holds EA's consume switch until three publishes.
 - I-022-41 the Rd lag shim needs no boundary translation: the script half runs right after the native gate in the same
   cooperative task.
 
@@ -1550,6 +1552,139 @@ Claims:
 - V-022-70 No S3SS pattern or address and no Apex hook row lies on an R-7 site; S3PP has no terrain feature.
 - I-022-47 Apex's `LotPassSite` write at `0xC7F87D` ends before site D.
 - I-022-48 With the safe point, a thread created after the snapshot cannot reach a site before the writes end.
+
+#### 8.8.16 UH: the five remaining unmapped holders (branch `feature/rebase-unmapped-holders-1127`, 2026-11-27)
+
+Scope: entries 1 to 5 of `kUnmapped`:
+- the routing world-lot tree, with its polygons, portals, paths and lot planner matrices;
+- the FrameDatabase;
+- effects;
+- scene maps;
+- window restore.
+
+Entries 0 and 6 (terrain tables, water grid payload) belong to R-8 / R-9 on `feature/rebase-terrain-slide-1127` and are not touched here.
+
+Method: static only, capstone on the Steam 1.67 copy plus three helper agents. No game run.
+
+Build:
+- Code is in `native/atlas/rebase-uh.inl` and `rebase-uh-check.inl`, hooked into `rebase.cpp` by one-line calls (RB_VERSION 7).
+- Four switches in `atlas.ini [Rebase]`, each 0 by default: `WorldLotTree`, `LotEntries`, `FrameBlock`, `SceneMaps`.
+- All four switch themselves off when any of 16 EA site byte checks differs.
+
+Self-check: `rundll32 atlas.asi,AtlasRebaseSelfCheck` gives PASS, 393 checks (360 before, plus 33 new UH checks on fakes).
+
+| Holder | Stores | Writers / readers, heat | EA rebuild? | Method (built?) | Status |
+|---|---|---|---|---|---|
+| UH-1 world-lot tree | one tree per routing level: origin = min +0x04 / +0x08, max +0x0C / +0x10, root +0x24, side S0 +0x38; nodes store no coordinate | planner `0x627100` pin / unpin; queries in every route plan (sim thread, routing lock) | none short of a world reload | origin moves with the content: min' = min + d - m S0/2, m in {-1, 0, 1}, root child slots permuted; O(1), no EA call (built, `WorldLotTree`) | layout verified; permutation exact by construction; G-600 |
+| UH-2 world-lot footprint polygons | per-level cache [fp+0x38] + 0x24 i: polygons of 8-byte points, bounds +0x10..+0x1C | `0x80E570` fills it from the object; read in every plan | the `+0xF8` invalidate is `ret 4`; refill only on lot ref 0 -> 1 | S on every point and bound of footprints in the world-lot tree with lot count 1; count > 1 refuses one-way (built, `WorldLotTree`) | verified; footprints in no tree: G-601 |
+| UH-3 lot planner entries | matrices +0xA0 / +0xE0; room portals (world point +0x50 / +0x54, chunk bits +0x4C); anchor chunk +0x0A; edge hash +0x120 | `0x630CF0` at lot add; read in every lot route | builders `0xAB2F00` / `0xAB2E30` (pure on lot +0x190 / +0x1A0) | builders run on a scratch lot at the new origin, after proving they give the stored bytes; portals S + chunk delta; hash re-keyed by delta << 16 (built, `LotEntries`) | verified; world-lot portals G-607; anchor "none" G-608 |
+| routing finished paths | routes, paths, destinations, interest points (world points) | route planner and followers (sim thread) | re-plan only | S per field (designed in scratch notes, not built) | stays on the list (UhLeft 1), G-602 |
+| UH-4 FrameDatabase | 3-slot ring of sim frames (type-B pose blobs, so no in-place shift) | publish `0x593600` on the sim thread; consume `0x693780` every render frame | EA's own consume switch +0xF8 (`0x593550`, guard `0xD0A080`) | set +0xF8 = 1 at the gate (xchg, old value kept); round trip or FAIL restores at once; one-way PASS: a watcher restores after three publishes (built, `FrameBlock`) | consume skip verified; three-publish bound inferred, G-603 |
+| UH-5 scene maps | fog centres SOM+0x1188 (world); 6 maps of ids; SceneModelArrayMap keyed by 256 m cell | fog: writer `0x701EA0`, sampler `0x6FE8C0` (main thread, no lock); arrays: `0x6FA430` -> `0x6E4130` | array map: EA re-keys at the next draw flush after the virtual writer | fog S in pass V (main thread), rollback by key; SceneModelArray (vt `0xFF99D8`) left out of V (built, `SceneMaps`) | verified; SpeedTree per-tree data cluster-local is inferred, G-604 |
+| effects | Swarm scene objects (+0x80 matrix), cVisualEffect previous transforms, ParticlesEffect bbox / emitter, live particles (world space, pool `0x11DA9B0`) | `EffectsWorld_Update 0x91BAB0` every frame | none (Stop + Start replays one-shots and fires script callbacks) | vfunc +0x20 per Swarm object, plus in-place S of the previous copies and the particle nodes (designed, not built) | hard stop, G-605 |
+| window restore at load | sidecar shift vs world-file holders loaded at the origin | load chain `0xC6CF80` | none | partial slide at load (A) or save bracket (B); both need a census | hard stop, G-606 |
+
+**UH-1 detail.**
+- Planner P = [routing world +0x95C].
+- Lot hash P+0x48: buckets +0x4C, count +0x50, node key u64 +0, entry = node + 0x10, next = node + 0x190 (`0x627E00`).
+- World lot = [WM+0xB0] (`0xC88FD0`), id at +0x48 / +0x4C. Its trees are the vector entry+0x74 / +0x78.
+- Tree vtable `0xFED994` (ctor `0x664650`).
+  - `0x6646F0` sets min = floor(rect - c) and max = ceil(rect + c), with c = P+0xB8.
+  - Cursor box x = idx * side + [tree+4] (`0x662F00`).
+  - Point test `0x663900`: min <= p < max.
+- Internal node: 0x1C bytes, vtable `0xFEC0C0`. Kind +4 = 1, refcount +7, parent +8, children at +0xC + 4k with k = ix + 2 iz (table `0xFEED3C`).
+- The gate picks, per axis, the largest m with min' <= floor(window min - c) and min' + S0 >= max. Max stays as it is.
+- Refusals:
+  - `uh1-child-out`: a child would leave the root.
+  - `uh1-root-leaf`: a root leaf with m != 0.
+  - `uh1-no-return`: a round trip does not find the original min again.
+
+**UH-2 detail.**
+- Entry hash [P+0x24]: buckets +4, count +8, node key u64 +0, entry +8, next +0x10. Entry holds fp at +8 and tree at +0xC (insert `0x665C50`).
+- Lot count = bits 26-30 of fp+0x34 (`0x80E0E0` / `0x80E130`).
+- Levels = vt[0]; it is `0x619EF0` (= 1) for the five polygon classes read.
+- The gate first runs EA's flush `0x627100` under the routing lock.
+- A cache with valid byte +0x20 = 0 is left alone: EA fills it from the object, which has already moved.
+
+**UH-3 detail.**
+- Rooms: [e+0x90, e+0x94), 0x44 bytes each. Portal pointer vectors at room +0x04 / +0x08 and +0x14 / +0x18. Each portal sits in two rooms, so a visited set prevents a double shift.
+- Chunk index = int((x - ox) / 32) + int((z - oz) / 32) w, so delta = dcz w + dcx.
+- Edge hash entry+0x120: buckets +0x124, count +0x128 (`0x623CFC`). Node key chunk << 16 | wp at +0, next +8 (find `0xD38B00`).
+- Refusals:
+  - `uh3-matrix-stale`: the builders differ from the stored bytes.
+  - `uh3-portal-dropped`, `uh3-anchor-dropped`, `uh3-edge-key-dropped`: a portal, anchor or key whose chunk would fall out of the grid.
+- Writes happen in pass Rt, under the routing lock, after the table rotation.
+- Every value is compared with its gate value before it is written. A difference (`uh-changed`) aborts the run with nothing written.
+
+**UH-4 detail.**
+- Singleton [0x11CDD2C] (`0x5934C0`): slots +0x14 (3 x 16 bytes), read +0x68, write +0x6C, count +0x70, lock +0x48.
+- Publish `0x593600` (called from `0x76C8A0`):
+  - w = (w + 1) % 3, then count++;
+  - cap = 2 + (+0xFC != 0);
+  - read = (w - cap) % 3 when count > cap.
+- The consumer pair is (read, read + 1) (`0x593440`). `0x693780` skips at `0x69379E` while [fd+0xF8] is non-zero.
+- Three publishes after the gate fill every slot with post-slide frames, whatever the cap.
+- A world quit or a new database pointer stops the watcher. A block still held from the last slide is reused, keeping EA's old value.
+- I-022-40 is too weak: models are rewritten from pre-slide frames until a new frame is published, not "for at most two frames".
+
+**UH-5 detail.**
+- SOM maps are 0x20 bytes (buckets +4, count +8); all access lies in `0x6FE3F0`..`0x705365`.
+- Maps with no position (method: none): SceneObjectLocationMap +0x1034, SceneNodeMap +0x1054, LotSceneNodeInterfaceMap +0x1074, mSpeedTreeClusters +0x1094, mInstanceModelKeyMap +0x1148, the TintOpacity trees +0x10F4 / +0x1110 (colour, fade timers), mUnfadeableObjects +0x1170.
+- SceneModelArrayMap +0x1128: key from `0x6FA620`, the 256 m cell of model+0xB0 for lot-0 instances.
+  - Instances (vt `0xFF9BF8`) are in the id hash. Pass V's virtual writer reaches `0x6FA430`, which puts them on the dirty list; the draw flush `0x6E4130` re-keys that list. One draw frame must run before the fade lifts.
+  - Arrays (vt `0xFF99D8`) have a writer `0x6F80A0` that ignores the matrix. Message-made arrays are in the id hash and would fail V's check on a one-way slide, so `SceneMaps=1` leaves them out. Auto batches (`0x702850`) are never in the id hash.
+- Fog record: centre x, y, z and an x copy at node +0x10..+0x1C, next +0x40. Written by message `0x099B63B3` (`0x701EA0`).
+
+**Effects: hard stop.**
+- How an effect is built:
+  - A script effect is an object with a transform and an effect component (`0x776CA0`).
+  - Start / stop messages `0x735DAC73` / `0x9422103A` go to `0x71DA00`, which creates `Renderer/SwarmObject` (0x2C0 bytes, ctor `0x718B70`, vtable `0xFFC0D0`, effect at +0x210).
+  - Parented effects follow their parent through `0x6FCF50` -> `0x6FC9E0` -> child +0x20.
+- Swarm's +0x20 override `0x719E20` pushes the matrix to the effect. Pass V must call it virtually, and it does: `EaModelWrite` uses vtable +0x20.
+- Not covered by that writer:
+  - the effect's previous transforms +0x178 / +0x1B0 / +0x1E8;
+  - the ParticlesEffect (ctor `0x8FD2C0`): bbox +0xA0..+0xB4, emitter +0xBC, held position +0x138 and its previous copy +0x100;
+  - every live particle: 0x80-byte nodes, position +0x14..+0x1C in world space (spawn `0x8FC540` transforms local to world at `0x8FCD89`).
+- `SetTransform 0x8F6900` moves only the bbox.
+- The in-place shift is exact for Particles. Still unmapped:
+  - Ribbon, MetaParticles, Decal, Distribute, Beam and child effects;
+  - the EffectsWorld instance list (`IDToWorldMap`), not found.
+- Effects stay on the list.
+
+**Window restore: hard stop.**
+- Docs/038 §7.1: EA saves the chunk table permuted and positions in window coordinates, while world-file holders load at the origin.
+- Design A: after LoadLots, a partial slide of the world-file holders by the sidecar shift. Needs a holder-by-source census and the load order from `0xC6CF80`.
+- Design B: the save bracket slides back before EA's save and forward after it. Needs every holder mapped first, and fails past 8192 m.
+- Neither can be built statically now.
+
+**The unmapped list.**
+- `Unmapped()` leaves out entry 1 only with both `WorldLotTree=1` and `LotEntries=1`, and then lists what is left of it (finished paths; footprints out of every tree).
+- Entry 2 is left out with `FrameBlock=1`.
+- Entry 4 is left out with `SceneMaps=1`, which adds the SpeedTree note.
+- Entries 3 and 5 stay.
+- So on this branch a one-way slide stays refused, whatever the switches.
+
+**Logging:**
+- one gate line per part (`UH-1 gate`, `UH-3 gate`);
+- refusals as `RESULT REFUSED uh...`;
+- the fog count (`UH-5 dir 0`);
+- `UH rollback`;
+- `UH-4` release lines (first four only);
+- `UH counters at world quit`.
+
+Claims:
+
+- V-022-100 The world-lot tree's min +0x04 / +0x08 is the root origin, and no tree node stores a coordinate (`0x662F00`, `0x628B70`, `0x668BC0`).
+- V-022-101 The lot planner matrices +0xA0 / +0xE0 come from `0xAB2F00` / `0xAB2E30`, which read only lot +0x190 and +0x1A0 (`0x630CF0`).
+- V-022-102 The lot edge hash sits at entry+0x120, with buckets at +0x124 and count at +0x128 (`0x623CFC`).
+- V-022-103 The render-side FrameDatabase consume `0x693780` skips while [fd+0xF8] is non-zero (`0x69379E`); `0x593550` exchanges that value.
+- V-022-104 The regional fog map SOM+0x1188 holds world-space centres (node +0x10..+0x1C), written only by `0x701EA0`. Its sampler runs on the main thread with no lock.
+- V-022-105 SceneModelArray models (vt `0xFF99D8`) ignore the matrix in their +0x20 writer `0x6F80A0`.
+- V-022-106 Live Particles-component particles are stored in world space (`0x8FC540`); `0x8F6900` moves only the bbox.
+- I-022-70 A point query between the new and the old tree min answers "inside, empty". No caller tells that apart from "outside" for points below the world box (G-600).
+- I-022-71 Three publishes after the gate are enough for the consume pair to hold only post-slide frames (G-603).
+- I-022-72 SpeedTree cluster per-tree data (+0x210) is cluster-local, so the matrix write in pass V moves it (G-604).
+- I-022-73 A lot anchor chunk of 0xFFFF means "none" (G-608).
 
 ### 8.9 Routing tiles beyond the live window (design, Rodney 2026-11-26; not built)
 
