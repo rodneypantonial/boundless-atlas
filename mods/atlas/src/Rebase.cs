@@ -62,9 +62,11 @@ namespace Atlas
         // the window box in metres: 0 x0, 1 x1, 2 z0, 3 z1
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern float Window(int i);
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int Damaged();
-        // P3: the window shift beside the save (sidecar <key>.rebase.jsonl); 0 written, 2 = the save holds a shift (damaged)
-        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int WindowSave(string key);
-        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int WindowCheck(string key);
+        // P3: the window shift beside the save (sidecar <key>.rebase.jsonl, key ParkCore.PlaceKey); op 0 pending line at
+        // the gate, 1 commit after EA's kNoError, 2 drop after a failed save; 0 done, else an error code (F1, G-630)
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int WindowSave(int op, string key, long ticks, string witness);
+        // 0 matches, 2 the save holds a shift (damaged), 3 the sidecar names another file of this slot (damaged), < 0 refused
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int WindowCheck(string key, long ticks, string witness);
         // R-9: hashes of the terrain structures of the cells in [x0, x1) x [z0, z1), positions minus (ox, oz); cells hashed, < 0 refused
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int StripHash(int x0, int z0, int x1, int z1, int ox, int oz);
     }
@@ -169,7 +171,8 @@ namespace Atlas
             sGate = true;
             string why = SaveBracket.RegisterGate("rebase", 20, delegate(string kind, LoadSaveFileInfo info, bool travelling)
             {
-                if (RebaseNative.Damaged() == 0) return 0;
+                sSaveKey = null;   // a line pending from a save a later gate refused is never committed
+                if (RebaseNative.Damaged() == 0) return WindowGate(kind, info);
                 if (kind == "save")
                 {
                     Say("save refused by the gate: the session is damaged (an earlier fault or a failed rollback)");
@@ -491,29 +494,67 @@ namespace Atlas
 
         // ---- the window in the sidecar (docs/038 §7 T1): saved in window coordinates, the shift beside the save ----
 
-        static string sBracket;
-        static string GameKey() { try { return LoadSaveManager.GetCurrentGameGuid().ToString("x16"); } catch (Exception) { return null; } }
+        // F1 (G-630): the sidecar is keyed by game guid + save id (ParkCore.PlaceKey, as the placement file) and names its
+        // save by clock ticks and a witness, so a Save As, an older backup of the slot, a crash between EA's save and Post
+        // or a failed replace never applies another file's frame: the load marks the session damaged instead
+        static string sBracket, sSaveKey, sSaveWitness;
+        static long sSaveTicks;
+        static string LoadedSaveId()
+        {
+            try { using (LoadSaveFileInfo info = LoadSaveManager.GetCurrentSaveGameInfo()) return info != null ? info.ID ?? "" : ""; } catch (Exception) { return ""; }
+        }
+        static string GameKey(string saveId) { try { return ParkCore.PlaceKey(LoadSaveManager.GetCurrentGameGuid(), saveId); } catch (Exception) { return null; } }
+        // read from the save's own world state, live: id and whole-metre position of the lowest-id lot (pass L moves lots,
+        // so a slid and an unslid file of one clock time differ); "none" without lots
+        internal static string Witness()
+        {
+            Lot best = null;
+            try { foreach (Lot l in LotManager.AllLots) if (l != null && l.LotId != 0 && (best == null || l.LotId < best.LotId)) best = l; } catch (Exception) { best = null; }
+            if (best == null) return "none";
+            try { Vector3 p = best.Position; return best.LotId.ToString("x") + ":" + (int)Math.Round(p.x) + "," + (int)Math.Round(p.z); } catch (Exception) { return "none"; }
+        }
+
+        // the gate (not damaged): pending sidecar line before EA's body; a slid window that cannot be recorded refuses the save
+        static uint WindowGate(string kind, LoadSaveFileInfo info)
+        {
+            string id = null; try { id = info != null ? info.ID : null; } catch (Exception) { }
+            sSaveKey = GameKey(string.IsNullOrEmpty(id) ? LoadedSaveId() : id);   // Save As: the new name, not the loaded one
+            sSaveTicks = Sims3.Gameplay.Utilities.SimClock.CurrentTicks; sSaveWitness = Witness();
+            int r = sSaveKey == null ? -1 : RebaseNative.WindowSave(0, sSaveKey, sSaveTicks, sSaveWitness);
+            if (r == 0) return 0;
+            bool slid = RebaseNative.Window(4) != 0 || RebaseNative.Window(5) != 0;
+            Say("window save: pending line not written (code " + r + ")" + (slid ? ", the window is slid: save refused" : "; the load of this save is marked damaged"));
+            if (!slid) return 0;
+            if (kind == "save")
+            {
+                try { StyledNotification.Show(new StyledNotification.Format("Boundless Atlas refused this save: it could not record the world position beside it. Your last save is intact.", StyledNotification.NotificationStyle.kSystemMessage)); }
+                catch (Exception) { }
+            }
+            return SaveBracket.kRefuseCode;
+        }
 
         internal static void RegisterWindow()
         {
             if (sBracket != null) return;
             sBracket = SaveBracket.Register("rebase", 30, null, delegate(object token, string kind, uint result)
             {
-                if (result != 0) return;   // EA's save failed: the old sidecar line still matches the old file
-                string k = GameKey();
-                int r = k == null ? -1 : RebaseNative.WindowSave(k);
-                if (r != 0) Say("window save: " + (k == null ? "no game key" : "code " + r));
+                string k = sSaveKey; sSaveKey = null;
+                if (k == null) return;   // no pending line (the gate did not run or had no key)
+                int r = RebaseNative.WindowSave(result == 0 ? 1 : 2, k, sSaveTicks, sSaveWitness);
+                if (r != 0) Say("window save: commit code " + r + " (the load of this save is marked damaged)");
             }) ?? "ok";
             if (sBracket != "ok") Say("window save not active: " + sBracket);
         }
 
-        // after a world load: a sidecar line with a shift this build cannot restore marks the session damaged
+        // after a world load: a sidecar line with a shift this build cannot restore, or one naming another file, marks the
+        // session damaged
         internal static void CheckWindow()
         {
-            string k = GameKey();
+            string k = GameKey(LoadedSaveId());
             if (k == null) return;
-            int r = RebaseNative.WindowCheck(k);
+            int r = RebaseNative.WindowCheck(k, Sims3.Gameplay.Utilities.SimClock.CurrentTicks, Witness());
             if (r == 2) Say("window check: the save was written after a slide; restore not built, session marked damaged (saves refused)");
+            if (r == 3) Say("window check: the sidecar names another file of this slot (older backup, lost commit); plain load, session marked damaged (saves refused)");
         }
 
         // ---- T3: household watch, counts only ----

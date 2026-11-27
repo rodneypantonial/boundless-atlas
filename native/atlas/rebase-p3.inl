@@ -302,17 +302,33 @@ static int EntryHook(DWORD at, const BYTE* want8, int move, void (__cdecl* pre)(
 // ---- sidecar ----
 
 bool AtlasSidecarDir(wchar_t* out);   // seedsims.cpp: <Documents>\Electronic Arts\The Sims 3\ts3native\atlas\ (trailing \)
+// F1 (G-630): the key is ParkCore.PlaceKey(game guid, save id) = 16 + '-' + 8 lower-case hex digits, so a Save As to
+// another slot never shares a file with the slot it came from
 static bool KeyOk(const char* k) {
-  if (strlen(k) != 16) return false;
-  for (int i = 0; i < 16; i++) if (!((k[i] >= '0' && k[i] <= '9') || (k[i] >= 'a' && k[i] <= 'f'))) return false;
+  if (strlen(k) != 25 || k[16] != '-') return false;
+  for (int i = 0; i < 25; i++) if (i != 16 && !((k[i] >= '0' && k[i] <= '9') || (k[i] >= 'a' && k[i] <= 'f'))) return false;
   return true;
+}
+// the witness (Rebase.Witness: id and whole-metre position of the lowest-id lot, read live at the save and again at the
+// load) and the clock ticks of the save name the file a sidecar line belongs to; [A-Za-z0-9:,._-], 1-47 chars
+static bool WitnessOk(const char* w) {
+  size_t n = strlen(w); if (!n || n > 47) return false;
+  for (size_t i = 0; i < n; i++) { char c = w[i]; if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || strchr(":,._-", c))) return false; }
+  return true;
+}
+// 1 the line names this save (same ticks and witness), 0 it names another file or has no identity (older format)
+static int WindowSameSave(const char* line, u64 ticks, const char* witness) {
+  const char* t = strstr(line, "\"ticks\":\""); const char* w = strstr(line, "\"witness\":\"");
+  u64 lt = 0; if (!t || !w || sscanf(t + 9, "%16I64x", &lt) != 1 || lt != ticks) return 0;
+  size_t n = strlen(witness); w += 11;
+  return !strncmp(w, witness, n) && w[n] == '"';
 }
 static bool SidecarPath(const char* key, wchar_t* path) {
   wchar_t dir[MAX_PATH];
   return KeyOk(key) && AtlasSidecarDir(dir) && _snwprintf(path, MAX_PATH, L"%s%S.rebase.jsonl", dir, key) > 0;
 }
-static int FormatWindow(char* b, size_t cap, const char* key) {
-  int n = _snprintf(b, cap, "{\"atlasRebase\":1,\"key\":\"%s\",\"shift\":[%d,%d],\"epoch\":%ld,\"stash\":%d,\"r6\":%ld}\n", key, g_shift[0], g_shift[1], g_epoch, g_nSeam, g_r6Seen);
+static int FormatWindow(char* b, size_t cap, const char* key, u64 ticks, const char* witness) {
+  int n = _snprintf(b, cap, "{\"atlasRebase\":2,\"key\":\"%s\",\"ticks\":\"%016I64x\",\"witness\":\"%s\",\"shift\":[%d,%d],\"epoch\":%ld,\"stash\":%d,\"r6\":%ld}\n", key, ticks, witness, g_shift[0], g_shift[1], g_epoch, g_nSeam, g_r6Seen);
   if (n < 0 || n >= (int)cap) return -1;
   return n;
 }
@@ -321,28 +337,53 @@ static int ParseShift(const char* s, int* sx, int* sz) {
   const char* p = strstr(s, "\"shift\":[");
   return p && sscanf(p + 9, "%d,%d", sx, sz) == 2;
 }
-// after an EA save (result 0): 0 written, else an error code
-static int WindowSaveImpl(const char* key) {
-  wchar_t path[MAX_PATH], tmp[MAX_PATH]; char b[256];
-  if (!SidecarPath(key, path)) return 1;
-  int n = FormatWindow(b, sizeof b, key);
-  if (n < 0 || _snwprintf(tmp, MAX_PATH, L"%s.tmp", path) < 0) return 2;
-  tmp[MAX_PATH - 1] = 0;
+// F1 (G-630): saved in two steps like the born manifest. op 0 (the rebase gate, before EA's body) writes
+// <key>.rebase.jsonl.new, op 1 (Post, EA's result 0) moves it over <key>.rebase.jsonl, op 2 (Post, EA failed) deletes it.
+// A crash between EA's save and Post leaves the .new line; the load adopts it only when it names the loaded save.
+// 0 done, else an error code
+static bool PendingPath(const wchar_t* path, wchar_t* tmp) { int n = _snwprintf(tmp, MAX_PATH, L"%s.new", path); tmp[MAX_PATH - 1] = 0; return n > 0; }
+static int WindowSaveImpl(int op, const char* key, u64 ticks, const char* witness) {
+  wchar_t path[MAX_PATH], tmp[MAX_PATH]; char b[384];
+  if (!SidecarPath(key, path) || !WitnessOk(witness)) return 1;
+  if (!PendingPath(path, tmp)) return 2;
+  if (op == 2) { DeleteFileW(tmp); Log("window: save of key %s failed in EA's body: pending line dropped", key); return 0; }
+  if (op == 1) {
+    if (!MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) { Log("window: commit of key %s failed (%lu): its load is marked damaged", key, GetLastError()); return 4; }
+    Log("window: saved key %s ticks %016I64x witness %s shift (%d, %d) epoch %ld stash %d", key, ticks, witness, g_shift[0], g_shift[1], g_epoch, g_nSeam);
+    return 0;
+  }
+  int n = FormatWindow(b, sizeof b, key, ticks, witness);
+  if (n < 0) return 2;
   HANDLE f = CreateFileW(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
   if (f == INVALID_HANDLE_VALUE) return 3;
   DWORD put = 0; BOOL ok = WriteFile(f, b, (DWORD)n, &put, NULL) && put == (DWORD)n && FlushFileBuffers(f);
   CloseHandle(f);
-  if (!ok || !MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) { DeleteFileW(tmp); return 4; }
-  Log("window: saved key %s shift (%d, %d) epoch %ld stash %d", key, g_shift[0], g_shift[1], g_epoch, g_nSeam);
+  if (!ok) { DeleteFileW(tmp); return 4; }
   return 0;
 }
-// after a world load: 0 the save's shift matches this world's (no file = (0, 0)); 2 it does not: damaged; < 0 refused
-static int WindowCheckImpl(const char* key) {
-  wchar_t path[MAX_PATH]; char b[512] = ""; int sx = 0, sz = 0;
-  if (!SidecarPath(key, path)) { Log("window: check refused (key or folder)"); return -1; }
+static bool ReadLine(const wchar_t* path, char* b, DWORD cap) {   // true: read (b holds the text), false: no file
   HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
-  if (f != INVALID_HANDLE_VALUE) {
-    DWORD got = 0; ReadFile(f, b, sizeof b - 1, &got, NULL); b[got] = 0; CloseHandle(f);
+  if (f == INVALID_HANDLE_VALUE) return false;
+  DWORD got = 0; ReadFile(f, b, cap - 1, &got, NULL); b[got] = 0; CloseHandle(f);
+  return true;
+}
+// after a world load: 0 the save's shift matches this world's (no file = (0, 0)); 2 it does not: damaged; 3 the sidecar
+// names another file of this slot (older backup, lost commit, version-1 line): damaged, frame not applied; < 0 refused
+static int WindowCheckImpl(const char* key, u64 ticks, const char* witness) {
+  wchar_t path[MAX_PATH], tmp[MAX_PATH]; char b[512] = ""; int sx = 0, sz = 0;
+  if (!SidecarPath(key, path) || !WitnessOk(witness) || !PendingPath(path, tmp)) { Log("window: check refused (key, witness or folder)"); return -1; }
+  if (ReadLine(tmp, b, sizeof b)) {
+    bool same = WindowSameSave(b, ticks, witness) == 1;
+    if (same) MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH); else DeleteFileW(tmp);
+    Log("window: pending line of key %s %s", key, same ? "names this save (EA's save finished, Post did not): adopted" : "names another file (EA's save did not finish): dropped");
+  }
+  b[0] = 0;
+  if (ReadLine(path, b, sizeof b)) {
+    if (!WindowSameSave(b, ticks, witness)) {
+      Log("window: sidecar of key %s does not name this save (ticks %016I64x witness %s): %.200s", key, ticks, witness, b);
+      SetDamaged("window-sidecar-mismatch: the sidecar names another file of this slot; its frame is not applied");
+      return 3;
+    }
     if (!ParseShift(b, &sx, &sz)) { Log("window: sidecar of %s has no shift: ignored", key); sx = sz = 0; }
   }
   Log("window: load check key %s: sidecar shift (%d, %d), this world (%d, %d), load resets %ld", key, sx, sz, g_shift[0], g_shift[1], g_loadResets);
@@ -464,7 +505,14 @@ static void SelfCheckP3() {
   }
   // sidecar text
   { char b[256]; g_shift[0] = -2048; g_shift[1] = 64; int sx = 0, sz = 0;
-    Chk(FormatWindow(b, sizeof b, "0123456789abcdef") > 0 && ParseShift(b, &sx, &sz) && sx == -2048 && sz == 64, "window: sidecar line round trip");
-    Chk(!KeyOk("0123456789ABCDEF") && !KeyOk("..\\x") && KeyOk("0123456789abcdef"), "window: only 16 lower-case hex digits name a file"); }
+    Chk(FormatWindow(b, sizeof b, "0123456789abcdef-01234567", 0x1A2B3C4D5E6Full, "1f:120,-64") > 0 && ParseShift(b, &sx, &sz) && sx == -2048 && sz == 64, "window: sidecar line round trip");
+    Chk(!KeyOk("0123456789ABCDEF-01234567") && !KeyOk("..\\x") && !KeyOk("0123456789abcdef") && !KeyOk("0123456789abcdef_01234567") && KeyOk("0123456789abcdef-01234567"),
+        "window: only game guid '-' save hash (lower-case hex) names a file");
+    // F1 (G-630): a line names one save: same ticks and witness; another clock, a witness prefix or a version-1 line do not
+    Chk(WindowSameSave(b, 0x1A2B3C4D5E6Full, "1f:120,-64") == 1, "window: line names its own save");
+    Chk(WindowSameSave(b, 0x1A2B3C4D5E70ull, "1f:120,-64") == 0 && WindowSameSave(b, 0x1A2B3C4D5E6Full, "1f:120,-6") == 0 && WindowSameSave(b, 0x1A2B3C4D5E6Full, "1f:120,-640") == 0,
+        "window: other ticks or witness: another file");
+    Chk(WindowSameSave("{\"atlasRebase\":1,\"key\":\"0123456789abcdef\",\"shift\":[0,0]}", 0, "1f:120,-64") == 0, "window: a version-1 line has no identity");
+    Chk(WitnessOk("1f:120,-64") && WitnessOk("none") && !WitnessOk("") && !WitnessOk("a\"b") && !WitnessOk("a\\b"), "window: witness characters"); }
   g_shift[0] = s0; g_shift[1] = s1;
 }
