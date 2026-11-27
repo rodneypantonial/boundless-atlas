@@ -751,20 +751,25 @@ static class AtlasCawHost
         try
         {
             Process me = Process.GetCurrentProcess();
-            long commit = 0, reserve = 0, freeMax = 0, a = 0;
+            long commit = 0, reserve = 0, freeMax = 0, a = 0, freeTotal = 0, high = 0, top = MaxAppAddress();
             MEMORY_BASIC_INFORMATION mbi;
-            while (a < 0x80000000L && VirtualQuery((IntPtr)(uint)a, out mbi, (UIntPtr)Marshal.SizeOf(typeof(MEMORY_BASIC_INFORMATION))) != UIntPtr.Zero)
+            while (a < top && VirtualQuery((IntPtr)(uint)a, out mbi, (UIntPtr)Marshal.SizeOf(typeof(MEMORY_BASIC_INFORMATION))) != UIntPtr.Zero)
             {
                 long sz = (long)(uint)mbi.RegionSize;
-                if (mbi.State == 0x1000) commit += sz; else if (mbi.State == 0x2000) reserve += sz; else if (mbi.State == 0x10000 && sz > freeMax) freeMax = sz;
+                if (mbi.State == 0x1000) commit += sz; else if (mbi.State == 0x2000) reserve += sz; else if (mbi.State == 0x10000) { freeTotal += sz; if (sz > freeMax) freeMax = sz; }
+                if (mbi.State != 0x10000) high = (long)(uint)mbi.BaseAddress + sz;
                 a = (long)(uint)mbi.BaseAddress + sz;
             }
             Log("mem", "sample", "privMB", me.PrivateMemorySize64 >> 20, "virtMB", me.VirtualMemorySize64 >> 20,
                 "peakVirtMB", me.PeakVirtualMemorySize64 >> 20, "wsMB", me.WorkingSet64 >> 20, "commitMB", commit >> 20, "reserveMB", reserve >> 20,
-                "freeMaxMB", freeMax >> 20, "step", sBusy ? (int)sStepNo : 0);
+                "freeMaxMB", freeMax >> 20, "freeTotalMB", freeTotal >> 20, "highMB", high >> 20, "maxAppMB", (top + 1) >> 20, "step", sBusy ? (int)sStepNo : 0);
         }
         catch { }
     }
+    // top of the user address space of this process: 0x7FFEFFFF without Large Address Aware, 0xFFFEFFFF on a 64-bit Windows with it
+    [StructLayout(LayoutKind.Sequential)] struct SYSTEM_INFO32 { public uint OemId, PageSize, MinApp, MaxApp, ActiveMask, Processors, ProcType, AllocGran; public ushort Level, Rev; }
+    [DllImport("kernel32.dll")] static extern void GetSystemInfo(out SYSTEM_INFO32 si);
+    static long MaxAppAddress() { SYSTEM_INFO32 si; GetSystemInfo(out si); return (long)si.MaxApp; }
     [StructLayout(LayoutKind.Sequential)] struct MEMORY_BASIC_INFORMATION { public IntPtr BaseAddress, AllocationBase; public uint AllocationProtect; public IntPtr RegionSize; public uint State, Protect, Type; }
     [DllImport("kernel32.dll")] static extern UIntPtr VirtualQuery(IntPtr addr, out MEMORY_BASIC_INFORMATION mbi, UIntPtr len);
     static void Log(string kind, string what, params object[] kv)

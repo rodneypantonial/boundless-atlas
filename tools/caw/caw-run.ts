@@ -47,7 +47,7 @@ type Step = { op: string; timeoutS?: number; expect?: Record<string, string | nu
 type Job = {
   id: string; note?: string; readyTimeoutS?: number; timeoutMin?: number; dismiss?: string; cawArgs?: string[]; closeTimeoutS?: number; memVerdict?: boolean;
   heightmaps?: { file: string; size: number; level?: number }[]; copyWorlds?: string[]; copyFiles?: string[]; b7?: Record<string, number>; playerPath?: boolean; interactive?: boolean;
-  runs: { steps: Step[] }[]; expect?: { files?: { path: string; minBytes?: number }[]; maxPeakVirtMB?: number };
+  runs: { steps: Step[]; before?: string[] }[]; // before: a command (argv, ${vars} expanded) run to completion before that CAW start, e.g. the lot injection between a save and the reopen expect?: { files?: { path: string; minBytes?: number }[]; maxPeakVirtMB?: number };
 };
 type Line = { at: string; kind: string; what: string; kv: Record<string, string> };
 type RunLog = {
@@ -59,6 +59,7 @@ type RunLog = {
   closeHelped: number; // times the host had to cancel the engine's blocked pipe listener to let CAW exit (docs/009 §10) // CAW's shutdown did not return after the close step; the host ended the process
   peak: { privMB: number; virtMB: number; wsMB: number };
 stepMem: Record<number, { op: string; commitMB: number; freeMaxMBmin: number; privMB: number }>;
+addr: { maxAppMB: number; highMB: number; freeTotalMBmin: number }; // address space: top of the user range, highest address in use, least total free (host mem lines)
 };
 
 const OPS: Record<string, string[]> = { new: ['image'], open: ['path'], save: [], info: [], layer: [], lot: ['x', 'z'], lots: ['csv'], road: ['path'], routing: [], call: ['target', 'method'], sea: ['level'], camera: ['x', 'y', 'z', 'tx', 'ty', 'tz'], quadrants: [], seam: ['axis', 'at'], undo: [], packages: ['dir'], standin: ['instance', 'x', 'z'], 'standin-clear': ['layer'], wait: ['s'], screenshot: ['path'], close: [] };
@@ -84,7 +85,7 @@ export function detailKv(detail: string): Record<string, string> {
 }
 
 export function readRun(text: string): RunLog {
-  const r: RunLog = { started: false, readyMs: null, exitCode: null, steps: [], dialogs: [], hang: null, closeHang: null, closeHelped: 0, exceptions: [], crashes: [], peak: { privMB: 0, virtMB: 0, wsMB: 0 }, stepMem: {} };
+  const r: RunLog = { started: false, readyMs: null, exitCode: null, steps: [], dialogs: [], hang: null, closeHang: null, closeHelped: 0, exceptions: [], crashes: [], peak: { privMB: 0, virtMB: 0, wsMB: 0 }, stepMem: {}, addr: { maxAppMB: 0, highMB: 0, freeTotalMBmin: Infinity } };
   for (const raw of text.split(/\r?\n/)) {
     const l = parseLine(raw);
     if (!l) continue;
@@ -103,6 +104,7 @@ export function readRun(text: string): RunLog {
     else if (l.kind === 'mem') {
       r.peak.privMB = Math.max(r.peak.privMB, Number(k.privMB)); r.peak.wsMB = Math.max(r.peak.wsMB, Number(k.wsMB));
       r.peak.virtMB = Math.max(r.peak.virtMB, Number(k.virtMB), Number(k.peakVirtMB));
+      if (k.maxAppMB !== undefined) { r.addr.maxAppMB = Math.max(r.addr.maxAppMB, Number(k.maxAppMB)); r.addr.highMB = Math.max(r.addr.highMB, Number(k.highMB)); r.addr.freeTotalMBmin = Math.min(r.addr.freeTotalMBmin, Number(k.freeTotalMB)); }
       const n = Number(k.step);
       if (k.commitMB !== undefined && n > 0) { // attributed to the step that was running at the sample
         const m = r.stepMem[n] ??= { op: r.steps.find(x => x.n === n)?.op ?? '', commitMB: 0, freeMaxMBmin: Infinity, privMB: 0 };
@@ -142,6 +144,7 @@ export function validateJob(j: Job): string[] {
   if (!Array.isArray(j?.runs) || !j.runs.length) return [...e, 'runs: at least one'];
   j.runs.forEach((run, ri) => {
     if (!Array.isArray(run.steps) || !run.steps.length) return e.push(`run ${ri + 1}: no steps`);
+    if (run.before !== undefined && (!Array.isArray(run.before) || !run.before.length || run.before.some(x => typeof x !== 'string'))) e.push(`run ${ri + 1}: before must be a command as a list of strings`);
     run.steps.forEach((s, si) => {
       const where = `run ${ri + 1} step ${si + 1}`;
       if (!(s.op in OPS)) return e.push(`${where}: unknown op "${s.op}"`);
@@ -203,12 +206,15 @@ export function memVerdict(peakCommitMB: number, minFreeMaxMB: number, oom: bool
   if (oom || peakCommitMB > 3584) return 'FAIL';
   return peakCommitMB >= 3072 || minFreeMaxMB < 256 ? 'WARN' : 'PASS';
 }
-export function memSummary(runs: { stepMem: RunLog['stepMem']; exceptions: string[]; dialogs: { text: string }[] }[]) {
+export function memSummary(runs: { stepMem: RunLog['stepMem']; addr?: RunLog['addr']; exceptions: string[]; dialogs: { text: string }[] }[]) {
   const per = runs.flatMap((r, i) => Object.entries(r.stepMem).map(([n, m]) => ({ run: i + 1, step: Number(n), ...m })));
   const peakCommitMB = Math.max(0, ...per.map(m => m.commitMB)), minFreeMaxMB = Math.min(Infinity, ...per.map(m => m.freeMaxMBmin));
   const oom = runs.some(r => [...r.exceptions, ...r.dialogs.map(d => d.text)].some(x => /out of memory|OutOfMemory/i.test(x)));
   const worst = per.reduce((a, m) => (m.commitMB > (a?.commitMB ?? -1) ? m : a), undefined as (typeof per)[number] | undefined);
-  return { verdict: memVerdict(peakCommitMB, minFreeMaxMB, oom), peakCommitMB, minFreeMaxMB, oom, fixFirst: worst ? `run ${worst.run} step ${worst.step} (${worst.op})` : null, perStep: per };
+  const ad = runs.map(r => r.addr).filter((x): x is RunLog['addr'] => !!x && x.maxAppMB > 0), maxAppMB = Math.max(0, ...ad.map(x => x.maxAppMB)), highMB = Math.max(0, ...ad.map(x => x.highMB)), minFreeTotalMB = ad.length ? Math.min(...ad.map(x => x.freeTotalMBmin)) : null;
+  // Large Address Aware is in effect when the process may use addresses above 2 GB (a 4 GB range on a 64-bit Windows)
+  const laa = maxAppMB ? (maxAppMB > 2048 ? 'LAA in effect (user range ' + maxAppMB + ' MB)' : 'NOT Large Address Aware (user range ' + maxAppMB + ' MB)') : 'unknown';
+  return { verdict: memVerdict(peakCommitMB, minFreeMaxMB, oom), peakCommitMB, minFreeMaxMB, minFreeTotalMB, highMB, maxAppMB, laa, oom, fixFirst: worst ? `run ${worst.run} step ${worst.step} (${worst.op})` : null, perStep: per };
 }
 
 export function judge(job: Job, runs: (RunLog & { stopped: string; processExit: number | null; b7Log?: string; b7Fail?: string })[], files: { path: string; bytes: number | null; minBytes?: number }[]): { verdict: 'PASS' | 'FAIL' | 'VOID'; why: string[] } {
@@ -356,13 +362,15 @@ async function main(): Promise<void> {
   const errors = validateJob(job);
   if (errors.length) voided(`job ${file}: ${errors.join('; ')}`);
   const out = join(ROOT, 'probe-out', 'caw', `${job.id}-${stamp()}`);
-  const vars: Record<string, string> = { out, caw: COPY, modernization: process.env.TS3_MODERNIZATION ?? join(ROOT, '..', 'sims-3-modernization') };
+  const vars: Record<string, string> = { out, caw: COPY, modernization: process.env.TS3_MODERNIZATION ?? join(ROOT, '..', 'sims-3-modernization'), atlas: ROOT };
+  vars.carry ??= join(vars.modernization, 'game-copy', 'worlds', 'stitched');
   argv.forEach((a, i) => { const m = argv[i - 1] === '--var' && /^(\w+)=(.*)$/.exec(a); if (m) vars[m[1]] = m[2]; });
   try { for (const run of job.runs) run.steps = run.steps.flatMap(s => s.op === 'lots' ? lotsFromCsv(readFileSync(expand(s.csv, vars), 'utf8'), s) : [s]); }
   catch (e) { voided(`lots step: ${(e as Error).message}`); }
   if (argv.includes('--dry-run')) {
     job.runs.forEach((run, i) => console.log(`run ${i + 1}${job.interactive ? ' (interactive: CAW stays open for the creator)' : ''}:\n${stepsTsv(run.steps, vars, job.interactive).replace(/\t/g, '  ')}`));
     const missing = (job.copyFiles ?? []).map(f => expand(f, vars)).filter(f => !existsSync(f));
+    job.runs.forEach((run, i) => { if (run.before) console.log(`run ${i + 1} first runs: ${run.before.map(x => expand(x, vars)).join(' ')}`); });
     console.log(`dry run: job ok, copy: ${copyProblem() || 'ok'}${job.b7 ? `, b7 ${JSON.stringify(job.b7)}${job.playerPath ? ' on the player path (copy to <out>\\caw-player, DLL beside CAW.exe as winmm.dll)' : ''}: DLL ${existsSync(B7_DLL) ? 'built' : 'NOT BUILT (node tools/caw/caw-b7.ts build)'}` : ''}${job.copyFiles ? `, copyFiles: ${missing.length ? `MISSING ${missing.join(', ')}` : 'all present'}` : ''}`);
     return;
   }
@@ -403,6 +411,8 @@ async function main(): Promise<void> {
   console.log(`job ${job.id}: ${job.runs.length} CAW start(s), output ${out}`);
   const runs = [];
   for (let i = 0; i < job.runs.length; i++) {
+    const pre = job.runs[i].before?.map(x => expand(x, vars));
+    if (pre) { console.log(`  before run ${i + 1}: ${pre.join(' ')}`); try { execFileSync(pre[0], pre.slice(1), { stdio: 'inherit', timeout: 1800000 }); } catch (e) { console.log(`  before run ${i + 1} failed: ${(e as Error).message}`); break; } }
     const r = await runOnce(job, i, out, vars, game.dir, locale);
     runs.push(r);
     console.log(`  run ${i + 1}: ${r.seconds} s, ready ${r.readyMs ?? '-'} ms, peak private ${r.peak.privMB} MB, peak address space ${r.peak.virtMB} MB, dialogs ${r.dialogs.length}${r.gameSeen ? ', the game ran beside it' : ''}${r.closeHelped ? `, exit needed the pipe-listener cancel (${r.closeHelped}x)` : ''}${r.stopped ? `, stopped: ${r.stopped}` : ''}`);
@@ -423,7 +433,7 @@ async function main(): Promise<void> {
   if (gameUserDirChanged.length) console.log(`  WARN: the game's user folder changed during the job: ${gameUserDirChanged.join(', ')}`);
   for (const r of runs) for (const d of r.dumps) console.log(`  dump: ${d}`);
   for (const w of v.why) console.log(`  ${w}`);
-  if (job.memVerdict) { const m = memSummary(runs); console.log(`MEM ${m.verdict}: peak committed ${m.peakCommitMB} MB, min largest free block ${m.minFreeMaxMB} MB${m.oom ? ", out of memory" : ""}${m.verdict === "PASS" ? "" : `, fix first: ${m.fixFirst}`}`); }
+  if (job.memVerdict) { const m = memSummary(runs); console.log(`MEM ${m.verdict}: peak committed ${m.peakCommitMB} MB, min largest free block ${m.minFreeMaxMB} MB, min total free ${m.minFreeTotalMB} MB, highest address in use ${m.highMB} MB, ${m.laa}${m.oom ? ", out of memory" : ""}${m.verdict === "PASS" ? "" : `, fix first: ${m.fixFirst}`}`); }
   console.log(`${v.verdict}: ${job.id} (${join(out, 'result.json')})`);
   process.exit(v.verdict === 'PASS' ? 0 : v.verdict === 'FAIL' ? 1 : 2);
 }
@@ -433,6 +443,8 @@ function selfCheck(): void {
   const t = (name: string, ok: boolean) => { if (!ok) { fails++; console.log(`FAIL ${name}`); } };
   t('memVerdict', memVerdict(2900, 300, false) === 'PASS' && memVerdict(2900, 200, false) === 'WARN' && memVerdict(3100, 900, false) === 'WARN' && memVerdict(3584, 900, false) === 'WARN' && memVerdict(3585, 900, false) === 'FAIL' && memVerdict(1000, 900, true) === 'FAIL');
   const mm = readRun(['2026-11-27T21:50:20.000 host start version=1', '2026-11-27T21:50:21.000 step begin n=2 op=save', '2026-11-27T21:50:22.000 mem sample privMB=800 virtMB=1500 peakVirtMB=1500 wsMB=700 commitMB=1400 reserveMB=90 freeMaxMB=400 step=2', '2026-11-27T21:50:23.000 mem sample privMB=828 virtMB=1500 peakVirtMB=1500 wsMB=700 commitMB=1450 reserveMB=90 freeMaxMB=380 step=2'].join('\n'));
+  const ad = readRun(['2026-11-27T21:50:20.000 host start version=1', '2026-11-27T21:50:22.000 mem sample privMB=800 virtMB=1500 peakVirtMB=1500 wsMB=700 commitMB=1400 reserveMB=90 freeMaxMB=400 freeTotalMB=2300 highMB=3100 maxAppMB=4095 step=0', '2026-11-27T21:50:23.000 mem sample privMB=800 virtMB=1500 peakVirtMB=1500 wsMB=700 commitMB=1400 reserveMB=90 freeMaxMB=400 freeTotalMB=2100 highMB=3300 maxAppMB=4095 step=0'].join(String.fromCharCode(10)));
+  t('addrSpace', memSummary([ad]).laa.startsWith('LAA in effect') && memSummary([ad]).highMB === 3300 && memSummary([ad]).minFreeTotalMB === 2100 && memSummary([mm]).laa === 'unknown');
   t('stepMem', mm.stepMem[2].commitMB === 1450 && mm.stepMem[2].freeMaxMBmin === 380 && mm.stepMem[2].op === 'save' && memSummary([mm]).verdict === 'PASS');
   // REAL_LINES
   const real = [

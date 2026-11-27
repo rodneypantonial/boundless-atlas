@@ -1,0 +1,32 @@
+{
+  "id": "stitched-4096-wholelots",
+  "note": "docs/063 §8, Q-063-1: the stitched 4096 m terrain saved with no lots (run 1), then tools/world-lots-inject.ts puts the 461 whole lots the stitcher carried (world-stitch.ts step 8: source lot ids, imposters and objects, moved by the quadrant offset and sea lift, routing 0x046A7235 dropped) into the save as Lots/*.lot, then run 2 opens it, sets sea 29, rebuilds routing and saves. The offline check afterwards: the save holds 0x046A7235 again for the moved lots. memVerdict: peak committed, largest free block, total free, highest address in use, Large Address Aware verdict. ${carry} = the stitcher output folder (default game-copy/worlds/stitched; this job: --var carry=<modernization>/game-copy/worlds/stitched-whole). Needs a quiet machine.",
+  "readyTimeoutS": 300,
+  "timeoutMin": 180,
+  "runs": [
+    {
+      "steps": [
+        { "op": "new", "image": "${carry}/stitched-4096.png", "heightScale": 300, "timeoutS": 1800 },
+        { "op": "info", "expect": { "sizeX": 4096, "sizeZ": 4096, "lots": 0 } },
+        { "op": "layer" },
+        { "op": "save", "path": "${out}/Stitched4096W.world", "timeoutS": 1800 },
+        { "op": "close" }
+      ]
+    },
+    {
+      "before": ["node", "${atlas}/tools/world-lots-inject.ts", "${out}/Stitched4096W.world", "${carry}"],
+      "steps": [
+        { "op": "open", "path": "${out}/Stitched4096W.world", "timeoutS": 1800 },
+        { "op": "info", "expect": { "sizeX": 4096, "sizeZ": 4096 } },
+        { "op": "sea", "level": 29, "timeoutS": 1200, "expect": { "seaLevel": 29 } },
+        { "op": "routing", "timeoutS": 5400 },
+        { "op": "save", "timeoutS": 1800 },
+        { "op": "info" },
+        { "op": "close" }
+      ]
+    }
+  ],
+  "expect": { "files": [ { "path": "${out}/Stitched4096W.world", "minBytes": 1000000 } ] },
+  "memVerdict": true,
+  "closeTimeoutS": 60
+}

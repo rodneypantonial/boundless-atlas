@@ -32,7 +32,7 @@ import { join, basename } from 'node:path';
 import { parseArgs } from 'node:util';
 import { deflateSync, inflateSync, crc32 } from 'node:zlib';
 import { createHash } from 'node:crypto';
-import { LAYER_TYPES, T_OBJLIST, T_REFS, shiftObjectList, synthObjectList, parseObjectList } from './world-objects.ts';
+import { LAYER_TYPES, T_OBJLIST, T_REFS, LOT_LOCAL_TYPES, T_LOTROUTING, T_LOTPOINTS, shiftObjectList, synthObjectList, parseObjectList, translateLot, type LotRes } from './world-objects.ts';
 
 const T_LAYER = 0x90624c1b, T_HEIGHT = 0x2ad195f2, T_LOT = 0xd063545b;
 const T_BOUNDS2 = 0x06ce4804, T_BLEND = 0x3d8632d0, T_MASK = 0x05da8af6, T_WTXT = 0x9063660d, T_ROAD = 0x9063660e;
@@ -42,7 +42,8 @@ const T_CELL = 0x033b2b66, T_CELL2 = 0xae39399f, T_LAYERHDR = 0x03d86ea4, T_LAYE
 const T_IMPMODEL = 0x01661233, T_IMPIMAGE = 0x00b2d882;
 export const IMPOSTER_KEYS: [number, number][] = [[T_IMPMODEL, 0x00b0c507], [T_IMPMODEL, 0x001da7e9], [T_IMPMODEL, 0x001064ca],
   [T_IMPIMAGE, 0x00b0c507], [T_IMPIMAGE, 0x007e7555], [T_IMPIMAGE, 0x001da7e9], [T_IMPIMAGE, 0x00bc1e4c], [T_IMPIMAGE, 0x00bc1e54]];
-const STEP2_TYPES = [T_BOUNDS2, T_BLEND, T_MASK, T_WTXT, T_ROAD, T_CELL, T_CELL2, T_LAYERHDR, T_LAYEROBJ, T_OBJLIST, T_REFS, T_IMPMODEL, T_IMPIMAGE];
+const LOT_STEP = new Set<number>([T_LOT, T_OBJLIST, T_LOTROUTING, T_LOTPOINTS, ...LOT_LOCAL_TYPES]); // every type of a whole lot (step 8)
+const STEP2_TYPES = [...new Set([T_BOUNDS2, T_BLEND, T_MASK, T_WTXT, T_ROAD, T_CELL, T_CELL2, T_LAYERHDR, T_LAYEROBJ, T_OBJLIST, T_REFS, T_IMPMODEL, T_IMPIMAGE, ...LOT_LOCAL_TYPES, T_LOTROUTING, T_LOTPOINTS])];
 const hex = (n: number | bigint, w = 8) => '0x' + n.toString(16).toUpperCase().padStart(w, '0');
 const PART_RE = /<PackagedFile>[\s\S]*?<Length>(\d+)<\/Length>\s*<Offset>(\d+)<\/Offset>[\s\S]*?<\/PackagedFile>/g;
 
@@ -263,7 +264,7 @@ export function stitch(worlds: World[], sea: number[], layout: number[] | undefi
   }
   // x / z are the lot's corner (lotPoints); a lot is dropped when the blend moved the terrain under it
   const rows = ['world,quadrant,name,x,y,z,rotation,size_x,size_z,status,id'];
-  const counts = { keep: 0, seam: 0, high: 0 }, q = S + 1;
+  const counts = { keep: 0, seam: 0, high: 0 }, q = S + 1, keepIds = new Set<bigint>();
   QUADS.forEach(([c, r], slot) => {
     const w = worlds[layout![slot]], sh = shifts[layout![slot]];
     for (const l of w.lots) {
@@ -273,6 +274,7 @@ export function stitch(worlds: World[], sea: number[], layout: number[] | undefi
         return Math.abs(h[(lz + r * S) * n + lx + c * S] - (w.h[lz * q + lx] + sh)) > 0.05;
       });
       const status = changed ? 'drop-seam' : moved.y > maxHeight ? 'drop-high' : 'keep';
+      if (status === 'keep' && l.id !== undefined) keepIds.add(l.id);
       counts[status === 'keep' ? 'keep' : status === 'drop-seam' ? 'seam' : 'high']++;
       rows.push([w.name, `${c}-${r}`, l.name, moved.x.toFixed(2), moved.y.toFixed(2), moved.z.toFixed(2), l.rot.toFixed(4), l.sx, l.sz, status, l.id === undefined ? '' : hex(l.id, 16)].map(v => `"${String(v).replace(/"/g, '""')}"`).join(','));
     }
@@ -292,7 +294,7 @@ export function stitch(worlds: World[], sea: number[], layout: number[] | undefi
     `lots: keep ${counts.keep}, dropped because the blend moved their terrain ${counts.seam}, dropped above max height ${counts.high}`,
     `layouts ranked (mean seam mismatch, m): ${ranked.slice(0, 5).map(r => `${r.layout.join('')}=${r.score.toFixed(2)}`).join(' ')} ... worst ${ranked[23].score.toFixed(2)}`,
   ];
-  return { png: png16(px, side, side), px, side, lotsCsv: rows.join('\n') + '\n', report, layout, counts, h, n };
+  return { png: png16(px, side, side), px, side, lotsCsv: rows.join('\n') + '\n', report, layout, counts, h, n, keep: keepIds };
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -560,7 +562,7 @@ export function parseLayerObjects(b: Buffer): { id: bigint; name: string }[] {
 
 const csv = (rows: (string | number)[][]) => rows.map(r => r.map(v => `"${String(v).replace(/"/g, '""')}"`).join(',')).join('\n') + '\n';
 // Step 2 on four loaded worlds in a given layout. Each item is tried on its own; a failure is reported as blocked.
-export function carry(worlds: World[], layout: number[], shifts: number[] = [0, 0, 0, 0]): { files: Record<string, Buffer | string>; report: string[] } {
+export function carry(worlds: World[], layout: number[], shifts: number[] = [0, 0, 0, 0], keep?: Set<bigint>): { files: Record<string, Buffer | string>; report: string[] } {
   const S = worlds[0].size, files: Record<string, Buffer | string> = {}, report: string[] = [];
   const order = layout.map((wi, slot) => ({ w: worlds[wi], c: QUADS[slot][0], r: QUADS[slot][1] })); // worlds in slot order
   const one = (w: World, type: number) => { const r = w.res.filter(x => x.type === type); if (r.length !== 1) throw new Error(`${w.name}: ${r.length} resources of type ${hex(type)}`); return r[0].body; };
@@ -658,6 +660,24 @@ export function carry(worlds: World[], layout: number[], shifts: number[] = [0, 
       }
     }
     report.push(`7 imposters: ${keys} keys for ${lots} lots (instance = lot id), lot model present for ${withModel}; keys a later world repeats, skipped: ${clash}`);
+  });
+  // Whole lots (docs/063 §8): every lot-local resource of a kept lot moves with translateLot (quadrant offset, sea lift); the
+  // lot id and imposters stay, routing 0x046A7235 is dropped (the loader accepts it missing, V-063-6; CAW rebuilds it).
+  // keep undefined: every lot with an id. A type outside the lot-local list is not read, so it is not carried.
+  step('8 lots whole', () => {
+    let lots = 0, resN = 0, objs = 0, routing = 0, skipped = 0;
+    for (const { w, c, r } of order) {
+      const dy = shifts[worlds.indexOf(w)] ?? 0, by = new Map<bigint, LotRes[]>();
+      for (const x of w.res) if (LOT_STEP.has(x.type)) { const a = by.get(x.instance) ?? []; a.push({ type: x.type, group: x.group, instance: x.instance, data: x.body }); by.set(x.instance, a); }
+      for (const l of w.lots) {
+        const rs = l.id === undefined || (keep && !keep.has(l.id)) ? [] : by.get(l.id) ?? [];
+        if (!rs.some(x => x.type === T_LOT)) { skipped++; continue; }
+        const t = translateLot(rs, c * S, dy, r * S);
+        for (const x of t.res) files[`res/${hex(x.type).slice(2)}-${hex(x.group).slice(2)}-${hex(x.instance, 16).slice(2)}.bin`] = x.data;
+        lots++; resN += t.res.length; routing += t.dropped.length; objs += t.objects?.moved ?? 0;
+      }
+    }
+    report.push(`8 lots whole: ${lots} lots, ${resN} resources moved (quadrant offset + sea lift), ${objs} placed roots moved, ${routing} lot routing dropped, lots not carried (blend dropped them or no lot record): ${skipped}`);
   });
   report.push('routing: not merged; Create a World rebuilds it');
   return { files, report };
@@ -893,6 +913,14 @@ function selfCheck() {
   const objFiles = Object.keys(cr.files).filter(k => k.startsWith('res/4D1A5589-')), refFiles = Object.keys(cr.files).filter(k => k.startsWith('res/05ED1226-'));
   assert.deepEqual([objFiles.length, refFiles.length, objFiles[0]], [4, 4, 'res/4D1A5589-00000000-0000000000000032.bin']);
   assert.deepEqual(objFiles.map(k => parseObjectList(cr.files[k] as Buffer).recs.map(x => [x.pos[0], x.pos[2]])), [[[10, 20], [0, 1]], [[266, 20], [0, 1]], [[10, 276], [0, 1]], [[266, 276], [0, 1]]]);
+  // whole lots (step 8): lot 101 of w1 (slot x 1) gets its record, one lot-local image and routing; routing is dropped, the corner moves by the quadrant and the sea lift, the id stays
+  { const lotRec = Buffer.alloc(70); lotRec.writeUInt16LE(45, 0); lotRec.writeFloatLE(20, 38); lotRec.writeFloatLE(5, 42); lotRec.writeFloatLE(20, 46);
+    const cws8 = cws.map((w, i) => i !== 1 ? w : { ...w, res: [...w.res, { type: T_LOT, group: 0, instance: 101n, body: lotRec }, { type: 0x00b2d882, group: 7, instance: 101n, body: Buffer.from('img') }, { type: T_LOTROUTING, group: 0, instance: 101n, body: Buffer.from('route') }] });
+    const w8 = carry(cws8, id4, [0, 2.5, 0, 0], new Set([101n])), r8 = w8.report.join('\n'), lf = w8.files['res/D063545B-00000000-0000000000000065.bin'] as Buffer;
+    assert.ok(r8.includes('8 lots whole: 1 lots, 4 resources moved (quadrant offset + sea lift), 0 placed roots moved, 1 lot routing dropped'), r8);
+    assert.deepEqual([lf.readFloatLE(38), lf.readFloatLE(42), lf.readFloatLE(46)], [276, 7.5, 20]);
+    assert.ok(w8.files['res/00B2D882-00000007-0000000000000065.bin'] && !Object.keys(w8.files).some(k => k.startsWith('res/046A7235-')));
+    assert.ok(carry(cws8, id4, [0, 2.5, 0, 0], new Set()).report.join('\n').includes('8 lots whole: 0 lots')); }
   const raised = carry(cws, id4, [0, 2.5, 0, 0]); assert.equal(parseObjectList(raised.files[Object.keys(raised.files).filter(k => k.startsWith('res/4D1A5589-'))[1]] as Buffer).recs[0].pos[1], 7.5, 'sea shift lifts the roots');
   assert.equal((cr.files[refFiles[1]] as Buffer).toString(), 'refs1', 'key table carried as stored');
   cws[2] = cw(0);
@@ -932,7 +960,7 @@ async function main() {
   put('report.txt', r.report.join('\n') + '\n');
   console.log(r.report.join('\n'));
   if (o['no-carry']) return;
-  const c = carry(worlds, r.layout, seaShifts(sea));
+  const c = carry(worlds, r.layout, seaShifts(sea), r.keep);
   for (const [name, data] of Object.entries(c.files)) put(name, data);
   put('carry-report.txt', c.report.join('\n') + '\n');
   console.log(c.report.join('\n'));
