@@ -55,12 +55,19 @@ it; **[community]** = player or modder report. Claims V-049-n / I-049-n (§12); 
 - **Memory** (§9): at the docs/039 content budget middle (~690 MB) five windows fit as 2048 + 4 x 1024 only at the
   low-to-middle end of the rates; at the high end the controller drops secondaries to 512. At the floor's high
   end (budget ~260 MB) one or two windows fit. The floor is the deciding number and it is unmeasured.
+- **Sim-only tier (Rodney 2026-11-27, §2.5):** only the camera window gets full detail; every other location keeps
+  only what the simulation reads (kept lots, objects, footprints, routing, Sims, script state) at about 3-10 MB at
+  rest (+5-12 MB on a trip) instead of 36-89 MB. Eight locations (one full) fit the middle budget at 193-510 MB; the
+  cap of 5 can rise to about 8-10 (Rodney's call), bound by slot area during trips, the live-set and go-live
+  budget, and the Mono heap high-water. A camera jump to a sim-only location waits about 0.5-2 s under a fade
+  (up to ~10 s near dense lots).
 - **Confidence: medium** for the whole (was medium-low); medium for the slot geometry and tiers, medium-high for
   render isolation (scene, effects, fog, rays) and the tree step (verified sites, game check pending), medium for
   leakage (picks and quotas census verified; one random stream for all slots makes household results vanilla in
   distribution, not draw for draw, G-580). HS-MW-1 (the 8192 floor) and HS-MW-2 (R-9) remain the deciding stops.
-  **Packages** (§11): MW-1..MW-10, **58-88 h** plus 14-16 game jobs, after the dependencies; MW-10 alone 22-26 h
-  and 5-6 jobs.
+  **Packages** (§11): MW-1..MW-11, **64-98 h** plus 16-19 game jobs, after the dependencies; MW-10 alone 22-26 h
+  and 5-6 jobs; MW-11 (sim-only tier) 6-10 h and 2-3 jobs, confidence medium-low on its memory numbers (render
+  residue unmeasured, G-581).
 
 ## 1. Facts this design rests on
 
@@ -163,6 +170,95 @@ starts); keep secondaries at 1024 whenever memory allows and use 512 only under 
 
 **Decided (Rodney 2026-11-27, G-568 closed):** the 512 m tier is used **only under memory pressure**; secondaries
 run at 1024 m normally. In the pressure case the trip-start grow wait is accepted.
+
+### 2.5 Sim-only tier for every non-camera location (Rodney 2026-11-27)
+
+**Rule:** only the window the camera is on gets full detail; every other household location drops to a
+low-detail **sim-only** tier. It keeps everything the simulation reads and drops render-only data. The 512 / 1024 /
+2048 tiers of §2.3 then apply to the camera window only (and to a location the controller is upgrading).
+
+**What a sim-only location keeps** [design; household rule below]:
+
+| Kept | Reach | Why |
+|---|---|---|
+| Lots the household Sims are on, lots within EA's local autonomy reach of them (15 / 20 m, fact 17), and the lots of a planned trip's route corridor (128 m wide, in leg order, §4.3) | lot atoms | everything those Sims and the NPCs on those lots touch |
+| Objects of those lots with their script state, footprints, slots, per-lot routing data, portals | same | sim reads them |
+| Household Sims (always live) and NPC Sims on the kept lots (live) | same | vanilla interactions |
+| Routing tiles, world-lot footprints and road network within 350 m of the household lots | 1-4 tiles of 512 m | EA's visitor and service spawn search reaches 346 m on footpaths (§3.5); arriving NPCs must route on EA's graph |
+| Terrain heights and terrain collision cells under the kept tiles | cells | routing's vertical ray and placement read them (s3 docs/33) |
+
+**What it drops:** scene models of its objects and Sims, terrain render meshes, imposters and stand-ins, effect
+render models, and the outer content ring (no D2/D3 content beyond the kept lots). NPCs beyond the kept lots are far
+machines (s3 docs/355), so `R_live` in a sim-only slot is the kept-lot set plus one 64 m square, not the 300-450 m of
+the camera window; an NPC going live there does so out of every frustum.
+
+**How the drop works with EA's own mechanics** [verified s3 48 unless tagged]: EA already takes the objects of an
+inactive lot out of the scene (`Lot::SetActive 0xAC20E0` -> `Lot_AddLotObjectsToScene 0xAC1130` / remove `0xAB4C00`,
+per object `Lot_UpdateObjectSceneNode 0xABFAC0`); the lot scoring I-patch (G-570) keeps every lot of a non-camera slot
+inactive, which is exactly the vanilla state of a lot far from the camera. What EA does not drop by itself: Sims'
+scene models (Sims draw to 1000 m), world-lot objects, terrain cell render meshes, effects. For those: skip the
+object scene setup (`0x949EA0`, model create message `0xF33E398B`) for objects of a sim-only slot and replay it on
+upgrade; take terrain cell meshes of the slot out through the cell loader (`0xC2DC70`) [inferred]; the imposter veto
+`0xAD9F80`. The G-561 cull hook makes anything left over invisible anyway, so a missed drop costs memory, never
+correctness. How much in-process memory a dropped scene model really frees on the bridge baseline (textures and
+vertex buffers already live in the 64-bit process, docs/039 §2.1) is unmeasured (G-581).
+
+**Household rule: what EA's simulation reads from render-side data** (each must stay or answer as vanilla):
+
+| Sim-side reader | Render-side input | Handling | Tag |
+|---|---|---|---|
+| Physics body build `0x94E120` | the model's bounds | keep the model resource's bounds (header) for every kept object; drop meshes and textures only | verified reader (docs/041); bounds source per object inferred, G-582 |
+| Agent on-screen byte (`0x954240`: 3 x model bounds radius vs camera frustum) and `IC_World_IsObjectOnScreen` | model bounds, camera | answers off screen through the slot test (§3.4); off screen is the vanilla state of any Sim the camera does not see | verified (s3 docs/143, §3.4) |
+| Animation: clip playback, clip events (`TrackManager_OnEventSwitch 0x583AB0`), rig root | rig and clips | keep rig and clips; only the drawn pose (`0x9420E0`, main thread) goes, and EA already skips it for actors that fail its visibility test (`0x93F920` / `0x93EAF0`) | verified (s3 docs/22, 35) |
+| Routing, placement, slots | footprints, slots, terrain collision | kept (object data, not render) | verified (s3 docs/33, 89) |
+| Lot active state (camera lot scoring) | render-side activation | inactive is vanilla for an off-camera lot; sim readers of the scoring active flag not read | inferred, G-582 |
+| Visual effects | `Swarm_*` ICs by object id; `HasEffectStarted`, registered callbacks | keep every effect object (script holds it); keep the Swarm instance of effects with a callback or a started check, or prove that they answer without a render model | inferred, G-583 |
+| Audio, imposters, fog, stand-ins | - | not read by the sim | verified (§3.2, §3.4) |
+
+With the kept list, a sim-only location is the vanilla "far from the camera" state applied to a whole location, so
+household and selected Sims get vanilla results inside it (with the distribution caveat of G-580).
+
+**Memory per sim-only location** [inferred from fact 20 rates; D3 46-103 MB/km² taken as an upper bound because it
+includes render residue]: at rest, kept lots about 0.04 km² (the home lot plus its 64 m neighbours) 2-4 MB, routing
+tiles 0.2-0.8 MB, household Sims 0.3-0.6 MB each, live NPCs on the kept lots 0-5 MB: **3-10 MB**. During a trip the
+corridor adds about 0.1 km² for a p90 trip (700-900 m x 128 m): **+5-12 MB**, transient. A 1024 m secondary was
+36-89 MB, a 512 m one 12-29 MB (§9).
+
+**How many locations fit** (Rodney's example: a household split over 8 lots, one at full detail):
+
+| Locations | Content MB (camera 2048 + sim-only) | Budget B (8192: 262 / ~690 / 1,112) | Slot cells (camera 81 + 9-16 each, trips stretch) |
+|---|---|---|---|
+| 5 | 172-440 + 4 x 3-10 = 184-480 | fits the middle; at 262 only at low rates | 117-145 |
+| 8 | 172-440 + 7 x 3-10 = 193-510; three on trips +15-36 | fits the middle; at 262 the camera window drops to 1536 | 144-193 |
+| 12 | 172-440 + 11 x 3-10 = 205-550 | middle yes; 262 no | 180-257 (at the 256-cell limit) |
+
+**Can the cap of 5 rise? Yes, to about 8-10** (the number is Rodney's call, G-584). What binds, in order:
+1. **Slot area** when several sim-only slots stretch for trips at once: a 900 m trip stretches a slot to about 4 x 6
+   cells; 8 locations with three trips use about 170-200 of 256 cells; 12 do not fit with trips [inferred].
+2. **Sim-thread cost of the live sets and far-Sim churn:** each location runs EA's full simulation for its household
+   and the NPCs on its kept lots, and has its own near / far boundary; go-live ops (s3 `GoLiveOpsPerFrame`) are one
+   shared budget. The total live set of 8 small locations stays below a vanilla town's, so ms/s stays in vanilla's
+   range; churn grows with the number of boundaries [inferred, counters `mwGoLiveWaitMs` per slot].
+3. **Mono (Boehm) heap high-water:** grows in 32 MB steps and is never returned (fact 8); page-in / out churn of
+   corridors raises it over a session [inferred; G-572 stress run covers it].
+4. **Camera-jump wait** (below) gets longer for locations with dense surroundings.
+5. Not binding: the routing chunk cap (u16 chunk ids cover the whole 8192 m world, 65,536 chunks; Q uses 16,384)
+   [verified 037 HS-2 via fact 3]; the 6th-split policy moves to the cap + 1 location.
+
+**Camera jump to a sim-only location (upgrade in stages, docs/050).** Stage 1, under a short fade: lots of the slot
+made reachable for the lot scoring, Sims' and world-lot objects' scene setup replayed, terrain meshes of the inner
+cells, and the content within about 300 m of the camera target paged in in hurry mode (0.28 km², 10-21 lots;
+ordinary lots 20-80 ms each on the sim thread, dense 95-455 ms, fact 19): **about 0.5-2 s typical, up to ~10 s
+around dense lots** [inferred]. Stage 2, behind fog with no wait: the rest of the 2048 m tier, stand-ins and imposters
+at the loader A budget, 0.5-3 min. The jump is a click, so docs/050's movement prediction does not cover it;
+mitigations: keep the last camera location at full detail for the dwell of §2.3 (jump back = 0 s), and pre-upgrade
+one likely next location (a Sim with a pending notification or a queued far interaction) when the budget allows.
+Texture and model uploads on the bridge side are Apex's and not in these numbers.
+
+**Package MW-11** (sim-only tier): scene setup skip and replay per slot, Sim and world-lot object handling, terrain
+mesh drop, `R_live` per sim-only slot, effect keep rule, upgrade stages on the docs/050 queue, counters
+(`mwSimOnlyMB`, `mwJumpWaitMs`, `mwGoLiveWaitMs`): **6-10 h, 2-3 game jobs** (memory per sim-only slot; camera
+jump wait; an 8-location household on a generated world).
 
 ## 3. Slot layout
 
@@ -644,6 +740,7 @@ slots, secondaries lose their imposter line. Instantiated household Sims add 0.3
 | 3 | 2048 + 2 x 1024 | 244-618 | middle: yes |
 | 4 | 2048 + 3 x 1024 | 280-707 | middle: at the high end, secondaries drop to 512 |
 | 5 | 2048 + 4 x 1024 | 316-796 | middle: low-to-middle rates only; else 2048 + 4 x 512 = 220-556 |
+| 5 / 8 | **sim-only tier** (§2.5): 2048 + 4 / 7 sim-only | 184-480 / 193-510 | middle: yes; low (262): low rates only, the camera window drops to 1536 |
 
 At the floor's low end (B 1,112 MB) all five fit at 1024 with room for one 2048 secondary. At its high end (B 262 MB)
 one camera window at 2048 plus pockets is the honest capacity. The floor (G-002, G-560) decides.
@@ -685,7 +782,8 @@ realistic big-world judgments). All after HS-MW-1 and HS-MW-2 clear, except the 
 | MW-8 | sidecar `slots`, load rebuild, damaged-session rule | 2-4 | 1 |
 | MW-9 | 6th-split policy (after Rodney decides) and counters (`mwSplits`, `mwMerges`, `mwCutVetoed`, `mwGrowWaitMs`, `mw6thSwitch`) | 1-2 | 0 |
 | MW-10 | leakage fixes (§3.5). Picks: `InSameSlot` predicate and slot table 1 h, H1 1.5 h, H2 + H3 1 h, H4 1 h (+ shadow worker), H5 + H6 4.5 h, world-lot review 1.5 h, `CanSeeObject` 0.5 h, counters, self-check, docs 1.5 h (11-14 h). Quotas and existence (G-578): Atlas content index 2 h, Q1-Q6 10 h, counters and docs 1.5 h (13-14 h). Predicate and harness shared | 22-26 | 5-6 |
-| **total** | | **58-88** after MW-0 | **14-16** |
+| MW-11 | sim-only tier (§2.5): scene setup skip and replay, Sims and world-lot objects, terrain mesh drop, `R_live` per slot, effect keep rule, staged upgrade on the docs/050 queue, counters | 6-10 | 2-3 |
+| **total** | | **64-98** after MW-0 | **16-19** |
 
 Order: MW-0 now (static, no build); MW-1 offline; MW-2 after R-9; MW-3/4 in parallel; MW-5; MW-6 and MW-7; MW-8;
 MW-9 when decided. Tests: T-MW1 split and merge with two household groups, every household transform byte-equal to
@@ -737,6 +835,13 @@ T-MW5 save with three locations and reload, sidecar rebuild.
   regional fog markers are walked in `0x6FE890` (map `Scene+0x118C`), default influence 30 / 150 m.
 - V-049-15 All slots share EA's one random stream; venue crowd ratios, hot spots, service pools, demographics and
   "exists in the world" tests count every loaded slot.
+- I-049-11 A sim-only location (kept lots, routing tiles within 350 m, Sims, script state; no scene models,
+  terrain meshes, effects models, imposters) is the vanilla off-camera state of a whole location, so household
+  results inside it equal vanilla, given the kept list of §2.5 (model bounds, rig and clips, footprints, slots,
+  effect objects).
+- I-049-12 A sim-only location costs about 3-10 MB at rest and 5-12 MB more during a trip; eight locations with one
+  at full detail take 193-510 MB of content.
+- I-049-13 A camera jump to a sim-only location waits about 0.5-2 s under a fade (up to ~10 s near dense lots).
 
 ## 13. Gaps (registered in docs/030)
 
@@ -750,7 +855,10 @@ scene cull (G-577); world-wide quotas and "exists in the world" tests (G-578).
 Closed by MW-0 (statically) or by Rodney on 2026-11-27: G-561, G-562, G-563, G-564, G-565, G-568 (decision),
 G-573 (decision), G-575, G-577; G-578 sized (build in MW-10). Narrowed: G-566 (native faded physics only). New:
 G-579 (story progression across slots: EA's in household slots vs the far model), G-580 (one random stream:
-distribution-equal household results, Rodney's call).
+distribution-equal household results, Rodney's call). Sim-only tier (§2.5): G-581 (in-process memory a dropped scene
+model frees on the bridge baseline, and the jump wait, measured), G-582 (model bounds source for physics when no
+scene model exists; sim readers of the lot active flag), G-583 (effect callbacks and `HasEffectStarted` without a
+render model), G-584 (new location cap: 8-10 possible, Rodney's call).
 
 ## 14. Method
 

@@ -595,6 +595,10 @@ Severity: **GAME** = blocks a game run, **SHIP** = blocks a ship, **NICE** = nic
 | G-578 | 049 §3.5 | world-wide quotas (hot spots, `CalculateTotalDesiredNumSims`, venue fill, pool caps) and "exists in the world" tests (dreams, venue types, base camp) count every loaded slot, not the Atlas world | multiWindow | SHIP | per-slot scaling + an Atlas lot table design | 2-4 h | **Sized 2026-11-27 (049 §3.5):** 6 groups, ~45 sites, per-slot counts plus an Atlas content index, 13-14 h + 3 jobs in MW-10.
 | G-579 | 049 §3.5 Q3 | story progression across slots: EA's demographics count loaded slots; run EA's story progression only in household slots with the far model elsewhere, or feed it an Atlas table | multiWindow, seedSims | SHIP | design decision + MW-10 | decision |
 | G-580 | 049 §3.5 | one EA random stream for all slots: household results equal vanilla in distribution, not draw for draw, once another slot draws | multiWindow | SHIP | Rodney's call (accept, or per-slot streams by swapping the generator state on slot context switches, not read) | decision |
+| G-581 | 049 §2.5 | sim-only tier: in-process memory a dropped scene model, terrain mesh and effect model really free on the bridge baseline; camera-jump wait (0.5-2 s inferred) | multiWindow, Apex | GAME | MW-11 jobs with `[MemDiag]` and `mwJumpWaitMs` | 2 game jobs |
+| G-582 | 049 §2.5 | sim-only tier: where `0x94E120` gets model bounds when no scene model is made; sim-side readers of the lot scoring active flag | multiWindow | SHIP | static read | 1 h |
+| G-583 | 049 §2.5 | sim-only tier: do `Swarm` effect callbacks and `HasEffectStarted` answer without a render model | multiWindow | SHIP | static read of the Swarm IC answers + one probe | 1 h |
+| G-584 | 049 §2.5 | location cap with the sim-only tier: 8-10 fit by memory and slot area; new cap | multiWindow | SHIP | Rodney's call | decision |
 
 ## 5. docs/022 kill criteria status (§10)
 
