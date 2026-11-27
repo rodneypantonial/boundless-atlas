@@ -406,3 +406,19 @@ Docs read by `git show` from their newest branch; one capstone pass (`pefile` + 
 copy of TS3W.exe, E8 rel32 caller scan and data-reference scan for the three addresses of V-050-1); grep of the
 local script decompile for V-050-2 / V-050-3. No game, CAW or Apex run. No EA code or decompiled text is copied
 here; addresses and behaviour only.
+
+## 12. Build (branch `feature/predictive-streaming-1127`, 2026-11-27)
+
+Coordinator go 2026-11-27: PS-0, PS-1..PS-6 and PS-8; PS-7 parked until M-2. Every switch off by default
+(`[Stream] Predict=0`); no game run; queues dry-run only.
+
+### 12.1 PS-0: static checks (decompile grep of the local copy, no code copied)
+
+| Gap | Result | Tag |
+|---|---|---|
+| G-648 slot parenting | The script side holds **no** persisted parent: parenting is native object state reached only through internal calls (`ScriptCore.Slots`: `Slots_AttachToSlotImpl`, `Slots_GetParentIdImpl`, `Slots_GetParentSlotImpl`, `Slots_DetachFromParentImpl`). Of 267 `ParentToSlot` uses in the gameplay assemblies none sits in an `OnLoad` body except an effect re-parent (`Fire`), so a slotted child is re-attached by the native create from its stream, not by script init [verified: grep; native storage inferred]. **Closed for this design by construction:** loader A creates in EA's stream order (A1 = the `0xC70320` loop), the predictor never reorders inside a lot, and nothing publishes before A5. Stays open only for "decor later" (§4.4), which would split a stream. | verified (script side), inferred (native) |
+| G-642 interaction targets | `InteractionQueue.InteractionList` (public enumerable), `GetHeadInteraction()`, `Count`; `InteractionInstance.Target` (public, `IGameObject`) and `GameObject.LotCurrent`. All public: the feed needs no reflection. Remaining time of the interactions ahead is not exposed; the feed uses 0 for the head and a fixed 60 s per queued entry ahead [design, M-1 calibrates]. | verified |
+| PS-2 route feed | `RoutingComponent.GetCurrentRouteAction()` (public); a walk or drive is a `FollowRouteAction` with `RouteToBeFollowed` (public `Route`); `Route.GetDestPoint(out Vector3)` and `Route.GetDistanceRemaining()` (public, native). EA's speeds are not exposed as constants: the feed uses walk 1.5 m/s and car 12 m/s [inferred, M-1 calibrates]. | verified (API), inferred (speeds) |
+| PS-3 schedule feed | `SimDescription.Occupation.HoursUntilWork` (public virtual float), `Occupation.CareerLoc.Owner` (the `RabbitHole`, public readonly) -> `LotCurrent`; `SimDescription.CareerManager.School` (public) is an `Occupation` too. | verified |
+| G-645..G-647 atomic steps | not sized: their cost depends on cell, tile and lot content and none of the three is wired into a live path yet (R-9 data half, LR-3 and region shells). Left to M-4; the budget (PS-5) schedules them as atomic steps when they land. | open |
+| G-641 AsyncLoader | not needed by the build: PS-4 warms the world file in the OS file cache from our worker (plain `ReadFile`, no EA call); EA's own reads then hit the cache. The resource prefetch through `0x729E10` stays a later option. | n/a |
