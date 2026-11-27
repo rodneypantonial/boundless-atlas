@@ -293,6 +293,20 @@ static void CfgSource(const wchar_t* const* files, int n, const wchar_t* key, co
   else _snprintf(out, cap, "source %s (value match%s); files: %s", sup, supN > 1 ? ", the later one in load order wins" : "", list);
   out[cap - 1] = 0;
 }
+// The four files 0x58B440 loads, all from one base folder: "%lsDefault.ini" (0xFCC448) and "%ls%ls.ini" (Sims3,
+// 0xFCC404) take its folder argument, and the local folder (registry +0x2C, "%lsDefault.local.ini" 0xFCC41C) is a copy
+// of that folder unless a LocalIni / gameplayscripts option names another (0x58B4AF..0x58B506) [verified in the
+// disassembly]. The base is not the exe's folder: on Steam with every pack it is EP11\Game\Bin (2026-11-27 run, local
+// ini there). So: the local ini's folder; the exe folder only when the registry has no local path [inferred: no
+// LocalIni option on our launch command lines].
+static void CfgFiles(const wchar_t* exeBin, const wchar_t* local, wchar_t (*f)[MAX_PATH]) {
+  wchar_t loc[MAX_PATH] = L"";
+  if (local && local[0] && local[0] != L'?') { wcsncpy(loc, local, MAX_PATH - 1); loc[MAX_PATH - 1] = 0; wchar_t* sl = wcsrchr(loc, L'\\'); if (sl) sl[1] = 0; else loc[0] = 0; }
+  const wchar_t* base = loc[0] ? loc : exeBin;
+  _snwprintf(f[0], MAX_PATH, L"%lsDefault.ini", base); _snwprintf(f[1], MAX_PATH, L"%ls%ls", loc, loc[0] ? L"Default.local.ini" : L"");
+  _snwprintf(f[2], MAX_PATH, L"%lsSims3.ini", base); _snwprintf(f[3], MAX_PATH, L"%ls%ls", loc, loc[0] ? L"Sims3.local.ini" : L"");
+  for (int i = 0; i < 4; i++) f[i][MAX_PATH - 1] = 0;
+}
 static void ConfigProbe() {
   DWORD reg = 0; char why[200]; BYTE code[8] = { 0 };
   const bool codeRead = Readable(kCfgGet, 8);
@@ -310,13 +324,9 @@ static void ConfigProbe() {
   if (r == 1) { DWORD to = kCfgGet + 5 + *(const LONG*)(code + 1); _snprintf(via, sizeof via, "; via a hook (jmp 0x%08lX)", to); via[sizeof via - 1] = 0; }
   Log("config probe: [Config] SceneQuadTree %s; Default.ini key InstalledWorldsSubdirName %s; Sims3.ini key Stroller_MinimumPathLength %s; local ini %ls%s", q, d, s, local, via);
   if (!qFound) Log("config probe: SKIP missing key: the registry has no [Config] SceneQuadTree (EA keeps its default box)");
-  // The four files 0x58B440 loads: install dir (Bin, the exe's folder [inferred]) and the local ini's folder.
-  wchar_t bin[MAX_PATH] = L"", loc[MAX_PATH] = L"", f[4][MAX_PATH];
+  wchar_t bin[MAX_PATH] = L"", f[4][MAX_PATH];
   DWORD n = GetModuleFileNameW(NULL, bin, MAX_PATH); wchar_t* sl = n ? wcsrchr(bin, L'\\') : NULL; if (sl) sl[1] = 0; else bin[0] = 0;
-  if (local[0] != L'?') { wcscpy(loc, local); sl = wcsrchr(loc, L'\\'); if (sl) sl[1] = 0; else loc[0] = 0; }
-  _snwprintf(f[0], MAX_PATH, L"%lsDefault.ini", bin); _snwprintf(f[1], MAX_PATH, L"%ls%ls", loc[0] ? loc : L"", loc[0] ? L"Default.local.ini" : L"");
-  _snwprintf(f[2], MAX_PATH, L"%lsSims3.ini", bin); _snwprintf(f[3], MAX_PATH, L"%ls%ls", loc[0] ? loc : L"", loc[0] ? L"Sims3.local.ini" : L"");
-  for (int i = 0; i < 4; i++) f[i][MAX_PATH - 1] = 0;
+  CfgFiles(bin, local, f);
   const wchar_t* files[4] = { f[0], f[1], f[2], f[3] };
   static char src[2200];
   CfgSource(files, 4, L"SceneQuadTree", qFound && qv[0] ? qv : NULL, src, sizeof src);
@@ -358,6 +368,10 @@ static bool ConfigProbeSelfCheck() {
   ck(strstr(out, "atlas-cp-Default.ini [Config] and ") && strstr(out, "atlas-cp-Sims3.ini [Config]") && strstr(out, "later one in load order wins"), "two files match: both named");
   for (int i = 0; i < 4; i++) DeleteFileW(f[i]);
   out[0] = 0;
+  CfgFiles(L"X\\Game\\Bin\\", L"X\\EP11\\Game\\Bin\\Default.local.ini", f);
+  ck(!wcscmp(f[0], L"X\\EP11\\Game\\Bin\\Default.ini") && !wcscmp(f[2], L"X\\EP11\\Game\\Bin\\Sims3.ini") && !wcscmp(f[3], L"X\\EP11\\Game\\Bin\\Sims3.local.ini"), "files: Default.ini and Sims3.ini from the local ini's folder, not the exe's");
+  CfgFiles(L"X\\Game\\Bin\\", L"?", f);
+  ck(!wcscmp(f[0], L"X\\Game\\Bin\\Default.ini") && !f[1][0], "files: no local path, the exe folder");
   Log("config probe self-check: %s (%d checks, %d failed)", fails ? "FAIL" : "PASS", checks, fails);
   return !fails;
 }
