@@ -41,7 +41,7 @@ Every job logged `scene quadtree: root 2048 x 1024 x 2048 m, depth 6` although B
 
 ## 2. Fix 1: atlas.asi sets the default box itself
 
-`[WorldSize] SceneQuadTreeM=<m>` (2048-65536, 0 = off) and `SceneQuadTreeDepth=<d>` (1-10, 0 = 6 + log2(m / 2048)):
+`[WorldSize] SceneQuadTreeM=<m>` (2048-65536, 0 = off) and `SceneQuadTreeDepth=<d>` (1-10, 0 = 6 + log2(m / 2048) capped at 10, so 32768 and 65536 both get 10):
 install `scene-box` in the patch registry. It points the movss at `0xEC9D23` (8 bytes, `F3 0F 10 05 A8 95 07 01`) at a
 float in atlas.asi and writes the depth immediate at `0xEC9D49` (5 bytes, `BF 06 00 00 00`). `0x10795A8` itself is not
 written: it has a second code reader. Guards: both byte runs as expected, scene manager `[0x11D1860]` still null (the
@@ -52,8 +52,8 @@ tree is built once in app init, so later is too late), values in range; a failed
 - With `[PagedLots] Oop=1` the registry holds installs until world load: the box logs `SKIP scene manager already
   made`. P0 jobs run with Oop=0.
 - Household Sims: not affected; the renderer's culling tree size changes, no Sim behaviour.
-- Self-check (rundll32 `atlas.asi,AtlasSelfCheckSceneBox`, and at install): 10 checks on buffers (off, 4096 -> depth 7,
-  8192 -> 8, explicit depth, 2048 -> 6, ranges, scene manager made, other bytes, second install).
+- Self-check (rundll32 `atlas.asi,AtlasSelfCheckSceneBox`, and at install): 13 checks on buffers (off, 4096 -> depth 7,
+  8192 -> 8, 32768 and 65536 -> 10 (auto depth cap), explicit depth, 2048 -> 6, ranges, scene manager made, other bytes, second install).
 - Read-back: the existing `scene quadtree: root ...` line shows what EA built.
 
 ## 3. Live check: `[Diag] ConfigProbe=1`
@@ -82,7 +82,16 @@ passes 5 of 5 on main 0.3.16 (495 checks).
   thread: refuse, check FAIL. Offline nothing delays the thread.
 - **Fix.** The test waits until the fake main thread runs (10 s cap, its own check) and the fake frame moves with each
   job that thread runs until the first write, then stands still, as the game's frame counter does on its own. The fake
-  main thread now always starts 100 ms late (2 x FallbackMs), the case that failed before. Driver code unchanged.
+  main thread now always starts 100 ms late (2 x FallbackMs), the case that failed before. The fake frame is set only
+  between passes while the fake thread is idle and moved only with interlocked calls (no race with a run of the pass
+  before).
+- **Driver fix.** The same mix-up can happen in a real game: a frame over 200 ms (a load or a save) before the first
+  slice made a live main thread look frozen, and the gate refused. Before the first write the still-frame rule now
+  waits `[Rebase] FirstSliceMs` (default 2000 ms; 0 = FallbackMs, the old rule); after the first write the sim-thread
+  fallback keeps `FallbackMs`. A refusal is safe either way (nothing written), so the longer wait only costs time on a
+  frozen main thread. The refusal line now also logs how often the frame moved before it (0 = the main thread never
+  ticked). Self-checks: a first slice 150 ms late (3 x FallbackMs) with a still frame runs under the new rule and is
+  refused with `FirstSliceMs=0`, and a main thread that never runs is still refused, after `FirstSliceMs` (498 checks).
 - **`PagedLots inspect` busy for 180 s.** No `p1: script half ready` line in any of the 17 atlas.logs of 11-26/27: the
   poll task (`PollTask`), the only caller of `RunQueued`, never started, so `Start("inspect")` stayed queued. 0.3.10's
   `PollTask.Start` asked `AtlasNative.Has(kP1)` once at world load finished and returned silently when it was false
@@ -118,6 +127,6 @@ fails 0` in 2 min of poses. The thin grow-paint job of the same queue (`atlas-81
 | V-052-2 | A missing key and an unparsable value both give the default box | `0x58ACC0` returns false on either | verified |
 | V-052-3 | Config files: Default.ini, Default.local.ini, Sims3.ini, Sims3.local.ini, then the command line | `0x58B440` | verified |
 | I-052-1 | The game's config registry did not hold a parsable `SceneQuadTree` | default tree logged | inferred; check: ConfigProbe line |
-| I-052-2 | Rebase driver check failed from a late fake main thread at startup | timing path, offline pass | inferred; check: smoke rerun |
+| I-052-2 | Rebase driver check failed from a late fake main thread at startup; the driver's pre-write rule now tells a late first slice (`FirstSliceMs`) from a frozen thread | timing path, offline pass, driver self-checks k3/k4 | inferred; check: smoke rerun |
 | I-052-3 | `inspect` hung because PollTask never started (startup race) | no "script half ready" line | inferred; check: smoke rerun |
 | V-052-4 | v11+ worlds with the 4 m grid skip the legacy paint reader at load | `0xC2EF4A`, `0xC2C4D0`, strip/thinG files and logs | verified |
