@@ -46,6 +46,23 @@ static void SelfCheckSea() {
   RD(S + 0x2CC) = RD(S + 0x2C8) + 3; g_seaFkN = 0; Chk(SeaStep(256, 0) == 1 && g_seaFkN == 0, "sea step: a tile vector of odd size is not walked");
   Chk(kSeaSite[0].a == 0xC0E670 && *(const DWORD*)(kSeaSite[2].b + 1) + 0xC0E6EA == 0xB62900 && *(const DWORD*)(kSeaSite[3].b + 1) + 0xC0E723 == 0xB61E50,
       "sea site: the tile rebuild calls EA's grid init 0xB62900 and surface rebuild 0xB61E50");
+  // G-681: an 8192 m layout clamped into the short range; the far-x horizon strip is left empty and dropped
+  { void (*sR)(DWORD) = g_seaRelease; static int rel; rel = 0; struct L { static void F(DWORD) { rel++; } }; g_seaRelease = L::F;
+    BYTE* q[4]; DWORD Q[4], v4[4]; for (int i = 0; i < 4; i++) { q[i] = (BYTE*)calloc(1, 0x2FA0); Q[i] = (DWORD)(DWORD_PTR)q[i]; v4[i] = Q[i]; }
+    const float R[4][4] = { { 7936, 7936, 8192, 8192 }, { 8192, -4000, 12192, 12192 }, { -4000, -4000, 12192, 0 }, { 0, 0, 256, 256 } };
+    for (int i = 0; i < 4; i++) for (int k = 0; k < 4; k++) RF(Q[i] + 0x220 + 4 * k) = R[i][k];
+    BYTE* s2 = (BYTE*)calloc(1, 0x300); const DWORD S2 = (DWORD)(DWORD_PTR)s2; RD(S2 + 0x2C8) = (DWORD)(DWORD_PTR)v4; RD(S2 + 0x2CC) = (DWORD)(DWORD_PTR)(v4 + 4);
+    const LONG c0 = g_seaClamped, d0 = g_seaDropped;
+    Chk(SeaClampTiles(S2) == 3 && rel == 1 && g_seaClamped == c0 + 2 && g_seaDropped == d0 + 1, "sea range: two tiles clamped, the empty far-x horizon strip released (EA's Release)");
+    Chk(RD(S2 + 0x2CC) == RD(S2 + 0x2C8) + 12 && v4[0] == Q[0] && v4[1] == Q[2] && v4[2] == Q[3], "sea range: the list is compacted in order");
+    Chk(RF(Q[0] + 0x228) == 8191.0f && RF(Q[0] + 0x22C) == 8191.0f && RF(Q[0] + 0x220) == 7936.0f && RF(Q[2] + 0x228) == 8191.0f && RF(Q[2] + 0x220) == -4000.0f && RF(Q[2] + 0x22C) == 0.0f,
+        "sea range: the edge tile ends at 8191 m, the near horizon keeps -4000 m and is cut at 8191 m");
+    Chk(RF(Q[3] + 0x220) == 0 && RF(Q[3] + 0x228) == 256, "sea range: an inner tile is unchanged");
+    bool fits = true; for (int i = 0; i < 3; i++) fits = fits && !SeaRectOut(v4[i]); Chk(fits, "sea range: every kept tile is inside the short range");
+    Chk(SeaClampTiles(S2) == 0 && rel == 1, "sea range: a second pass changes nothing");
+    RD(S2 + 0x2CC) = RD(S2 + 0x2C8) + 2; Chk(SeaClampTiles(S2) == -1, "sea range: a list of odd size is not walked");
+    Chk(kSeaRangeSite.a == 0xC0DD43 && *(const DWORD*)(kSeaRangeSite.b + 1) + 0xC0DD48 == 0xC0BB60, "sea range site: Sea_PostLoad calls Sea_UpdateBounds 0xC0BB60");
+    g_seaRelease = sR; g_seaClamped = g_seaDropped = 0; free(s2); for (int i = 0; i < 4; i++) free(q[i]); }
   g_seaTestWm = 0; g_seaN = 0; g_seaTileBuild = sB ? sB : EaSeaTileBuild; g_seaOn = sOn; g_quiet = sq;
   g_seaSteps = g_seaTiles = g_seaBad = g_seaRange = g_seaUndos = 0;
   for (int i = 0; i < 5; i++) free(tl[i]); free(vec); free(sea); free(wm);

@@ -2488,6 +2488,44 @@ Claims:
   `WorldManager_Update`.
 - I-022-97 Gameplay water queries (swim, boat, fishing, camera, sound) read the sea level, not tile vertices.
 
+#### 8.8.23 Sea tiles inside the short range (same branch, 2026-11-27; built, default off, no game run)
+
+**Static (RE agent, 2026-11-27).**
+- Layout: `Sea_UpdateBounds` `0xC0BB60` lays the tiles out from the world bounds. It is called once per load from
+  `Sea_PostLoad` `0xC0DD40` at `0xC0DD43`, before the build `0xC0DC60` and before the scene add (`0xC0BC20` at
+  `0xC65179`) [verified].
+- The 4000 m horizon reach is `0x1073A14`, read only in `Tile_ComputeRect` (`0xC0E87D`, `0xC0E8FE`, `0xC0E9B4`,
+  `0xC0EA90`). The 8000 m at `0xFF4D40` is shared with unrelated code; only `0xC0E952` reads it here [verified].
+- The 16-bit coordinates are absolute world positions. There is no per-tile origin or offset field. No world matrix is
+  bound for sea or pond draws: `ObjectToWorldSpaceMatrix` is a global parameter slot that keeps the last value set
+  (`0x799C70`) [verified].
+- Apex's captures show the sea vertex shader with identity world rows and the lake shader with a translation
+  [Apex-verified]. So a per-tile origin would mean binding that matrix ourselves before each tile draw. That only
+  works if the shader really uses it, and the compiled shaders (`Shaders_Win32.precomp`) are not in `game-copy` to
+  read. New gap G-682.
+
+**Fix `[Rebase] SeaRange=0`** (the closest exact one without the shader proof).
+- A thunk on the call at `0xC0DD43` runs EA's layout, then `SeaClampTiles`. It clamps every tile rect to
+  [-8192, 8191] m, so floor(v + 0.5) x 4 fits a short.
+- A tile left empty (an 8192 m world's far-x and far-z horizon strips) is taken out of the list and released with
+  EA's Release (vt[1] `0x692720`). This happens before it is built or added to the scene; its ctor's MarkDirty only
+  self-links an unregistered node (`0x6FAC70`, node+0x30 = 0) [verified].
+- Exact inside the range: the kept tiles build EA's own surface over their clamped rects.
+- Visual cost, 8192 m world: no sea past x or z = 8191 m, which removes the two far horizons, the last metre of the
+  edge tiles and the sea under the houseboat strip (docs/057). Today EA draws wrapped sheets there instead.
+- Worlds of 4192-8190 m keep shorter far horizons; smaller worlds have nothing to clamp.
+- Not read: three other readers of the tile rect (`0xC100F0`, `0xC11430`, `0xC11730`, roles unknown) and the readers
+  of the sea bounds sea+0x18..+0x24 (left at EA's +-4000).
+
+**The 8192 m test worlds today [inferred].** All five 8192 m p0 worlds have a sea record (`AtlasP0_8192`,
+`AtlasP0thin_8192`, `AtlasP0thinG_8192`, `AtlasP0thinU_8192`, `AtlasStrip_8192`; `seaWarnings` on game-copy). The 2048 m
+and 4096 m worlds stay in range. Their far-x and far-z horizon strips and the 8192 m vertex row of the edge tiles
+wrap to about -8192 m. That gives triangles stretched across the whole world at sea level: water sheets wherever the
+terrain is below the sea level, and very large overdraw (and very large triangles for the bridge's ray tracing).
+Worth checking against 8192 m frame times and any wrong water seen there.
+
+Self-check: 682 checks, 0 failed. Four mutations were each caught: clamp at 8192, empty tile kept, no Release, no list compaction.
+
 ### 8.9 Routing tiles beyond the live window (design, Rodney 2026-11-26; not built)
 
 Framing: the 16-bit routing chunk id (shorelineMap key `chunk << 16 | wp`, §8.8.12; the lot portal's 14 stored bits,

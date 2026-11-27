@@ -24,7 +24,8 @@
 // them out from the bounds, so a slide cannot change that (horizon tiles of a window over 4191.5 m: G-681).
 
 #define SEA_HZ(t) (*(volatile BYTE*)(DWORD_PTR)((t) + 0x250))   // horizon tile byte
-static int g_seaOn, g_seaSites;
+static int g_seaOn, g_seaSites, g_seaRangeOn;   // SeaWindow (G-680), SeaRange (G-681)
+static LONG g_seaClamped, g_seaDropped;
 static DWORD g_seaTestWm;                 // self-check: a fake world manager instead of [0x011ECBC4]
 static int (*g_seaTileBuild)(DWORD tile); // 1 built (fakes in the self-check)
 static LONG g_seaSteps, g_seaTiles, g_seaBad, g_seaRange, g_seaUndos;
@@ -92,7 +93,48 @@ static void SeaUndo() {
 }
 static void SeaRunEnd() { g_seaN = 0; }   // FreeRun: a later run's rollback never rebuilds this run's tiles
 static void SeaCounters(const char* when) {
+  if (g_seaRangeOn && (g_seaClamped || g_seaDropped)) Log("sea range counters at %s: tiles clamped %ld, dropped %ld", when, g_seaClamped, g_seaDropped);
   if (g_seaOn && (g_seaSteps || g_seaBad || g_seaRange)) Log("sea counters at %s: steps %ld, tiles rebuilt %ld, failed %ld, rollbacks %ld, out of range %ld", when, g_seaSteps, g_seaTiles, g_seaBad, g_seaUndos, g_seaRange);
+}
+
+// ---- [Rebase] SeaRange (G-681): every sea tile inside the signed short range of its surface ----
+// EA lays the tiles out from the world bounds (Sea_UpdateBounds 0xC0BB60, called once per load from Sea_PostLoad
+// 0xC0DD40 at 0xC0DD43, before the build 0xC0DC60 and before the scene add 0xC0BC20 at 0xC65179) [verified]; horizon
+// tiles reach 4000 m past each edge (0x1073A14 at 0xC0E87D / 0xC0E8FE / 0xC0E9B4 / 0xC0EA90). No world matrix is bound
+// for sea draws (the matrix slot keeps the last value, 0x799C70), so a per-tile origin needs a shader proof (G-682).
+// Closest exact fix: SeaClamp, after EA's layout, clamps every tile rect to [-8192, 8191] m (floor(v + 0.5) * 4 then
+// fits a short), and drops a tile left empty (an 8192 m world's far-x and far-z horizon strips) with EA's Release
+// (vt[1] 0x692720) before it is built or added to the scene; MarkDirty 0x6FAC70 in its ctor only self-links an
+// unregistered node [verified]. Visual cost in an 8192 m world: no sea past x or z = 8191 m (the far horizon strips
+// and the last metre of the edge tiles, the houseboat strip of docs/057 included), where EA draws today's wrapped
+// sheets. Worlds of 4192-8190 m keep shorter far horizons; smaller worlds are unchanged (nothing to clamp).
+static void (*g_seaRelease)(DWORD tile);
+static void EaSeaRelease(DWORD t) { ((void(__fastcall*)(DWORD, DWORD))(DWORD_PTR)RD(RD(t) + 4))(t, 0); }
+static int SeaClampTiles(DWORD sea) {
+  const DWORD vb = RD(sea + 0x2C8), ve = RD(sea + 0x2CC);
+  if (!vb || ve < vb || (ve - vb) % 4 || (ve - vb) / 4 > (DWORD)kSeaCap) return -1;
+  DWORD* t = (DWORD*)(DWORD_PTR)vb; const int n = (int)((ve - vb) / 4); int o = 0, clamped = 0, dropped = 0;
+  for (int i = 0; i < n; i++) {
+    const DWORD a = t[i]; bool ch = false;
+    for (int k = 0; k < 4; k++) { float& v = *(float*)(DWORD_PTR)(a + 0x220 + 4 * k); const float c = v < -8192.0f ? -8192.0f : v > 8191.0f ? 8191.0f : v; if (c != v) { v = c; ch = true; } }
+    if (!(RF(a + 0x220) < RF(a + 0x228)) || !(RF(a + 0x224) < RF(a + 0x22C))) { g_seaRelease(a); dropped++; continue; }   // empty after the clamp
+    clamped += ch; t[o++] = a;
+  }
+  RD(sea + 0x2CC) = vb + 4 * o;
+  g_seaClamped += clamped; g_seaDropped += dropped;
+  if (clamped || dropped) Log("sea range: %d of %d tiles clamped to [-8192, 8191] m, %d empty tiles dropped (G-681)", clamped, n, dropped);
+  return clamped + dropped;
+}
+static void __cdecl SeaClampC(DWORD sea) { __try { SeaClampTiles(sea); } __except (Fault("sea range", GetExceptionInformation())) {} }
+static __declspec(naked) void SeaBoundsThunk() {
+  __asm {
+    push ecx
+    mov eax, 0x00C0BB60
+    call eax          // EA's layout (thiscall sea, plain ret)
+    call SeaClampC    // cdecl, the saved sea is its argument
+    add esp, 4
+    ret
+  }
 }
 
 static const WrSite kSeaSite[] = {
@@ -100,8 +142,16 @@ static const WrSite kSeaSite[] = {
   { 0xC0E679, 5, { 0x83, 0x7D, 0x08, 0x00, 0x56 }, "sea tile rebuild: null rect test" },
   { 0xC0E6E5, 5, { 0xE8, 0x16, 0x42, 0xF5, 0xFF }, "sea tile grid init call 0xB62900" },
   { 0xC0E71E, 5, { 0xE8, 0x2D, 0x37, 0xF5, 0xFF }, "sea tile surface call 0xB61E50" } };
+static const WrSite kSeaRangeSite = { 0xC0DD43, 5, { 0xE8, 0x18, 0xDE, 0xFF, 0xFF }, "Sea_PostLoad call of Sea_UpdateBounds 0xC0BB60" };
 static void SeaBoot(const wchar_t* ini, bool (*readable)(DWORD, SIZE_T)) {
-  g_seaTileBuild = EaSeaTileBuild;
+  g_seaTileBuild = EaSeaTileBuild; g_seaRelease = EaSeaRelease;
+  g_seaRangeOn = (int)GetPrivateProfileIntW(L"Rebase", L"SeaRange", 0, ini) == 1;
+  if (g_seaRangeOn) {
+    BYTE nb[5]; WrPatchBytes(nb, kSeaRangeSite.b, kSeaRangeSite.a, (DWORD)(DWORD_PTR)SeaBoundsThunk);
+    if (!readable(kSeaRangeSite.a, 5) || memcmp((const void*)(DWORD_PTR)kSeaRangeSite.a, kSeaRangeSite.b, 5)) { g_seaRangeOn = 0; Log("sea range: SeaRange=1 but %s differs: off", kSeaRangeSite.what); }
+    else if (!WrWrite(kSeaRangeSite.a, nb)) { g_seaRangeOn = 0; Log("sea range: SeaRange=1 but the patch was not written (protection): off"); }
+    else Log("sea range: SeaRange=1, 0xC0DD43 patched (sea tiles clamped to [-8192, 8191] m after EA's layout)");
+  }
   g_seaOn = (int)GetPrivateProfileIntW(L"Rebase", L"SeaWindow", 0, ini) == 1;
   if (!g_seaOn) return;
   g_seaSites = 0;
