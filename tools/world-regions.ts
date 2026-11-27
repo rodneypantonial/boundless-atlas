@@ -64,7 +64,7 @@ const isUnder = (f: string, dir: string) => { const r = relative(resolve(dir), r
 const isMainAt = (e: { x: number; z: number }) => e.x === 0 && e.z === 0; // the main world is grid (0, 0); the manifest flag is not trusted
 // Write staged in `stage` (the set folder, same volume), then one rename. Never into a save folder or the game's
 // Worlds folder (`forbid`). The rename is retried on EPERM / EBUSY / EACCES: the AV scanner holds new files briefly.
-function put(f: string, data: Buffer | string, stage: string, forbid: (string | undefined)[] = []) {
+export function put(f: string, data: Buffer | string, stage: string, forbid: (string | undefined)[] = []) {
   const abs = resolve(f);
   if (abs.split(/[\\/]/).some(s => /^saves$/i.test(s) || /\.sims3$/i.test(s))) throw new Error(`refusing to write ${abs}: under Saves or a .sims3 folder (docs/027 rule 1)`);
   for (const d of forbid) if (d && isUnder(abs, d)) throw new Error(`refusing to write ${abs}: inside ${d} (the game's Worlds folder; docs/027 rule 7)`);
