@@ -69,11 +69,16 @@ static void WrPlantSaved(int rc);   // below WrPlant
 // G-619 closed 2026-11-27 [verified]: the pond lookup fields G+0x8C..+0x9C / +0xB8 (G = pond+0x480, written by grid init
 // 0xB62900 from the load) hold no x / z; the pond registers inside its load (scene node via 0x6E84B0, Pond_Activate
 // 0xB63240, not re-entrant); the routing water grid is built later from the live (shifted) rect and nodes on message
-// 0x38E3C1E (0xC6B076). Left: the surface vertex buffer G+0x3C keeps the file's vertices (G-625, world coordinates
-// inferred), so a kept pond marks the session damaged (F8); a pond re-entering after the water grid was built would
-// need 0xC61FE0 (G-626), so its re-entry is refused unless g_wrPondReenter (self-check only).
-static const int g_wrPondSurfaceMoved = 0;
-static int g_wrPondReenter;
+// 0x38E3C1E (0xC6B076).
+// G-625: the surface vertex buffer G+0x3C holds world positions (SHORT4 x, z in quarter metres, decl 0x106DAAC, writer
+// 0xB60970) [verified]; after the shift it is rebuilt EA's way from the shifted nodes (WrPondSurface).
+// G-626: a pond re-entered in a live slide is posted to EA's water grid dirty path 0xC61FE0 (as lot changes are); the
+// routing water grid is rebuilt at once in the strip step as EA's build/buy exit does (0x8352E4: +0x983 set ->
+// 0x82A030(routing world) -> +0x983 = 0), and again after a rollback took the pond out.
+static int (*g_wrSurface)(DWORD pond);          // 1 rebuilt, 0 no vertices (fakes in the self-check)
+static void (*g_wrGridDirty)(DWORD wm, const int* rect);
+static int (*g_wrGridBuild)(DWORD rw);          // 1 built
+static LONG g_wrSurfaces, g_wrSurfaceBad, g_wrGridPosts, g_wrGridBuilds, g_wrGridBad;
 static void (*g_wrRef)(DWORD obj);     // EA's AddRef / Release through the pond vtable (fakes in the self-check)
 static void (*g_wrUnref)(DWORD obj);
 static void EaWrRef(DWORD o) { ((void(__fastcall*)(P, P))(DWORD_PTR)RD(RD(o)))((P)(DWORD_PTR)o, 0); }
@@ -98,7 +103,12 @@ static const WrSite kWrSite[] = {
   { 0xC6AF92, 8, { 0x68, 0x74, 0x99, 0x07, 0x01, 0x68, 0x50, 0x05 }, "pond alloc tag 0x1079974, size 0x550" },
   { 0xB605E0, 5, { 0x53, 0x56, 0x33, 0xDB, 0x53 }, "pond ctor entry" },
   { 0x106DDF0, 8, { 0xC0, 0x44, 0x50, 0x00, 0x20, 0x27, 0x69, 0x00 }, "pond vtable AddRef 0x5044C0, Release 0x692720" },
-  { 0xB7E960, 8, { 0x51, 0x56, 0x57, 0x8B, 0xF1, 0xE8, 0xC6, 0xF2 }, "RN teardown 0xB7E960 (calls the clear-all 0xB7DC30)" } };
+  { 0xB7E960, 8, { 0x51, 0x56, 0x57, 0x8B, 0xF1, 0xE8, 0xC6, 0xF2 }, "RN teardown 0xB7E960 (calls the clear-all 0xB7DC30)" },
+  { 0xB61E50, 8, { 0x83, 0xEC, 0x10, 0x80, 0x7C, 0x24, 0x18, 0x00 }, "pond surface rebuild 0xB61E50 (vertices 0xB614F0, count G+0, upload 0xB5E810)" },
+  { 0x6FAC70, 8, { 0x85, 0xC9, 0x74, 0x05, 0x8D, 0x41, 0x18, 0xEB }, "SceneNode_MarkDirty 0x6FAC70" },
+  { 0xC61FE0, 8, { 0x83, 0xB9, 0xB4, 0x01, 0x00, 0x00, 0x00, 0x74 }, "WorldManager_PostWaterGridDirty 0xC61FE0 (WM+0x1B4 test)" },
+  { 0x82A030, 8, { 0x51, 0x53, 0x56, 0x8B, 0xF1, 0x57, 0x33, 0xDB }, "WaterGrid_BuildFromWorld 0x82A030 (thiscall routing world)" },
+  { 0x8352E4, 7, { 0x80, 0xBE, 0x83, 0x09, 0x00, 0x00, 0x00 }, "build/buy exit tail: routing world +0x983 test before 0x82A030" } };
 static const int kWrRnClear = 17;   // index of the RN teardown site (entry hook, held roads back first)
 static const int kWrSiteN = (int)(sizeof kWrSite / sizeof kWrSite[0]);
 
@@ -275,6 +285,7 @@ static int WrPlant(int dx, int dz) {
 static void WrCounters(const char* when) {
   if (g_wrOn) Log("window restore counters at %s: loads %ld, restored %ld, plain %ld, refused %ld, failed %ld, ponds shifted %ld dropped %ld, roads held %ld back %ld, scans %ld bad %ld",
                   when, g_wrLoads, g_wrRestored, g_wrPlain, g_wrRefused, g_wrFailed, g_wrPondsShifted, g_wrPondsDropped, g_wrRoadsHeld, g_wrRoadsBack, g_wrScans, g_wrScanBad);
+  if (g_wrOn && (g_wrSurfaces || g_wrSurfaceBad || g_wrGridPosts || g_wrGridBad)) Log("window restore counters at %s: pond surfaces rebuilt %ld, failed %ld, water grid posts %ld, builds %ld failed %ld", when, g_wrSurfaces, g_wrSurfaceBad, g_wrGridPosts, g_wrGridBuilds, g_wrGridBad);
 }
 
 // ---- held roads: out of their RN list while held, back before EA's teardown ----
@@ -492,6 +503,53 @@ static DWORD __fastcall WrInitThunk(DWORD self, DWORD, DWORD a, DWORD b) {
   return r;
 }
 
+// G-625: EA's own surface rebuild 0xB61E50 (thiscall G; seed, from-seed 1, upload 1, 0, 0; ret 0x14), the same steps as
+// the load at 0xB63189..0xB631E2 [verified]: G+0x80 = G+0x7C, vertices 0xB614F0 from the nodes around the seed (pond+0x230,
+// so after the shift), the count at G+0, upload 0xB5E810 (releases the old buffer when G+0xB5 is set), free; EA's world
+// save 0xB62DF0 and the pond edit tools 0xC0E5F8 call it too. Then the scene node is marked dirty (0x6FAC70).
+// Run where EA runs it: the load thread inside PostLoadInit (H1b) or the main thread (R-9 strip step, between frames,
+// the sim thread parked at the gate, so the lot guard the terrain height 0xC6A250 writes is not raced [inferred]); the
+// device is not multithreaded. Heights and normals are EA's at the new place (as a pond built there) [inferred equal].
+// Not covered: SHORT4 x, z overflow past 8192 m (G-656).
+static int EaWrSurface(DWORD pd) {
+  const DWORD G = pd + 0x480;
+  if (!RD(G + 0xA0)) return 0;   // the node grid is not set up (0xB614F0 needs it)
+  ((void(__fastcall*)(DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD))(DWORD_PTR)0x00B61E50)(G, 0, pd + 0x230, 1, 1, 0, 0);
+  ((void(__fastcall*)(DWORD, DWORD))(DWORD_PTR)0x006FAC70)(pd, 0);
+  return RD(G) != 0;   // vertex count
+}
+static void EaWrGridDirty(DWORD wm, const int* rect) { ((void(__fastcall*)(DWORD, DWORD, const int*))(DWORD_PTR)0x00C61FE0)(wm, 0, rect); }
+static int WrPondSurface(DWORD pd) {
+  int ok = 0; __try { ok = g_wrSurface(pd); } __except (EXCEPTION_EXECUTE_HANDLER) { ok = 0; }
+  if (ok) g_wrSurfaces++; else g_wrSurfaceBad++;
+  return ok;
+}
+// EA's build/buy exit tail 0x8352E4..0x8352F6 with the flag set by us (the posted message sets it later, async): main
+// thread strip step, sim thread parked at the gate, route workers drained, routing lock +0x918 held for the build.
+static int EaWrGridBuild(DWORD rw) {
+  if (!rw) return 0;
+  if (g_lockEnter && g_lockEnter(rw + 0x918) <= 0) return 0;
+  __try { *(volatile BYTE*)(DWORD_PTR)(rw + 0x983) = 1;
+          ((void(__fastcall*)(DWORD, DWORD))(DWORD_PTR)0x0082A030)(rw, 0);
+          *(volatile BYTE*)(DWORD_PTR)(rw + 0x983) = 0; }
+  __finally { if (g_lockLeave) g_lockLeave(rw + 0x918); }
+  return 1;
+}
+// G-626: EA's water grid dirty post with the pond's int rect +0x21C..+0x228 {x0, z0, x1, z1} (world metres, as lots pass
+// lot+0x154): sea tiles for the rect (WorldManager_Update 0xC6D6FB) and EA's own routing flag; then the grid is built.
+static void WrPondGrid(DWORD pd) {
+  const int rect[4] = { (int)RD(pd + 0x21C), (int)RD(pd + 0x220), (int)RD(pd + 0x224), (int)RD(pd + 0x228) };
+  g_wrGridDirty(g_wr.wm, rect); g_wrGridPosts++;
+}
+// 1 built (or no pond changed); a fault or a lock timeout leaves EA's grid as it was: the caller fails the step
+static int WrWaterRebuild(const char* when) {
+  int ok = 0; const ULONGLONG t0 = GetTickCount64();
+  const DWORD rw = (DWORD_PTR)GetModuleHandleW(NULL) == 0x00400000 ? RD(kRoutingWorldPP) : 0;   // none in the self-check host
+  __try { ok = g_wrGridBuild(rw); } __except (EXCEPTION_EXECUTE_HANDLER) { ok = 0; }
+  if (ok) g_wrGridBuilds++; else g_wrGridBad++;
+  Log("R-9 %s: routing water grid %s in %llu ms", when, ok ? "rebuilt" : "NOT rebuilt", GetTickCount64() - t0);
+  return ok;
+}
 // H1b: one pond, right after EA loaded it from the world file and before EA stores it. 1 keep, 0 not instantiated
 static int __cdecl WrPondLoaded(DWORD pond, DWORD idx) {
   if (!g_wr.done) return 1;
@@ -514,7 +572,7 @@ static int __cdecl WrPondLoaded(DWORD pond, DWORD idx) {
     Precheck(it, n, g_wr.box, dx, dz, -1, &pr);
     for (int i = 0; i < n; i++) Apply(it[i], g_wr.box, dx, dz);
     g_wrPondsShifted++; free(it);
-    if (!g_wrPondSurfaceMoved) SetDamaged("wr-pond-surface: a kept pond's surface vertex buffer G+0x3C stays at the world-file place (G-625)");
+    if (!WrPondSurface(pond)) SetDamaged("wr-pond-surface: a kept pond's surface buffer could not be rebuilt at its new place (G-625)");
     if (pr.inexact) { g_wr.inexact += pr.inexact; SetDamaged("wr-pond-inexact: a pond value did not move exactly"); }
   } __except (Fault("window restore pond", GetExceptionInformation())) { return 1; }
   return 1;
@@ -622,7 +680,7 @@ static const char* WrBootNeeds(bool early, int paint) {
 }
 static void WrBoot(const wchar_t* ini) {
   g_wrOn = (int)GetPrivateProfileIntW(L"Rebase", L"WindowRestore", 0, ini) == 1;
-  g_wrRef = EaWrRef; g_wrUnref = EaWrUnref;
+  g_wrRef = EaWrRef; g_wrUnref = EaWrUnref; g_wrSurface = EaWrSurface; g_wrGridDirty = EaWrGridDirty; g_wrGridBuild = EaWrGridBuild;
   if (!g_wrOn) { Log("window restore: WindowRestore=0 (a load of a slid save is marked damaged by WindowCheck)"); return; }
   int ok = 0; const char* first = NULL;
   for (int i = 0; i < kWrSiteN; i++) { const bool m = Readable(kWrSite[i].a, kWrSite[i].n) && !memcmp((const void*)(DWORD_PTR)kWrSite[i].a, kWrSite[i].b, kWrSite[i].n); ok += m; if (!m && !first) first = kWrSite[i].what; }
@@ -656,8 +714,8 @@ static void WrBoot(const wchar_t* ini) {
 //     queries walk the lists only, as for EA's own hidden lists [verified, G-618]. RoadsDirty marks every tile.
 //   pond: EA's own create path of PostLoadInit (0xC6AF8A..0xC6B032): heap alloc 0x4E3F90 (0x550, tag 0x1079974),
 //     ctor 0xB605E0 (WM), load 0xB63340 (world-file index, WM+0x80, WM+0x43 == 0), AddRef, then the WM+0x100 store;
-//     shifted with PondItems + Apply. Refused for now (r9-held-pond-water-grid): the water grid is built once per load
-//     (message 0x38E3C1E), so a late pond needs 0xC61FE0 and its surface buffer moved (G-625, G-626).
+//     shifted with PondItems + Apply, its surface rebuilt (WrPondSurface, G-625), its rect posted (0xC61FE0) and the
+//     routing water grid rebuilt once after the loop (WrWaterRebuild, G-626).
 // The gate plans (exact step, room in the lists); a failed step rolls the re-entry back first (WrReenterUndo).
 static DWORD EaWrPondNew(DWORD wm, DWORD idx) {
   const DWORD mem = ((DWORD(__cdecl*)(DWORD, DWORD, DWORD, DWORD, DWORD, DWORD))(DWORD_PTR)0x004E3F90)(0x550, 0x01079974, 0, 0, 0, 0);
@@ -692,7 +750,6 @@ static int WrReenterPlan(const R9Cell* c, int n, int dx, int dz, const char** wh
       if (l == 12) { *why = "r9-held-road-list"; return -1; }
       roads[l]++;
     } else {
-      if (!g_wrPondReenter) { *why = "r9-held-pond-water-grid"; return -1; }   // G-626
       if (g_wrPondNew == EaWrPondNew && g_wrSites != 3) { *why = "r9-held-pond-sites"; return -1; }
       if (!g_wr.wm) { *why = "r9-held-pond-lost"; return -1; }
       ponds++;
@@ -722,8 +779,10 @@ static int WrReenter() {
       if (!it || PondItems(pd, e.idx, it, cnt, 0) != cnt) { free(it); g_wrRef(pd); g_wrUnref(pd); ok = 0; break; }
       for (int i = 0; i < cnt; i++) Apply(it[i], kWrAll, g_wr.reT[0], g_wr.reT[1]);
       free(it);
+      if (!WrPondSurface(pd)) { g_wrRef(pd); g_wrUnref(pd); ok = 0; break; }   // G-625 (main thread: the strip step)
       g_wrRef(pd);
       if (!WrVecAdd(g_wr.wm + 0x100, pd)) { g_wrUnref(pd); ok = 0; break; }
+      WrPondGrid(pd);   // G-626
       back.p = pd; g_wrRePonds++;
     }
     g_wr.re[g_wr.nRe++] = back;
@@ -733,6 +792,8 @@ static int WrReenter() {
   int o = 0; for (int h = 0; h < g_wr.nHeld; h++) if (g_wr.held[h].kind) g_wr.held[o++] = g_wr.held[h];
   g_wr.nHeld = o; g_wr.nPlan = 0;
   if (roads) RoadsDirty(g_wr.rn);
+  int ponds = 0; for (int k = 0; k < g_wr.nRe; k++) ponds += g_wr.re[k].kind == 'p';
+  if (ok && ponds && !WrWaterRebuild("re-entry")) ok = 0;   // G-626 (the rollback takes the ponds out again)
   if (g_wr.nRe || !ok) Log("R-9 re-entry: %d held roads and ponds back at shift (%g, %g), %d still held%s", g_wr.nRe, g_wr.reT[0], g_wr.reT[1], g_wr.nHeld, ok ? "" : "; a step failed (the rollback holds them again)");
   return ok;
 }
@@ -740,17 +801,18 @@ static int WrReenter() {
 // F2: only the run whose strip step re-entered them (reThisRun, cleared by FreeRun through WrRunEnd)
 static void WrReenterUndo() {
   if (!g_wr.reThisRun) return;
-  int roads = 0;
+  int roads = 0, ponds = 0;
   for (int k = g_wr.nRe - 1; k >= 0; k--) {
     WrHeld e = g_wr.re[k];
     if (g_wr.nHeld >= kWrHeldCap) {   // F14: no room (never by construction): it stays in EA's list where it came back, not leaked
       SetDamaged("wr-held-full: a re-entered road or pond could not be held again at the rollback"); continue; }
     if (e.kind == 'r') { Apply(WrRoadItem(e), kWrAll, -g_wr.reT[0], -g_wr.reT[1]); WrVecDel(g_wr.rn + e.list, e.p); roads++; }
-    else { WrVecDel(g_wr.wm + 0x100, e.p); g_wrUnref(e.p); e.p = 0; }   // EA's count back to 0 destroys the rebuilt pond
+    else { WrPondGrid(e.p); WrVecDel(g_wr.wm + 0x100, e.p); g_wrUnref(e.p); e.p = 0; ponds++; }   // EA's count back to 0 destroys the rebuilt pond
     g_wr.held[g_wr.nHeld++] = e;
     g_wrReUndone++;
   }
   if (roads) RoadsDirty(g_wr.rn);
+  if (ponds && !WrWaterRebuild("rollback")) SetDamaged("wr-water-grid: the routing water grid was not rebuilt after the rollback took a pond out (G-626)");
   g_wr.nRe = 0; g_wr.reThisRun = 0;
 }
 static void WrRunEnd() { g_wr.nRe = 0; g_wr.reThisRun = 0; }   // FreeRun (F2)

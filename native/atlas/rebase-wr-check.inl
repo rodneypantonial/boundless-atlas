@@ -13,6 +13,12 @@ static DWORD FkPondNew(DWORD, DWORD idx) {   // EA's create path stand-in: a pon
   RF(p + 0x230) = 100.0f; RF(p + 0x234) = 40.0f; RF(p + 0x524) = 80.0f; RD(p + 0x21C) = 80; RD(p + 0x224) = 120; return p;
 }
 static void FkWrAfter() { g_wrFkAfter++; }
+// G-625 / G-626 stand-ins: the surface rebuild sees the pond's seed at call time; the grid post its rect; the build counts
+static int g_wrFkSurf, g_wrFkSurfOk = 1, g_wrFkPosts, g_wrFkBuilds, g_wrFkBuildOk = 1, g_wrFkRect[4]; static float g_wrFkSurfX;
+static int FkSurface(DWORD pd) { g_wrFkSurf++; g_wrFkSurfX = RF(pd + 0x230); return g_wrFkSurfOk; }
+static void FkGridDirty(DWORD, const int* r) { g_wrFkPosts++; memcpy(g_wrFkRect, r, sizeof g_wrFkRect); }
+static int FkGridBuild(DWORD) { g_wrFkBuilds++; return g_wrFkBuildOk; }
+static int FkGridBuildFault(DWORD) { RaiseException(0xE0000001, 0, 0, NULL); return 1; }
 static DWORD FkPondNewFail(DWORD, DWORD) { return 0; }   // EA's pond load fails
 static DWORD __fastcall FkPondLoad(DWORD pond, DWORD, DWORD x, DWORD z, DWORD ok) {   // 0xB63340 stand-in: the pond's seed
   RF(pond + 0x230) = (float)(int)x; RF(pond + 0x234) = (float)(int)z; return ok;
@@ -43,6 +49,7 @@ static void SelfCheckWr() {
   g_r9Dtor = FkDtor; g_r9Ctor = FkCtor; g_r9Stream = FkStream; g_r9Clone = FkClone; g_r9ShapeAdd = FkShapeAdd; g_r9ShapeRemove = FkShapeRemove;
   g_r9ModelRemove = FkModelRemove; g_r9DescBuild = FkDescBuild; g_r9Has = FkHas; g_r9GetRes = FkGetRes; g_r9Release = FkRelease; g_r9Shell = FkShell; g_r9ShellLot = 0;
   g_wrRef = FkWrRef; g_wrUnref = FkWrUnref; g_r9GridTest = 1;
+  g_wrSurface = FkSurface; g_wrGridDirty = FkGridDirty; g_wrGridBuild = FkGridBuild; g_wrFkSurf = g_wrFkPosts = g_wrFkBuilds = 0; g_wrFkSurfOk = g_wrFkBuildOk = 1;
   memset(&g_wr, 0, sizeof g_wr);
 
   // ---- the sidecar map ----
@@ -155,7 +162,9 @@ static void SelfCheckWr() {
     const LONG sh0 = g_wrPondsShifted;
     Chk(WrPondLoaded(p, 7) == 1 && RF(p + 0x230) == 44.0f && RF(p + 0x524) == 24.0f && (int)RD(p + 0x21C) == 24 && (int)RD(p + 0x224) == 64 && g_wrPondsShifted == sh0 + 1,
         "wr H1b: a pond in the box moves by S (seed, lookup rect, int rect)");
-    Chk(g_damaged == 1, "wr H1b: a kept pond marks the session damaged while its surface buffer is not moved (F8, G-625)"); g_damaged = 0;
+    Chk(g_damaged == 0 && g_wrFkSurf == 1 && g_wrFkSurfX == 44.0f, "wr H1b: a kept pond's surface is rebuilt EA's way after the shift (seed already moved), not damaged (G-625)");
+    { RF(p + 0x230) = 300.0f; RF(p + 0x524) = 280.0f; RD(p + 0x21C) = 280; RD(p + 0x224) = 320; g_wrFkSurfOk = 0;
+      Chk(WrPondLoaded(p, 7) == 1 && g_damaged == 1 && g_wrFkSurf == 2, "wr H1b: a surface rebuild that yields nothing marks damaged (G-625)"); g_wrFkSurfOk = 1; g_damaged = 0; }
     { const int sh = g_wr.nHeld; g_wr.nHeld = kWrHeldCap; RF(p + 0x230) = 100.0f; g_wrFkRefs = g_wrFkUnrefs = 0;
       Chk(WrPondLoaded(p, 7) == 1 && !g_wrFkRefs && !g_wrFkUnrefs && g_damaged == 1 && RF(p + 0x230) == 100.0f, "wr H1b: a full held list keeps the leaving pond (not destroyed) and marks damaged (F14)");
       g_wr.nHeld = sh; g_damaged = 0; }
@@ -172,9 +181,6 @@ static void SelfCheckWr() {
     WrHeldAdd('p', 0, 0, 100.0f, 40.0f, 0, 7);
     { char t[64]; Chk(WrHeldText(t, sizeof t) > 0 && !strcmp(t, "r:100:40 p:100:40:7"), "wr map: a held pond keeps its world-file index"); }
     g_wrPondNew = FkPondNew; g_wrFkNewIdx = 0; g_wrFkRefs = g_wrFkUnrefs = 0;
-    g_wrPondReenter = 0; { R9Cell c0[1]; memset(c0, 0, sizeof c0); const char* w0 = NULL; const int t0s = g_ttShift[0]; g_ttShift[0] = 0;
-      Chk(WrReenterPlan(c0, 1, 256, 0, &w0) == -1 && w0 && !strcmp(w0, "r9-held-pond-water-grid"), "r9 re-entry: a held pond refuses the slide until the water grid is redone (G-626)"); g_ttShift[0] = t0s; }
-    g_wrPondReenter = 1;   // the path below, as it will run once G-626 is built
     const int t0 = g_ttShift[0]; g_ttShift[0] = 0;   // a later slide back by +256 lets region (0, 0) column 0 enter again
     R9Cell c[1]; memset(c, 0, sizeof c); c[0].sx = 0; c[0].sz = 0; const char* why = NULL;
     RD(A32(wm) + 0x108) = A32(pvec);   // no room for a pond
@@ -186,7 +192,19 @@ static void SelfCheckWr() {
     { g_wrPondNew = FkPondNewFail; Chk(WrReenter() == 0 && g_wr.nHeld == 1 && g_wr.held[0].kind == 'p' && g_wr.nRe == 1, "r9 re-entry: a failed pond step leaves no empty held entry (compacted, F14)");
       WrReenterUndo(); Chk(g_wr.nHeld == 2 && g_wr.nRe == 0 && RD(A32(rn) + 0x34) == A32(rlist) + 4 && RF(A32(e1) + 0x30) == 100.0f, "r9 re-entry: its rollback holds the road again (two held)");
       g_wrPondNew = FkPondNew; Chk(WrReenterPlan(c, 1, 256, 0, &why) == 0 && g_wr.nPlan == 2, "r9 re-entry: planned again after the failed step"); }
+    { g_wrFkSurfOk = 0; const int u0 = g_wrFkUnrefs, b0 = g_wrFkBuilds;
+      Chk(WrReenter() == 0 && g_wrFkUnrefs == u0 + 1 && RD(A32(wm) + 0x104) == A32(pvec) && g_wrFkBuilds == b0, "r9 re-entry: a pond whose surface is not rebuilt is released, not stored; the step fails (G-625)");
+      WrReenterUndo(); g_wrFkSurfOk = 1; Chk(WrReenterPlan(c, 1, 256, 0, &why) == 0 && g_wr.nPlan == 2, "r9 re-entry: planned again after the surface failure"); }
+    { g_wrFkBuildOk = 0; const int b0 = g_wrFkBuilds;
+      Chk(WrReenter() == 0 && g_wrFkBuilds == b0 + 1 && g_wr.nRe == 2, "r9 re-entry: a water grid that is not rebuilt fails the step (G-626)");
+      const LONG sd = g_damaged; g_damaged = 0; WrReenterUndo();
+      Chk(g_damaged == 1 && g_wr.nHeld == 2 && RD(A32(wm) + 0x104) == A32(pvec), "r9 re-entry rollback: pond out again; a grid not rebuilt after it marks damaged"); g_damaged = sd; g_wrFkBuildOk = 1;
+      g_wrGridBuild = FkGridBuildFault; Chk(WrReenterPlan(c, 1, 256, 0, &why) == 0 && WrReenter() == 0, "r9 re-entry: a fault in the grid build is caught and fails the step");
+      g_damaged = 0; WrReenterUndo(); g_damaged = sd; g_wrGridBuild = FkGridBuild; Chk(WrReenterPlan(c, 1, 256, 0, &why) == 0 && g_wr.nPlan == 2, "r9 re-entry: planned again after the grid failures"); }
+    g_wrFkSurf = g_wrFkPosts = g_wrFkBuilds = 0; g_wrFkRefs = g_wrFkUnrefs = 0;
     Chk(WrReenter() == 1 && g_wr.nHeld == 0 && g_wr.nRe == 2, "r9 re-entry: both came back, nothing held");
+    Chk(g_wrFkSurf == 1 && g_wrFkSurfX == 356.0f && g_wrFkPosts == 1 && g_wrFkRect[0] == 336 && g_wrFkRect[2] == 376 && g_wrFkBuilds == 1,
+        "r9 re-entry: the pond's surface is rebuilt at its shifted seed, its shifted rect posted, the water grid rebuilt once (G-625, G-626)");
     { const int sNre = g_wr.nRe; WrRunEnd(); WrReenterUndo();
       Chk(RD(A32(rn) + 0x34) == A32(rlist) + 8 && g_wr.nHeld == 0, "r9 re-entry: a later run's rollback (after FreeRun) leaves it in place (F2)");
       g_wr.nRe = sNre; g_wr.reThisRun = 1; }
@@ -196,9 +214,10 @@ static void SelfCheckWr() {
     Chk(g_wrFkNewIdx == 7 && RD(A32(wm) + 0x104) == A32(pvec) + 4 && np && RF(np + 0x230) == 356.0f && g_wrFkRefs == 1,
         "r9 re-entry: the pond is made EA's way from its world-file index, shifted, AddRef'd and stored in WM+0x100");
     WrReenterUndo();
+    Chk(g_wrFkBuilds == 2 && g_wrFkPosts == 2, "r9 re-entry rollback: the pond's rect is posted again and the water grid rebuilt without it (G-626)");
     Chk(RD(A32(rn) + 0x34) == A32(rlist) + 4 && RF(A32(e1) + 0x30) == 100.0f && RD(A32(wm) + 0x104) == A32(pvec) && g_wrFkUnrefs == 1 && g_wr.nHeld == 2,
         "r9 re-entry rollback: road out of its list at the world-file place, pond released, both held again");
-    g_ttShift[0] = t0; g_wrPondNew = EaWrPondNew; g_wrPondReenter = 0; _aligned_free((void*)(DWORD_PTR)np);
+    g_ttShift[0] = t0; g_wrPondNew = EaWrPondNew; _aligned_free((void*)(DWORD_PTR)np);
     for (int i = 0; i < g_wr.nHeld; i++) if (g_wr.held[i].kind == 'r') { g_wr.held[0] = g_wr.held[i]; break; }
     g_wr.nHeld = 1; RD(A32(wm) + 0x100) = RD(A32(wm) + 0x104) = RD(A32(wm) + 0x108) = 0; _aligned_free(pvec); }
   { char t[64]; Chk(WrHeldText(t, sizeof t) > 0 && !strcmp(t, "r:100:40"), "wr map: the held list as written to the sidecar"); }
@@ -291,5 +310,6 @@ static void SelfCheckWr() {
   memset(&g_wr, 0, sizeof g_wr); g_wrLoads = g_wrRestored = g_wrPlain = g_wrRefused = g_wrFailed = g_wrPondsShifted = g_wrPondsDropped = g_wrRoadsHeld = g_wrRoadsBack = g_wrScans = g_wrScanBad = 0;
   g_r9Gates = g_r9Ready = g_r9Refused = g_r9Built = g_r9Undone = 0; g_r9GridTest = 0; g_r9Shell = sShell;
   g_stripBuild = sSb; g_terrainSlide = sTs; g_r9ShapeOk = sOk; g_inferred = sInf; g_quiet = sq; g_wrOn = sOn; g_r7On = sR7;
-  g_modelWrite = sMw; g_elemFix = sEf; g_wrRef = EaWrRef; g_wrUnref = EaWrUnref;
+  g_modelWrite = sMw; g_elemFix = sEf; g_wrRef = EaWrRef; g_wrUnref = EaWrUnref; g_wrSurface = EaWrSurface; g_wrGridDirty = EaWrGridDirty; g_wrGridBuild = EaWrGridBuild;
+  g_wrSurfaces = g_wrSurfaceBad = g_wrGridPosts = g_wrGridBuilds = g_wrGridBad = 0;
 }

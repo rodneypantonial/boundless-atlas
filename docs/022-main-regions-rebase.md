@@ -2061,9 +2061,8 @@ EA's way: PostLoadInit's own create path (heap alloc `0x4E3F90` with size 0x550 
 on WM, load `0xB63340` with the pond's world-file index, WM+0x80 and WM+0x43 == 0, AddRef, the WM+0x100 store), then
 `PondItems` + `Apply`. The held pond records carry that index (sidecar `p:x:z:idx`). A failed step undoes the re-entry
 before R9Undo (`WrReenterUndo`: roads out of their list again at their world-file place, rebuilt ponds released, all
-held again). Pond re-entry is refused for now (`r9-held-pond-water-grid`, G-626): EA builds the routing water grid once
-per load (message 0x38E3C1E at `0xC6B076`), so a pond made later is not in it, and its surface buffer would stay at the
-world-file place (G-625). 8 offline checks "r9 re-entry"; one mutation caught.
+held again). Pond re-entry was refused at first (`r9-held-pond-water-grid`); since 2026-11-27 the pond's surface and
+the routing water grid are redone EA's way (G-625, G-626, below). 8 offline checks "r9 re-entry"; one mutation caught.
 
 Road detach rests on the inferred road element layout, so with InferredSlots=0 such a road refuses the restore. A live
 slide cannot write such a save today, because a live one-way slide refuses when the dropped column is occupied (below),
@@ -2121,8 +2120,8 @@ with `Effects=1`, against §8.8.17 ("Entry 3 is left out with `Effects=1`"). The
   it. A `restoreplant` is cleared after its first good save.
 - F2. `FreeRun` ends the run's re-entry record (`WrRunEnd`). `WrReenterUndo` acts only in the run whose strip step
   re-entered.
-- F8. `WrBoot` needs `InferredSlots=1` (held roads and stickers). A kept pond marks the session damaged while its
-  surface buffer is not moved (G-625).
+- F8. `WrBoot` needs `InferredSlots=1` (held roads and stickers). A kept pond marked the session damaged while its
+  surface buffer was not moved; since G-625 closed only a pond whose rebuild fails does.
 - F14. The held list (roads and ponds together, 256) is bounded on every path:
   - H1b keeps a leaving pond and marks damaged when the list is full;
   - the restore takes a road out of its list only when it can be held;
@@ -2182,7 +2181,42 @@ Claims:
 - V-022-121 Pond lookup fields G+0x8C..+0x9C / +0xB8 (G = pond+0x480) are written only by `0xB62900` from the load and hold no x / z; the pond's scene registration is inside its load (`0xB63240`, not re-entrant).
 - I-022-80 The pond surface vertex buffer G+0x3C holds world coordinates (G-625).
 - I-022-81 Only our generated worlds have a strip set whose name starts with `Atlas` (the StripProve guard).
+- V-022-122 The pond surface vertex buffer G+0x3C holds world positions: declaration `0x106DAAC` (SHORT4 at 0, UBYTE4
+  at 8, stride 12); the writer `0xB60970` stores x and z in quarter metres (whole metres x 4), depth in mm, then the
+  constant 4 and a packed normal (`0xC6AB90`). Supersedes I-022-80.
+- V-022-123 `0xB61E50` (thiscall G = pond+0x480; seed, from-seed, upload, two more; `ret 0x14`) is EA's surface rebuild:
+  G+0x80 = G+0x7C, `0xB614F0` from the seed, the vertex count at G+0, `0xB5E810` (releases the old buffer when G+0xB5 is
+  set), free `0x4E3F70`. The load's own copy is `0xB63189..0xB631E2` in `0xB62E30`; other callers `0xB62DF0` (world-file
+  save) and `0xC0E5F8` / `0xC0E71E` / `0xC0F001` (pond edit tools).
+- V-022-124 The build/buy exit `0x835240` ends with `if (rw+0x983) { 0x82A030(rw); rw+0x983 = 0; }` (`0x8352E4..0x8352F6`,
+  thiscall routing world, no args, no lock taken).
+- I-022-82 Running `0xB61E50` and `0x82A030` on the main thread in the R-9 step (sim thread parked at the gate, route
+  workers drained, routing lock held for the grid build) is as safe as EA's own sim-thread and load-thread calls
+  (G-625, G-626).
+- I-022-83 A rebuilt surface (terrain heights and normals at the new place) draws the same as the world-file pond moved
+  (G-625).
 - I-022-79 No EA code needs a road element to be in a list between H1 and world quit other than the world-file save `0xB88650` (reached through `0xC6CC40` / `0xC6B090`; whether an ordinary game save reaches it is open) and the RN clear `0xB7DC30` (G-618).
+
+**G-625 and G-626 closed (offline, 2026-11-27, branch `feature/rebase-pond-surface-1127`).**
+- G-625: the surface buffer holds world positions (V-022-122), so a moved pond needs a new one. `WrPondSurface` calls
+  EA's own rebuild `0xB61E50` (V-022-123) after the shift, then MarkDirty `0x6FAC70`. It runs at H1b for a kept pond (load
+  thread, where EA builds it) and in R-9 re-entry (main thread step, I-022-82). A kept pond no longer marks damaged;
+  a rebuild that yields no vertices or faults does. In re-entry such a pond is released and the step fails (rollback).
+  The new vertices use terrain height and normals at the new place (I-022-83).
+- G-626: `r9-held-pond-water-grid` is gone. Each re-entered pond's int rect is posted to `0xC61FE0` (sea tiles, EA's
+  routing flag), and after the loop the routing water grid is rebuilt once the way the build/buy exit does it
+  (V-022-124), under the routing lock. A failed build fails the step. The rollback posts the rect again and rebuilds
+  without the pond (damaged if that fails). The build costs about 0.5-1 s on a 2,048 m world (docs/100), inside the
+  slide's black layer; the log line `R-9 re-entry: routing water grid rebuilt in N ms` measures it.
+- Counters: `window restore counters ...: pond surfaces rebuilt, failed, water grid posts, builds, failed`.
+- New sites in `kWrSite` (checked, not patched): `0xB61E50`, `0x6FAC70`, `0xC61FE0`, `0x82A030`, `0x8352E4`.
+- New gap G-656: x and z are signed shorts in quarter metres, so a pond past 8191 m does not fit [inferred wrap]; this
+  is EA's format, hit by any pond there (an 8192 m Atlas world's far edge), not only by moved ones.
+- Household Sims: nothing of a Sim changes; the grid rebuild gives every Sim the same water EA's next build/buy exit
+  would.
+
+Self-check: 594 checks, 0 failed. Six mutations were each caught: no H1b rebuild, rebuild before the shift, no rect
+post, no grid rebuild, no rollback rebuild, a failed build counted as built.
 
 ### 8.9 Routing tiles beyond the live window (design, Rodney 2026-11-26; not built)
 
