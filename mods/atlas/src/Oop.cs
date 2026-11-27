@@ -87,6 +87,7 @@ namespace Atlas
         // SaveBracket gate: 0 = allow, else SaveBracket.kRefuseCode. On a travel save the bracket logs travel-unrefusable.
         public static uint SaveGate(string kind, LoadSaveFileInfo info, bool travelling)
         {
+            if (!AtlasNative.Has(AtlasNative.kOop)) return 0; // never call a missing internal call (icall-guard-check)
             bool travel = kind == "travel-save";
             if (sBigWorldRefused)
             {

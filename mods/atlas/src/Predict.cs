@@ -101,6 +101,7 @@ namespace Atlas
         // PS-5 hurry: a household reason waiting at least HurryMs (from the promotion for a promoted speculative page-in)
         public static bool Hurry(PredictCore.InFlight f, double nowMs)
         {
+            if (!AtlasNative.Has(AtlasNative.kStream)) return false; // never call a missing internal call (icall-guard-check)
             if (!f.Hurry(nowMs, Native.StreamCfg(3))) return false;
             sHurries++;
             if (sLim.Take("hurry", kLines)) Say("atlas:stream hurry waited=" + (nowMs - f.StartMs).ToString("F0") + " ms why=" + f.Why + (f.Promoted ? " (promoted)" : ""));
@@ -110,6 +111,7 @@ namespace Atlas
         // a speculative page-in in flight that a household Sim now needs becomes a household page-in in place
         public static void Recheck(PredictCore.InFlight f, ulong id, double nowMs)
         {
+            if (!AtlasNative.Has(AtlasNative.kStream)) return; // never call a missing internal call (icall-guard-check)
             if (f.Promoted || PredictCore.HouseholdReason(f.Why)) return;
             string hh;
             try { Lot lot = PagedLots.Find(id); hh = lot == null ? null : PagedLots.HouseholdRefusal(lot) ?? PagedLots.HurryReason(lot, Native.FarM()); }
@@ -197,7 +199,7 @@ namespace Atlas
             List<ulong> order = new List<ulong>();
             Dictionary<ulong, bool> born = new Dictionary<ulong, bool>();
             // Born.Tick only plans with born on; asked here too, so no path calls a missing born internal call (icall-guard-check)
-            if (!AtlasNative.Has(AtlasNative.kBorn)) return order;
+            if (!AtlasNative.Has(AtlasNative.kBorn) || !AtlasNative.Has(AtlasNative.kStream)) return order;
             int n = Native.BornCount();
             for (int i = 0; i < n; i++) born[Native.BornId(i)] = true;
             sHead = null;
@@ -265,7 +267,7 @@ namespace Atlas
         public static ulong Next(out string why)
         {
             why = null;
-            if (sHead == null || !Allowed()) return 0;
+            if (sHead == null || !Allowed() || !AtlasNative.Has(AtlasNative.kStream)) return 0;
             ulong now = Native.Micros();
             if (Native.StreamCfg(7) == 1)
             {
@@ -294,6 +296,7 @@ namespace Atlas
 
         static void Summary(bool force)
         {
+            if (!AtlasNative.Has(AtlasNative.kStream)) return; // never call a missing internal call (icall-guard-check)
             ulong now = Native.Micros();
             if (!force && now - sSummaryUs < 60000000) return;
             sSummaryUs = now;

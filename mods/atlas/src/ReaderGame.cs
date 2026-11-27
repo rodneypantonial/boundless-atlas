@@ -65,7 +65,7 @@ namespace Atlas
             return Native.ClassInited(t.TypeHandle.Value, t.Name, t.IsNested ? "" : (t.Namespace ?? ""));
         }
 
-        static long MicrosL() { return (long)Native.Micros(); }
+        static long MicrosL() { return AtlasNative.Has(AtlasNative.kP1) ? (long)Native.Micros() : 0; }
         static bool On { get { return sHook == "ok" && sMode != 0; } }
 
         // ---- inside loadA's tick loop: true = this tick went to the reader (no LoadAStep) ----
@@ -153,7 +153,7 @@ namespace Atlas
         {
             ScriptStreamReader r = sArmed; EaBinder eb = sArmedBinder; byte[] mine = sBytes;
             sArmed = null; sArmedBinder = null;
-            if (r == null) { BeginOrig(streamHandle, nativeReaderHandle); return; }
+            if (r == null || !AtlasNative.Has(AtlasNative.kReader)) { BeginOrig(streamHandle, nativeReaderHandle); return; }
             ulong t0 = Native.Micros();
             FastStreamReader fs = new FastStreamReader(streamHandle);
             byte[] theirs = null;

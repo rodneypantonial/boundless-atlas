@@ -290,6 +290,7 @@ namespace Atlas
 
         static int Drain()
         {
+            if (!AtlasNative.Has(AtlasNative.kRebase)) return -1; // never call a missing internal call (icall-guard-check)
             int d = 1;
             for (int polls = 0; polls < 3000; polls++)
             {

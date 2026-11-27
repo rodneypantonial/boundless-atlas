@@ -112,6 +112,7 @@ namespace Atlas
 
         public static void WorldLoaded()
         {
+            if (!AtlasNative.Has(AtlasNative.kBorn)) return; // never call a missing internal call (icall-guard-check)
             int n = Count();
             if (n < 0) return;
             if (!sHooked)
@@ -147,6 +148,7 @@ namespace Atlas
 
         static uint Gate(string kind, LoadSaveFileInfo info, bool travelling)
         {
+            if (!AtlasNative.Has(AtlasNative.kBorn)) return 0; // never call a missing internal call (icall-guard-check)
             sSaveTicks = SimClock.CurrentTicks;
             string id = null; try { id = info != null ? info.ID : null; } catch (Exception) { }
             sSaveId = string.IsNullOrEmpty(id) ? SaveId() : id;   // Save As: the new name, not the loaded one
@@ -158,6 +160,7 @@ namespace Atlas
 
         static object Pre(string kind, bool travelling)
         {
+            if (!AtlasNative.Has(AtlasNative.kBorn)) return null; // never call a missing internal call (icall-guard-check)
             int n = Native.BornSave(0, sSaveId, WorldName(), LoadSaveManager.GetCurrentGameGuid(), sSaveTicks);
             if (n < 0) ManifestFailed(kind);
             return null;
@@ -165,6 +168,7 @@ namespace Atlas
 
         static void Post(object token, string kind, uint result)
         {
+            if (!AtlasNative.Has(AtlasNative.kBorn)) return; // never call a missing internal call (icall-guard-check)
             int n = Native.BornSave(result == 0 ? 1 : 2, sSaveId, WorldName(), LoadSaveManager.GetCurrentGameGuid(), sSaveTicks);
             if (n < 0) ManifestFailed(kind);
             Say("atlas:born after-save kind=" + kind + " result=" + result + " lots=" + n + " clock=" + sSaveTicks.ToString("X16"));
@@ -181,6 +185,7 @@ namespace Atlas
         // every poll loop: Edit Town and build mode at once, the approach rule once a second (Native.Micros)
         public static void Tick()
         {
+            if (!AtlasNative.Has(AtlasNative.kBorn)) return; // never call a missing internal call (icall-guard-check)
             if (Count() <= 0 || GameStates.IsTravelling) return;
             if (Rebase.Busy) return;   // F4 (G-632): no page-in while a rebase command runs (its gate also refuses one in flight)
             if (GameStates.IsEditTownState) { PageAll("edit town"); return; }
@@ -245,6 +250,7 @@ namespace Atlas
         // every born lot, at once; locked against Edit Town edits until its page-in is over
         static void PageAll(string why)
         {
+            if (!AtlasNative.Has(AtlasNative.kBorn)) return; // never call a missing internal call (icall-guard-check)
             List<ulong> ids = new List<ulong>();
             for (int i = 0; i < Native.BornCount(); i++) ids.Add(Native.BornId(i));
             ulong now = Native.Micros();
@@ -269,6 +275,7 @@ namespace Atlas
         static string sInFlightWhy;
         static string PageIn(ulong id, string why, out int rc)
         {
+            if (!AtlasNative.Has(AtlasNative.kBorn)) { rc = -40; return "born: page-in 0x" + id.ToString("X16") + " SKIP: " + AtlasNative.Missing(AtlasNative.kBorn); } // never call a missing internal call (icall-guard-check)
             double tickBase = 0;
             for (int i = 0; i < 5; i++) tickBase += PagedLots.Tick();
             tickBase /= 5;

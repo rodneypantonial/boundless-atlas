@@ -69,6 +69,7 @@ namespace Atlas
 
         static void Join(Sim s)
         {
+            if (!AtlasNative.Has(AtlasNative.kLongRoute)) return; // never call a missing internal call (icall-guard-check)
             if (s != null) LongRouteNative.HhJoin(s.ObjectId.Value);
         }
 
@@ -118,6 +119,7 @@ namespace Atlas
 
         public static void Halt()
         {
+            if (!AtlasNative.Has(AtlasNative.kLongRoute)) return; // never call a missing internal call (icall-guard-check)
             if (sInstance == null) return;
             sInstance.mRunning = false;
             sInstance = null;
@@ -135,6 +137,7 @@ namespace Atlas
         // selected Sim, active household and its size: any change pushes at once
         static ulong Signature()
         {
+            if (!AtlasNative.Has(AtlasNative.kLongRoute)) return 0; // never call a missing internal call (icall-guard-check)
             Household h = Household.ActiveHousehold;
             Sim sel = PlumbBob.SelectedActor;
             ulong s = h != null ? h.HouseholdId * 31 + (ulong)h.NumMembers : 1;

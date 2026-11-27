@@ -111,6 +111,7 @@ namespace Atlas
 
         static string ReadFile(string key)
         {
+            if (!AtlasNative.Has(AtlasNative.kSeed)) return null; // never call a missing internal call (icall-guard-check)
             int n = SeedNative.ReadLen(key);
             if (n == -1) return null;
             if (n < 0) return "";  // refused: Parse says bad
@@ -121,6 +122,7 @@ namespace Atlas
 
         static void OnLoad()
         {
+            if (!AtlasNative.Has(AtlasNative.kSeed)) return; // never call a missing internal call (icall-guard-check)
             sCur = null; sKey = null; sWorld = null; sStatus = null; sLots = -1; sMembers = -1; sHash = 0;
             if (!On()) return;
             try
@@ -178,6 +180,7 @@ namespace Atlas
         // resolve the loaded world again, so it starts from status missing. Returns State().
         public static Dictionary<string, object> CleanAndReload()
         {
+            if (!AtlasNative.Has(AtlasNative.kSeed)) return State(); // never call a missing internal call (icall-guard-check)
             if (!On()) return State();
             int n = SeedNative.Clean();
             Say("atlas:seed clean-reload: " + n + " sidecar(s) deleted, resolving the loaded world again");
