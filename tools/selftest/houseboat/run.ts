@@ -59,7 +59,7 @@ const mutants: [string, string, string][] = [
   ['return !seen && nearestFree ? kResumeDockNearest : kResumeLeave;', 'return nearestFree ? kResumeDockNearest : kResumeLeave;', 'seen boat teleported to a dock on a refused resume'],
   ['if (autopiloting || routing) return kResumeWait;', 'if (routing) return kResumeWait;', 'EA sail still queued counted refused'],
 ];
-const src = readFileSync(core, 'utf8');
+const src = readFileSync(core, 'utf8').replace(/\r\n/g, '\n');  // patterns use \n; the working copy may be CRLF
 let caught = 0;
 for (const [i, [from, to, what]] of mutants.entries()) {
   if (src.split(from).length !== 2) throw new Error(`mutant ${i} (${what}): pattern not found exactly once`);
