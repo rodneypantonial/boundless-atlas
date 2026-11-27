@@ -210,6 +210,8 @@ static bool R9InLeaving(int cols, int rows, int dx, int dz, int x, int z) {
 static int WrReenterPlan(const R9Cell* c, int n, int dx, int dz, const char** why);   // rebase-wr.inl: held roads and ponds that enter
 static int WrReenter();
 static void WrReenterUndo();
+static int SeaStep(float dx, float dz);   // rebase-sea.inl: [Rebase] SeaWindow (G-680)
+static void SeaUndo(); static void SeaRunEnd(); static void SeaCounters(const char* when);
 #include "rebase-strip-grid.inl"
 #include "rebase-strip-move.inl"
 static bool R9GridLive() { return !g_r9GridTest || g_r9gTest; }   // the grid half runs (live, or the grid self-check)
