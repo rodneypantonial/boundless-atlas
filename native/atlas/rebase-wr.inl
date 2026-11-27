@@ -564,8 +564,10 @@ static void WrBoot(const wchar_t* ini) {
 // A held entry whose world-file key point lies in the source rect of an entered cell comes back in R-9's strip step
 // (main thread, after the cells are built), at its world-file place plus the terrain shift after the step:
 //   road: the element is still allocated (only out of its RN list since H1), so it goes back into its list and is
-//     shifted with the slide's own Apply (EA's recompute through g_elemFix). Its connections are pointers into
-//     elements that were never freed, so the graph is the one EA built [inferred, G-618].
+//     shifted with the slide's own Apply (EA's recompute through g_elemFix). Connections are live pointers (spline
+//     ends +0x174 / +0x178 x 2, intersection ports +0x90 x 4, bridge +0x38; ids only in the file, renumbered from
+//     the lists at each world-file save 0xB88650) and the element is never freed, so the graph is the one EA built;
+//     queries walk the lists only, as for EA's own hidden lists [verified, G-618]. RoadsDirty marks every tile.
 //   pond: EA's own create path of PostLoadInit (0xC6AF8A..0xC6B032): heap alloc 0x4E3F90 (0x550, tag 0x1079974),
 //     ctor 0xB605E0 (WM), load 0xB63340 (world-file index, WM+0x80, WM+0x43 == 0), AddRef, then the WM+0x100 store;
 //     shifted with PondItems + Apply. The terrain water registration EA does later in PostLoadInit is not repeated

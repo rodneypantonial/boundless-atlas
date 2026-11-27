@@ -2101,6 +2101,9 @@ Claims:
 - I-022-76 `GetCurrentGameGuid_Impl` `0x742D00` returns the loading save's guid at H1 (G-616).
 - I-022-77 The routing world-lot tree has no root at H1 (G-617).
 - I-022-78 A road element taken out of its RN list at H1 and put back at world quit is read by nothing in between that needs it (connections, bridges, lot roads) (G-618).
+- V-022-117 Road element connections are live pointers: spline ends `+0x174 + 8i` (i < 2, `{elem, port}`, `0xB71820`), intersection ports `+0x90 + 8i` (i < 4, ctor `0xB73D70`), bridge `+0x38` (from the file id `+0x28`, `0xB72EA0`); stickers have none (`0xB9C560`). File links are 16-bit ids into a load-time table (`0xB80E40`, `0xB71C40`), renumbered from the active lists at each world-file save (`0xB88650`, `elem+8`).
+- V-022-118 The 12 RN lists are active / hidden pairs (StreetList +0x30 / +0x40, Footpath +0x54 / +0x64, intersections +0x78 / +0x88 and +0x9C / +0xAC, stickers +0xD0 / +0xE0, bridges +0xF0 / +0x100; tags in the RN ctor `0xB7BD60`); vtable slot 4 SetHidden (thiscall, 1 arg, `ret 4`, e.g. `0xB72450`) moves an element between them and marks its tiles (`0xB77C50`); queries (`0xB87D30`, `0xB7E020`, `0xB85A20`, `0xB793F0`, planner `0x63A859` / `0x63A88C`) walk the active lists only.
+- I-022-79 No EA code needs a road element to be in a list between H1 and world quit other than the world-file save `0xB88650` (reached through `0xC6CC40` / `0xC6B090`; whether an ordinary game save reaches it is open) and the RN clear `0xB7DC30` (G-618).
 
 ### 8.9 Routing tiles beyond the live window (design, Rodney 2026-11-26; not built)
 
