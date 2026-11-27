@@ -266,6 +266,21 @@ refused:
   return -1;
 #undef R9_NO
 }
+// The StripProve bypass guard: 1 only on an Atlas generated test world with a test ini. Refused (0, *why) when
+// StripProve is off, [Kit] Release=1, the strip set is not an Atlas set (name "Atlas..."), the set's main world file is
+// not installed, or any live lot is loaded (generated test worlds have none; a player save always has lots) [inferred:
+// the world lot is not in WM+0x9C].
+static int ProveGuard(const Item* L, int nL, const char** why) {
+  *why = NULL;
+  if (!g_r9Proven) { *why = "StripProve=0"; return 0; }
+  if (g_kitRelease) { *why = "release ini ([Kit] Release=1)"; return 0; }
+  const wchar_t* f = wcsrchr(g_r9Pack, L'\\');
+  if (!g_r9Pack[0] || !f || _wcsnicmp(f + 1, L"Atlas", 5)) { *why = "the strip set is not an Atlas generated set"; return 0; }
+  wchar_t w[MAX_PATH];
+  if (!g_r9GridTest && (!R9RegionPath(0, 0, w) || GetFileAttributesW(w) == INVALID_FILE_ATTRIBUTES)) { *why = "the set's main world file is not installed"; return 0; }
+  for (int i = 0; i < nL; i++) if (L[i].holder == H_LOT && !(g_r9Shell && g_r9Shell(L[i].p))) { *why = "a live lot is loaded (not a generated test world)"; return 0; }
+  return 1;
+}
 static void R9Free() { R9GridFree(); R9TablesFree(); for (int i = 0; i < g_r9.n; i++) { if (g_r9Release) { g_r9Release(g_r9.c[i].res); g_r9Release(g_r9.c[i].ores); } g_r9.c[i].res = g_r9.c[i].ores = 0; } g_r9.n = 0; g_r9.built = 0; }
 
 // ---- build: one cell, EA's teardown then EA's load-time build at (x, z), source (sx, sz) ----

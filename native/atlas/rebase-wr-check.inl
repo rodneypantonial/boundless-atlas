@@ -209,6 +209,31 @@ static void SelfCheckWr() {
       Chk(R9Gate(NULL, 0, -256, 0, 1) == 0 && moved == 4, "G-621: R-9 off, the gate is off, so nothing is split (the slide refuses as before)"); g_stripBuild = 1; }
     for (int i = 0; i < nT; i++) RD(T[i].p + 0x70) = keep70[i];
     ResetRun(); }
+  // ---- StripProve bypass (test only) and the effects entry with Effects=1 (G-624) ----
+  { char list[1536]; const int sTt = g_ttActive, pInf = g_inferred, sFx = g_uhFx, sPv = g_r9Proven, sKr = g_kitRelease, sGt = g_r9GridTest;
+    int (*sSh)(DWORD) = g_r9Shell; wchar_t sPack[MAX_PATH]; wcscpy(sPack, g_r9Pack);
+    g_ttActive = 1; g_inferred = 0; g_uhFx = 0; g_stubsMapped = 0; g_proveBypass = 0;
+    const int un0 = Unmapped(0, 0, 0, list, sizeof list);
+    Chk(strstr(list, "Swarm") && strstr(list, "window restore at load") && strstr(list, "G footprint"), "prove: without the bypass effects, window restore and the G footprint entry are listed");
+    g_proveBypass = 1; const LONG b0 = g_proveBypassed; const int un1 = Unmapped(0, 0, 0, list, sizeof list); g_proveBypass = 0;
+    Chk(un1 == un0 - 3 && g_proveBypassed == b0 + 3 && !strstr(list, "Swarm") && !strstr(list, "window restore at load") && !strstr(list, "G footprint") && strstr(list, "terrain entered strip"),
+        "prove: the bypass lets exactly those three through (logged), every other entry stays");
+    g_uhFx = 1; const int un2 = Unmapped(0, 0, 0, list, sizeof list);
+    Chk(un2 == un0 - 1 && !strstr(list, "Swarm") && !strstr(list, "restarted"), "G-624: Effects=1 takes the effects entry off the list; its note is logged, not counted");
+    g_uhFx = 0;
+    Item lot; memset(&lot, 0, sizeof lot); lot.holder = H_LOT; lot.p = 0x1234;
+    const char* why = NULL;
+    g_r9Proven = 0; Chk(!ProveGuard(NULL, 0, &why), "prove guard: StripProve=0 refuses");
+    g_r9Proven = 1; g_kitRelease = 1; wcscpy(g_r9Pack, L"C:\\D\\ts3native\\atlas\\sets\\AtlasStripSet\\AtlasStripSet.strip.package"); g_r9GridTest = 1; g_r9Shell = NULL;
+    Chk(!ProveGuard(NULL, 0, &why) && strstr(why, "release"), "prove guard: a release ini ([Kit] Release=1) refuses");
+    g_kitRelease = 0;
+    Chk(ProveGuard(NULL, 0, &why) == 1, "prove guard: an Atlas generated set with no live lot passes");
+    Chk(!ProveGuard(&lot, 1, &why) && strstr(why, "live lot"), "prove guard: a live lot (a player save) refuses");
+    wcscpy(g_r9Pack, L"C:\\D\\ts3native\\atlas\\sets\\MyTown\\MyTown.strip.package");
+    Chk(!ProveGuard(NULL, 0, &why) && strstr(why, "Atlas"), "prove guard: a set that is not an Atlas generated set refuses");
+    g_r9GridTest = 0; wcscpy(g_r9Pack, L"C:\\D\\none\\ts3native\\atlas\\sets\\AtlasNone\\AtlasNone.strip.package");
+    Chk(!ProveGuard(NULL, 0, &why) && strstr(why, "installed"), "prove guard: the set's main world file must be installed");
+    g_ttActive = sTt; g_inferred = pInf; g_uhFx = sFx; g_r9Proven = sPv; g_kitRelease = sKr; g_r9GridTest = sGt; g_r9Shell = sSh; wcscpy(g_r9Pack, sPack); }
   TtFakeFree(a); TtFakeFree(b); _aligned_free(flags); _aligned_free(g_r9Pool); g_r9Pool = NULL; _aligned_free(rn); _aligned_free(wm); _aligned_free(rlist); _aligned_free(e1); _aligned_free(e2); _aligned_free(rw);
   memset(&g_wr, 0, sizeof g_wr); g_wrLoads = g_wrRestored = g_wrPlain = g_wrRefused = g_wrFailed = g_wrPondsShifted = g_wrPondsDropped = g_wrRoadsHeld = g_wrRoadsBack = g_wrScans = g_wrScanBad = 0;
   g_r9Gates = g_r9Ready = g_r9Refused = g_r9Built = g_r9Undone = 0; g_r9GridTest = 0; g_r9Shell = sShell;

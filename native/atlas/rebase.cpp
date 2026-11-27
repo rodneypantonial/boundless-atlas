@@ -564,6 +564,12 @@ static const char* const kUnmapped[] = {
   // FrameBlock=1, 4 with SceneMaps=1; 3 (effects) and 5 (window restore) are hard stops (G-605, G-606)
 };
 static int g_stubsMapped;   // self-check only: the static list counts as mapped
+// StripProve bypass (Rodney 2026-11-27, test only): with ProveGuard passing, the entries a generated test world cannot
+// clear yet (effects without Effects=1, window restore, the G footprint entry with InferredSlots=0) are let through and
+// logged as `PROVE bypass <entry>`; they stay on the list for every other run, and leave it only after the compare passes.
+static int g_proveBypass;   // set by Session for one Unmapped call when ProveGuard passes
+static LONG g_proveBypassed;
+static int g_kitRelease;    // [Kit] Release=1 (release and player-kit inis): every test-only bypass refused
 
 struct RunState {
   // plan
@@ -910,21 +916,24 @@ static int CheckStep(int dx, int dz, const char** why, int oneWay = 0) {
 static int Unmapped(int otherBodies, int ponds, int stickers, char* out, size_t cap) {
   int n = 0; size_t o = 0; out[0] = 0;
 #define ADD(s) do { if (o < cap) o += _snprintf(out + o, cap - o, "%s%s", n ? "; " : "", s); n++; if (o >= cap) o = cap - 1; } while (0)
+#define ADDP(s, tag) do { if (g_proveBypass) { g_proveBypassed++; Log("PROVE bypass %s (test only, StripProve=1 on a generated test world): %s", tag, s); } else ADD(s); } while (0)
   // R-8: with the terrain tables moving, entries 0 (terrain) and 6 (G payload) are mapped; the entered strip is not
-  if (!g_stubsMapped) for (int i = 0; i < (int)(sizeof kUnmapped / sizeof kUnmapped[0]); i++) if ((!g_ttActive || (i != 0 && i != 6)) && !UhCovers(i)) ADD(kUnmapped[i]);
+  if (!g_stubsMapped) for (int i = 0; i < (int)(sizeof kUnmapped / sizeof kUnmapped[0]); i++) if ((!g_ttActive || (i != 0 && i != 6)) && !UhCovers(i)) { if (i == 3 || i == 5) ADDP(kUnmapped[i], i == 3 ? "effects" : "window-restore"); else ADD(kUnmapped[i]); }
   if (!g_stubsMapped && g_ttActive) {
     // R-9 (rebase-strip.inl) builds the strip with EA's own per-cell builders once its gate passes; the entry goes only
     // when that build is proved against a world loaded at the shifted origin in a live job (g_r9Proven)
     if (!g_r9Proven || g_r9.n <= 0)
       ADD("terrain entered strip: the cells that leave wrap in with the meshes, kd-trees and resource keys of the place they left; R-9 strip build not proved (r9 gate: no source for the entered keys, grid half not built)");
-    if (!g_inferred) ADD("G footprint polygons +0x7D0 and the road key list +0xC0 [inferred] (InferredSlots=0)");
+    if (!g_inferred) ADDP("G footprint polygons +0x7D0 and the road key list +0xC0 [inferred] (InferredSlots=0)", "g-footprint");
   }
-  if (!g_stubsMapped) for (int i = 0; i < (int)(sizeof kUnmapped / sizeof kUnmapped[0]); i++) if (UhCovers(i) && UhLeft(i)) ADD(UhLeft(i));   // UH: what is left of a covered entry
+  // UH: a covered entry leaves the list (docs/022 §8.8.17); what is left of it is a note, logged, not counted (G-624)
+  if (!g_stubsMapped) for (int i = 0; i < (int)(sizeof kUnmapped / sizeof kUnmapped[0]); i++) if (UhCovers(i) && UhLeft(i)) Log("unmapped note (entry covered, not counted): %s", UhLeft(i));
   char b[96];
   if (otherBodies) { _snprintf(b, sizeof b, "%d locomotion bodies of other kinds (paddle boat, simple body)", otherBodies); b[95] = 0; ADD(b); }
   if (ponds) { _snprintf(b, sizeof b, "%d ponds: lookup +0x8C..+0x9C / +0xB8 and the terrain registration", ponds); b[95] = 0; ADD(b); }
   if (stickers && !g_inferred) { _snprintf(b, sizeof b, "%d road stickers: second point +0x40 [inferred] (InferredSlots=0)", stickers); b[95] = 0; ADD(b); }
 #undef ADD
+#undef ADDP
   out[cap - 1] = 0;
   return n;
 }
@@ -1957,7 +1966,10 @@ static int Session(int dx, int dz, int oneWay) {
       }
       Log("precheck R-9: leaving cells and %d of their shapes owned by the strip step; again: exact %d, inexact %d, outside the root after the step %d", own, pr.exact, pr.inexact, rootOut);
     }
+    const char* pg = NULL; g_proveBypass = ProveGuard(r.items[PS_L], r.n[PS_L], &pg);
+    if (g_r9Proven && !g_proveBypass) Log("PROVE bypass refused: %s", pg);
     char list[1536]; int un = Unmapped(otherBodies, ponds, stickers, list, sizeof list);
+    g_proveBypass = 0;
     Log("precheck slide: dropped column items %d, unmapped holders %d%s%s", pr.dropped, un, un ? ": " : "", list);
     if (pr.dropped) {
       const Item* d = pr.firstDrop;
@@ -2201,6 +2213,8 @@ static DWORD WINAPI Boot(LPVOID) {
   GetPrivateProfileStringW(L"Rebase", L"StripPack", L"", g_r9Pack, MAX_PATH, ini);
   R9PackPath();   // a bare set name: the pack under the user's game folder (rebase-strip.inl)
   g_r9Proven = (int)GetPrivateProfileIntW(L"Rebase", L"StripProve", 0, ini) == 1;   // test only (the live comparison job)
+  g_kitRelease = (int)GetPrivateProfileIntW(L"Kit", L"Release", 0, ini) == 1;
+  if (g_r9Proven) Log("PROVE: StripProve=1 (TEST ONLY: generated Atlas test worlds; unmapped entries effects / window-restore / g-footprint may be bypassed)%s", g_kitRelease ? "; [Kit] Release=1: every bypass refused" : "");
   if (g_sliceMs < 0) g_sliceMs = 0; if (g_sliceMs > 50) g_sliceMs = 50;
   if (g_fallbackMs < 50) g_fallbackMs = 50;
   if (en != 1) { Log("off (Enable=%d)", en); return 0; }
