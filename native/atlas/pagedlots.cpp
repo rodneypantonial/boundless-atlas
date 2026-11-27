@@ -91,6 +91,9 @@ static int ParseCmd(const char* line, u64* arg) {
   return end && !*end && *arg ? code : 0;
 }
 
+// EA buffers made here: the io set init 0x936EB0 writes set+0x20 and set+0x30 with movaps, so 16-byte alignment
+// or an access violation (seen in Inspect on a stack buffer); the other EA objects get the same alignment
+typedef __declspec(align(16)) BYTE IoSetBuf[0x80];
 static int g_checks, g_fails;
 static void Chk(bool ok, const char* what) { g_checks++; if (!ok) { g_fails++; Log("p1 self-check: FAIL %s", what); } }
 static bool g_sawObjects;
@@ -146,6 +149,7 @@ static bool SelfCheck() {
   Chk(ParseCmd("out dense", &a) == 2 && a == ~3ull, "command: out dense");
   Chk(ParseCmd("loadA same", &a) == 9 && a == ~0ull, "command: loadA same");
   Chk(ParseCmd("format c:", &a) == 0 && ParseCmd("out 12x", &a) == 0 && ParseCmd("", &a) == 0, "command: junk refused");
+  { IoSetBuf t; Chk(__alignof(IoSetBuf) == 16 && ((DWORD_PTR)t & 15) == 0, "io set buffer 16-byte aligned (movaps in 0x936EB0)"); }
   Log("p1 self-check: %s (%d checks, %d failed), page format version 1, header %d bytes", g_fails ? "FAIL" : "PASS", g_checks, g_fails, (int)sizeof(PageHeader));
   return !g_fails;
 }
@@ -280,7 +284,7 @@ static struct {
   u64 lotId, guid, ticks;
   DWORD gen, worldHash;
   wchar_t page[MAX_PATH], temp[MAX_PATH];
-  BYTE ctx[0x40], set[0x80], rw[0x200], table[0x100]; // EA sizes: 0x18, 0x40, 0xAC (writer) / 0x2C (reader), 0x84
+  __declspec(align(16)) BYTE ctx[0x40]; IoSetBuf set; __declspec(align(16)) BYTE rw[0x200]; __declspec(align(16)) BYTE table[0x100]; // EA sizes: 0x18, 0x40, 0xAC (writer) / 0x2C (reader), 0x84
 } g;
 
 // the log never holds an absolute path (user name): page files are named relative to the page root
@@ -668,15 +672,21 @@ static int Inspect() {
   if (busy) { Log("p1 inspect: %s, set not probed", busy); return 1; }
   DWORD b = RD(wm + 0x9C), e = RD(wm + 0xA0);
   int nodes = (int)((e - b) / 4), lots = 0, hooked = 0, groups = 0, layers = 0;
+  DWORD vts[4] = {}; int vtN[4] = {}, nVt = 0;
   for (DWORD p = b; p < e; p += 4) {
     DWORD lot = RD(p);
+    if (lot && RD(lot) != kLotVtable) { // the other node kinds by vtable: says where the plain lots went when none match
+      int k = 0; while (k < nVt && vts[k] != RD(lot)) k++;
+      if (k < nVt) vtN[k]++; else if (nVt < 4) { vts[nVt] = RD(lot); vtN[nVt++] = 1; }
+    }
     if (!lot || RD(lot) != kLotVtable) continue;
     lots++; groups += RB(lot + 0x75); layers += RD(lot + 0x2D0) != 0;
     if ((VT(lot, 0x24) != aLotLoad && VT(lot, 0x24) != (DWORD)(DWORD_PTR)BornThunk) || VT(lot, 0x28) != aLotSave) hooked++;
   }
   Log("p1 inspect: %d nodes in the world list, %d plain lots, %d with a script object group (lot+0x75), %d with an object layer, %d with a foreign load/save slot", nodes, lots, groups, layers, hooked);
+  for (int k = 0; k < nVt; k++) Log("p1 inspect: world list node vtable 0x%08X x%d (lot vtable 0x%08X)", vts[k], vtN[k], (DWORD)kLotVtable);
   g_step = "inspect io set";
-  BYTE set[0x80]; memset(set, 0, sizeof set);
+  IoSetBuf set; memset(set, 0, sizeof set);
   T0(aSetInit, set); T2(aSetFill, set, 0, 0);
   int idx = -1, n = 0; DWORD s = ScriptCtx(set, &idx, &n);
   Log("p1 inspect: fresh io set: %d contexts, script context index %d, world-level (+0x42) %d, load begun %d, save begun %d, set+0x19 %d",
