@@ -219,3 +219,19 @@ inferred for anything not a float]. The world lot list is the set of lot records
 | Q-063-1 | Does CAW `RebuildRoutingData` (or the game's dirty-lot pass) write `0x046A7235` for a lot that arrived without it? | §8 item 3, one CAW job |
 | Q-063-2 | Meaning of the `0x0DC1E525` entry fields other than the position and height | not needed to move a lot |
 | Q-063-3 | Records whose tree component follows a model or animation block (none seen): the walk refuses them | refusal by design; decode if a pack shows one |
+
+## 11. Whole-lot CAW proof run (2026-11-28, job `stitched-4096-wholelots`)
+
+Built: `world-stitch.ts` step 8 (461 lots, 31,814 resources, 32,395 placed roots moved, 461 routing dropped, 2 blend-dropped lots
+left out), `tools/world-lots-inject.ts` (writes `Lots/<world>_<lot id>.lot`), `caw-run.ts` run `before` command, host mem lines with
+total free, highest address and user range.
+
+- **Q-063-1 not closed, and a new blocker [verified, one run]:** CAW opened the save with the 461 injected `Lots/*.lot` files and
+  reported `lots=0`; after `RebuildRoutingData` and save the folder still held the 461 files unchanged, none with `0x046A7235`.
+  CAW takes its lot list from the `.world` package, not from the `Lots` folder: a CAW save with lots differs from one without in
+  `0x05CD4BB3` (1.21 MB vs 0.32 MB), `0x0B074ACE6` (1.11 MB vs 0.48 MB) and the per-cell blocks of `0x9063660D` (1.20 MB vs 2.8 KB),
+  and none of them holds the lot ids (8-byte scan), so CAW writes its own ids. Next: decode those three for one lot (diff a
+  one-lot CAW save against a no-lot save), or take the entries from the source worlds and move them.
+- **CAW address space [verified]:** the host process is not Large Address Aware (user range 2047 MB, highest address in use 2047 MB,
+  min total free 634 MB, min largest free block 257 MB at this size, peak committed 1181 MB with no lots). The 4 GB range needs the
+  CAW.exe flag set in the copy (a PE header bit) before a lots-heavy memory number means anything.
