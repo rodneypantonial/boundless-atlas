@@ -30,7 +30,26 @@ enum AtlasOp : uint32_t {
   kAoPaintPut = 16,     // AoPaintIn + count x (uint32 key, 256 bytes) -> uint32 blocks held; a new gen drops the old map
   kAoPaintGet = 17,     // AoPaintIn + uint32 keys[count] -> count x 256 bytes; fails unless every key is held
   kAoPaintForget = 18,  // AoPaintIn (count 0) -> nothing; frees the map of that gen
+  // 19-27 reserved: far description store; 28-33 reserved: long-route tiles (see the registry below). Never reuse them.
+  kAoLastOp = kAoPaintForget,   // the highest op this header defines; a merge that adds ops moves it
 };
+
+// Protocol and op registry (F23, docs/030 G-639, docs/025 §4.3.1): one number per store, given out on main so branches
+// cannot collide and a merge cannot roll the protocol back. Protocol numbers only grow; each store keeps its ops and its
+// plugin version whichever branch merges first. Predictive streaming has no protocol, op or plugin number.
+//   store                 protocol  ops     plugin version
+//   region pages          1-2       0-8     1
+//   tile pager            3-4       9-18    2-3   (on main)
+//   far description       5         19-27   4     (feature/far-desc-host-1127)
+//   long route            6         28-33   5     (feature/long-route-build-1127)
+static const uint32_t kAoProtoTilePager = 4, kAoProtoFarDesc = 5, kAoProtoLongRoute = 6;
+static const uint32_t kAoFarDescFirst = 19, kAoFarDescLast = 27, kAoLongRouteFirst = 28, kAoLongRouteLast = 33;
+static const uint32_t kAoPluginFarDesc = 4, kAoPluginLongRoute = 5;
+// the protocol covers every op range this header holds: a merge that brings long-route ops with protocol 5, or far
+// description ops with protocol 4, does not compile
+static_assert(kAtlasOopProto >= ((uint32_t)kAoLastOp >= kAoLongRouteFirst ? kAoProtoLongRoute : (uint32_t)kAoLastOp >= kAoFarDescFirst ? kAoProtoFarDesc : kAoProtoTilePager),
+              "atlas oop: protocol older than the ops it holds (registry above)");
+static_assert((uint32_t)kAoLastOp <= kAoLongRouteLast && kAoPaintForget + 1 == kAoFarDescFirst && kAoFarDescLast + 1 == kAoLongRouteFirst, "atlas oop: op ranges overlap or a gap moved (registry above)");
 
 // Why a page is bad (AoStatus.reason, AoStatus.verifyReason). Text: AoReasonText.
 enum AoReason : uint32_t {

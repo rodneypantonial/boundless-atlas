@@ -13,12 +13,14 @@ namespace Atlas
 
         // Why a Sim may not be parked, or null. Fixed order: the first reason wins, so the log and the harness read one
         // word. Unknown scope (no description, no household, a Sim object that is not the description's) is never parked.
-        public static string Refuse(bool on, bool known, bool activeHousehold, bool selected, bool parked, bool pending, bool inWorld, bool hiddenAlready)
+        // F6 (G-633): household Sims are never parked either (household = Scope.HouseholdExempt: active household,
+        // selectable, selected, unknown); the park acts on Sims the player does not control only. HouseholdToo never lifts it.
+        public static string Refuse(bool on, bool known, bool household, bool selected, bool parked, bool pending, bool inWorld, bool hiddenAlready)
         {
             if (!on) return "off";
             if (!known) return "unknown-scope";
-            if (!activeHousehold) return "not-active-household";
             if (selected) return "selected";
+            if (household) return "household";
             if (parked) return "already-parked";
             if (pending) return "already-pending";
             if (!inWorld) return "not-in-world";

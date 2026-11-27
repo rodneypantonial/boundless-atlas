@@ -219,6 +219,9 @@ static int R9Gate(const Item* L, int nL, int dx, int dz, int oneWay) {
 #define R9_NO(w) do { g_r9Why = (w); goto refused; } while (0)
   if (!g_r9ShapeOk) R9_NO("r9-shape");
   if (!Readable(RD(s.owner + 0x14), 0x1B8)) R9_NO("r9-owner-shape");
+  // F16 (G-637): the grid half sizes a region as cols * 256 m on both axes (R9GridOf, R9GridShape, the type map and blend
+  // moves, R9RegionPath below), while the slot grid uses rows for z: a non-square terrain is refused, not mis-sized
+  if (s.cols != s.rows) R9_NO("r9-grid-not-square");
   if (R9Plan(s.cols, s.rows, dx, dz, g_ttShift) < 0) R9_NO("r9-strip-too-large");
   for (int i = 0; i < nL; i++) {
     if (L[i].holder != H_LOT) continue;

@@ -121,7 +121,7 @@ do is write a **half-built** lot (some objects created, the rest not):
 | Normal save (menu, autosave, NRaas Saver, harness) | SaveBracket gate `born` (order 35, after oop's 30): refuses with `kRefuseCode` 4281420 while a born page-in is in flight (`IcBornGate` returns 1), EA shows its save-failed dialog and the file is untouched; the player is told once to retry | [built]; mechanism [verified 031] |
 | Travel save (region switch, vacation, university) | cannot be refused [verified 031]; loader A's drain handler (order 10) finishes the page-in in flight before EA writes (docs/023 §9.10.1), so the lot is complete | [built], drain [verified 023] |
 | Page-in failed half way | the lot stays in the session's set, rings save-guard source 6 `born-partial` is raised (`AtlasSaveBlock`), so with `SaveGuard=1` the native refusal at `0x742A50` blocks normal saves; P1's `Damage` marks the session | [built] |
-| Empty born lot, imposter | the gate clears `lot+0xBA` (imposter dirty) on empty born lots so no empty imposter is baked into the save | [built]; byte [verified 029] |
+| Empty born lot, imposter | Born's save Pre holds `lot+0xBA` (imposter dirty) 0 on empty born lots so no empty imposter is baked into the save, and its Post puts back the 1 (review F13, docs/030 G-636; it was cleared in the gate and never restored) | [built]; byte [verified 029] |
 
 After every successful save the native half writes the manifest of the lots still empty (§6). A travel save that
 drains a page-in writes a manifest with that lot no longer listed.
@@ -263,7 +263,7 @@ review fixes of §8.1 (commit ids in the report; the pre-rebase history is on `b
 | Manifest written after the save only | temp file in the save's Pre handler, committed in Post when the save succeeded, discarded otherwise; one notice when it fails | [built] |
 | Missing manifest folder looked like "never born" | ledger `lw\born-ledger.txt` (`<save key> <world key> <game guid>`) outside `.sims3`; a load whose folder is empty but listed is pages-missing, one notice | [built] |
 | Save As keyed by the loaded save | key from the gate's `info.ID` | [built] |
-| Travel saves | a load with no manifest at its exact clock takes the newest manifest of the same game with an earlier clock | [built]; travel clock behaviour [inferred], queue job travel |
+| Travel saves | a load with no manifest at its exact clock takes the newest manifest of the same game with an earlier clock, only when no manifest is newer than that one; every save the ledger lists writes a manifest, 0 lots too (review F3, docs/030 G-631: a 0-lot save wrote none, so its load fell back to an older one and refilled cleared lots) | [built]; travel clock behaviour [inferred], queue job travel |
 | docs/038 §2.2 world-builder data, future worlds | `IHasWorldBuilderData` objects pin a lot; `born mark` refuses in a future world; a future world with born lots pages them all in at load | [built] |
 | Minor | gate and handlers order 35; GUARDED internal calls; `BornDone` in `finally`; `MakeLotMetricsDirty` and `RefreshObjectCaches` after page-in; camera-distance trigger; poll cadence on `Native.Micros`; p1 inspect accepts the thunk; manifests of deleted saves pruned at start (ledger keys with no save folder); `born clean` for the harness | [built] |
 
@@ -336,3 +336,5 @@ first: whether the post-load of any record depends on its position in the stream
 | I-036-7 | `SimClock.CurrentTicks` read right after a load equals the value read in the save gate of the save it came from | [inferred] |
 
 I-036-4 of the first pass (net gain about zero per round trip) is void under the relaxed rule.
+
+Review of 2026-11-27 (`bugfix/atlas-review-main-1127`, offline only): F3 manifest for 0-lot saves (G-631), F4 the lot of a page-in in flight is no empty shell for the rebase and the rebase gate refuses while one runs (G-632), F13 imposter dirty byte put back (G-636), F17 a world quit stops the page-in loop before it writes lot fields (G-638).

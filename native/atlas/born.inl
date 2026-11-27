@@ -43,7 +43,8 @@
 // manifest written or read; one line per skipped lot only with [PagedLots] Verbose=1.
 
 static const DWORD kBornSlot = 0x0106528C, kBornTransformFix = 0x00AB5130;
-static const int kBornVersion = 2, kBornMax = 512, kBornKeep = 5;
+// born version 3: 0-lot manifests, fallback rule, dirty byte put back, page-in vs rebase (review 2026-11-27)
+static const int kBornVersion = 3, kBornMax = 512, kBornKeep = 5;
 extern const int g_verBorn = kBornVersion;  // atlas.cpp start line
 static int g_born, g_bornVerbose;
 static bool g_bornLive;                        // the slot holds BornThunk
@@ -249,14 +250,25 @@ static int BornDoneImpl(u64 id, int rc, int censusOk) {
   return now;
 }
 static int __cdecl IcBornDone(DWORD lo, DWORD hi, int rc, int censusOk) { GUARDED("BornDone", BornDoneImpl(lo | (u64)hi << 32, rc, censusOk)) }
-// the save gate: 1 = a born page-in is in flight (refuse a normal save). Born lots still empty get lot+0xBA (imposter
-// dirty) 0, so the save does not bake an empty imposter for them.
-static int BornGateImpl() {
-  if (g_bornReq) return 1;
-  int held = 0;
-  for (int i = 0; i < g_setN; i++) { DWORD lot = FindLot(g_set[i].id); if (lot && RB(lot + 0xBA)) { RB(lot + 0xBA) = 0; held++; } }
-  if (held) Log("atlas:born save-gate lots=%d imposter dirty cleared on %d empty born lots", g_setN, held);
-  return 0;
+// the save gate: 1 = a born page-in is in flight (refuse a normal save)
+static int BornGateImpl() { return g_bornReq ? 1 : 0; }
+// F13 (G-636): born lots still empty get lot+0xBA (imposter dirty) 0 in the save's Pre (op 0), so the save does not
+// bake an empty imposter for them, and 1 again in its Post (op 1 / 2), as rings does around EA's save for P1's lots.
+// The list is the Pre's token (one save at a time). One owner per flag: Born clears only a 1 and puts back only its own
+// 0; rings runs inside EA's body, after this Pre, sees the 0 and holds nothing of these lots.
+static u64 g_bornHeld[kBornMax]; static int g_bornHeldN;
+static int BornHoldDirty(DWORD (*find)(u64)) {
+  g_bornHeldN = 0;
+  for (int i = 0; i < g_setN && g_bornHeldN < kBornMax; i++) { DWORD lot = find(g_set[i].id); if (lot && RB(lot + 0xBA)) { RB(lot + 0xBA) = 0; g_bornHeld[g_bornHeldN++] = g_set[i].id; } }
+  if (g_bornHeldN) Log("atlas:born save-pre lots=%d imposter dirty held 0 on %d empty born lots", g_setN, g_bornHeldN);
+  return g_bornHeldN;
+}
+static int BornPutDirty(DWORD (*find)(u64)) {
+  int put = 0;
+  for (int i = 0; i < g_bornHeldN; i++) { DWORD lot = find(g_bornHeld[i]); if (lot && !RB(lot + 0xBA)) { RB(lot + 0xBA) = 1; put++; } }
+  if (g_bornHeldN) Log("atlas:born save-post imposter dirty put back on %d of %d lots", put, g_bornHeldN);
+  g_bornHeldN = 0;
+  return put;
 }
 static int __cdecl IcBornGate() { GUARDED("BornGate", BornGateImpl()) }
 static bool BornDir(const void* saveId, const void* world, wchar_t* dir, char* key, char* wk) {
@@ -313,6 +325,7 @@ static wchar_t g_bornTmp[MAX_PATH], g_bornFinal[MAX_PATH], g_bornTmpDir[MAX_PATH
 static char g_bornTmpKey[128], g_bornTmpWk[128]; static u64 g_bornTmpGuid; static int g_bornTmpN, g_bornTmpForeign;
 static int BornSaveImpl(int op, const void* saveId, const void* world, u64 guid, u64 ticks) {
   if (op == 2 || op == 1) {
+    BornPutDirty(FindLot);
     if (!g_bornTmp[0]) return 0;
     bool ok = op == 1 && MoveFileExW(g_bornTmp, g_bornFinal, MOVEFILE_REPLACE_EXISTING);
     if (op == 1 && ok) { BornLedger(g_bornTmpKey, g_bornTmpWk, g_bornTmpGuid, true); BornPrune(g_bornTmpDir); }
@@ -322,18 +335,21 @@ static int BornSaveImpl(int op, const void* saveId, const void* world, u64 guid,
     return op == 2 ? 0 : ok ? g_bornTmpN : -1;
   }
   g_bornTmp[0] = 0;
+  BornHoldDirty(FindLot);
   BornLot keep[kBornMax]; int n = 0, foreign = 0;
   for (int i = 0; i < g_setN; i++) {
     DWORD lot = FindLot(g_set[i].id); int c = lot ? LotObjects(lot, NULL) : -1;
     if (c == 0 || (c > 0 && (g_set[i].flags & kBornForeign))) { keep[n++] = g_set[i]; if (c > 0) foreign++; }
   }
-  if (!n) return 0;
   wchar_t dir[MAX_PATH]; char key[128], wk[128];
-  if (!BornDir(saveId, world, dir, key, wk)) { Log("atlas:born manifest-fail lots=%d page root or key not available", n); return -1; }
+  // F3 (G-631): a save with no empty born lot still writes a manifest (0 lots) when the ledger lists this save and world,
+  // so its load never falls back to an older manifest that names lots the player has cleared since
+  if (!n && (!BornDir(saveId, world, dir, key, wk) || !BornLedger(key, wk, guid, false))) return 0;
+  if (n && !BornDir(saveId, world, dir, key, wk)) { Log("atlas:born manifest-fail lots=%d page root or key not available", n); return -1; }
   _snwprintf(g_bornFinal, MAX_PATH, L"%s\\born.%016I64x.txt", dir, ticks); g_bornFinal[MAX_PATH - 1] = 0;
   _snwprintf(g_bornTmp, MAX_PATH, L"%s\\born.%016I64x.tmp", dir, ticks); g_bornTmp[MAX_PATH - 1] = 0;
   static char buf[kBornMax * 64 + MAX_PATH * 3 + 200];
-  int len = BornFormat(buf, sizeof buf, guid, ticks, g_bornSrcSize, g_bornSrcTime, g_bornSrc, keep, n);
+  int len = BornFormat(buf, sizeof buf, guid, ticks, g_bornSrcSize, g_bornSrcTime, g_bornSrc[0] ? g_bornSrc : L"-", keep, n);   // "-": 0 lots, no source
   if (len <= 0 || !WriteAll(g_bornTmp, buf, (DWORD)len)) { Log("atlas:born manifest-fail lots=%d temp not written %S", n, Rel(g_bornTmp)); g_bornTmp[0] = 0; return -1; }
   wcscpy(g_bornTmpDir, dir); strcpy(g_bornTmpKey, key); strcpy(g_bornTmpWk, wk); g_bornTmpGuid = guid; g_bornTmpN = n; g_bornTmpForeign = foreign;
   return n;
@@ -345,6 +361,9 @@ static int __cdecl IcBornSave(int op, const void* saveId, const void* world, DWO
 static bool BornNameTicks(const wchar_t* name, u64* t) {
   return wcslen(name) == 25 && !_wcsnicmp(name, L"born.", 5) && !_wcsicmp(name + 21, L".txt") && swscanf(name + 5, L"%16I64x", t) == 1;
 }
+// the manifest a load reads (F3, G-631): its own clock time, else the newest earlier one only when no manifest is newer than
+// that one (no Atlas save came after it: every Atlas save of a ledger-listed save writes one, 0 lots too); 0 = none. Pure
+static u64 BornUse(u64 ticks, bool exact, u64 best, u64 newest) { return exact ? ticks : best && newest == best ? best : 0; }
 // a load from a save: the manifest of this game and clock time fills the set; none with that time = the newest of the
 // same game with an earlier time (a travel save or a save Atlas did not see). -2 = manifests should exist, none usable
 static int BornOpenImpl(const void* saveId, const void* world, u64 guid, u64 ticks) {
@@ -353,10 +372,10 @@ static int BornOpenImpl(const void* saveId, const void* world, u64 guid, u64 tic
   wchar_t dir[MAX_PATH], f[MAX_PATH], pat[MAX_PATH]; char key[128], wk[128];
   if (!BornDir(saveId, world, dir, key, wk)) return -1;
   _snwprintf(pat, MAX_PATH, L"%s\\born.*.txt", dir); pat[MAX_PATH - 1] = 0;
-  u64 best = 0; bool any = false, exact = false;
+  u64 best = 0, newest = 0; bool any = false, exact = false;
   WIN32_FIND_DATAW d; HANDLE h = FindFirstFileW(pat, &d);
   if (h != INVALID_HANDLE_VALUE) {
-    do { u64 t; if (!BornNameTicks(d.cFileName, &t)) continue; any = true; if (t == ticks) exact = true; else if (t < ticks && t > best) best = t; } while (FindNextFileW(h, &d));
+    do { u64 t; if (!BornNameTicks(d.cFileName, &t)) continue; any = true; if (t > newest) newest = t; if (t == ticks) exact = true; else if (t < ticks && t > best) best = t; } while (FindNextFileW(h, &d));
     FindClose(h);
   }
   if (!any) {
@@ -364,18 +383,19 @@ static int BornOpenImpl(const void* saveId, const void* world, u64 guid, u64 tic
     Log("atlas:born pages-missing %S: the ledger lists this save and world, its manifest folder is empty or gone; empty lots stay empty", Rel(dir));
     return -2;
   }
-  u64 use = exact ? ticks : best;
+  u64 use = BornUse(ticks, exact, best, newest);
+  if (!use && best) Log("atlas:born manifest-fallback refused: nearest earlier %016I64x, an Atlas save came after it (%016I64x)", best, newest);
   _snwprintf(f, MAX_PATH, L"%s\\born.%016I64x.txt", dir, use); f[MAX_PATH - 1] = 0;
   DWORD n = 0; BYTE* p = use ? ReadAll(f, &n) : NULL;
   static BornLot lots[kBornMax];
   u64 gid = 0, t = 0, size = 0, time = 0; wchar_t src[MAX_PATH];
   int k = p ? BornParse((const char*)p, n, &gid, &t, &size, &time, src, lots, kBornMax) : -1;
   free(p);
-  const char* why = !use ? "no manifest at or before this save's clock time" : k < 0 ? "manifest unreadable" : gid != guid ? "manifest of another game" : NULL;
+  const char* why = !use ? "no usable manifest at or before this save's clock time" : k < 0 ? "manifest unreadable" : gid != guid ? "manifest of another game" : NULL;
   u64 s2 = 0, t2 = 0;
-  if (!why && (!BornStat(src, &s2, &t2) || s2 != size || t2 != time)) why = "world file missing or changed";
+  if (!why && k > 0 && (!BornStat(src, &s2, &t2) || s2 != size || t2 != time)) why = "world file missing or changed";   // 0 lots: no source to check
   if (why) { Log("atlas:born pages-missing %S: %s; empty lots stay empty", Rel(f), why); return -2; }
-  wcscpy(g_bornSrc, src); g_bornSrcSize = size; g_bornSrcTime = time;
+  if (k > 0) { wcscpy(g_bornSrc, src); g_bornSrcSize = size; g_bornSrcTime = time; }
   int notEmpty = 0, gone = 0, foreign = 0;
   for (int i = 0; i < k; i++) {
     DWORD lot = FindLot(lots[i].id);
@@ -502,7 +522,7 @@ static int __cdecl IcBornMark(int op, DWORD lo, DWORD hi, DWORD count, DWORD cen
 static int BornQuitImpl() {
   int n = g_setN;
   if (g_bornTmp[0]) { DeleteFileW(g_bornTmp); g_bornTmp[0] = 0; }
-  g_setN = 0; g_bornReq = 0; g_bornSrc[0] = 0; memset(&bc, 0, sizeof bc);
+  g_setN = 0; g_bornReq = 0; g_bornSrc[0] = 0; g_bornHeldN = 0; memset(&bc, 0, sizeof bc);
   AtlasSaveBlock(6, NULL);
   return n;
 }
@@ -557,6 +577,27 @@ static int BornSelfCheck() {
   Chk(BornLedgerHas(lg, strlen(lg), "B.sims3 SunsetValley 0000000000000002") && BornLedgerHas(lg, strlen(lg), "Repro-a.sims3 SunsetValley 0000000000000001")
       && !BornLedgerHas(lg, strlen(lg), "B.sims3 SunsetValley 000000000000000") && !BornLedgerHas(lg, strlen(lg), "a.sims3 SunsetValley 0000000000000001"), "born: ledger lines matched whole");
   u64 nt = 0; Chk(BornNameTicks(L"born.00000a1b2c3d4e5f.txt", &nt) && nt == 0xA1B2C3D4E5Full && !BornNameTicks(L"born.00000a1b2c3d4e5f.tmp", &nt) && !BornNameTicks(L"born.1.txt", &nt), "born: manifest name ticks");
+  // F3 (G-631): a 0-lot manifest round-trips; the load takes its own clock, else the newest earlier only when nothing is newer
+  k = BornFormat(buf, sizeof buf, 0x77, 0xA0, 0, 0, L"-", l, 0);
+  Chk(k > 0 && BornParse(buf, (size_t)k, &gid, &t, &s, &tm, src, back, 4) == 0 && t == 0xA0 && !wcscmp(src, L"-"), "born: 0-lot manifest round trip");
+  Chk(BornUse(0xA0, true, 0x90, 0xB0) == 0xA0 && BornUse(0xA0, false, 0x90, 0x90) == 0x90 && BornUse(0xA0, false, 0x90, 0xB0) == 0 && BornUse(0xA0, false, 0, 0xB0) == 0,
+      "born: fallback to an earlier manifest only when no Atlas save came after it");
+  { // F13 (G-636): Pre holds lot+0xBA 0 only where it was 1, Post puts back only those; a lot EA cleaned stays as EA left it
+    static BYTE fa[0xC0], fb[0xC0]; memset(fa, 0, sizeof fa); memset(fb, 0, sizeof fb); fa[0xBA] = 1;
+    struct F { static DWORD Find(u64 id) { return id == 0x61 ? (DWORD)(DWORD_PTR)fa : id == 0x62 ? (DWORD)(DWORD_PTR)fb : 0; } };
+    int n0 = g_setN; g_setN = 3; g_set[0].id = 0x61; g_set[1].id = 0x62; g_set[2].id = 0x63;
+    Chk(BornHoldDirty(F::Find) == 1 && fa[0xBA] == 0 && fb[0xBA] == 0, "born: save Pre holds the dirty byte 0 on the dirty empty lot only");
+    Chk(BornPutDirty(F::Find) == 1 && fa[0xBA] == 1 && fb[0xBA] == 0 && g_bornHeldN == 0, "born: save Post puts it back on that lot only");
+    BornHoldDirty(F::Find); fa[0xBA] = 1;   // another owner wrote 1 meanwhile: kept, no double write
+    Chk(BornPutDirty(F::Find) == 0 && fa[0xBA] == 1, "born: a 1 written by another owner during the save is kept");
+    Chk(BornPutDirty(F::Find) == 0, "born: Post without Pre puts nothing back");
+    g_setN = n0; }
+  { // F4 (G-632): the lot of the page-in in flight is no empty shell for the rebase, and the gate sees the page-in
+    bool AtlasLotBornEmpty(u64 id); bool AtlasBornBusy();
+    int n0 = g_setN; u64 r0 = g_bornReq; g_setN = 2; g_set[0].id = 0x51; g_set[1].id = 0x52; g_bornReq = 0x52;
+    Chk(AtlasLotBornEmpty(0x51) && !AtlasLotBornEmpty(0x52) && !AtlasLotBornEmpty(0x53) && AtlasBornBusy(), "born: page-in in flight is not an empty shell, busy");
+    g_bornReq = 0; Chk(AtlasLotBornEmpty(0x52) && !AtlasBornBusy(), "born: no page-in: every set lot is a shell, not busy");
+    g_setN = n0; g_bornReq = r0; }
   const char* fl = "0000000000000009 4 0000000a 7 1\n"; Chk(BornParseList(fl, strlen(fl), l, 4) == 1 && l[0].flags == kBornForeign && l[0].worth == 7, "born: foreign flag read");
   int checks = g_checks - c0, fails = g_fails - f0;
   Log("atlas:born self-check: %s (%d checks, %d failed)", fails ? "FAIL" : "PASS", checks, fails);

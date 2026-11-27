@@ -29,8 +29,12 @@
 //   selected Sim    checked live: the pump runs for the selected Sim, and selecting a held Sim (kEventSimSelected, and
 //                   the hourly check) releases it
 //
-// Household rule: only a member of the active household that a caller holds on purpose; never the selected Sim; all
-// guards act on the held set only. NRaas StoryProgression loaded = stand down (nothing swapped, every hold refused),
+// Household rule (docs/030 G-633, 2026-11-27): a household Sim is never frozen or held (it never counts as unseen, even
+// off screen; [Experimental] HouseholdToo cannot lift a freeze), and multi-window gives every household location its own
+// live window, so the left-behind design has no target. Hold refuses every Sim Scope.HouseholdExempt names (household,
+// selectable, selected, unknown scope). A non-household FZ-1 (far NPCs outside every window) is not reviewed (docs/042
+// §15), so FreezeLeftBehind=1 stands down with a logged reason (kStandDown): nothing swapped, every hold refused "off",
+// and the frozen park (Park.Boot runs only with FZ-1 on) stays off with it. All guards act on the held set only. NRaas StoryProgression loaded = stand down (nothing swapped, every hold refused),
 // §11.3 NRaas table.
 //
 // Log (atlas.log, tag atlas:freeze): one startup line with version, switches and hooks; one line per refused hook, per
@@ -65,7 +69,9 @@ namespace Atlas
 
     public static class Freeze
     {
-        public const string kVersion = "0.2.1-fz2";
+        public const string kVersion = "0.2.2-fz3";   // fz3: household exemption, stood down (G-633)
+        // why FreezeLeftBehind=1 does not switch FZ-1 on (null = it may); docs/042 §15 lists what a non-household FZ-1 needs
+        internal static readonly string kStandDown = "household holds retired by the household rule (G-633); a non-household FZ-1 is not reviewed (docs/042 §15)";
         const BindingFlags kInst = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
         const BindingFlags kStat = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
 
@@ -111,6 +117,7 @@ namespace Atlas
             catch (Exception) { return; }  // calls not registered: switch off, or the asi not there (yet); retried at app start
             sBooted = true;
             if (on != 1) return;
+            if (kStandDown != null) { Say("atlas:freeze stood-down " + kVersion + " (FreezeLeftBehind=1): " + kStandDown + "; nothing swapped, every hold refused, frozen park off"); return; }
             sVerbose = verbose == 1;
             int checks = SelfCheck();
             bool nraas = NraasSp();
@@ -772,9 +779,9 @@ namespace Atlas
             if (sInSave && pre == null) return Refuse(d, "in-save");
             if (sHeld.ContainsKey(d.SimDescriptionId)) return Refuse(d, "already-held");
             if (sRelPending.ContainsKey(d.SimDescriptionId)) return Refuse(d, "release-pending");
-            if (d.Household == null || d.Household != Household.ActiveHousehold) return Refuse(d, "not-active-household");
             if (d.CreatedSim == null) return Refuse(d, "no-sim-object");
             if (d.CreatedSim == Sim.ActiveActor) return Refuse(d, "selected");
+            if (Scope.HouseholdExempt(d.CreatedSim)) return Refuse(d, "household");   // G-633: household and unknown scope never held
             if (d.IsPregnant) return Refuse(d, "pregnant");
             Held h = new Held(); h.Desc = d; h.Id = d.SimDescriptionId;
             try

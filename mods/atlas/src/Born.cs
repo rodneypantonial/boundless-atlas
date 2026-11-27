@@ -43,6 +43,9 @@ namespace Atlas
         static long sSaveTicks;
         static string sSaveId = "";
         static ulong sNextUs, sFailLot;   // sFailLot: the lot "born fail" armed; "born visit" goes there
+        // F17 (G-638): world quits so far; a page-in loop that yields (Simulator.Sleep) checks it every pass, and after a quit
+        // aborts loader A and writes no lot field (BornQuit zeroed the native set, the lots are going)
+        static int sQuitEpoch;
 
         class Fail { public int n, lastRc; public ulong next; public bool noticed; }
         static readonly Dictionary<ulong, Fail> sFails = new Dictionary<ulong, Fail>();
@@ -135,6 +138,7 @@ namespace Atlas
 
         public static void WorldQuit()
         {
+            sQuitEpoch++;
             sFails.Clear(); sFailLot = 0;
             if (!AtlasNative.Has(AtlasNative.kBorn)) return;
             try { int n = Native.BornQuit(); if (n > 0) Say("atlas:born world-quit lots=" + n + " empty born lots dropped from the session"); } catch (Exception) { }
@@ -177,6 +181,7 @@ namespace Atlas
         public static void Tick()
         {
             if (Count() <= 0 || GameStates.IsTravelling) return;
+            if (Rebase.Busy) return;   // F4 (G-632): no page-in while a rebase command runs (its gate also refuses one in flight)
             if (GameStates.IsEditTownState) { PageAll("edit town"); return; }
             if (GameStates.IsBuildBuyLikeState) { PageAll("build mode"); return; }
             ulong now = Native.Micros();
@@ -198,8 +203,8 @@ namespace Atlas
                 }
                 catch (Exception e) { why = "check threw " + e.GetType().Name + " (unknown scope)"; }
                 if (why == null) continue;
-                int rc; string line = PageIn(id, why, out rc);
-                Failed(id, why, rc, line, now);
+                int ep = sQuitEpoch, rc; string line = PageIn(id, why, out rc);
+                if (ep == sQuitEpoch) Failed(id, why, rc, line, now); else Say(line);
                 return;                              // one page-in per second
             }
         }
@@ -232,6 +237,7 @@ namespace Atlas
             for (int i = 0; i < Native.BornCount(); i++) ids.Add(Native.BornId(i));
             ulong now = Native.Micros();
             Dictionary<Lot, bool> locks = new Dictionary<Lot, bool>();
+            int ep = sQuitEpoch;
             try
             {
                 foreach (ulong id in ids) { Lot l = PagedLots.Find(id); if (l != null && !locks.ContainsKey(l)) { locks[l] = l.BuildBuyEnabledOnLot; l.BuildBuyEnabledOnLot = false; } }
@@ -239,12 +245,13 @@ namespace Atlas
                 {
                     if (BackedOff(id, now)) continue;
                     int rc; string line = PageIn(id, why, out rc);
+                    if (ep != sQuitEpoch) { Say(line + " (world quit: PageAll stops)"); break; }
                     Failed(id, why, rc, line, now);
                     Lot l = PagedLots.Find(id);
                     bool v; if (l != null && locks.TryGetValue(l, out v)) { l.BuildBuyEnabledOnLot = v; locks.Remove(l); }
                 }
             }
-            finally { foreach (KeyValuePair<Lot, bool> kv in locks) kv.Key.BuildBuyEnabledOnLot = kv.Value; }
+            finally { if (ep == sQuitEpoch) foreach (KeyValuePair<Lot, bool> kv in locks) kv.Key.BuildBuyEnabledOnLot = kv.Value; }   // after a quit: no lot writes
         }
 
         static string PageIn(ulong id, string why, out int rc)
@@ -254,7 +261,7 @@ namespace Atlas
             tickBase /= 5;
             ulong t0 = Native.Micros();
             uint wantN = Native.BornExpect(id, 0), wantC = Native.BornExpect(id, 1), wantW = Native.BornExpect(id, 2);
-            int count = 0, steps = 0; uint census = 0, worth = 0; bool ok = false;
+            int count = 0, steps = 0, ep = sQuitEpoch; uint census = 0, worth = 0; bool ok = false;
             rc = -40;
             try
             {
@@ -265,6 +272,7 @@ namespace Atlas
                     bool saving = false;
                     try { saving = Sims3.Gameplay.UI.Responder.Instance.OptionsModel.SaveGameInProgress; } catch (Exception) { saving = true; }
                     if (saving) Native.LoadAHurry("a save is starting");
+                    if (ep != sQuitEpoch) { Native.LoadAAbort(); rc = -33; break; }   // F17: the world quit while we yielded
                     rc = Native.LoadAStep(); steps++;
                 }
                 if (rc == 0)
@@ -278,7 +286,7 @@ namespace Atlas
             finally
             {
                 if (rc == 1) { Native.LoadAAbort(); rc = -32; }
-                count = Native.BornDone(id, rc, ok ? 1 : 0);
+                if (ep == sQuitEpoch) count = Native.BornDone(id, rc, ok ? 1 : 0);   // after a quit the set is gone: nothing to record
             }
             string cmp = rc != 0 ? "none" : wantN == 0 ? "unknown" : ok ? "equal" : "differs";
             if (rc != 0 && rc != -7 && count > 0) PagedLots.Damage("born page-in " + rc + ": the lot is partly built");

@@ -23,18 +23,19 @@ static class ParkTest
 
     static void Refusals()
     {
-        // on, known, activeHousehold, selected, parked, pending, inWorld, hiddenAlready
-        Check(ParkCore.Refuse(true, true, true, false, false, false, true, false) == null, "a plain household member may be parked");
-        Check(ParkCore.Refuse(false, true, true, false, false, false, true, false) == "off", "off first");
-        Check(ParkCore.Refuse(true, false, true, false, false, false, true, false) == "unknown-scope", "unknown scope is never parked");
-        Check(ParkCore.Refuse(true, false, false, true, false, false, false, false) == "unknown-scope", "unknown scope wins over every later reason");
-        Check(ParkCore.Refuse(true, true, false, false, false, false, true, false) == "not-active-household", "another household is never parked");
+        // on, known, household, selected, parked, pending, inWorld, hiddenAlready
+        Check(ParkCore.Refuse(true, true, false, false, false, false, true, false) == null, "a Sim the player does not control may be parked");
+        Check(ParkCore.Refuse(false, true, false, false, false, false, true, false) == "off", "off first");
+        Check(ParkCore.Refuse(true, false, false, false, false, false, true, false) == "unknown-scope", "unknown scope is never parked");
+        Check(ParkCore.Refuse(true, false, true, true, false, false, false, false) == "unknown-scope", "unknown scope wins over every later reason");
+        Check(ParkCore.Refuse(true, true, true, false, false, false, true, false) == "household", "a household Sim is never parked (F6, G-633)");
+        Check(ParkCore.Refuse(true, true, true, false, true, true, false, true) == "household", "household wins over parked, pending, world, hidden");
         Check(ParkCore.Refuse(true, true, true, true, false, false, true, false) == "selected", "the selected Sim is never parked");
-        Check(ParkCore.Refuse(true, true, true, true, true, true, false, true) == "selected", "selected wins over parked, pending, world, hidden");
-        Check(ParkCore.Refuse(true, true, true, false, true, false, true, false) == "already-parked", "parked twice refused");
-        Check(ParkCore.Refuse(true, true, true, false, false, true, true, false) == "already-pending", "a second request refused");
-        Check(ParkCore.Refuse(true, true, true, false, false, false, false, false) == "not-in-world", "a Sim out of the world (rabbit hole, travel) refused");
-        Check(ParkCore.Refuse(true, true, true, false, false, false, true, true) == "hidden-already", "a Sim hidden by EA is not taken over");
+        Check(ParkCore.Refuse(true, true, false, true, true, true, false, true) == "selected", "selected wins over parked, pending, world, hidden");
+        Check(ParkCore.Refuse(true, true, false, false, true, false, true, false) == "already-parked", "parked twice refused");
+        Check(ParkCore.Refuse(true, true, false, false, false, true, true, false) == "already-pending", "a second request refused");
+        Check(ParkCore.Refuse(true, true, false, false, false, false, false, false) == "not-in-world", "a Sim out of the world (rabbit hole, travel) refused");
+        Check(ParkCore.Refuse(true, true, false, false, false, false, true, true) == "hidden-already", "a Sim hidden by EA is not taken over");
         // every combination: selected or unknown never yields null
         int bad = 0;
         for (int m = 0; m < 256; m++)
@@ -42,9 +43,9 @@ static class ParkTest
             bool[] b = new bool[8];
             for (int i = 0; i < 8; i++) b[i] = (m & (1 << i)) != 0;
             string r = ParkCore.Refuse(b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
-            if ((b[3] || !b[1] || !b[2]) && r == null) bad++;
+            if ((b[3] || !b[1] || b[2]) && r == null) bad++;
         }
-        Check(bad == 0, "no combination with selected, unknown scope or another household is allowed (" + bad + ")");
+        Check(bad == 0, "no combination with selected, unknown scope or a household Sim is allowed (" + bad + ")");
     }
 
     static void SafePoint()

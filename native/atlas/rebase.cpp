@@ -98,7 +98,7 @@
 #include "atlas_icall.h"
 #include <malloc.h>
 
-#define RB_VERSION 9
+#define RB_VERSION 11   // 11: review fixes (sidecar v2 key / ticks / witness, -9 born page-in, r9-grid-not-square); 10 is the window-restore branch's
 extern const int g_verRb = RB_VERSION;  // atlas.cpp start line
 typedef unsigned __int64 u64;
 typedef void* P;
@@ -1742,6 +1742,7 @@ static wchar_t g_s3ini[MAX_PATH];
 static HANDLE g_parkMap; static int g_parkIdleTicks, g_parkOwn;
 
 static int g_monoOn;
+bool AtlasBornBusy();   // pagedlots.cpp: a born page-in is in flight
 static const char* Workers(int* code) {
   *code = 0;
   // with ts3native loaded its ini says which workers run; no ini = unknown = not safe
@@ -1752,6 +1753,7 @@ static const char* Workers(int* code) {
   if (!g_park && ra) { *code = -2; return "route-worker-unparkable"; }
   if (g_park && !g_park->idle) { *code = -4; return "route-worker-busy"; }
   if (MonoBusy()) { *code = -8; return "mono-worker-busy"; }
+  if (AtlasBornBusy()) { *code = -9; return "born-page-in-in-flight"; }   // F4 (G-632): loader A builds that lot at the old coordinates
   return NULL;
 }
 
@@ -2148,15 +2150,16 @@ static float __cdecl IcWindow(int i) {
   return v[i];
 }
 static int __cdecl IcDamaged() { return (int)g_damaged; }
-// window in the sidecar (P3): after an EA save (result 0) and after a world load; key = the game guid, 16 hex digits
-static int __cdecl IcWindowSave(const void* key) { char k[32]; Str(key, k, sizeof k); int r = 9; __try { r = WindowSaveImpl(k); } __except (OurFault(GetExceptionInformation()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) { r = -99; } return r; }
+// window in the sidecar (P3): op 0 at the save gate, 1 / 2 after EA's save (ok / failed), check after a world load;
+// key = ParkCore.PlaceKey(game guid, save id), ticks and witness name the save (F1, G-630)
+static int __cdecl IcWindowSave(int op, const void* key, u64 ticks, const void* wit) { char k[32], w[48]; Str(key, k, sizeof k); Str(wit, w, sizeof w); int r = 9; __try { r = WindowSaveImpl(op, k, ticks, w); } __except (OurFault(GetExceptionInformation()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) { r = -99; } return r; }
 // R-9 reference half of the live comparison: read-only hashes of the loaded world's cells (rebase-strip-move.inl)
 static int __cdecl IcStripHash(int x0, int z0, int x1, int z1, int ox, int oz) {
   int r = -9; __try { r = R9HashRef(g_r7Owner, x0, z0, x1, z1, ox, oz); } __except (OurFault(GetExceptionInformation()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) { r = -99; }
   Log("R-9 striphash [%d, %d) x [%d, %d) minus (%d, %d): %d", x0, x1, z0, z1, ox, oz, r);
   return r;
 }
-static int __cdecl IcWindowCheck(const void* key) { char k[32]; Str(key, k, sizeof k); int r = 9; __try { r = WindowCheckImpl(k); } __except (OurFault(GetExceptionInformation()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) { r = -99; } return r; }
+static int __cdecl IcWindowCheck(const void* key, u64 ticks, const void* wit) { char k[32], w[48]; Str(key, k, sizeof k); Str(wit, w, sizeof w); int r = 9; __try { r = WindowCheckImpl(k, ticks, w); } __except (OurFault(GetExceptionInformation()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) { r = -99; } return r; }
 
 // camera: read again right before L of direction 0, compared right after L of the last direction, both in one slice
 static void AfterL() { int s = 0; g_r.camMis = Verify(1 << H_CAM, &s); g_r.camSlots = s; }
