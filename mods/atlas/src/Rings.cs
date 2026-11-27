@@ -91,6 +91,7 @@ namespace Atlas
 
         public static void Quit()
         {
+            if (!AtlasNative.Has(AtlasNative.kRings)) return; // never call a missing internal call (icall-guard-check)
             bool was = sInstance != null;
             Halt();
             if (!was) return;
@@ -133,7 +134,7 @@ namespace Atlas
         public static void Fault(string step, Exception e)
         {
             if (++sFaults <= 3) Say("atlas:rings FAULT step=" + step + " " + e.GetType().Name + ": " + e.Message);
-            if (sFaults == 3) { sPagerOff = true; Say("atlas:rings FAULT three script faults: pager updates off for the session (veto lifted)"); try { RingsNative.Commit(kNotLive); } catch (Exception) { } }
+            if (sFaults == 3) { sPagerOff = true; Say("atlas:rings FAULT three script faults: pager updates off for the session (veto lifted)"); if (AtlasNative.Has(AtlasNative.kRings)) { try { RingsNative.Commit(kNotLive); } catch (Exception) { } } }
         }
 
         static bool SaveInProgress()
@@ -190,7 +191,7 @@ namespace Atlas
             if (why != null) Say("atlas:saveguard gate not active: " + why + " (the native backstop still refuses)");
         }
 
-        static void Viewer(Vector3 p) { RingsNative.Viewer((int)Math.Floor(p.x), (int)Math.Floor(p.z)); }
+        static void Viewer(Vector3 p) { if (!AtlasNative.Has(AtlasNative.kRings)) return; RingsNative.Viewer((int)Math.Floor(p.x), (int)Math.Floor(p.z)); }
 
         // viewer points: camera target, selected Sim, household Sims, Sims of unknown scope
         static List<Vector3> Viewers(Household hh, List<Sim> sims)
@@ -283,6 +284,7 @@ namespace Atlas
 
         public static void CloudsClear(string why)
         {
+            if (!AtlasNative.Has(AtlasNative.kRings)) return; // never call a missing internal call (icall-guard-check)
             int n = sClouds.Count;
             foreach (VisualEffect e in sClouds)
                 try { e.Stop(VisualEffect.TransitionType.HardTransition); e.Dispose(); } catch (Exception) { }
@@ -353,12 +355,14 @@ namespace Atlas
         // PagedLots: the session is damaged (source 0); harness: TestBlock (source 3)
         public static void SaveBlock(int source, string why)
         {
+            if (!AtlasNative.Has(AtlasNative.kRings)) return; // never call a missing internal call (icall-guard-check)
             try { RingsNative.SaveBlock(source, why); } catch (Exception) { }
         }
 
         // PagedLots after a page-in: a RegenImposter that was blocked while the lot was paged runs now, as EA's callers do it
         public static void RegenAfterPageIn(ulong lotId)
         {
+            if (!AtlasNative.Has(AtlasNative.kRings)) { Say("atlas:rings regen after page-in skipped: " + AtlasNative.Missing(AtlasNative.kRings)); return; } // never call a missing internal call (icall-guard-check)
             try
             {
                 if (RingsNative.RegenOwed(lotId) == 0) return;
@@ -373,6 +377,7 @@ namespace Atlas
         // counters, and one summary line in atlas.log
         public static Dictionary<string, object> Status()
         {
+            if (!AtlasNative.Has(AtlasNative.kRings)) { Dictionary<string, object> off = new Dictionary<string, object>(); off["ok"] = false; off["error"] = AtlasNative.Missing(AtlasNative.kRings); return off; } // never call a missing internal call (icall-guard-check)
             Dictionary<string, object> r = new Dictionary<string, object>();
             string[] names = { "fogApplies", "fogReapplies", "fogRestores", "vetoes", "drops", "shown", "refused", "allowed", "regenBlocked", "dirtyHeld", "faults", "quiet" };
             try
@@ -391,6 +396,7 @@ namespace Atlas
         // a save block set by the test (source harness-test): the next normal save is refused while it is on
         public static string TestBlock(bool on)
         {
+            if (!AtlasNative.Has(AtlasNative.kRings)) return "skipped: " + AtlasNative.Missing(AtlasNative.kRings); // never call a missing internal call (icall-guard-check)
             RingsNative.SaveBlock(3, on ? "harness test block" : null);
             return on ? "blocked" : "cleared";
         }
@@ -398,6 +404,7 @@ namespace Atlas
         // harness switch-off step: 0 Fog, 1 ImposterPager, 2 EdgeClouds
         public static string IniSet(int which, int value)
         {
+            if (!AtlasNative.Has(AtlasNative.kRings)) return "skipped: " + AtlasNative.Missing(AtlasNative.kRings); // never call a missing internal call (icall-guard-check)
             return RingsNative.IniSet(which, value) == 1 ? "written" : "failed";
         }
 

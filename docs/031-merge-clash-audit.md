@@ -500,6 +500,8 @@ Atlas job polls its feature's flag before its first `reflect_call` that reaches 
 **Version clash.** `feature/born-paged-1126` also calls itself 0.3.10. Main took 0.3.10 for this fix, so the born-paged
 merge renumbers to 0.3.11 (its start line, queue version regexes and regex cases with it).
 
+**Per-method guard check (2026-11-27, G-686).** A missing internal call also crashes when the group is simply not registered (switches off): EA P1 page-in died at EIP 0 in `RingsNative.RegenOwed` with rings off. `tools/icall-guard-check.ts` (run by `tools/build-mod.ts`) now accepts a call only when its own method asks `Has(group)` (or `Missing(group)` with a return / throw on non-null) before it, or every caller of the method is proven guarded the same way, or the method is an instance method of a class only made behind `Has`. The old per-file rule (a feature file that asked `Has` anywhere covered all of it) is gone. Shortcut: methods match by name, so the proof is stricter than a call graph, never looser.
+
 ## 13. Born paged on main (2026-11-26, 0.3.11)
 
 Merged `feature/born-paged-1126` (22326b2, docs/036) with `git merge --no-ff` on `d0be788` as c70cceb. Rodney's rule:

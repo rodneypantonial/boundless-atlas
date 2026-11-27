@@ -74,7 +74,7 @@ export function refpack(src: Buffer): Buffer {
 
 // Every resource of the wanted types in a DBPF 2.0 package; a body is unpacked when first read.
 export type Res = { type: number; group: number; instance: bigint; readonly body: Buffer };
-export function readResources(pkg: Buffer, types: number[]): Res[] {
+export function readResources(pkg: Buffer, types: number[] | null): Res[] { // null: every type
   if (pkg.toString('latin1', 0, 4) !== 'DBPF') throw new Error('not a DBPF package');
   const count = pkg.readUInt32LE(36);
   let p = pkg.readUInt32LE(64);
@@ -89,7 +89,7 @@ export function readResources(pkg: Buffer, types: number[]): Res[] {
     const hi = flags & 4 ? cHi : pkg.readUInt32LE((p += 4) - 4);
     const lo = pkg.readUInt32LE(p), offset = pkg.readUInt32LE(p + 4), fileSize = pkg.readUInt32LE(p + 8) & 0x7fffffff, compressed = pkg.readUInt16LE(p + 16);
     p += 20;
-    if (!types.includes(type)) continue;
+    if (types && !types.includes(type)) continue;
     const data = pkg.subarray(offset, offset + fileSize);
     if (compressed !== 0 && compressed !== 0xffff) throw new Error(`entry 0x${type.toString(16)} has compression 0x${compressed.toString(16)}`);
     let body: Buffer | undefined;

@@ -380,6 +380,7 @@ namespace Atlas
 
         static void Post(object token, string kind, uint result)
         {
+            if (!AtlasNative.Has(AtlasNative.kHouseboat)) return; // never call a missing internal call (icall-guard-check)
             List<Parked> outNow = token as List<Parked>;
             if (outNow == null) return;
             if (result == 0)
@@ -408,6 +409,7 @@ namespace Atlas
 
         static void ReadSidecar()
         {
+            if (!AtlasNative.Has(AtlasNative.kHouseboat)) return; // never call a missing internal call (icall-guard-check)
             sLoaded.Clear();
             string key = Key();
             if (key == null) return;

@@ -65,7 +65,7 @@ namespace Atlas
             return Native.ClassInited(t.TypeHandle.Value, t.Name, t.IsNested ? "" : (t.Namespace ?? ""));
         }
 
-        static long MicrosL() { return (long)Native.Micros(); }
+        static long MicrosL() { return AtlasNative.Has(AtlasNative.kP1) ? (long)Native.Micros() : 0; }
         static bool On { get { return sHook == "ok" && sMode != 0; } }
 
         // ---- inside loadA's tick loop: true = this tick went to the reader (no LoadAStep) ----
@@ -153,7 +153,15 @@ namespace Atlas
         {
             ScriptStreamReader r = sArmed; EaBinder eb = sArmedBinder; byte[] mine = sBytes;
             sArmed = null; sArmedBinder = null;
-            if (r == null) { BeginOrig(streamHandle, nativeReaderHandle); return; }
+            float ww = 0, wh = 0;
+            if (r != null && !AtlasNative.Has(AtlasNative.kReader)) { try { Rect e = World.GetTerrainExtents(); ww = e.Width; wh = e.Height; } catch (Exception) { } }
+            int path = GuardCore.ReaderPath(r != null, r == null || AtlasNative.Has(AtlasNative.kReader), GuardCore.AtlasWorld(ww, wh));
+            if (path == GuardCore.kRefuse)
+            {   // G-686: our reader was armed but its calls are gone; EA's body could garble a world larger than any EA world
+                cFaults++; AtlasNative.Say("atlas:reader REFUSED load: reader armed, " + AtlasNative.Missing(AtlasNative.kReader) + ", Atlas world " + ww + " x " + wh + " m: neither our reader nor EA's body runs");
+                return;
+            }
+            if (path == GuardCore.kEa) { BeginOrig(streamHandle, nativeReaderHandle); return; }
             ulong t0 = Native.Micros();
             FastStreamReader fs = new FastStreamReader(streamHandle);
             byte[] theirs = null;

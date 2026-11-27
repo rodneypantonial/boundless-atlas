@@ -131,6 +131,7 @@ namespace Atlas
 
         internal static void Boot(int verbose)
         {
+            if (!AtlasNative.Has(AtlasNative.kFreeze)) return; // never call a missing internal call (icall-guard-check)
             int on, wait, place;
             try { on = FreezeNative.Switch("FrozenPark"); wait = FreezeNative.Switch("ParkWaitMin"); place = FreezeNative.Switch("Placement"); }
             catch (Exception) { return; }
@@ -919,6 +920,7 @@ namespace Atlas
 
         internal static void AfterSave(List<ulong> held, string kind, uint result, string saveId)
         {
+            if (!AtlasNative.Has(AtlasNative.kPlace)) return; // never call a missing internal call (icall-guard-check)
             if (!sOn) return;
             if (result != 0) { Park.Say("atlas:place write skipped " + kind + ": save result " + result); return; }
             List<ParkCore.Place> lines = new List<ParkCore.Place>();
@@ -945,6 +947,7 @@ namespace Atlas
         // at load, after FZ-1 set its re-hold key: the ids to hold again (and park when FrozenPark=1)
         internal static List<ulong> OnLoad()
         {
+            if (!AtlasNative.Has(AtlasNative.kPlace)) return new List<ulong>(); // never call a missing internal call (icall-guard-check)
             List<ulong> ids = new List<ulong>();
             if (!sOn) return ids;
             string save = LoadedSaveId(), key = Key(save);

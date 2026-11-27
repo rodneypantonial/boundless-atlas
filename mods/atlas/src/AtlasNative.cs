@@ -74,6 +74,10 @@ namespace Atlas
         // Registered(0): the native Ready bits (ReadyCore), 0 while unknown.
         public static int ReadyBits() { TryProbe(); return sProbe > 0 ? Call(sName, 0) : 0; }
 
+        // Registered(100 + group): the group's own atlas.ini switch is on (atlas.cpp IcWanted; born, oop, reader). False with no
+        // atlas.asi, or an atlas.asi before G-686 (it answers 0): the vanilla path. The save gates fail closed on it (GuardCore).
+        public static bool Wanted(int group) { TryProbe(); return sProbe > 0 && Call(sName, 100 + group) == 1; }
+
         // Why a group cannot be called, for refusal lines; null when it can.
         public static string Missing(int group)
         {
