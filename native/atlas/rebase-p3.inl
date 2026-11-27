@@ -261,13 +261,16 @@ static DWORD AreaHash(DWORD R) {
 
 static LONG g_loadHookOn;
 // world load entry (any thread; no slide can run: the sim thread is not in our gate during a load)
+static void R9DbLoad();   // rebase-strip.inl: the strip pack of this world registered, the last one's removed
 static void __cdecl OnLoadWorld() {
   InterlockedIncrement(&g_loadResets);
   if (g_shift[0] || g_shift[1] || g_nSeam || g_fpSet)
     Log("load: WorldManager_LoadWorld entry: window reset from shift (%d, %d), epoch %ld, seam stash %d", g_shift[0], g_shift[1], g_epoch, g_nSeam);
   SeamFreeAll("world load");
   g_shift[0] = g_shift[1] = 0; g_epoch = 0; g_fpSet = 0;
-  if (g_r7On) R7Reset("world load");   // the cells of the last world are gone [inferred: no key build of them runs at the load entry]
+  if (g_r7On) R7Reset("world load");
+  R9DbLoad();
+  g_ttShift[0] = g_ttShift[1] = 0;   // R-8: the terrain of the new world is unshifted   // the cells of the last world are gone [inferred: no key build of them runs at the load entry]
 }
 // Entry hook: 8 bytes at `at` (8-aligned) replaced in one locked write by E9 rel32 + NOPs up to `move` + the rest. Stub:
 // pushad, pushfd, call pre, popfd, popad, the `move` original bytes (no relative operand), jmp at + move.

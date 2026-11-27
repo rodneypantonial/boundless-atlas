@@ -91,6 +91,8 @@ static uint32_t g_gen;
 static Layer* g_layers[256];      // layer of each key's layer byte, as at the commit (null once freed)
 static uint32_t g_nLayers;
 static LONG g_paged;              // entries that are S, a cache slot or an overflow block
+// rebase R-8 (rebase-tt.inl): a slide may not rotate a map whose entries the pager tracks by address and index
+bool AtlasPaintPagerHolds(const void* blendMap) { return blendMap && (const void*)g_obj == blendMap && g_paged > 0; }
 static HANDLE g_side = INVALID_HANDLE_VALUE;
 static PaintObj* g_loadObj;       // the loader runs for it on g_loadTid: block allocations are staged
 static DWORD g_loadTid;

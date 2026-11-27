@@ -358,6 +358,8 @@ void AtlasPagedLot(u64 id, DWORD lot, int on) {
   if (g_guardLive || g_verbose) Log("atlas:saveguard paged lot=0x%016I64X %s", id, on ? "on (imposter rebuild and save bake held)" : "off");
 }
 static bool Paged_(u64 id) { for (int i = 0; i < g_pagedN; i++) if (g_paged[i].id == id) return true; return false; }
+// rebase R-9 (docs/022 §8.8.16): a lot P1 dropped and has not paged in again is an empty shell
+bool AtlasLotPaged(u64 id) { EnterCriticalSection(&g_cs); bool r = Paged_(id); LeaveCriticalSection(&g_cs); return r; }
 
 static int __fastcall RegenGuard(DWORD lot) {
   if (!g_guardLive || !lot) return 0;
