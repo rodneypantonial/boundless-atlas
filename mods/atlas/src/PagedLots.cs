@@ -115,7 +115,7 @@ namespace Atlas
             World.OnStartupAppEventHandler += delegate { try { AtlasNative.Pump("startup-app"); } catch (Exception) { } }; // boots waiting for registration (docs/031 §16.2)
             // second start path (docs/052 §4.1): armed from other events than load finished, and by the harness's State read
             World.OnStartupAppEventHandler += delegate { Step("startup", "start watch", delegate { StartWatch.Arm(false); }); Step("startup", "pkg line", SayPkg); };
-            World.OnWorldLoadStartedEventHandler += delegate { sLoadRan = false; Step("load start", "start watch", delegate { StartWatch.Arm(true); }); };
+            World.OnWorldLoadStartedEventHandler += delegate { sLoadRan = false; Step("load start", "houseboat", delegate { HouseboatGuard.LoadStarted(); }); Step("load start", "start watch", delegate { StartWatch.Arm(true); }); };
             World.OnWorldLoadStartedEventHandler += delegate { try { Oop.Report(true); } catch (Exception) { } }; // first: with Oop=1 the held boots run here
             // after Oop.Report: with Oop=1 loader A installs at the release, and OwnReader(5) stays 0 until then
             World.OnWorldLoadStartedEventHandler += delegate { try { OwnReader.Install("world-load-started"); } catch (Exception) { } };
@@ -171,9 +171,11 @@ namespace Atlas
             if (!sLoadRan) { sLoadRan = true; Step("fallback", "pkg line", SayPkg); Step("fallback", "ready wait", delegate { AtlasNative.WorldLoaded(); }); }
             string errs;
             string started = ReadyCore.StartMissing(
-                new string[] { "p1 task", "rings task", "rebase task", "long route task" },
-                new ReadyCore.Check[] { delegate { return PollTask.Running; }, delegate { return RingsTask.Running; }, delegate { return RebaseTask.Running; }, delegate { return LongRouteTask.Running; } },
-                new ReadyCore.Step[] { delegate { PollTask.Start(); }, delegate { RingsTask.Start(); }, delegate { RebaseTask.Start(); }, delegate { LongRouteTask.Start(); } },
+                ReadyCore.kFallback,
+                new ReadyCore.Check[] { delegate { return PollTask.Running; }, delegate { return RingsTask.Running; }, delegate { return RebaseTask.Running; }, delegate { return LongRouteTask.Running; },
+                    delegate { return HouseboatGuard.Loaded; } },
+                new ReadyCore.Step[] { delegate { PollTask.Start(); }, delegate { RingsTask.Start(); }, delegate { RebaseTask.Start(); }, delegate { LongRouteTask.Start(); },
+                    delegate { HouseboatGuard.OnLoadFinished(); } },
                 out errs);
             if (errs != null) AtlasNative.Say("atlas: world load: fallback: " + errs);
             if (started.Length == 0) return;

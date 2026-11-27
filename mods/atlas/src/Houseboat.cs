@@ -120,8 +120,13 @@ namespace Atlas
         static int sPosUnknown, sUnknownNear;
         static bool sUnknownLogged;
         public static void CountPosUnknown() { sPosUnknown++; }
+        // the load-finished step ran in this world (docs/052 §4.1: the StartWatch fallback runs it only when not)
+        static bool sLoaded;
+        public static bool Loaded { get { return sLoaded; } }
+        public static void LoadStarted() { sLoaded = false; }
         public static void WorldQuit()
         {
+            sLoaded = false;
             Say("atlas:houseboat world quit: last boat points " + sLastBoat.Count + ", hbPosUnknown " + sPosUnknown + ", hbUnknownNear " + sUnknownNear);
             sLastBoat.Clear(); sPosUnknown = 0; sUnknownNear = 0;
             FarDock.WorldQuit();
@@ -241,6 +246,8 @@ namespace Atlas
         // world load finished: the HB-2 line (StripCheck=1 only) and the switch line
         public static void OnLoadFinished()
         {
+            if (sLoaded) return;  // once per world: the handler, or the fallback when the handler was cut
+            sLoaded = true;
             try
             {
                 string line = "atlas:houseboat " + kVersion + " ShownPos=" + (ShownOn ? 1 : 0) + " HullGuard=" + (HullOn ? 1 : 0) + " StripCheck=" + (StripOn ? 1 : 0) + " FarDock=" + (FarOn ? 1 : 0)

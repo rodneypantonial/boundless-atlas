@@ -173,6 +173,9 @@ itself. [Inferred: the handler did not run to its first try.]
   - If our load handler never ran in this world, `Fallback` first runs the ready wait (`AtlasNative.WorldLoaded`).
   - `Fallback` then calls `Start` only for each task (p1, rings, rebase, long route) that is not running, through
     `ReadyCore.StartMissing`. Running tasks are never restarted.
+  - Since 0.3.20 (pkg `cf8c1815`) the list (`ReadyCore.kFallback`) also holds the houseboat load step (docs/057: the
+    `atlas:houseboat` line and the FarDock start). Its check is "ran in this world": `HouseboatGuard.Loaded`, set by
+    `OnLoadFinished` (which now runs once per world) and cleared at world load start and quit.
   - It names the tasks that run afterwards:
     `atlas: world load: started by fallback (<why>): p1 task, ...`. The same text goes into `taskWhy` when the p1
     task was one of them.

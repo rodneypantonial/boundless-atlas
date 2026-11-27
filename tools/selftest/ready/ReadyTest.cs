@@ -61,6 +61,17 @@ static class ReadyTest
         started = ReadyCore.StartMissing(new string[] { "p1 task" }, new ReadyCore.Check[] { delegate { return p1; } },
             new ReadyCore.Step[] { delegate { p1 = false; } }, out errs);
         Check(started == "" && errs == null && p1, "idempotent: a second pass with the task running does nothing");
+
+        // once-per-world load steps (houseboat line and FarDock start) are in the fallback too; their Check is "ran"
+        Check(Array.IndexOf(ReadyCore.kFallback, "houseboat") >= 0, "the fallback runs the houseboat load step");
+        Check(Array.IndexOf(ReadyCore.kFallback, "p1 task") == 0 && ReadyCore.kFallback.Length == 5, "fallback order: p1, rings, rebase, long route, houseboat");
+        bool hbLoaded = false; int hbRuns = 0;
+        ReadyCore.Check hbCheck = delegate { return hbLoaded; };
+        ReadyCore.Step hbStep = delegate { if (hbLoaded) return; hbLoaded = true; hbRuns++; };
+        started = ReadyCore.StartMissing(new string[] { "houseboat" }, new ReadyCore.Check[] { hbCheck }, new ReadyCore.Step[] { hbStep }, out errs);
+        Check(started == "houseboat" && hbRuns == 1, "houseboat step skipped by a cut multicast: the fallback runs it and names it");
+        started = ReadyCore.StartMissing(new string[] { "houseboat" }, new ReadyCore.Check[] { hbCheck }, new ReadyCore.Step[] { hbStep }, out errs);
+        Check(started == "" && hbRuns == 1, "houseboat step ran by the handler: the fallback does not run it again");
         Console.WriteLine("ready selftest: " + (sFails == 0 ? "PASS" : "FAIL") + " (" + sChecks + " checks, " + sFails + " failed)");
         return sFails == 0 ? 0 : 1;
     }

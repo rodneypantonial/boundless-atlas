@@ -50,6 +50,9 @@ namespace Atlas
         // leaves its task off (switch off, group missing) is not listed. Returns the names now running ("" none) and
         // the Guard texts of the Starts that threw (null none). Running tasks are never restarted.
         public delegate bool Check();
+        // The steps Instantiator.Fallback runs, in this order (its Check and Step arrays follow it): every task start and
+        // every once-per-world load step of the load-finished handler that a cut multicast would skip.
+        public static readonly string[] kFallback = { "p1 task", "rings task", "rebase task", "long route task", "houseboat" };
         public static string StartMissing(string[] names, Check[] running, Step[] start, out string errors)
         {
             string started = "", errs = null;
