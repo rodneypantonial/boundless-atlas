@@ -1988,6 +1988,86 @@ Claims:
 - I-022-74 No footprint lot count goes 1 -> 0 except at `0x6669A7`, so a count-0 cache is world space (G-613).
 - I-022-75 The sim never reads effect positions, so rounding an inexact effect value is harmless.
 
+#### 8.8.19 Gap sweep: R-9 readers, restart messages, held routes and paths, loose caches (branch `feature/rebase-gap-sweep-1127`, 2026-11-27)
+
+Static work on the Steam 1.67 copy (capstone over the Ghidra function bounds); EA 1.69 not read. No game run.
+
+Code: `native/atlas/rebase-gaps.inl` and `rebase-gaps-check.inl`, with one-line hooks in `rebase-uh.inl` (UH-6 walk, UH-7 gate and write, UH-8 gate and write, boot, counters), `rebase-strip.inl` (R-9 gate) and `rebase-strip-step.inl` (R-9 check). Seven `[Rebase]` switches, all 0 by default. Each part has its own EA byte checks (25 sites in all) and turns itself off on a mismatch.
+
+The window restore gaps of the brief are not touched here: hashes (G-620) and pond registration (G-619, G-626) are done or owned on `feature/rebase-window-restore-1127`, and bridges (G-623) need that branch's `rebase-wr.inl`.
+
+**G-627, R-9 leftover readers.**
+- Readers of a terrain descriptor (lookup `0xC2A470`): terrain code, plus `0xB5FCF0` (from `0xC60F50`) and `0xC6C810` (from routing `0x658A00`). Both raycast `[desc+0x38]` vt+0x10 within the call and keep nothing. The kd setter `0xC2A0F0` has one caller (`0xC80300`); `0xC29EB0` is used by road and terrain code only. The cell lookups `0xC80150`, `0xC801B0` and `0xC7EC50` have call-scoped users only (`0x6B9E40`, roads).
+- Raycast hit records copy the shape's +0x40 / +0x44 into hit +0x30 / +0x34 and the shape pointer into +0x38 (`0x686CC0`, `0x686FD0`). Most hit records are stack buffers. Four callers pass a register buffer (`0x86CF40`, `0x97F440`, `0x97F910`, `0xCCF390`) and use the shape within the call; their outer callers were not read.
+- The physics world `[0x11CF490]` reaches a cell shape in three ways: the realm ([pw+8]: vector +8 / +0xC, the shape's index +0x38), the group list (+0x3C / +0x50) and the broadphase (`0x6818F0` / `0x6819D0`). EA's realm remove `0x682080` undoes all three.
+- EA's physics add `0x686ED0` and remove `0x686F50` apply at once only on the sim thread (`[0x11D8A8C]`, getter `0x7D99F0`) or when the world has no queue ([pw+0xC] = 0). Elsewhere they post `0x5B57E39` / `0x5B57E61`, built by `0x686E50`, which AddRefs the shape.
+- The R-9 step runs on the main thread, so its add and remove are queued. Until the queue drains, the realm keeps the old shape (alive through the message's reference) and lacks the new one. Where the queue drains was not found.
+- Built, `StripReaders=1` (with `StripBuild=1`): the R-9 gate refuses `r9-clone-userdata` when a leaving cell's shape (cell +0x70) or its descriptor shape (+0x38) holds a non-zero user-data pair. The step check wants each new cell shape's pair equal to its descriptor shape's.
+- Built, `StripPhysDirect=1`: R-9's shape add and remove call the realm's `0x6823E0` / `0x682080` on [pw+8] at once (the body of EA's sim-thread path) while the sim is parked.
+  - The gate refuses `r9-phys-world` (no realm) and `r9-phys-unlisted` (a leaving shape the realm does not list, so a queued add is still pending).
+  - The step check wants each new shape at its index in the realm, and the realm count moved by exactly the adds and removes made.
+
+**G-610, the restart's messages.**
+- UH-6 restarts four component types with Stop(1) (slot 3) and Start (slot 2): MetaParticles (vt `0x103E150`), FastParticles (`0x103D2F8`), Distribute (`0x103CD10`) and Decal (`0x103C3D8`).
+- Over their callee closures (depth 6), only Distribute's Stop reaches the global message server (`[0x11B1378]`, getter `0x44C470`, post vt+0x18). `0x8D12B0` calls `0x8CEA90`, which posts the definition's id ([+0x18] +0x124, when non-zero) with the effect's object id.
+- MetaParticles' Stop(1) hard-stops its particles' child effects (+0x94, made by `0x91AC60`). Their Distribute components reach the same post.
+- The effect-level start / finish message (id = effect definition +8, set by `0x92D030` / `0x92D060`) is posted by `0x92D9B0` (state 1) and `0x92D0A0` (state 0). A restart never reaches it: the hard stop `0x92CED0` clears bits 9 / 10, so `0x92D0A0` posts nothing.
+- Built, `FxRestartQuiet=1` (with `Effects=1`): during UH-6's one-way walk, on the main thread only, the call at `0x8CEABC` (`E8 AF D9 B7 FF`) becomes `33 C0 90 90 90`. EA's own test / je then skips the post, as if there were no server. The call is restored right after the walk.
+- Making `0x44C470` return NULL for every caller is not safe: `0x8B3C20` and `0x916B70` use its result without a test.
+
+**G-612, held routes, held paths, path types.**
+- Unregister `0x74E410` is called only from `0x74E490` (script DestroyRoute by handle, icalls `0x750400` / `0x7511D0`). Its argument is route+4. It releases the list's and the handle's references, so the route lives on while other holders keep one, until its dtor `0x75D640` (deleting dtor `0x760350`).
+- Paths: vt `0x10214D8`, ctor `0x8204B0`, copy ctor `0x81FA20`, dtor `0x81FF60` (deleting `0x820630`). No class derives from the path.
+- The planner copies its 0x40-byte segment record into the path at `0x81C194..0x81C1B2`: +0x10 type to +0xB0, +0x18 / +0x1C ids to +0xB8 / +0xBC, +0x20 point to +0xC0.
+  - `0x443F45CE` (`0x81B168`) takes the portal record's world point and ids.
+  - `0xE99B65D5` (`0x81AC07`) re-tags a record made by `0x81A0E0` with ids 0 and point 0.
+- Built, `HeldRoutes=1` (with `RoutePaths=1`):
+  - Entry hooks on `0x74E410` (insert arg - 4 when its vtable is the route's) and `0x75D640` (erase) keep a registry. They are installed only before the first world load.
+  - The UH-7 gate plans every held route like a registered one (`UhRoute1`, the old loop body).
+  - A held route destroyed or added between the gate and the write aborts with `uh7-routes-changed`. An incomplete registry refuses a one-way slide (`uh7-held-registry`).
+- Built, `HeldPaths=1`: entry hooks on the path ctor, copy ctor and dtor keep a registry. A one-way slide refuses `uh7-held-path` when a path that no route reaches has a point in the window (nodes, +0xC0, the +0x110 / +0x130 pair, interest points, the sub-path chain). Held paths are refused, not moved, because their holders are not known.
+- Built, `PathTypes=1`: `0x443F45CE`'s +0xC0 point moves like a portal's, instead of refusing `uh7-path-type`.
+
+**G-613, loose footprint caches.**
+- In all nine polygon vtables:
+  - vt+0x68 is `0x80E0E0` (count up; transforms on 0 -> 1);
+  - vt+0x6C is `0x80E130` (count down; on 1 -> 0 it calls vt+0xF0 `0x80EC30` with the caller's matrix).
+- A pattern scan finds 87 vt+0x6C call sites. 17 lie in the routing and footprint code (0x600000..0x860000), and of those only `0x6669B0` has a footprint receiver. The other 70 were not read.
+- The polygon setters `0x80F6A0` / `0x80F710` replace a level's polygons, and their vector copy can move the buffers UH-8 planned to write.
+  - With flag 1 (routing callers `0x639DE0`, `0x63A1C0`, `0x63CB90`) they also set the count 0 -> 1.
+  - With flag 0 (`0x831710`, `0x831BA0`, `0x8321F0`) they keep the count at 0 and write the polygons in the caller's frame, which was not read.
+- Built, `LooseCheck=1` (with `LooseFootprints=1`): the UH-8 gate records a signature over every planned footprint (vtable, count bits, cache, levels, valid bytes, every vector begin / end). The write recomputes it first and aborts with `uh8-cache-moved` before any value is written.
+
+**Self-check.** `rundll32 atlas.asi,AtlasRebaseSelfCheck` gives PASS with 546 checks: the 495 on main plus 51 gap sweep checks on fakes. The new checks cover:
+- boot turning each part off on a site mismatch;
+- the R-9 gate refusals, the direct realm ops and the step check;
+- the quiet patch, its restore, and the thread and byte refusals, also through UH-6;
+- the pointer set;
+- a held route planned, written, rolled back, and aborted when destroyed;
+- a held path refused, and passed when outside the window or when a route reaches it;
+- `0x443F45CE` planned, moved and rolled back; `0xE99B65D5` with no point;
+- GsHook on copies of both prologue shapes;
+- the loose cache signature through UH-8.
+
+**Counters.** One `Gap sweep counters at ...` line next to the UH counters when any switch is on.
+
+Claims:
+
+- V-022-130 No routing or footprint code keeps a terrain descriptor's kd-tree or shape pointer across calls (`0xC2A470` callers, `0xC2A0F0`, `0xC29EB0`). The cell lookups `0xC80150` / `0xC801B0` / `0xC7EC50` have call-scoped users only.
+- V-022-131 Shape +0x40 / +0x44 is a user-data pair: SetUserData vt+0xC `0x682780`, zeroed by `0x682890`, copied by `0x682950`, copied into hit +0x30 / +0x34 (`0x686CC0`, `0x686FD0`), and compared with an object id at `0xCCF4D2`. No terrain builder sets it.
+- V-022-132 EA's physics add / remove apply at once only on the sim thread or when there is no queue. Elsewhere they post `0x5B57E39` / `0x5B57E61` with an AddRef'd shape (`0x686E50`).
+- V-022-133 EA's realm remove `0x682080` undoes a shape's realm index, group entry and broadphase entry.
+- V-022-134 Of the restarted component types, only Distribute's Stop posts to the global message server (`0x8CEA90`).
+- V-022-135 A hard stop clears the effect's started bits, so `0x92D0A0` posts no finish message after a restart.
+- V-022-136 Route unregister `0x74E410` releases the list's and the handle's references; the route lives until `0x75D640`.
+- V-022-137 Path objects are written only by `0x8204B0`, `0x81FA20` and `0x81FF60`; no class derives from the path.
+- V-022-138 Path type `0x443F45CE`'s +0xC0 is the portal record's world point.
+- V-022-139 Path type `0xE99B65D5`'s +0xC0 is zero.
+- V-022-140 vt+0x6C is `0x80E130` in all nine polygon footprint vtables.
+- I-022-90 The outer callers of the four register-buffer raycasts do not store the hit shape (G-627).
+- I-022-91 The effects update (`0x8CEA90`) runs only on the main thread, and no listener of the Distribute stop message needs it during a restart (G-629).
+- I-022-92 The 70 vt+0x6C call sites outside the routing and footprint code never take a footprint 1 -> 0, and the flag-0 polygon setters write world space (G-613, G-628).
+
 ### 8.9 Routing tiles beyond the live window (design, Rodney 2026-11-26; not built)
 
 Framing: the 16-bit routing chunk id (shorelineMap key `chunk << 16 | wp`, §8.8.12; the lot portal's 14 stored bits,
