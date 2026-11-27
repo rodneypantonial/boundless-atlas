@@ -294,11 +294,11 @@ static void CfgSource(const wchar_t* const* files, int n, const wchar_t* key, co
   else _snprintf(out, cap, "source %s (value match%s); files: %s", sup, supN > 1 ? ", the later one in load order wins" : "", list);
   out[cap - 1] = 0;
 }
-// The four files 0x58B440 loads, all from one base folder: "%lsDefault.ini" (0xFCC448) and "%ls%ls.ini" (Sims3,
+// (Addresses: Steam 1.67 TS3W.exe; EA 1.69 differs.) The four files 0x58B440 loads, all from one base folder: "%lsDefault.ini" (0xFCC448) and "%ls%ls.ini" (Sims3,
 // 0xFCC404) take its folder argument, and the local folder (registry +0x2C, "%lsDefault.local.ini" 0xFCC41C) is a copy
 // of that folder unless a LocalIni / gameplayscripts option names another (0x58B4AF..0x58B506) [verified in the
 // disassembly]. The base is not the exe's folder: on Steam with every pack it is EP11\Game\Bin (2026-11-27 run, local
-// ini there). So: the local ini's folder; the exe folder only when the registry has no local path [inferred: no
+// ini there); EA 1.69 (0x7D15C0) takes the first Sims subkey with ProductID 1001. So: the local ini's folder; the exe folder only when the registry has no local path [inferred: no
 // LocalIni option on our launch command lines].
 static void CfgFiles(const wchar_t* exeBin, const wchar_t* local, wchar_t (*f)[MAX_PATH]) {
   wchar_t loc[MAX_PATH] = L"";
