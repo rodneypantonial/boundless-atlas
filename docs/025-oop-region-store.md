@@ -228,6 +228,27 @@ applied to objects.
 In flight in the game at any time: the buffers of the lots between `Fetch` and A5 (one to three lots, under
 3 MB), the hot index, and the 2 MB channel view.
 
+### 4.3.1 Protocol and op registry (2026-11-27, review F23, docs/030 G-639)
+
+Branches gave out protocol and op numbers on their own: far description (`feature/far-desc-host-1127`) claims
+protocol 5 on a base (0.3.13) whose header has no ops 9-18, and long route (`feature/long-route-build-1127`) claims 6
+with far description's 19-27 reserved and its own 28-33. Numbers are now given out on main, in `native/atlas/atlas_oop.h`
+(constants `kAoProto*`, `kAoFarDesc*`, `kAoLongRoute*`, `kAoPlugin*`, `kAoLastOp`):
+
+| store | protocol | ops | plugin version |
+|---|---|---|---|
+| region pages | 1-2 | 0-8 | 1 |
+| tile pager (terrain, paint; on main) | 3-4 | 9-18 | 2-3 |
+| far description | 5 | 19-27 | 4 |
+| long route | 6 | 28-33 | 5 |
+| predictive streaming | none | none | none |
+
+Rules: protocol numbers only grow; a store keeps its numbers whichever branch merges first; the merge that adds a
+store's ops moves `kAoLastOp` to its last op and `kAtlasOopProto` to at least that store's protocol. A
+`static_assert` in the header refuses to compile a protocol older than the ops it holds (long-route ops with protocol
+5, far-description ops with 4), and one keeps the ranges adjacent and non-overlapping. Checked by the atlas.asi build
+(x86); the plugin's x64 checks (`native/atlas-oop/test/run.ps1`) need an Apex checkout with PR #158 and were not run.
+
 ## 5. Address-space math
 
 Inputs [verified 019 §H unless marked]: largest free block today 1,531-1,676 MB after 10 minutes [measured, s3

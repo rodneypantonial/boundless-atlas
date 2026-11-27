@@ -55,8 +55,8 @@ Looked for first, as asked: the rabbit-hole hide, `SetHiddenFlags`, `Autonomy` o
 ## 4. Order of a park
 
 1. `Park.Request` (command `park <who> [hours]` or a caller with a region name) refuses at once on `ParkCore.Refuse`
-   (order: off, unknown-scope, not-active-household, selected, already-parked, already-pending, not-in-world,
-   hidden-already) or when FZ-1 already holds the Sim.
+   (order: off, unknown-scope, selected, household, already-parked, already-pending, not-in-world, hidden-already;
+   since the 2026-11-27 review, §14: every household Sim is refused) or when FZ-1 already holds the Sim.
 2. Every sim-minute: the safe point (`ParkCore.Safe`: empty queue, no current interaction, no route, the standing
    posture). Past `ParkWaitMin` the request is refused.
 3. At the safe point, in one tick: FZ-1's hold (with the check snapshot, which now also records position, lot,
@@ -169,12 +169,12 @@ call sites.
 |---|---|---|---|
 | C-042-1 | `HiddenFlags.Model` hides a Sim and `FadeIn` is the only script path that clears it | API [verified]; picture [inferred] | queue: screenshot step and `rehide 0` |
 | C-042-2 | A parked Sim runs nothing of its own: low-LOD skip, queue closed, pump held | [inferred] | queue: `guard hits pump`, `insert`, `lod`; check PASS |
-| C-042-3 | Park and unpark leave every value they touch as it was | [offline] rules; [inferred] in game | queue: check PASS with the park items, diffs 0 |
+| C-042-3 | Park and unpark leave every value they touch as it was | [offline] rules; [inferred] in game, **unproven** (§14: no longer a reason to touch household Sims) | queue: check PASS with the park items, diffs 0 |
 | C-042-4 | The four swaps go in at tuning time (not compiled yet, not inlined) | [inferred] | queue: `hooks 4/4`, no `hook-refused` |
 | C-042-5 | The game clock after a load equals the clock written at the save | [inferred] | queue: `atlas:place load ... status=ok` on the reload job |
 | C-042-6 | NPC autonomy does not target a Sim whose pie menu is off | [inferred] | queue: `insert` count and the partner's actions |
 | C-042-7 | A social aimed at a parked Sim ends when its partner insert is refused, and the NPC's queue drains | [inferred] | queue: inserts job, `probeNpcQueue` 0 within 120 sim-minutes |
-| C-042-8 | The Sim does not run between the save's Pre and Post, so the re-park needs no safe point | [inferred] | queue: save job `parked again 1/1` |
+| C-042-8 | The Sim does not run between the save's Pre and Post, so the re-park needs no safe point | [inferred], **unproven** (§14) | queue: save job `parked again 1/1` |
 | C-042-9 | After the forced restore of a travel save no park value reaches the `.sims3`, or the damage is named and repaired at the next load | [offline] codes, file fields, repair direction; [inferred] in game | needs a travel job (none yet: the queue has no EA travel step); `travel-damage` is forbidden in every job |
 
 ## 11. Open
@@ -226,3 +226,19 @@ would put park state into the `.sims3`. Closed in three steps:
 Limits [inferred]: a damaged Sim that stays home while the household travels has no Sim object in the destination
 world, so normal saves there stay refused until a world with that Sim loads (the safe side: no save can carry the
 damage further without a repair). No game run yet; the queue has no EA travel step (C-042-9).
+
+## 14. Review of Atlas main 2026-11-27 (F6, F7; branch `bugfix/atlas-review-main-1127`, offline self-checks only)
+
+- **F6, household rule (docs/030 G-633).** The park acted on the active household's non-selected Sims and leaned on
+  C-042-3 / C-042-8 for exactness; neither is proven and the project rule is household Sims untouched ([Experimental]
+  HouseholdToo never lifts freezes or skips). Now `ParkCore.Refuse` refuses `household` for every Sim the shared
+  predicate `Scope.HouseholdExempt` (`mods/atlas/src/AtlasNative.cs`) names: active household, selectable, selected, no
+  description, no household, no active household, a Sim object that is not the description's, any throw. The minute
+  tick releases a parked Sim that became household scope. The machinery (hide, queue refusal, decay, autonomy, aging,
+  save bracket, placement) stays for Sims the player does not control. FZ-1 itself holds only active-household Sims
+  (`Freeze.cs` `not-active-household`), so the park has no Sim to act on until a non-household hold exists [inferred
+  from the code]. Self-check: park 65/65 (all 256 refusal combinations).
+- **F7, travel saves (docs/030 G-634).** A trip now runs every save gate as kind `travel-start` inside EA's
+  `TravelUtil.FinalBoardingCall`; the park gate counts it as refusable (damage pending, a park that cannot be undone),
+  so a trip is refused where its travel save could not be (SaveBracket header). C-042-9's forced restore stays for
+  return trips, which are not gated.
