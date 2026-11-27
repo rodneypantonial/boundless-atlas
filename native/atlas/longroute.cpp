@@ -23,7 +23,9 @@
 // follower the script half named an NPC (AtlasLrNpcSet: not household, not selected, scope known) is refused; every
 // other follower, unknown scope included, gets EA's own plan unchanged (lrFarPassed). The follower is Route_PlanLocked's
 // arguments 9-10, pushed from route+0x40 / +0x44 at 0x760D9F (the follower ObjectGuid, s3 docs/15) [verified bytes].
-// Nothing calls AtlasLrNpcSet before LR-6 (the leg driver), so until then no plan is refused. A refusal is EA's own
+// The script half (mods/atlas/src/LongRoute.cs, G-654) pushes the set through NpcSet (internal-call group 13) at least every
+// 500 ms and on every change of the selected Sim or the active household; a set older than 2 s counts as none (every
+// follower passes), so a stopped or paused script half never leaves a stale NPC list in force. A refusal is EA's own
 // failure result, never a fake or a teleport, and in-window plans pass untouched (one bounds test per goal).
 // Mixed plans (some goals far, some not) pass to EA unchanged and are counted (lrMixed).
 // shortcut: mixed plans are not filtered; drop the far goals from the vector if LR-6 runs show lrMixed above 0.
@@ -175,13 +177,13 @@ bool AtlasLrSend(const BYTE* t, uint32_t n) {
   return true;
 }
 
-// ---- F20: what the host holds ----
-// Tiles live in host memory only (nothing on disk). Per window slot the game keeps which tile it sent (world tile,
-// window epoch, size, hash); LR-3's enter reads it back through AtlasLrEnterRead, which checks every reply against that
-// record. A host loss (oop.cpp latches it for the process: no restart reconnect) or a reply of another epoch, size or
-// hash drops the record (lrTileLost): that tile is gone. g_notLive stays: the slot's R was compacted, so the guard keeps
-// its goals far. shortcut: no re-send after a host loss (the game keeps no copy of a compacted slot); upgrade = the host
-// writes tiles behind to disk as the far description store does.
+// ---- F20, G-655: what the host holds ----
+// Per window slot the game keeps which tile it sent (world tile, window epoch, size, hash); LR-3's enter reads it back
+// through AtlasLrEnterRead, which checks every reply against that record. The host answers "stored" only once the tile
+// is also a file, <page root>lr\host-<this pid>\<tx8><tz8>.lrt (atlas-oop longroute.inl), so after a host loss (oop.cpp
+// latches it for the process) the read goes to that file, checked the same way: no far slot is stranded. A reply or a
+// file of another epoch, size or hash, or no tile at all, drops the record (lrTileLost); lrFileReads counts the file
+// path. g_notLive stays: the slot's R was compacted, so the guard keeps its goals far until LR-3 enters it.
 struct LrHeld { int32_t tx, tz; uint32_t epoch, size, hash; bool held; };
 static LrHeld g_held[256];  // slot sz * 16 + sx of the live window
 static void LrHold(int sx, int sz, const BYTE* t, uint32_t n) {
@@ -196,24 +198,51 @@ static void LrDropHeld(int b, const char* why) {
   InterlockedIncrement(&c_tileLost);
   LOGKEY(kKeySend, "tile %d,%d of slot %d,%d lost (%s): lrTileLost %ld; the slot stays not live", g_held[b].tx, g_held[b].tz, b % 16, b / 16, why, c_tileLost);
 }
-static bool LrHostOk() {  // false after a host loss; every held record is dropped then
-  if (AtlasOopArmed()) return true;
-  for (int b = 0; b < 256; b++) LrDropHeld(b, "host lost");
-  return false;
+const wchar_t* AtlasPageRoot();  // pagedlots.cpp: ...\ts3native\lw\ (trailing backslash), or NULL
+static volatile LONG c_fileReads;
+static bool LrFile(int32_t tx, int32_t tz, wchar_t* path) {  // the host's file of one tile (tx INT32_MIN: the folder)
+  const wchar_t* r = AtlasPageRoot();
+  if (!r) return false;
+  const int n = _snwprintf(path, MAX_PATH, L"%slr\\host-%lu\\", r, GetCurrentProcessId());
+  if (n < 0 || n >= MAX_PATH - 24) return false;
+  if (tx != INT32_MIN) _snwprintf(path + n, MAX_PATH - n, L"%08x%08x.lrt", (uint32_t)tx, (uint32_t)tz);
+  path[MAX_PATH - 1] = 0;
+  return true;
+}
+// After a host loss: the held tile of slot b from its file into out; its size, 0 = missing or not the bytes sent
+static uint32_t LrReadFile(int b, BYTE* out) {
+  const LrHeld h = g_held[b];
+  wchar_t p[MAX_PATH];
+  if (!LrFile(h.tx, h.tz, p)) return 0;
+  HANDLE f = CreateFileW(p, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+  if (f == INVALID_HANDLE_VALUE) { LrDropHeld(b, "host lost and no file"); return 0; }
+  DWORD got = 0;
+  const bool ok = GetFileSize(f, NULL) == h.size && ReadFile(f, out, h.size, &got, NULL) && got == h.size;
+  CloseHandle(f);
+  uint32_t ep = 0, hs = 0;
+  int32_t tx = 0, tz = 0;
+  if (ok) memcpy(&tx, out + 8, 4), memcpy(&tz, out + 12, 4), memcpy(&ep, out + 16, 4), memcpy(&hs, out + 28, 4);
+  if (!ok || tx != h.tx || tz != h.tz || ep != h.epoch || hs != h.hash || Fnv(out + kLrHead, h.size - kLrHead) != h.hash) {
+    LrDropHeld(b, "host lost and the file is not the tile sent");
+    return 0;
+  }
+  InterlockedIncrement(&c_fileReads);
+  return h.size;
 }
 
-// LR-3's enter: the tile of slot (sx, sz) read back into out; its size, 0 = not held (never sent, host lost, a reply of
-// another epoch, size or hash, bytes off the hash) or a failed call (the record stays for a retry).
+// LR-3's enter: the tile of slot (sx, sz) read back into out; its size, 0 = not held (never sent, a reply or file of
+// another epoch, size or hash, bytes off the hash, no tile) or a failed call while the host is up (kept for a retry).
 uint32_t AtlasLrEnterRead(int sx, int sz, BYTE* out, uint32_t cap) {
-  if (sx < 0 || sz < 0 || sx >= 16 || sz >= 16 || !g_io || !LrHostOk()) return 0;
+  if (sx < 0 || sz < 0 || sx >= 16 || sz >= 16 || !g_io) return 0;
   const int b = sz * 16 + sx;
   const LrHeld h = g_held[b];
   if (!h.held || h.size > cap) return 0;
+  if (!AtlasOopArmed()) return LrReadFile(b, out);
   for (uint32_t off = 0; off < h.size;) {
     const AoLrGetIn g{h.tx, h.tz, off, 0};
     AoLrGetOut o{};
     uint32_t got = 0;
-    if (!AtlasOopTerCall(kAoLrGet, 0, &g, sizeof g, g_io, kIo, &got, "lrget") || got < sizeof o) { LrHostOk(); return 0; }
+    if (!AtlasOopTerCall(kAoLrGet, 0, &g, sizeof g, g_io, kIo, &got, "lrget") || got < sizeof o) return AtlasOopArmed() ? 0 : LrReadFile(b, out);
     memcpy(&o, g_io, sizeof o);
     if (o.total != h.size || o.epoch != h.epoch || o.hash != h.hash || !o.count || got != sizeof o + o.count || o.count > h.size - off) {
       LrDropHeld(b, !o.total ? "the host no longer has it" : o.epoch != h.epoch ? "another epoch" : "another size or hash");
@@ -232,7 +261,7 @@ static const DWORD kRoutingWorldPP = 0x011D9128;
 static BYTE* g_tile;
 static uint32_t g_tileCap;
 int AtlasLrLeave(int cx0, int cz0, int32_t tx, int32_t tz, uint32_t epoch) {
-  if (!g_pack || !LrHostOk()) return 0;
+  if (!g_pack || !AtlasOopArmed()) return 0;  // no host: nothing to hold the tile, the slot stays live
   const DWORD rw = *(const DWORD*)(DWORD_PTR)kRoutingWorldPP;
   if (!rw) return 0;
   const BYTE* R = (const BYTE*)(DWORD_PTR)(rw + 0x54);
@@ -294,6 +323,8 @@ static int GoalsFar(const DWORD* goals, float ox, float oz, uint32_t w, uint32_t
 static SRWLOCK g_npcLock = SRWLOCK_INIT;
 static uint64_t* g_npc;
 static int g_npcN;
+static volatile LONG g_npcAt;            // GetTickCount of the last push
+static const DWORD kNpcFreshMs = 2000;   // an older set counts as none
 static int CmpU64(const void* a, const void* b) { const uint64_t x = *(const uint64_t*)a, y = *(const uint64_t*)b; return x < y ? -1 : x > y; }
 // ids of Sims that are not household, not selected and of known scope; n 0 clears (every follower passes again)
 void AtlasLrNpcSet(const uint64_t* ids, int n) {
@@ -302,14 +333,32 @@ void AtlasLrNpcSet(const uint64_t* ids, int n) {
   AcquireSRWLockExclusive(&g_npcLock);
   uint64_t* old = g_npc;
   g_npc = c, g_npcN = c ? n : 0;
+  InterlockedExchange(&g_npcAt, (LONG)GetTickCount());
   ReleaseSRWLockExclusive(&g_npcLock);
   free(old);
 }
 static bool Npc(uint64_t id) {
+  if (GetTickCount() - (DWORD)g_npcAt > kNpcFreshMs) return false;  // stale: every follower passes
   AcquireSRWLockShared(&g_npcLock);
   const bool hit = g_npcN && bsearch(&id, g_npc, (size_t)g_npcN, sizeof id, CmpU64) != NULL;
   ReleaseSRWLockShared(&g_npcLock);
   return hit;
+}
+
+// Internal calls of the script half (group 13, only with Guard=1): GuardOn() -> 1; NpcSet(ulong[] ids, int n) -> n, -1
+// refused. Mono 2.x array on x86: max_length (uint32) at +12, data at +16 [inferred, as fardesc.cpp]; length and memory
+// are checked before the copy.
+static bool LrReadable(const void* p, SIZE_T n) {
+  MEMORY_BASIC_INFORMATION m;
+  for (DWORD_PTR at = (DWORD_PTR)p, end = at + n; at < end; at = (DWORD_PTR)m.BaseAddress + m.RegionSize)
+    if (!VirtualQuery((const void*)at, &m, sizeof m) || m.State != MEM_COMMIT || (m.Protect & (PAGE_NOACCESS | PAGE_GUARD))) return false;
+  return p != NULL && (DWORD_PTR)p + n >= (DWORD_PTR)p;
+}
+static int __cdecl IcLrGuardOn() { return g_guard; }
+static int __cdecl IcLrNpcSet(const BYTE* arr, int n) {
+  if (n < 0 || n > 65536 || !LrReadable(arr, 16) || *(const uint32_t*)(arr + 12) < (uint32_t)n || (n && !LrReadable(arr + 16, (SIZE_T)n * 8))) return -1;
+  AtlasLrNpcSet((const uint64_t*)(arr + 16), n);
+  return n;
 }
 
 typedef bool(__fastcall* PlanLockedFn)(void* world, void* edx, DWORD list, DWORD starts, DWORD goals, DWORD a4, DWORD a5, DWORD a6, DWORD a7, DWORD a8, DWORD a9, DWORD a10);
@@ -353,6 +402,13 @@ static bool Write(DWORD at, const BYTE* b, int n) {
   return !memcmp((void*)(DWORD_PTR)at, b, n);
 }
 
+#include "atlas_icall.h"
+static DWORD WINAPI LrIcBoot(LPVOID) {
+  static const AtlasIcall kIcs[] = { { "Atlas.LongRouteNative::GuardOn", (const void*)IcLrGuardOn }, { "Atlas.LongRouteNative::NpcSet", (const void*)IcLrNpcSet } };
+  if (!AtlasIcallsAdd(kIcGroupLongRoute, "longroute", kIcs, 2)) Log("script calls not registered: every follower passes (no NPC set)");
+  return 0;
+}
+
 bool AtlasLongRouteInstall(const char* ini) {
   g_pack = GetPrivateProfileIntA("LongRoute", "Pack", 0, ini) == 1;
   const bool guard = GetPrivateProfileIntA("LongRoute", "Guard", 0, ini) == 1;
@@ -368,6 +424,7 @@ bool AtlasLongRouteInstall(const char* ini) {
     }
   }
   if (!g_pack && !g_guard) { Log("off ([LongRoute] Pack=0 Guard=0)"); return false; }
+  if (g_guard) { HANDLE t = AtlasIcBoot(LrIcBoot); if (t) CloseHandle(t); }  // the script half's NPC set (G-654)
   Log("on: Pack %d (protocol %u ops %u-%u), Guard %d (call 0x%08lX -> Route_PlanLocked 0x82C6E0 in Route_PlanCommon 0x7606E0)", g_pack, kAtlasOopProto,
       kAoLrPut, kAoLrDrop, g_guard, kGuardSite);
   return true;
@@ -380,9 +437,20 @@ void AtlasLongRouteWorldQuit() {
   if (!g_pack && !g_guard) return;
   for (int i = 0; i < 8; i++) InterlockedExchange(&g_notLive[i], 0);
   InterlockedExchange(&g_anyNotLive, 0);
-  memset(g_held, 0, sizeof g_held);  // the host drops its tiles through Forget all
+  memset(g_held, 0, sizeof g_held);  // the host drops its tiles (and their files) through Forget all
+  wchar_t d[MAX_PATH], f[MAX_PATH];
+  if (!AtlasOopArmed() && LrFile(INT32_MIN, 0, d)) {  // host lost: no Forget reaches it, so the files of this world go here
+    WIN32_FIND_DATAW w;
+    wchar_t pat[MAX_PATH];
+    _snwprintf(pat, MAX_PATH, L"%s*.lrt*", d), pat[MAX_PATH - 1] = 0;
+    HANDLE h = FindFirstFileW(pat, &w);
+    if (h != INVALID_HANDLE_VALUE) {
+      do if (!(w.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && _snwprintf(f, MAX_PATH, L"%s%s", d, w.cFileName) > 0) DeleteFileW(f); while (FindNextFileW(h, &w));
+      FindClose(h);
+    }
+  }
   AtlasLrNpcSet(NULL, 0);
-  Log("world quit: lrUnrouted %ld, lrFarPassed %ld, lrMixed %ld, packs %ld (refused %ld), sent %ld (refused %ld), lrTileLost %ld", c_unrouted, c_farPassed,
-      c_mixed, c_packs, c_packBad, c_sent, c_sendBad, c_tileLost);
+  Log("world quit: lrUnrouted %ld, lrFarPassed %ld, lrMixed %ld, packs %ld (refused %ld), sent %ld (refused %ld), lrTileLost %ld, lrFileReads %ld", c_unrouted, c_farPassed,
+      c_mixed, c_packs, c_packBad, c_sent, c_sendBad, c_tileLost, c_fileReads);
   free(g_tile), g_tile = NULL, g_tileCap = 0;
 }

@@ -5,6 +5,10 @@
 // (tx, tz). They come from the game (Put, a tile leaving the live window, LR-2: answered with the tile's hash so the
 // game drops the slot only after the host holds the same bytes) or from an offline LRS1 store (Load, LR-9's output).
 // Every tile is checked byte by byte (it crosses a trust boundary) before it replaces an older copy.
+// Files (G-655): every tile the game Puts is also written to <page root>lr\host-<game pid>\<tx8><tz8>.lrt before the
+// ack says stored, so after a host loss the game reads the tiles of its compacted slots back itself (longroute.cpp
+// AtlasLrEnterRead). One folder per game process: a host restarted for the same game never reads them (the game latches
+// the host lost). World quit and Drop delete them; the folders of game processes that are gone are swept at Hello.
 //
 // Tile graph (LR-4, the HPA* pattern of docs/046 §3.1), built per tile when it goes in, per travel mode:
 //   walk: every in-tile edge with an edge byte other than 0 into a waypoint not blocked, cost 10 x metres;
@@ -63,6 +67,8 @@ struct LrStore {
   bool loadBusy = false;
   uint32_t loadGen = 0;  // bumped by every Load and every drop of the store: a load result of an older one is thrown away
   size_t bytes = 0;
+  std::wstring dir;  // <page root>lr\host-<game pid>\ (empty: no usable root, every Put is refused)
+  uint32_t fileErrors = 0;
 };
 LrStore g_lr;
 
@@ -74,7 +80,66 @@ uint32_t LrFnv(const uint8_t* b, size_t n) {
   return h;
 }
 
+// ---- tile files (G-655) ----
+std::wstring LrFileName(int32_t tx, int32_t tz) { wchar_t n[24]; swprintf_s(n, L"%08x%08x.lrt", (uint32_t)tx, (uint32_t)tz); return n; }
+// .tmp, then a rename. No flush: a host crash leaves the bytes to the OS cache; a power loss ends the session anyway.
+// shortcut: written with g_mu held (one tile, tens to hundreds of KB, about 1 ms); a writer thread if Put times show it.
+bool LrWriteFile(int32_t tx, int32_t tz, const std::vector<uint8_t>& b) {
+  if (g_lr.dir.empty()) return false;
+  const std::wstring path = g_lr.dir + LrFileName(tx, tz), tmp = path + L".tmp";
+  HANDLE f = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+  if (f == INVALID_HANDLE_VALUE) return false;
+  DWORD put = 0;
+  const bool ok = WriteFile(f, b.data(), (DWORD)b.size(), &put, nullptr) && put == b.size();
+  CloseHandle(f);
+  if (ok && MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) return true;
+  DeleteFileW(tmp.c_str());
+  return false;
+}
+uint32_t LrDeleteFiles(const std::wstring& dir) {  // every .lrt (and a .tmp left over) in dir; files removed
+  uint32_t n = 0;
+  WIN32_FIND_DATAW w = {};
+  HANDLE h = dir.empty() ? INVALID_HANDLE_VALUE : FindFirstFileW((dir + L"*.lrt*").c_str(), &w);
+  if (h == INVALID_HANDLE_VALUE) return 0;
+  do n += !(w.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && DeleteFileW((dir + w.cFileName).c_str()); while (FindNextFileW(h, &w));
+  FindClose(h);
+  return n;
+}
+// root: the page root (trailing backslash, already checked). Makes lr\host-<pid>\ and sweeps host-<n>\ folders
+// whose game process is gone. Folders removed.
+uint32_t LrSetDir(const std::wstring& root, uint32_t pid) {
+  g_lr.dir.clear();
+  if (root.empty()) return 0;
+  const std::wstring lr = root + L"lr\\";
+  CreateDirectoryW(lr.c_str(), nullptr);
+  uint32_t swept = 0;
+  WIN32_FIND_DATAW w = {};
+  HANDLE h = FindFirstFileW((lr + L"host-*").c_str(), &w);
+  if (h != INVALID_HANDLE_VALUE) {
+    do {
+      wchar_t* end = nullptr;
+      const unsigned long other = wcstoul(w.cFileName + 5, &end, 10);
+      if (!(w.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || !end || *end || other == pid) continue;
+      HANDLE pr = OpenProcess(SYNCHRONIZE, FALSE, other);
+      const bool gone = !pr || WaitForSingleObject(pr, 0) == WAIT_OBJECT_0;
+      if (pr) CloseHandle(pr);
+      if (!gone) continue;  // another game still running
+      const std::wstring d = lr + w.cFileName + L"\\";
+      LrDeleteFiles(d);
+      swept += RemoveDirectoryW(d.c_str()) != 0;
+    } while (FindNextFileW(h, &w));
+    FindClose(h);
+  }
+  wchar_t sub[32];
+  swprintf_s(sub, L"host-%u\\", pid);
+  const std::wstring d = lr + sub;
+  CreateDirectoryW(d.c_str(), nullptr);
+  if (GetFileAttributesW(d.c_str()) != INVALID_FILE_ATTRIBUTES) g_lr.dir = d;  // kept files: world quit deletes them
+  return swept;
+}
+
 void LrFree() {
+  LrDeleteFiles(g_lr.dir);  // world quit or Drop all: the tiles of the old world go, on disk too
   std::unordered_map<uint64_t, LrTile>().swap(g_lr.tiles);
   std::vector<uint8_t>().swap(g_lr.piece);
   g_lr.bytes = 0, g_lr.ptotal = 0, g_lr.loaded = 0, g_lr.loadGen++;
@@ -387,6 +452,9 @@ bool LrHandle(uint32_t op, uint32_t arg, uint8_t* io, uint32_t inLen, uint32_t* 
         memcpy(&tx, t.size() >= 16 ? &t[8] : (const uint8_t*)&h.tx, 4), memcpy(&tz, t.size() >= 16 ? &t[12] : (const uint8_t*)&h.tz, 4);
         if (tx != h.tx || tz != h.tz) a.state = 0, a.reason = 2, g_lr.bad++, Line("lrput", "long-route put refused: tile header %d,%d, request %d,%d", tx, tz, h.tx, h.tz);
         else if (!LrInsert(std::move(t), &a.hash, &why)) a.state = 0, a.reason = 3, Line("lrput", "long-route put refused: tile %d,%d: %s", h.tx, h.tz, why);
+        else if (!LrWriteFile(h.tx, h.tz, g_lr.tiles[LrKey(h.tx, h.tz)].bytes))  // in memory, not on disk: the slot stays live
+          a.state = 0, a.reason = 4, g_lr.fileErrors++, Line("lrfile", "long-route put refused: tile %d,%d not written to %S (error %lu)", h.tx, h.tz,
+                                                             g_lr.dir.empty() ? L"(no page root)" : g_lr.dir.c_str(), GetLastError());
         else a.state = 2;
         if (g_lr.state == kLrNone) g_lr.state = kLrReady;
       }
@@ -438,6 +506,7 @@ bool LrHandle(uint32_t op, uint32_t arg, uint8_t* io, uint32_t inLen, uint32_t* 
     memcpy(&k, io, sizeof k);
     auto it = g_lr.tiles.find(LrKey(k.tx, k.tz));
     if (it != g_lr.tiles.end()) g_lr.bytes -= it->second.Bytes(), g_lr.tiles.erase(it);
+    if (!g_lr.dir.empty()) DeleteFileW((g_lr.dir + LrFileName(k.tx, k.tz)).c_str());
     return true;
   }
   return false;

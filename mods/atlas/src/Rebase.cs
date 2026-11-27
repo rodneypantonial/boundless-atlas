@@ -279,7 +279,7 @@ namespace Atlas
         static bool Dropped(float[] b, Vector3 p, int dx, int dz) { return InBox(b, p.x, p.z) && !InBox(b, p.x + dx, p.z + dz); }
 
         // household, selected and unknown-scope Sims count as household (sims3-modernization PlayerSims.cs rule, no lift)
-        static bool HouseholdScope(Sim s)
+        internal static bool HouseholdScope(Sim s)  // shared: LongRoute.cs (G-654)
         {
             try
             {

@@ -29,6 +29,8 @@ static double Us() { LARGE_INTEGER c, f; QueryPerformanceCounter(&c); QueryPerfo
 static int g_armed = 1, g_calls;
 void AtlasLogV(const char* fmt, va_list a) { if (getenv("LR_VERBOSE")) { vprintf(fmt, a); printf("\n"); } }
 bool AtlasOopArmed() { return g_armed != 0; }
+static wchar_t g_pageRoot[MAX_PATH];  // a scratch page root under %TEMP% (G-655 tile files), never the player's folder
+const wchar_t* AtlasPageRoot() { return g_pageRoot[0] ? g_pageRoot : NULL; }
 static std::vector<BYTE> g_chan(256u << 10);
 bool AtlasOopTerCall(uint32_t op, uint32_t arg, const void* in, uint32_t inLen, void* out, uint32_t cap, uint32_t* outLen, const char*) {
   if (outLen) *outLen = 0;
@@ -150,6 +152,11 @@ static DWORD WINAPI FakeWorldMgr() { return (DWORD)(DWORD_PTR)g_wm; }
 int main(int argc, char** argv) {
   g_io = (BYTE*)malloc(kIo);
   g_pack = 1;
+  GetTempPathW(MAX_PATH, g_pageRoot);
+  _snwprintf(g_pageRoot + wcslen(g_pageRoot), 64, L"atlas-lr-selftest-%lu\\", GetCurrentProcessId());
+  CreateDirectoryW(g_pageRoot, NULL);
+  host::LrSetDir(g_pageRoot, GetCurrentProcessId());
+  CHECK(!host::g_lr.dir.empty());
   // 1. pack one inner tile of a 64 x 64-chunk R (4 x 4 tiles), host build
   FakeR f = MakeR(64, 20, 5);
   const char* why;
@@ -305,12 +312,15 @@ int main(int argc, char** argv) {
       host::LrFree();
     }
   }
-  // 5b. F20: the read-back of a held tile checks every reply (epoch, size, hash); a host loss drops every record
+  // 5b. F20 / G-655: the read-back of a held tile checks every reply (epoch, size, hash); every stored tile is also a
+  // file, and after a host loss the read goes to that file, checked the same way
   {
+    wchar_t file[MAX_PATH];
     CHECK(AtlasLrSend(t.data(), n));
+    CHECK(LrFile(7, -3, file) && GetFileAttributesW(file) != INVALID_FILE_ATTRIBUTES);  // stored = on disk too
     LrHold(2, 3, t.data(), n);
     std::vector<BYTE> back(n);
-    CHECK(AtlasLrEnterRead(2, 3, back.data(), n) == n && back == t && c_tileLost == 0);  // held: read back whole
+    CHECK(AtlasLrEnterRead(2, 3, back.data(), n) == n && back == t && c_tileLost == 0 && c_fileReads == 0);  // from the host
     CHECK(AtlasLrEnterRead(4, 4, back.data(), n) == 0 && c_tileLost == 0);                // never sent: nothing lost
     CHECK(AtlasLrEnterRead(2, 3, back.data(), n - 1) == 0 && g_held[3 * 16 + 2].held);    // short buffer: kept
     for (auto& kv : host::g_lr.tiles) kv.second.epoch = 10;                               // the host holds another epoch
@@ -318,13 +328,34 @@ int main(int argc, char** argv) {
     CHECK(AtlasLrSend(t.data(), n));
     LrHold(2, 3, t.data(), n), LrHold(5, 0, t.data(), n);
     g_armed = 0;                                                                          // host lost
-    CHECK(AtlasLrEnterRead(2, 3, back.data(), n) == 0 && c_tileLost == 3 && !g_held[2].held && !g_held[5].held);
+    std::fill(back.begin(), back.end(), (BYTE)0);
+    CHECK(AtlasLrEnterRead(2, 3, back.data(), n) == n && back == t && c_fileReads == 1 && c_tileLost == 1 && g_held[3 * 16 + 2].held);
     CHECK(AtlasLrLeave(0, 0, 0, 0, 0) == 0);                                              // no pack after a loss
+    {  // a file that is not the tile sent: refused, the record goes
+      FILE* w = _wfopen(file, L"r+b");
+      CHECK(w && fseek(w, (long)n - 1, SEEK_SET) == 0 && fputc(t[n - 1] ^ 0x55, w) != EOF);
+      if (w) fclose(w);
+    }
+    CHECK(AtlasLrEnterRead(5, 0, back.data(), n) == 0 && c_tileLost == 2 && !g_held[5].held);
+    CHECK(DeleteFileW(file));                                                             // no file: lost
+    CHECK(AtlasLrEnterRead(2, 3, back.data(), n) == 0 && c_tileLost == 3 && !g_held[3 * 16 + 2].held);
     g_armed = 1;
     CHECK(AtlasLrSend(t.data(), n));
     LrHold(2, 3, t.data(), n);
     AtlasOopTerCall(kAoLrDrop, 1, NULL, 0, NULL, 0, NULL, "drop all");                  // the host no longer has it
     CHECK(AtlasLrEnterRead(2, 3, back.data(), n) == 0 && c_tileLost == 4);
+    CHECK(GetFileAttributesW(file) == INVALID_FILE_ATTRIBUTES);                           // drop all deletes the files
+    host::g_lr.dir.clear();                                                               // no folder: a put is refused
+    CHECK(!AtlasLrSend(t.data(), n));
+    host::LrSetDir(g_pageRoot, GetCurrentProcessId());
+    // a folder of an ended game is swept at the next Hello; this game's stays
+    wchar_t stale[MAX_PATH], sf[MAX_PATH];
+    _snwprintf(stale, MAX_PATH, L"%slr\\host-4000000000\\", g_pageRoot), stale[MAX_PATH - 1] = 0;
+    CreateDirectoryW(stale, NULL);
+    _snwprintf(sf, MAX_PATH, L"%sx.lrt", stale), sf[MAX_PATH - 1] = 0;
+    FILE* sfp = _wfopen(sf, L"wb");
+    if (sfp) fclose(sfp);
+    CHECK(host::LrSetDir(g_pageRoot, GetCurrentProcessId()) == 1 && GetFileAttributesW(stale) == INVALID_FILE_ATTRIBUTES && !host::g_lr.dir.empty());
   }
   // 6. guard: a fake routing world (R at +0x54: 48 x 48 chunks, its own numbers) and world manager (origin +0xB4 / +0xB8)
   g_planLocked = FakePlanLocked;
@@ -359,14 +390,35 @@ int main(int argc, char** argv) {
   CHECK(!Guard(world, NULL, list, 0, (DWORD)(DWORD_PTR)v, 0, 0, 0, 0, 0, 7, 5) && c_unrouted == 3);                     // NaN is far
   vec(0, 0, v);
   CHECK(Guard(world, NULL, list, 0, (DWORD)(DWORD_PTR)v, 0, 0, 0, 0, 0, 0, 0) && g_planCalls == 3);                     // no goal: EA's own early-out
+  {  // G-654: the script half's NpcSet (a Mono ulong[]: max_length at +12, data at +16); a set older than 2 s counts as none
+    struct { void* vt; void* sync; void* bounds; uint32_t max; uint64_t d[2]; } arr = {0, 0, 0, 2, {0x0000000500000007ull, 0x42ull}};
+    CHECK(IcLrNpcSet((const BYTE*)&arr, 3) == -1 && IcLrNpcSet((const BYTE*)&arr, -1) == -1 && IcLrNpcSet(NULL, 0) == -1);  // over max_length, bad
+    CHECK(IcLrNpcSet((const BYTE*)&arr, 2) == 2 && Npc(0x42ull) && Npc(0x0000000500000007ull) && !Npc(0x43ull));
+    InterlockedExchange(&g_npcAt, (LONG)(GetTickCount() - 3000));
+    vec(0, 1, v);  // one far goal (slot 0, 0 not live), follower named NPC above
+    const int pc = g_planCalls;
+    CHECK(!Npc(0x42ull) && Guard(world, NULL, list, 0, (DWORD)(DWORD_PTR)v, 0, 0, 0, 0, 0, 7, 5) && g_planCalls == pc + 1);  // stale: every follower passes
+    CHECK(IcLrGuardOn() == g_guard);
+    CHECK(IcLrNpcSet((const BYTE*)&arr, 0) == 0 && !Npc(0x42ull));                                  // empty push clears
+    AtlasLrNpcSet(npcs, 2);
+  }
   AtlasLongRouteWorldQuit();
   CHECK(!Npc(0x0000000500000007ull) && !g_held[3 * 16 + 2].held);  // world quit: NPC set and held records cleared
   vec(0, 1, v);
-  CHECK(Guard(world, NULL, list, 0, (DWORD)(DWORD_PTR)v, 0, 0, 0, 0, 0, 0, 0) && g_planCalls == 4 && !g_anyNotLive);  // world quit: every slot live
+  CHECK(Guard(world, NULL, list, 0, (DWORD)(DWORD_PTR)v, 0, 0, 0, 0, 0, 0, 0) && g_planCalls == 5 && !g_anyNotLive);  // world quit: every slot live
   AtlasLrSlotLive(16, 0, false);
   CHECK(!g_anyNotLive);  // a slot past the 16 x 16 window is ignored
   const BYTE good[5] = {0xE8, 0xFA, 0xB8, 0x0C, 0x00}, other[5] = {0xE8, 0x00, 0x00, 0x00, 0x00};
   CHECK(SiteOk(good) && !SiteOk(other));
+  {  // scratch page root: every file and folder the checks made
+    wchar_t d[MAX_PATH];
+    _snwprintf(d, MAX_PATH, L"%slr\\host-%lu\\", g_pageRoot, GetCurrentProcessId()), d[MAX_PATH - 1] = 0;
+    host::LrDeleteFiles(d);
+    RemoveDirectoryW(d);
+    _snwprintf(d, MAX_PATH, L"%slr", g_pageRoot), d[MAX_PATH - 1] = 0;
+    RemoveDirectoryW(d);
+    RemoveDirectoryW(g_pageRoot);
+  }
   printf("%s: %d checks, %d failed\n", g_fail ? "FAIL" : "PASS", g_checks, g_fail);
   return g_fail ? 1 : 0;
 }

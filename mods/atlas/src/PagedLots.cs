@@ -118,8 +118,8 @@ namespace Atlas
             World.OnWorldLoadStartedEventHandler += delegate { try { AtlasNative.Pump("world-load-started"); } catch (Exception) { } };
             World.OnWorldLoadFinishedEventHandler += delegate { try { AtlasNative.WorldLoaded(); } catch (Exception) { } }; // in-world wait task and timeout
             World.OnWorldQuitEventHandler += delegate { try { AtlasNative.WorldQuit(); } catch (Exception) { } };
-            World.OnWorldLoadFinishedEventHandler += delegate { try { Oop.NoticeIfNeeded(); } catch (Exception) { } try { PollTask.Start(); } catch (Exception) { } try { RingsTask.Start(); } catch (Exception) { } try { RebaseTask.Start(); } catch (Exception) { } };
-            World.OnWorldQuitEventHandler += delegate { try { PollTask.Halt(); } catch (Exception) { } try { PagedLots.WorldQuit(); } catch (Exception) { } try { Oop.WorldQuit(); } catch (Exception) { } try { RingsTask.Quit(); } catch (Exception) { } try { RebaseTask.Halt(); } catch (Exception) { } }; // each runs even if one throws
+            World.OnWorldLoadFinishedEventHandler += delegate { try { Oop.NoticeIfNeeded(); } catch (Exception) { } try { PollTask.Start(); } catch (Exception) { } try { RingsTask.Start(); } catch (Exception) { } try { RebaseTask.Start(); } catch (Exception) { } try { LongRouteTask.Start(); } catch (Exception) { } };
+            World.OnWorldQuitEventHandler += delegate { try { PollTask.Halt(); } catch (Exception) { } try { PagedLots.WorldQuit(); } catch (Exception) { } try { Oop.WorldQuit(); } catch (Exception) { } try { RingsTask.Quit(); } catch (Exception) { } try { RebaseTask.Halt(); } catch (Exception) { } try { LongRouteTask.Halt(); } catch (Exception) { } }; // each runs even if one throws
         }
     }
 

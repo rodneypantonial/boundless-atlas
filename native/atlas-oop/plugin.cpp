@@ -104,7 +104,7 @@ void SetRoot(const wchar_t* r) {
   wchar_t root[kAoPath];
   memcpy(root, r, sizeof root);
   root[kAoPath - 1] = 0;  // a copy, terminated: the request is shared memory
-  g_root = root, g_rootFinal.clear();
+  g_root = root, g_rootFinal.clear(), g_lr.dir.clear();
   const size_t n = g_root.size();
   if (n < 16 || root[1] != L':' || wcsstr(root, L"..") || _wcsicmp(root + n - 14, L"\\ts3native\\lw\\")) return;
   HANDLE d = CreateFileW(root, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
@@ -112,6 +112,10 @@ void SetRoot(const wchar_t* r) {
   g_rootFinal = FinalPath(d);
   CloseHandle(d);
   if (!g_rootFinal.empty() && g_rootFinal.back() != L'\\') g_rootFinal += L'\\';
+  if (!g_rootFinal.empty()) {  // long-route tile files (docs/046 §4.9, G-655)
+    const uint32_t swept = LrSetDir(g_root, g_api ? g_api->gamePid : GetCurrentProcessId());
+    Line("lrdir", "long-route tile files: %S, %u stale folder(s) of ended games removed", g_lr.dir.empty() ? L"NONE (every put refused)" : g_lr.dir.c_str(), swept);
+  }
 }
 
 // A page path we accept: absolute, under the Hello root (prefix), no "..", file name <lotid16>-<gen8>.page of this key.

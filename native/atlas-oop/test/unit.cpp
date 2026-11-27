@@ -388,8 +388,15 @@ int wmain(int argc, wchar_t** argv) {
       memcpy(&ack, lo.data(), sizeof ack);
     }
     CHECK(ack.state == 2 && ack.hash == h0 && ack.tiles == 16);
+    // G-655: a stored Put is a file of the game's folder too (fake API game pid 1234); world quit deletes it
+    wchar_t lrt[24];
+    swprintf_s(lrt, L"%08x%08x.lrt", (uint32_t)tx, (uint32_t)tz);
+    const std::wstring tileFile = work + L"ts3native\\lw\\lr\\host-1234\\" + lrt;
+    WIN32_FILE_ATTRIBUTE_DATA fa{};
+    CHECK(GetFileAttributesExW(tileFile.c_str(), GetFileExInfoStandard, &fa) && fa.nFileSizeLow == n0);
     const AoKey all{0, 0, 0};
     CHECK(Op(kAoForget, 0, &all, sizeof all));
+    CHECK(GetFileAttributesW(tileFile.c_str()) == INVALID_FILE_ATTRIBUTES);
     Op(kAoLrStatus, 0, nullptr, 0, &lo); memcpy(&ls, lo.data(), sizeof ls);
     CHECK(ls.tiles == 0 && ls.hostMb == 0 && ls.state == kLrNone);
     printf("long-route store: 16 tiles, route %u hops in %u us\n", ro.count, ro.us);

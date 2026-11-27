@@ -559,8 +559,8 @@ EA's own early-out (mType 2 Failed, no blocker). Each refusal counts `lrUnrouted
 follower id. **Deviation from §3.2:** EA's early-out is `Failed`, not `FailedBecauseNoDestinationSpecified`; both reach
 the script as a failed plan (§2.1). **Household rule (F5, §4.9):** only a follower the script half named an NPC
 (`AtlasLrNpcSet`) is refused; household, selected and unknown-scope Sims get EA's plan unchanged (`lrFarPassed`).
-Nothing names NPCs before LR-6, so until then the guard refuses nothing. In-window plans pass with one bounds test per
-goal (no slot test while every slot is live). Mixed plans pass to EA and count `lrMixed` (G-521). World quit marks every slot live again.
+The script half fills that set (`LongRoute.cs`, G-654, §4.9). In-window plans pass with one bounds test per goal (no
+slot test while every slot is live). Mixed plans pass to EA and count `lrMixed` (G-521). World quit marks every slot live again.
 
 Checks: `native/atlas/test-longroute/build.cmd` runs x86 with the host .inl behind a fake channel and a fake EA-layout R
 of 64 x 64 chunks (a wall with one gap, roads on every fourth row): PASS 68 checks (pack, hash, pieces, damaged and
@@ -603,8 +603,7 @@ only meets goals that EA's own bounds test already rejects, and T-L1 needs a win
   `[esi+0x44]` then `[esi+0x40]` at `0x760D9F` / `0x760DA2` with `esi` = the route (`lea edi, [esi+0xE0]` is argument
   1 at `0x760DCA`) [verified bytes, capstone on Steam 1.67]; route+0x40 is the follower id (s3 docs/15, compare in
   `0x752620` verified, meaning inferred). The guard refuses only ids in `AtlasLrNpcSet`'s set (sorted, replaced as a
-  whole, SRW lock; cleared at world quit); every other follower passes to EA unchanged (`lrFarPassed`). Atlas has no
-  native household scope, so unknown counts as household until LR-6 feeds the set. G-654.
+  whole, SRW lock; cleared at world quit); every other follower passes to EA unchanged (`lrFarPassed`). G-654.
 - **F20, tiles in host memory [verified, partly].** No game-side read-back existed, so `AoLrGetOut.epoch` was never
   checked: `AtlasLrEnterRead(sx, sz)` (LR-3's enter) now reads a held tile back in pieces and checks every reply's
   epoch, size and hash against what was sent (per-slot record set by `AtlasLrLeave`), then the bytes against the hash.
@@ -613,7 +612,32 @@ only meets goals that EA's own bounds test already rejects, and T-L1 needs a win
   re-sent. A compacted slot's R is gone from the game, so it must stay not live (the guard keeps its goals far), and the
   game keeps no copy to re-send. The lasting fix is host write-behind to disk (as the far description store). G-655.
 
-Checks: `native/atlas/test-longroute/build.cmd` PASS 81 checks (13 new: unknown and unnamed followers pass, a named NPC
+- **G-654, the NPC set from the managed side (built, Guard=1 only).** `mods/atlas/src/LongRoute.cs` `LongRouteTask`
+  (started at world load finished when `LongRouteNative.GuardOn()` says 1, halted at world quit) walks every
+  instantiated `Sim` and adds the ObjectGuid of each one that `Rebase.HouseholdScope` (now `internal`, the shared rule:
+  household, selected, destroyed, no description, no household or no active household count as household) rejects.
+  It pushes through `LongRouteNative.NpcSet(ulong[], n)` (internal-call group 13; the native side checks the array's
+  `max_length` and memory) on every tick whose signature (active household id and size, selected Sim) changed, and at
+  least every 500 ms of real time. The native side treats a set older than 2 s as none, so a paused, stopped or faulted
+  script half leaves every follower passing. Window left open: a Sim that joins the household mid-tick stays in the set
+  until the next tick boundary [inferred: such a Sim plans a far route in that same tick only through EA's own
+  move-in flow, not checked]. LR-6 itself (legs) is still not built; the guard now refuses NPCs' all-far plans when
+  `Guard=1`.
+- **G-655, tiles on disk (built).** The host writes every tile it stores to `<page root>lr\host-<game pid>\<tx8><tz8>.lrt`
+  (`.tmp` then a rename, no flush) before the Put ack says stored (reason 4 when the write fails: the slot stays live).
+  World quit (Forget all) and Drop delete the files; Hello sweeps `host-<n>\` folders whose game process is gone. After
+  a host loss `AtlasLrEnterRead` reads the file and checks tile, epoch, size and hash (`lrFileReads`); a missing or
+  different file drops the record (`lrTileLost`). The game also deletes the folder's files at world quit when the host
+  is lost. Not built: promotion to `save\`. Long-route tiles are session state: at load the window starts whole and far
+  routing comes from the offline LRS1 store (LR-9), so nothing would read a saved tile, and the native side has no save
+  key (far-desc gets it from the script half). It is registered in G-655 with that reason.
+
+Checks (after G-654 / G-655): `test-longroute/build.cmd` PASS 95 (adds: stored = on disk, read after a host loss from the
+file, a changed file and a missing file refused, Drop all deletes, no folder refuses the Put, stale folder swept,
+`NpcSet` length and pointer checks, a stale set passes every follower, an empty push clears); x64 `atlas-oop` unit PASS
+112 (a Put leaves the file under `lr\host-1234\`, world quit deletes it); `atlas.asi` `/W4 /WX` and `build-mod.ts` build.
+
+Checks (F5 / F20): `native/atlas/test-longroute/build.cmd` PASS 81 checks (13 new: unknown and unnamed followers pass, a named NPC
 is refused, world quit clears the set and the records; read-back whole, never sent, short buffer, another epoch, host
 lost, no pack after a loss, tile dropped by the host). `atlas.asi` builds clean (`/W4 /WX`).
 
