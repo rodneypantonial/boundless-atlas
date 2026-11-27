@@ -574,6 +574,16 @@ Severity: **GAME** = blocks a game run, **SHIP** = blocks a ship, **NICE** = nic
 | G-516 | 047 §3.3, §5 CW-3 | 4096 m seam window `window cut` / `window merge` not built; chunk and tile key re-map at a 1024 m offset inferred | CAW, regions | SHIP | build in `world-regions.ts` with self-checks + 2 CAW jobs | 3-5 h |
 | G-517 | 047 §3.5, I-047-4 | block routing: whether waypoint links between adjacent chunks are stored in 0x05CD4BB3 (then the region join must add them across seams) or found at load | W8192, regions | GAME | static read of the graph link storage, then join + game job with a Sim crossing a seam | 1-2 h static + 2-4 h build + 2-3 game jobs |
 | G-518 | 047 §4 H-6, §5 CW-6 | `check` has no block-mode rule for at most 256 distinct paint keys across a set, nor a seam-crossing lot check from the lot table | regions | SHIP | add rules + self-check cases | 30-60 min |
+| G-640 | 050 §2, §6 U-2 | predictor hit rate in real play (targets ready before TTV 0), waste and queue depth; decides the p99.9 / max tail | predictiveStream | SHIP | M-1 offline replay of recorded viewer and route tracks, then M-3 | 1-2 h + 6 game jobs |
+| G-641 | 050 §1.1, U-3 | `AsyncLoader` request `0x729E10` from a non-sim thread end to end (`CreateLoad 0x7297E0` path, completion thread) | predictiveStream | NICE | static read of `0x7297E0` callees; design issues requests from the sim thread anyway | 30-60 min |
+| G-642 | 050 §2.1, U-4 | queued interaction targets and remaining time readable cheaply from the script half | predictiveStream | SHIP | decompile read of the interaction queue fields (PS-0) | 30-60 min |
+| G-643 | 050 §1.3, U-5 | share of the script stream read that is byte parsing (W2a candidate) vs interpreter field sets | predictiveStream, LoaderA | NICE | M-2 timers with the docs/035 reader | 1 game job |
+| G-644 | 050 §5.1, U-6 | per-object init cost tail (heavy `OnStartup`): the largest piece once the cursor reader slices the stream | predictiveStream, LoaderA | SHIP | M-2 per-object timers on a dense lot | in M-2 |
+| G-645 | 050 §5.1, HS-PS-3 | R-9 strip build cost per strip as one atomic main-thread step | predictiveStream, rebase | SHIP | static size by PS-0, then M-4 when the data half lands | 1 h + 1 game job |
+| G-646 | 050 §5.1, HS-PS-3 | LR-3 routing tile enter cost (re-key, closed-list re-init, route worker drained) | predictiveStream, regions | SHIP | static size by PS-0, then M-4 | 1 h + 1 game job |
+| G-647 | 050 §3.1 S3 | region / window lot shell `Lot_Load 0xACF520` cost with its sync renderer create on main | predictiveStream, regions | SHIP | static read (PS-0), then a timer in M-4 | 1 h |
+| G-648 | 050 §4.3, U-1 | slot parenting: where the parent link and slot index are stored and whether create needs the parent first | predictiveStream, P1 | SHIP | static read of the slot / parent component load (PS-0) | 1-2 h |
+| G-649 | 050 §4.4 | decor share of dense-lot page-in time (the "decor later" option) | predictiveStream | NICE | M-2 split by object family (docs/013 families) | in M-2 |
 
 ## 5. docs/022 kill criteria status (§10)
 
