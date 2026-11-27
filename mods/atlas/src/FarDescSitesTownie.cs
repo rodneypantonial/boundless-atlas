@@ -73,7 +73,8 @@ namespace Atlas
             FarDesc.Site("Household.FindSuitableVirtualHome", hh, "FindSuitableVirtualHome", new Type[] { typeof(List<Lot>), typeof(int), typeof(int) }, typeof(FdVirtualHomeHook), "HomeHook", "HomeOrig");
             Type wish = typeof(WishingWell).GetNestedType("WishForLove", BindingFlags.Public | BindingFlags.NonPublic);
             if (town && wish != null) FarDesc.Site("WishingWell.WishForLove.CreateRomanticInterest", wish, "CreateRomanticInterest", new Type[] { typeof(Sim) }, typeof(FdWishHook), "CreateHook", "CreateOrig");
-            mCreateRole = typeof(Role).GetMethod("CreateRole", kAll, null, new Type[] { typeof(RoleData), typeof(SimDescription), typeof(IRoleGiver) }, null);
+            MethodInfo createRole = typeof(Role).GetMethod("CreateRole", kAll, null, new Type[] { typeof(RoleData), typeof(SimDescription), typeof(IRoleGiver) }, null); // swap-safe: bound as CreateRoleFn, never invoked
+            mCreateRole = createRole == null ? null : (CreateRoleFn)Delegate.CreateDelegate(typeof(CreateRoleFn), createRole);
             fRoleSim = typeof(Role).GetField("mSim", kAll);
             if (mCreateRole != null && fRoleSim != null)
                 FarDesc.Site("RoleManagerTask.Simulate", typeof(RoleManagerTask), "FillInWorldRole",
@@ -476,7 +477,9 @@ namespace Atlas
         internal sealed class Entry { public ulong Id; public SimDescription D; }
         static WeakReference sPassList;
         static readonly List<Entry> sPart = new List<Entry>();
-        static MethodInfo mCreateRole;
+        // Role.CreateRole is a ts3fixes swap target (DoorGen.cs): called through a delegate, never MethodInfo.Invoke.
+        delegate Role CreateRoleFn(RoleData data, SimDescription d, IRoleGiver giver);
+        static CreateRoleFn mCreateRole;
         static FieldInfo fRoleSim;
 
         // world quit and FarDesc.IndexReset (a reload without a quit): the pass state holds descriptions
@@ -563,7 +566,7 @@ namespace Atlas
             if (took >= 0)
             {
                 SimDescription d = took < scan.List.Count ? scan.List[took] : scan.Part[took - scan.List.Count].D;
-                made = (Role)mCreateRole.Invoke(null, new object[] { data, d, giver });
+                made = mCreateRole(data, d, giver);
             }
             List<SimDescription> gone = new List<SimDescription>();
             List<Entry> goneE = new List<Entry>();

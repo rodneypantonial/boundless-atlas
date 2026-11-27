@@ -946,46 +946,52 @@ namespace Atlas
         // emits the token wherever the object is referenced (the writer looks its visited table up first).
         // shortcut: every outside object gets a token record whether the lot refers to it or not (tens of thousands of
         // small records in the page); P2 makes this lazy or prunes unreferenced tokens.
+        // ScriptCore.ReferenceHashtable.Add(object, int): the writer's visited table. The type is internal, so it is bound once
+        // per Seed as a delegate. Never MethodInfo.Invoke: ts3fixes swaps this method (RefTable.cs, fastreftable's hooks are in
+        // whether the switch is on or off) and Mono's invoke then throws TargetException "Unable to invoke an invalid target"
+        // (EA 1.69 in-game 2026-11-27); a delegate call runs the swapped body like EA's own callers (ts3fixes docs/508).
+        delegate void VisitedAdd(object obj, int index);
+
         static string Seed(Lot lot)
         {
-            Type lsm = FindType("ScriptCore.LoadSaveManager");
-            FieldInfo wf = lsm == null ? null : lsm.GetField("mObjectGroupWriter", BindingFlags.Static | BindingFlags.NonPublic);
-            object writer = wf == null ? null : wf.GetValue(null);
-            if (writer == null) throw new InvalidOperationException("no current writer");
-            FieldInfo vf = writer.GetType().GetField("mVisited", BindingFlags.Instance | BindingFlags.NonPublic);
+            Type lsm = typeof(ScriptCore.LoadSaveManager);
+            FieldInfo wf = lsm.GetField("mObjectGroupWriter", BindingFlags.Static | BindingFlags.NonPublic);
+            ScriptCore.PersistWriter writer = wf == null ? null : wf.GetValue(null) as ScriptCore.PersistWriter;
+            if (writer == null) throw new InvalidOperationException("no current writer (mObjectGroupWriter " + (wf == null ? "not found" : "null or not a PersistWriter") + ")");
+            FieldInfo vf = typeof(ScriptCore.PersistWriter).GetField("mVisited", BindingFlags.Instance | BindingFlags.NonPublic);
             object visited = vf == null ? null : vf.GetValue(writer);
-            MethodInfo add = visited == null ? null : visited.GetType().GetMethod("Add", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-            MethodInfo addObject = writer.GetType().GetMethod("AddObject", BindingFlags.Instance | BindingFlags.Public);
-            if (add == null || addObject == null) throw new InvalidOperationException("writer shape changed");
+            MethodInfo addM = vf == null ? null : vf.FieldType.GetMethod("Add", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, new Type[] { typeof(object), typeof(int) }, null); // swap-safe: bound as VisitedAdd, never invoked
+            if (visited == null || addM == null || !addM.DeclaringType.IsInstanceOfType(visited))
+                throw new InvalidOperationException("writer shape changed: mVisited " + (vf == null ? "not found" : vf.FieldType.FullName) + ", value " + (visited == null ? "null" : visited.GetType().FullName) + ", Add(object, int) " + (addM == null ? "not found" : "on " + addM.DeclaringType.FullName));
+            VisitedAdd add = (VisitedAdd)Delegate.CreateDelegate(typeof(VisitedAdd), visited, addM);
             if (sStatics == null) BuildStatics();
             int objects = 0, sims = 0, descs = 0, hhs = 0, statics = 0;
             foreach (GameObject o in Sims3.Gameplay.Queries.GetObjects<GameObject>())
             {
                 if (o == null || o.HasBeenDestroyed || o.LotCurrent == lot && !(o is Sim)) continue; // the lot's own objects are the page
                 PageToken k = new PageToken(); k.Kind = PageToken.kObject; k.Id = o.ObjectId.Value;
-                Put(writer, visited, add, addObject, o, k);
+                Put(writer, add, o, k);
                 if (o is Sim) sims++; else objects++;
             }
             foreach (Household h in Household.sHouseholdList)
             {
                 if (h == null) continue;
                 PageToken k = new PageToken(); k.Kind = PageToken.kHousehold; k.Id = h.HouseholdId;
-                Put(writer, visited, add, addObject, h, k); hhs++;
+                Put(writer, add, h, k); hhs++;
                 foreach (SimDescription d in h.AllSimDescriptions)
                 {
                     if (d == null) continue;
                     PageToken dk = new PageToken(); dk.Kind = PageToken.kDescription; dk.Id = d.SimDescriptionId;
-                    Put(writer, visited, add, addObject, d, dk); descs++;
+                    Put(writer, add, d, dk); descs++;
                 }
             }
-            foreach (KeyValuePair<object, PageToken> e in sStatics) { Put(writer, visited, add, addObject, e.Key, e.Value); statics++; }
+            foreach (KeyValuePair<object, PageToken> e in sStatics) { Put(writer, add, e.Key, e.Value); statics++; }
             return "object " + objects + " sim " + sims + " description " + descs + " household " + hhs + " static " + statics;
         }
 
-        static void Put(object writer, object visited, MethodInfo add, MethodInfo addObject, object outside, PageToken token)
+        static void Put(ScriptCore.PersistWriter writer, VisitedAdd add, object outside, PageToken token)
         {
-            int index = (int)addObject.Invoke(writer, new object[] { token });
-            add.Invoke(visited, new object[] { outside, index });
+            add(outside, writer.AddObject(token));
         }
 
         // ---- drop ----
