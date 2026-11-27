@@ -34,6 +34,7 @@ static int FkDescBuild(DWORD td, int x, int z, DWORD res) {   // 0xC2A840 with a
 static int FkHas(DWORD lo, DWORD, DWORD) { const int x = (int)(lo & 0xFFFF), z = (int)(lo >> 16); return x < g_r9SrcMax && z < g_r9SrcMax; }
 static DWORD FkGetRes(int x, int z) { return 0x40000000u | (DWORD)(z << 16) | (DWORD)x; }
 static void FkRelease(DWORD) {}
+static DWORD g_r9ShellLot; static int FkShell(DWORD l) { return l == g_r9ShellLot; }
 
 static void SelfCheckR9() {
   const int savedSb = g_stripBuild, savedTs = g_terrainSlide, savedOk = g_r9ShapeOk, savedInf = g_inferred, sq = g_quiet;
@@ -41,6 +42,7 @@ static void SelfCheckR9() {
   g_stripBuild = 1; g_terrainSlide = 1; g_r9ShapeOk = 1; g_inferred = 1; g_quiet = 1; g_modelWrite = TtFakeModelWrite;
   g_r9Dtor = FkDtor; g_r9Ctor = FkCtor; g_r9Stream = FkStream; g_r9Clone = FkClone; g_r9ShapeAdd = FkShapeAdd; g_r9ShapeRemove = FkShapeRemove;
   g_r9ModelRemove = FkModelRemove; g_r9DescBuild = FkDescBuild; g_r9Has = FkHas; g_r9GetRes = FkGetRes; g_r9Release = FkRelease;
+  int (*savedShell)(DWORD) = g_r9Shell; g_r9Shell = FkShell; g_r9ShellLot = 0;
   g_r9Pool = (BYTE*)TtZ(0x300 * 256); g_r9PoolN = 0; g_r9NFreed = 0; g_r9Removed = g_r9Added = 0;
   BYTE* flags = (BYTE*)TtZ(0x1C0); RD(A32(flags) + 0x1B4) = 1;   // owner+0x14: +0x1B4 != 0, so cell +0x50 / +0x54 = 0
   TtFake a, b; memset(&a, 0, sizeof a); memset(&b, 0, sizeof b);
@@ -63,6 +65,9 @@ static void SelfCheckR9() {
   R9Free();
   RD(li.p + 0x154) = 100; RD(li.p + 0x15C) = 130;
   Chk(R9Gate(&li, 1, -256, 0, 1) == -1 && !strcmp(g_r9Why, "r9-lot-in-leaving-strip") && g_r9.n == 0, "r9 gate: a lot in the leaving column refuses");
+  g_r9ShellLot = li.p;
+  Chk(R9Gate(&li, 1, -256, 0, 1) == 1 && g_r9.shells == 1 && g_r9.lots == 0, "r9 gate: an empty paged shell in the leaving column leaves with the step (P1 drop / born paged)");
+  R9Free(); g_r9ShellLot = 0;
   RD(li.p + 0x154) = 300; RD(li.p + 0x15C) = 340;
   g_r9ShapeOk = 0; Chk(R9Gate(&li, 1, -256, 0, 1) == -1 && !strcmp(g_r9Why, "r9-shape"), "r9 gate: an EA builder that does not match refuses"); g_r9ShapeOk = 1;
   g_r9SrcMax = 1024; Chk(R9Gate(&li, 1, -256, 0, 1) == -1 && !strcmp(g_r9Why, "r9-no-source") && g_r9.found == 0, "r9 gate: entered keys with no database refuse (sources 0/12)"); g_r9SrcMax = 2048;
@@ -79,7 +84,17 @@ static void SelfCheckR9() {
   for (int i = 0; i < n; i++) Apply(ci[i], w, -256.0f, 0.0f);
   Chk(TtTables(-256.0f, 0.0f) && TtGrid(A32(a.G), 32, -256.0f, 0.0f), "r9 one-way: R-8 applied");
   g_r9NCalls = 0; g_r9Calls[0] = 0;
+  // pass P's list and the snapshot as the live run holds them: every cell shape listed, x / z slots of each snapped
+  Snap* savedSnap = g_snap; const int savedNSnap = g_nSnap; Item* savedP = g_r.items[PS_P]; const int savedNP = g_r.n[PS_P];
+  Snap snaps[2 * kFc * kFr]; memset(snaps, 0, sizeof snaps);
+  for (int i = 0; i < n; i++) for (int k = 0; k < 2; k++) { Snap& x = snaps[2 * i + k]; x.off = (WORD)(k ? 0x18 : 0x10); x.addr = sh[i].p + x.off; x.old = RD(x.addr); x.holder = H_SHAPE; x.id = sh[i].id; }
+  g_snap = snaps; g_nSnap = 2 * n; g_r.items[PS_P] = sh; g_r.n[PS_P] = n;
   Chk(R9Build() == 1 && g_r9.built == kFr, "r9 one-way: strip built");
+  { bool follow = true;
+    for (int i = 0; i < n; i++) { const DWORD s70 = RD(ci[i].p + 0x70); follow &= sh[i].p == s70 && snaps[2 * i].addr == s70 + 0x10 && snaps[2 * i + 1].addr == s70 + 0x18; }
+    Chk(follow, "r9 step: pass P's list and the snapshot slots point at the new shapes of the entered cells (none freed)"); }
+  Chk(R9Check() == 0, "r9 step: every entered cell at its slot, listed shape, planned source");
+  { const DWORD c = RD(A32(a.vec) + 4 * (kFc - 1)); RD(c + 4) += 256; Chk(R9Check() == 1, "r9 step: a cell off its slot fails the check"); RD(c + 4) -= 256; }
   Chk(!strcmp(g_r9Calls, "MRDBCSKAMRDBCSKAMRDBCSKAMRDBCSKA"), "r9 one-way: per cell EA's order (model out, shape out, dtor, descriptor, ctor, stream, clone, add)");
   bool cellsEq = true, descEq = true, shapesEq = true, modelsEq = true, loadState = true, keysEq = true, noDangling = true;
   for (int i = 0; i < n; i++) {
@@ -104,7 +119,11 @@ static void SelfCheckR9() {
   Chk(loadState && g_r9Removed == kFr && g_r9Added == kFr, "r9 one-way: entered cells in EA's load state (+0x51..+0x53 = 1, +0x5C = 0, state 2, shape in physics)");
   Chk(noDangling && g_tt.nModel == n, "r9 one-way: R-8's model list holds the new models, none freed");
   // rollback: R-9 first (the cells that wrapped in, rebuilt EA's way), then R-8 and the cell slots back
-  R9Undo();
+  Chk(R9Undo() == 1, "r9 rollback: every rebuilt cell has a shape");
+  { bool follow = true;
+    for (int i = 0; i < n; i++) { const DWORD s70 = RD(ci[i].p + 0x70); follow &= sh[i].p == s70 && snaps[2 * i].addr == s70 + 0x10; }
+    Chk(follow, "r9 rollback: pass P's list and the snapshot follow the rebuilt shapes"); }
+  g_snap = savedSnap; g_nSnap = savedNSnap; g_r.items[PS_P] = savedP; g_r.n[PS_P] = savedNP;
   for (int i = 0; i < n; i++) Apply(ci[i], Moved(w, -256.0f, 0.0f), 256.0f, 0.0f);
   Chk(TtTables(256.0f, 0.0f) && TtGrid(A32(a.G), 32, 256.0f, 0.0f), "r9 rollback: R-8 undone");
   { bool back = true, dback = true; int sx, sz, srcOk = 1;
@@ -119,5 +138,6 @@ static void SelfCheckR9() {
   TtFakeFree(a); TtFakeFree(b); _aligned_free(flags); _aligned_free(lot); _aligned_free(g_r9Pool); g_r9Pool = NULL;
   g_ttShift[0] = g_ttShift[1] = 0; g_ttActive = 0; memset(&g_tt, 0, sizeof g_tt); g_r9GridTest = 0;
   g_r9Gates = g_r9Ready = g_r9Refused = g_r9Built = g_r9Undone = 0;
+  g_r9Shell = savedShell;
   g_stripBuild = savedSb; g_terrainSlide = savedTs; g_r9ShapeOk = savedOk; g_inferred = savedInf; g_quiet = sq; g_modelWrite = savedMw;
 }

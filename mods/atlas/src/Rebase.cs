@@ -192,7 +192,7 @@ namespace Atlas
             if (Sims3.Gameplay.GameStates.IsEditTownState) return Refuse("edit-town (Edit Town holds its own copies of lot positions)");
             if (slide)
             {
-                string why = SlideRefusal(dx, dz);
+                string why = SlideRefusal(dx, dz, true);
                 if (why != null) return Refuse(why);
             }
             Say("hub: '" + text + "' black layer on, draining the route worker");
@@ -227,7 +227,7 @@ namespace Atlas
                     }
                     if (block != null) return Refuse("one-way-unmapped-script: " + block);
                     // the drain and the walk took ticks: a household Sim may have walked into the dropped column meanwhile
-                    string again = SlideRefusal(dx, dz);
+                    string again = SlideRefusal(dx, dz, false);
                     if (again != null) return Refuse(again + " (second check, right before the slide)");
                     r = RebaseNative.Slide(dx, dz, 0);
                     // the shift rows move right after the native PASS, before this task yields
@@ -295,7 +295,9 @@ namespace Atlas
             catch (Exception) { return true; }
         }
 
-        static string SlideRefusal(int dx, int dz)
+        // page: page out the one ordinary lot of the leaving strip (R-9, real slides only; slidecheck and the second check
+        // only classify)
+        static string SlideRefusal(int dx, int dz, bool page)
         {
             int pv = 0;
             try { pv = Native.Version(); } catch (Exception) { pv = 0; }
@@ -313,8 +315,42 @@ namespace Atlas
             }
             Say("hub: slide check: window x [" + b[0] + ", " + b[1] + ") z [" + b[2] + ", " + b[3] + "), Sims in the dropped column " + simsIn + " (household scope " + hhIn + "), paging on");
             if (hhIn > 0) return "household-in-dropped-column: " + hhIn + " household, selected or unknown-scope Sims, first " + first;
+            return RebaseNative.Window(8) != 0.0f ? LeavingLots(b, dx, dz, page) : null;
+        }
+
+        // R-9 (docs/022 §8.8.16): lots in the leaving strip (origin or centre in the dropped column). P1's Refusal keeps
+        // every household, active, home, property, Sim-held, near (household Sim or camera within FarM) and unknown-scope
+        // lot refused; an ordinary lot is paged out through P1 (out + drop), so the native gate sees an empty paged shell
+        // that leaves with the step. P1 holds one page: a second ordinary lot refuses. The native gate stays the authority
+        // (any live lot with a corner in the strip refuses there).
+        static string LeavingLots(float[] b, int dx, int dz, bool page)
+        {
+            PagedLots.Scope scope = PagedLots.BuildScope();
+            List<Lot> pageable = new List<Lot>();
+            int shells = 0;
+            foreach (Lot lot in LotManager.AllLots)
+            {
+                if (lot == null || lot.IsWorldLot) continue;
+                Vector3 o, c;
+                try { o = lot.Position; c = lot.GetCenterPosition(); } catch (Exception) { return "lot-in-leaving-strip: a lot position threw (unknown scope)"; }
+                if (!Dropped(b, o, dx, dz) && !Dropped(b, c, dx, dz)) continue;
+                if (PagedLots.DroppedLot() == lot.LotId) { shells++; continue; }   // P1's page is out and the lot is empty
+                string why = PagedLots.Refusal(lot, scope);
+                if (why != null) return "lot-in-leaving-strip: lot 0x" + lot.LotId.ToString("X16") + " '" + SafeLot(lot) + "': " + why;
+                pageable.Add(lot);
+            }
+            Say("hub: R-9 leaving strip: ordinary lots " + pageable.Count + ", paged shells " + shells + (page ? "" : " (classified only)"));
+            if (pageable.Count == 0 || !page) return null;
+            if (pageable.Count > 1) return "leaving-strip-lots-over-pager: " + pageable.Count + " ordinary lots, P1 holds one page";
+            ulong id = pageable[0].LotId;
+            string r = PagedLots.Run(PagedLots.kCmdOut, id);
+            if (r.IndexOf("RESULT PASS") < 0) return "leaving-strip-page-out: lot 0x" + id.ToString("X16") + ": " + r;
+            r = PagedLots.Run(PagedLots.kCmdDrop, 0);
+            if (r.IndexOf("RESULT PASS") < 0) return "leaving-strip-drop: lot 0x" + id.ToString("X16") + ": " + r;
+            Say("hub: R-9 leaving strip: lot 0x" + id.ToString("X16") + " paged out (P1 out + drop); a later refusal leaves it paged out ('p1 in' brings it back)");
             return null;
         }
+        static string SafeLot(Lot l) { try { return l.Name; } catch (Exception) { return "?"; } }
 
         static string SafeName(Sim s) { try { return s.FullName; } catch (Exception) { return "?"; } }
 
@@ -422,7 +458,7 @@ namespace Atlas
         static string SlideCheck(int dx, int dz)
         {
             if (RebaseNative.Damaged() != 0) return Refuse("damaged (an earlier fault; do not save)");
-            string hub = SlideRefusal(dx, dz);
+            string hub = SlideRefusal(dx, dz, false);
             int c = -1;
             try
             {

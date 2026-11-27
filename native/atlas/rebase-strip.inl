@@ -71,9 +71,13 @@ static void (*g_r9ShapeRemove)(DWORD shape);
 static void (*g_r9ModelRemove)(DWORD model);
 static int (*g_r9DescBuild)(DWORD td, int x, int z, DWORD res);   // 1 built, 0 the resource has no tree (EA skips)
 static int (*g_r9Has)(DWORD lo, DWORD hi, DWORD type);            // FindDatabase != 0
+static int (*g_r9Shell)(DWORD lot);                               // 1: an empty paged shell (P1 drop or born paged)
 static DWORD (*g_r9GetRes)(int x, int z);                         // held reference or 0
 static void (*g_r9Release)(DWORD res);
 
+bool AtlasLotPaged(u64 id);       // rings.cpp: P1 dropped the lot and has not paged it in
+bool AtlasLotBornEmpty(u64 id);   // pagedlots.cpp born.inl: born paged in this world, not paged in yet
+static int EaR9Shell(DWORD l) { const u64 id = RD(l + 0x48) | (u64)RD(l + 0x4C) << 32; return AtlasLotPaged(id) || AtlasLotBornEmpty(id); }
 struct R9Key { DWORD lo, hi, type, group; };
 static DWORD R9ResMan() { DWORD m = Readable(kResManP, 4) ? RD(kResManP) : 0; return m && Readable(m, 4) && RD(m) == kResManVt ? m : 0; }
 static int EaR9Has(DWORD lo, DWORD hi, DWORD type) {
@@ -109,9 +113,9 @@ static void EaR9ShapeRemove(DWORD s) { DWORD pw = RD(0x11CF490); if (pw) R9T1(0x
 static void EaR9ModelRemove(DWORD m) { DWORD r = RD(0x11D1860); if (r) R9T1(0x6E84C0, r, m); }
 
 // ---- plan ----
-struct R9Cell { int slot, x, z, sx, sz, ox, oz, osx, osz; DWORD res, ores; };
+struct R9Cell { int slot, x, z, sx, sz, ox, oz, osx, osz; DWORD res, ores, held; };   // held: the shape pass P's list points at
 static const int kR9Cap = 512;
-struct R9State { int n, built, cols, rows; DWORD owner, td; int found, need, lots; R9Cell c[kR9Cap]; };
+struct R9State { int n, built, cols, rows; DWORD owner, td; int found, need, lots, shells; R9Cell c[kR9Cap]; };
 static R9State g_r9;
 static const char* g_r9Why;
 
@@ -144,7 +148,7 @@ static int R9Gate(const Item* L, int nL, int dx, int dz, int oneWay) {
   g_r9.n = 0; g_r9.built = 0; g_r9Why = NULL;
   if (!g_stripBuild || !oneWay || !g_ttActive) return 0;
   g_r9Gates++;
-  R9State& s = g_r9; s.owner = g_tt.owner; s.td = g_tt.td; s.cols = g_tt.cols; s.rows = g_tt.rows; s.found = s.need = s.lots = 0;
+  R9State& s = g_r9; s.owner = g_tt.owner; s.td = g_tt.td; s.cols = g_tt.cols; s.rows = g_tt.rows; s.found = s.need = s.lots = s.shells = 0;
 #define R9_NO(w) do { g_r9Why = (w); goto refused; } while (0)
   if (!g_r9ShapeOk) R9_NO("r9-shape");
   if (!Readable(RD(s.owner + 0x14), 0x1B8)) R9_NO("r9-owner-shape");
@@ -153,7 +157,11 @@ static int R9Gate(const Item* L, int nL, int dx, int dz, int oneWay) {
     if (L[i].holder != H_LOT) continue;
     const DWORD l = L[i].p; const int x0 = (int)RD(l + 0x154), z0 = (int)RD(l + 0x158), x1 = (int)RD(l + 0x15C), z1 = (int)RD(l + 0x160);
     if (R9InLeaving(s.cols, s.rows, dx, dz, x0, z0) || R9InLeaving(s.cols, s.rows, dx, dz, x1 - 1, z0) ||
-        R9InLeaving(s.cols, s.rows, dx, dz, x0, z1 - 1) || R9InLeaving(s.cols, s.rows, dx, dz, x1 - 1, z1 - 1)) s.lots++;
+        R9InLeaving(s.cols, s.rows, dx, dz, x0, z1 - 1) || R9InLeaving(s.cols, s.rows, dx, dz, x1 - 1, z1 - 1)) {
+      // an empty shell the pager made (P1 drop, born paged) leaves with the step; a live lot of any scope refuses (the
+      // script half pages out ordinary lots first and refuses household, active, near, selected and unknown-scope ones)
+      if (g_r9Shell && g_r9Shell(l)) s.shells++; else s.lots++;
+    }
   }
   if (s.lots) R9_NO("r9-lot-in-leaving-strip");
   for (int i = 0; i < s.n; i++) if (s.c[i].sx < 0 || s.c[i].sz < 0 || s.c[i].sx > 0xFF00 || s.c[i].sz > 0xFF00) R9_NO("r9-source-range");
@@ -170,12 +178,12 @@ static int R9Gate(const Item* L, int nL, int dx, int dz, int oneWay) {
     if (!s.c[i].res || !s.c[i].ores) { for (int k = 0; k <= i; k++) { g_r9Release(s.c[k].res); g_r9Release(s.c[k].ores); s.c[k].res = s.c[k].ores = 0; } R9_NO("r9-resource-load"); }
   }
   g_r9Ready++;
-  Log("R-9 plan: step (%d, %d), entered %d cells, sources %d/%d, lots in the leaving strip 0: ready", dx, dz, s.n, s.found, s.need);
+  Log("R-9 plan: step (%d, %d), entered %d cells, sources %d/%d, lots in the leaving strip 0 (paged shells %d): ready", dx, dz, s.n, s.found, s.need, s.shells);
   return 1;
 refused:
   g_r9Refused++;
-  Log("R-9 plan: step (%d, %d), entered %d cells (first source (%d, %d)), sources %d/%d, lots in the leaving strip %d", dx, dz, s.n,
-      s.n ? s.c[0].sx : 0, s.n ? s.c[0].sz : 0, s.found, s.need, s.lots);
+  Log("R-9 plan: step (%d, %d), entered %d cells (first source (%d, %d)), sources %d/%d, lots in the leaving strip %d (paged shells %d)", dx, dz, s.n,
+      s.n ? s.c[0].sx : 0, s.n ? s.c[0].sz : 0, s.found, s.need, s.lots, s.shells);
   Log("R-9 REFUSED %s: entered strip not built, it stays unmapped; nothing written", g_r9Why);
   s.n = 0;
   return -1;
@@ -191,8 +199,12 @@ static void R9ModelSwap(DWORD old, DWORD now) {
     float fx = RF(now + 0xB0) - rx, fz = RF(now + 0xB8) - rz; g_tt.model[i] = now; memcpy(&g_tt.mox[i], &fx, 4); memcpy(&g_tt.moz[i], &fz, 4); return;
   }
 }
-static void R9One(const R9State& s, int slot, int x, int z, int sx, int sz, DWORD res) {
+static void R9Remap(DWORD old, DWORD now);   // rebase-strip-step.inl: pass P items and snapshot slots follow a new shape
+// returns 1 when the new cell has a physics shape (EA's clone gave one), 0 otherwise
+static int R9One(const R9State& s, R9Cell& e, int x, int z, int sx, int sz, DWORD res) {
+  const int slot = e.slot;
   const DWORD c = RD(RD(s.owner + 0xB0) + 4 * slot), d = RD(s.td + 0xAC) + 0x70 * slot, oldModel = RD(c + 0x6C);
+  if (!e.held) e.held = RD(c + 0x70);
   if (oldModel && g_r9ModelRemove) g_r9ModelRemove(oldModel);
   if (RD(c + 0x70)) g_r9ShapeRemove(RD(c + 0x70));
   g_r9Dtor(c);
@@ -211,34 +223,42 @@ static void R9One(const R9State& s, int slot, int x, int z, int sx, int sz, DWOR
   *(BYTE*)(DWORD_PTR)(c + 0x50) = (BYTE)(RD(fl + 0x1B4) == 0); *(BYTE*)(DWORD_PTR)(c + 0x51) = *(BYTE*)(DWORD_PTR)(c + 0x52) = *(BYTE*)(DWORD_PTR)(c + 0x53) = 1;
   *(BYTE*)(DWORD_PTR)(c + 0x57) = 0; *(BYTE*)(DWORD_PTR)(c + 0x54) = (BYTE)(RD(fl + 0x1B4) == 0); RD(c + 0x5C) = 0;
   // R-7: the key sites read the new place's source key while the cell holds (x, z)
-  R7Ent* e = R7Find(c); if (!e && R7Add(c, sx, sz)) e = R7Find(c);
-  if (e) { e->sx = sx; e->sz = sz; e->nx = x; e->nz = z; }
+  R7Ent* r7 = R7Find(c); if (!r7 && R7Add(c, sx, sz)) r7 = R7Find(c);
+  if (r7) { r7->sx = sx; r7->sz = sz; r7->nx = x; r7->nz = z; }
   // 0xC85270 live body for this cell: stream step, then the shape clone into the physics world
   g_r9Stream(s.owner, c);
   DWORD* sp = (DWORD*)(DWORD_PTR)(c + 0x70);
   g_r9Clone(s.td, (int)RD(c + 0xC), (int)RD(c + 0x10), sp);
   if (*sp) g_r9ShapeAdd(*sp);
   R9ModelSwap(oldModel, RD(c + 0x6C));
+  if (!*sp) return 0;   // the lists keep pointing at the freed shape: the caller fails the step (undo remaps again)
+  R9Remap(e.held, *sp); e.held = *sp;
+  return 1;
 }
 // All entered cells; resources were held at the gate. 1 done.
 static int R9Build() {
-  for (int i = 0; i < g_r9.n; i++) { const R9Cell& e = g_r9.c[i]; R9One(g_r9, e.slot, e.x, e.z, e.sx, e.sz, e.res); g_r9.built = i + 1; }
+  int noShape = 0;
+  for (int i = 0; i < g_r9.n; i++) { R9Cell& e = g_r9.c[i]; noShape += !R9One(g_r9, e, e.x, e.z, e.sx, e.sz, e.res); g_r9.built = i + 1; }
   g_r9Built++;
-  Log("R-9: entered strip built, %d cells (EA's teardown 0xC85F10 and load-time build 0xC86170 / 0xC83D00 / 0xC2A040 / 0xC2A840)", g_r9.n);
-  return 1;
+  Log("R-9: entered strip built, %d cells (EA's teardown 0xC85F10 and load-time build 0xC86170 / 0xC83D00 / 0xC2A040 / 0xC2A840), without a shape %d", g_r9.n, noShape);
+  return noShape ? 0 : 1;
 }
 // Rollback: every built cell rebuilt as the cell that wrapped in (its place after R-8's add, its old source), in reverse.
-static void R9Undo() {
-  for (int i = g_r9.built - 1; i >= 0; i--) { const R9Cell& e = g_r9.c[i]; R9One(g_r9, e.slot, e.ox, e.oz, e.osx, e.osz, e.ores); }
+// 1 = every rebuilt cell has its shape again (0: the caller marks the session damaged).
+static int R9Undo() {
+  int noShape = 0;
+  for (int i = g_r9.built - 1; i >= 0; i--) { R9Cell& e = g_r9.c[i]; noShape += !R9One(g_r9, e, e.ox, e.oz, e.osx, e.osz, e.ores); }
+  if (noShape) Log("R-9 ERROR undo: %d rebuilt cells without a physics shape (lists point at a freed shape)", noShape);
   if (g_r9.built) { g_r9Undone++; Log("R-9: entered strip undone, %d cells rebuilt as the cells that wrapped in", g_r9.built); }
   g_r9.built = 0;
+  return noShape == 0;
 }
 static void R9Counters(const char* when) {
   if (g_stripBuild) Log("R-9 counters at %s: gates %ld, ready %ld, refused %ld, built %ld, undone %ld", when, g_r9Gates, g_r9Ready, g_r9Refused, g_r9Built, g_r9Undone);
 }
 static void R9Start() {
   g_r9Dtor = EaR9Dtor; g_r9Ctor = EaR9Ctor; g_r9Stream = EaR9Stream; g_r9Clone = EaR9Clone; g_r9ShapeAdd = EaR9ShapeAdd; g_r9ShapeRemove = EaR9ShapeRemove;
-  g_r9ModelRemove = EaR9ModelRemove; g_r9DescBuild = EaR9DescBuild; g_r9Has = EaR9Has; g_r9GetRes = EaR9GetRes; g_r9Release = EaR9Release;
+  g_r9ModelRemove = EaR9ModelRemove; g_r9DescBuild = EaR9DescBuild; g_r9Has = EaR9Has; g_r9GetRes = EaR9GetRes; g_r9Release = EaR9Release; g_r9Shell = EaR9Shell;
   int ok = 0; const char* first = NULL;
   for (int i = 0; i < kR9FnN; i++) { if (Readable(kR9Fn[i].a, kR9Fn[i].n) && !memcmp((const void*)(DWORD_PTR)kR9Fn[i].a, kR9Fn[i].b, kR9Fn[i].n)) ok++; else if (!first) first = kR9Fn[i].what; }
   g_r9ShapeOk = ok == kR9FnN;

@@ -575,6 +575,7 @@ struct RunState {
   int wrote, simSlices, rollingBack, rbMainWait; const char* abortWhy;
   // P3: seam compaction (one-way), bounds scan before / after, records restored; G re-key per direction; T5 hashes
   int seamRecs, seamRefs, seamBad0, seamBad, seamAlias, seamBack; DWORD G; int gridDone[2], gridShore, gridBlocked; volatile LONG rbDone, rbOk, rbFault;
+  int stripStep, stripOk;   // R-9: the strip step after Verify is the job of the next Drive (main thread only)
 };
 static RunState g_r;
 static bool CamFixed(int holder, DWORD off) { return g_r.oneWay && holder == H_CAM && (off == 0x840 || off == 0x850); }
@@ -755,7 +756,10 @@ static void Precheck(const Item* it, int n, const Win& w, float dx, float dz, in
     float kx = KeyF(s[0]), kz = KeyF(s[1]);
     // one-way: an item the slide would push out of the window sits in the dropped column (it must be paged out first);
     // camera slots are not content (the bounds box +0x840 starts at the window corner)
-    if (g_r.oneWay && it[i].holder != H_CAM && In(w, kx, kz) && !In(w, Sh(kx, dx), Sh(kz, dz))) { pr->dropped++; if (!pr->firstDrop) pr->firstDrop = &it[i]; }
+    // R-9: an empty paged lot shell (P1 drop, born paged) leaves with the step; its page is the lot's data [inferred: a
+    // shell outside the window is read by nothing until its page-in, docs/022 §8.8.16]
+    const bool shell = it[i].holder == H_LOT && g_stripBuild && g_ttActive && g_r9Shell && g_r9Shell(it[i].p);
+    if (g_r.oneWay && it[i].holder != H_CAM && !shell && In(w, kx, kz) && !In(w, Sh(kx, dx), Sh(kz, dz))) { pr->dropped++; if (!pr->firstDrop) pr->firstDrop = &it[i]; }
     if (!In(w, kx, kz)) {
       pr->outside++;
       if ((dx != 0.0f || dz != 0.0f) && !g_r.oneWay) if (In(back, kx, kz)) { pr->caught++; if (!pr->first) { pr->first = &it[i]; pr->firstOff = s[0].off; pr->firstV = kx; } }
@@ -811,11 +815,16 @@ static int Verify(int holderMask, int* slots) {
   return g_mis - before;
 }
 
+#include "rebase-strip-step.inl"
+
 // ---- rollback: every snapshot value written back, then EA's follow-ups (a FAIL, a fault, a lock timeout, the ceiling) ----
 
 // 1 = done; 0 = the routing lock was not taken (tables left as they are)
 static int RollbackBody() {
   RunState& r = g_r; int wrote = 0;
+  // R-9 first: the cells that wrapped in, rebuilt EA's way at their place after R-8's add (main thread), with pass P and
+  // the snapshot re-pointed at their new shapes; then the snapshot, R-8 and the rest as for any run
+  const int r9Back = g_r9.built ? R9Undo() : 1;
   // scene models go back through EA's writer below (it skips a matrix equal to the one stored)
   for (int i = 0; i < g_nSnap; i++) if (g_snap[i].holder != H_MODEL && RD(g_snap[i].addr) != g_snap[i].old) { RD(g_snap[i].addr) = g_snap[i].old; wrote++; }
   for (int i = 0; i < r.n[PS_T]; i++) if (r.items[PS_T][i].holder == H_CELL) R7Moved(r.items[PS_T][i].p);   // R-7: the side table follows
@@ -855,7 +864,7 @@ static int RollbackBody() {
   if (!MarkLotsDirty(r.wm)) ok = 0;
   Log("rollback: %d slots written back of %d, %d models rewritten, %d road elements recomputed, %d shapes reinserted, %d lots reposted, routing tables %s",
       wrote, g_nSnap, models, roads, shapes, lots, ok ? "restored" : "NOT restored (lock)");
-  return ok;
+  return ok && r9Back;
 }
 
 // ---- command text (the script half passes dx, dz; people type "rebase dx dz") ----
@@ -1578,6 +1587,16 @@ static LONG (*g_frame)() = Frame;
 static int (*g_post)() = Post;
 
 static void RunSliceGuarded(double budget, const char* where) {
+  if (g_r.stripStep) {   // R-9: one step, main thread only (MainOnlyPending keeps it off the sim thread)
+    double t = g_now();
+    __try { g_r.stripOk = R9Step(); }
+    __except (Fault(where, GetExceptionInformation())) { InterlockedExchange(&g_r.fault, 1); }
+    double ms = g_now() - t; g_r.slices++;
+    if (ms > g_sliceWorst) { g_sliceWorst = ms; g_sliceWorstPass = -1; }
+    Log("R-9 step on %s: %.2f ms", where, ms);
+    InterlockedExchange(&g_r.done, 1);
+    return;
+  }
   if (g_r.rollingBack) {
     __try { InterlockedExchange(&g_r.rbOk, RollbackBody()); }
     __except (Fault(where, GetExceptionInformation())) { InterlockedExchange(&g_r.rbFault, 1); }
@@ -1632,7 +1651,9 @@ static bool MonoBusy() { const volatile LONG* p = MonoState(); return p && p[0x3
 // rollback
 static bool MainOnlyPending() {
   const RunState& r = g_r;
+  if (r.stripStep) return true;   // R-9: EA's cell builders run on the main thread only
   if (r.rollingBack) {
+    if (g_r9.built) return true;  // R-9 undo: the same builders
     for (int d = 0; d < 2; d++) if (r.st[d][PS_V].slices || r.st[d][PS_T].slices) return true;
     return false;
   }
@@ -1920,6 +1941,17 @@ static int Session(int dx, int dz, int oneWay) {
   if (g_fcReset) Log("FindClosest: %ld marks, %ld cached search areas marked stale (FindClosestReset=1)", g_fcCalls, g_fcBlocks);
   Log("G-519: %ld closed-list rebuilds with footprint-hash clears, %ld skipped (W 0x%08X)", g_redoCalls, g_redoSkips, r.rt.W);
   const char* mode = oneWay ? "slide" : r.nDirs == 2 ? "roundtrip" : "identity";
+  // R-9: the entered strip, one main-thread step after Verify; any failure is a FAIL with the rollback below
+  if (ran && !mis && drops == drops0 && !r.workerWoke && oneWay && g_r9.n > 0) {
+    r.stripStep = 1; r.done = 0; r.stripOk = 0;
+    const int ds = Drive();
+    r.stripStep = 0;
+    if (ds != 0 || r.fault || r.abortWhy || !r.stripOk) {
+      if (!r.abortWhy && !r.fault) r.abortWhy = ds == 2 ? "r9-strip-ceiling" : "r9-strip-build";
+      Log("R-9 FAIL strip step: %s (built %d of %d cells)", r.fault ? "fault" : r.abortWhy, g_r9.built, g_r9.n);
+      mis++;
+    }
+  }
   if (oneWay) Log("slide: routing chunks cleared %d (entered column empty, colours flooded), camera velocities zeroed %d", r.cleared, r.velZeroed);
   if (ran && !mis && drops == drops0 && !r.workerWoke) {
     if (oneWay) {
@@ -2038,6 +2070,7 @@ static float __cdecl IcWindow(int i) {
   if (i == 4 || i == 5) return (float)g_shift[i - 4];   // P3: the window shift (metres), 6 the epoch, 7 the seam stash
   if (i == 6) return (float)g_epoch;
   if (i == 7) return (float)g_nSeam;
+  if (i == 8) return g_stripBuild && g_terrainSlide ? 1.0f : 0.0f;   // R-9: the script half classifies leaving-strip lots
   if (!wm || !rw || i < 0 || i > 3) return 0.0f;
   int w = (int)RD(rw + 0x54), h = (int)RD(rw + 0x58);
   float ox = RF(wm + 0xB4), oz = RF(wm + 0xB8);
