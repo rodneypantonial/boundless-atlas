@@ -60,7 +60,7 @@ type RunLog = {
   peak: { privMB: number; virtMB: number; wsMB: number };
 };
 
-const OPS: Record<string, string[]> = { new: ['image'], open: ['path'], save: [], info: [], layer: [], lot: ['x', 'z'], road: ['path'], routing: [], call: ['target', 'method'], sea: ['level'], camera: ['x', 'y', 'z', 'tx', 'ty', 'tz'], quadrants: [], seam: ['axis', 'at'], undo: [], packages: ['dir'], standin: ['instance', 'x', 'z'], 'standin-clear': ['layer'], wait: ['s'], screenshot: ['path'], close: [] };
+const OPS: Record<string, string[]> = { new: ['image'], open: ['path'], save: [], info: [], layer: [], lot: ['x', 'z'], lots: ['csv'], road: ['path'], routing: [], call: ['target', 'method'], sea: ['level'], camera: ['x', 'y', 'z', 'tx', 'ty', 'tz'], quadrants: [], seam: ['axis', 'at'], undo: [], packages: ['dir'], standin: ['instance', 'x', 'z'], 'standin-clear': ['layer'], wait: ['s'], screenshot: ['path'], close: [] };
 
 // ---- host log (pure) ----
 
@@ -169,6 +169,16 @@ export function validateJob(j: Job): string[] {
 const expand = (v: unknown, vars: Record<string, string>) => { const s = String(v); return s.includes('${') ? s.replace(/\$\{(\w+)\}/g, (m, k) => vars[k] ?? m).replaceAll('/', sep) : s; };
 
 // the step file the host reads: op<TAB>key=value...; a close step is added when the run has none
+// lots {csv, status?: "keep", flatten?: 1, type?}: one lot step per row of a stitcher lot table (tools/world-stitch.ts lots.csv:
+// x, z = the corner, rotation in radians, size_x / size_z, y = the lifted source height, used as the flatten height). Pure.
+export function lotsFromCsv(text: string, s: Step): Step[] {
+  const cells = (l: string) => [...l.matchAll(/(?:^|,)("(?:[^"]|"")*"|[^,]*)/g)].map(m => m[1].replace(/^"|"$/g, '').replace(/""/g, '"'));
+  const rows = text.trim().split(/\r?\n/).map(cells), head = rows.shift() ?? [];
+  const col = (r: string[], n: string) => { const i = head.indexOf(n); if (i < 0) throw new Error(`lot table has no column ${n}`); return r[i]; };
+  return rows.filter(r => col(r, 'status') === (s.status ?? 'keep')).map(r => ({ op: 'lot', x: +col(r, 'x'), z: +col(r, 'z'), w: +col(r, 'size_x'), h: +col(r, 'size_z'), rot: +col(r, 'rotation'), skipRefused: 1,
+    ...(s.flatten ? { flatten: +col(r, 'y') } : {}), ...(s.type ? { type: s.type } : {}) }));
+}
+
 export function stepsTsv(steps: Step[], vars: Record<string, string>, interactive = false): string {
   const all = steps.at(-1)?.op === 'close' || interactive ? steps : [...steps, { op: 'close' }];
   return all.map(s => [s.op, ...Object.entries(s).filter(([k]) => k !== 'op' && k !== 'expect').map(([k, v]) => `${k}=${expand(v, vars)}`)].join('\t')).join('\n') + '\n';
@@ -329,6 +339,8 @@ async function main(): Promise<void> {
   const out = join(ROOT, 'probe-out', 'caw', `${job.id}-${stamp()}`);
   const vars: Record<string, string> = { out, caw: COPY, modernization: process.env.TS3_MODERNIZATION ?? join(ROOT, '..', 'sims-3-modernization') };
   argv.forEach((a, i) => { const m = argv[i - 1] === '--var' && /^(\w+)=(.*)$/.exec(a); if (m) vars[m[1]] = m[2]; });
+  try { for (const run of job.runs) run.steps = run.steps.flatMap(s => s.op === 'lots' ? lotsFromCsv(readFileSync(expand(s.csv, vars), 'utf8'), s) : [s]); }
+  catch (e) { voided(`lots step: ${(e as Error).message}`); }
   if (argv.includes('--dry-run')) {
     job.runs.forEach((run, i) => console.log(`run ${i + 1}${job.interactive ? ' (interactive: CAW stays open for the creator)' : ''}:\n${stepsTsv(run.steps, vars, job.interactive).replace(/\t/g, '  ')}`));
     const missing = (job.copyFiles ?? []).map(f => expand(f, vars)).filter(f => !existsSync(f));
@@ -476,6 +488,9 @@ function selfCheck(): void {
   t('FAIL on failed step', judge(job, run(readRun(log(['host start version=1', 'step begin n=1 op=info', 'step end n=1 op=info ok=0 ms=1 detail="world=none"', 'host exit code=0']))), []).why[0].includes('failed: world=none'));
   t('validate ok', validateJob(job).length === 0);
   t('validate errors', validateJob({ id: 'a b', runs: [{ steps: [{ op: 'nope' }, { op: 'close' }, { op: 'open' }, { op: 'lot', x: 1, z: 'a\tb' }] }], heightmaps: [{ file: 'f.png', size: 1000 }], dismiss: '(' }).length === 7);
+  { const l = lotsFromCsv('world,x,y,z,rotation,size_x,size_z,status\n"a","1.5","40","2","0.5","20","30","keep"\r\n"b, c","3","9","4","0","64","64","drop-seam"\n', { op: 'lots', flatten: 1 });
+    t('lots from csv', l.length === 1 && l[0].x === 1.5 && l[0].z === 2 && l[0].w === 20 && l[0].h === 30 && l[0].rot === 0.5 && l[0].flatten === 40
+      && lotsFromCsv('x,status\n1,drop-high', { op: 'lots' }).length === 0); }
   t('validate no runs', validateJob({ id: 'a', runs: [] }).length === 1);
   t('validate road and b7', validateJob({ id: 'a', runs: [{ steps: [{ op: 'road', path: '10,20;30.5,40' }, { op: 'routing' }] }], b7: { PaintIndex: 1, SizeList: 0 } }).length === 0
     && validateJob({ id: 'a', runs: [{ steps: [{ op: 'road', path: '10,20' }, { op: 'road', path: '1,2;3,4', junction: 'middle' }] }], b7: { Paint: 1, SizeList: 2 } }).length === 4);

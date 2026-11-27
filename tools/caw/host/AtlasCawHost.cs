@@ -404,14 +404,24 @@ static class AtlasCawHost
         pf.FieldType.GetField("z").SetValue(pos, z);
         pf.SetValue(desc, pos);
         object lot = create.Invoke(world, new object[] { desc });
-        if (lot == null) { detail = "CreateNewLot returned null at " + x + "," + z; return false; }
+        // skipRefused=1 (lot tables): a place CAW refuses (overlap, edge, slope) is logged and skipped, not a failed step
+        bool skip = a.ContainsKey("skipRefused");
+        if (lot == null) { detail = (skip ? "skipped=1 " : "") + "CreateNewLot returned null at " + x + "," + z; return skip; }
         if (!(bool)Call(sForm, "AddLot", lot))
         {
             Call(world, "DeleteNewLot", lot);
-            detail = "AddLot refused";
-            return false;
+            detail = (skip ? "skipped=1 " : "") + "AddLot refused at " + x + "," + z;
+            return skip;
         }
-        detail = "id=0x" + Convert.ToUInt64(GetP(lot, "Id")).ToString("X") + " x=" + x + " z=" + z + " lots=" + ((ICollection)Call(sForm, "GetAllLots")).Count;
+        // flatten=<metres>: the lot panel's Flatten Lot (CmdFlattenLot through the undo stack, as the button does)
+        string flat = "";
+        if (a.ContainsKey("flatten"))
+        {
+            object cmd = Activator.CreateInstance(sCaw.GetType("WorldBuilderCS.CmdFlattenLot", true), BF, null, new object[] { lot, world, Num(a, "flatten", 0f), false }, null); // internal ctor
+            if (!(bool)Call(sForm, "SubmitUndoCommand", cmd)) { detail = "flatten refused at " + x + "," + z; return false; }
+            flat = " flat=" + Num(a, "flatten", 0f) + " h=" + (float)Call(world, "GetTerrainHeight", x + 1f, z + 1f);
+        }
+        detail = "id=0x" + Convert.ToUInt64(GetP(lot, "Id")).ToString("X") + " x=" + x + " z=" + z + flat + " lots=" + ((ICollection)Call(sForm, "GetAllLots")).Count;
         return true;
     }
 
