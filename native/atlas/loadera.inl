@@ -429,7 +429,7 @@ static void LoaderAInit(const wchar_t* ini) {
   for (int i = 0; i < n; i++) if (Bytes(kShape[i].a, kShape[i].hex)) ok++; else if (!bad) bad = kShape[i].a;
   g_laShape = ok == n;
   int self = LaSelfCheck();
-  if (!self) g_laShape = false;
+  if (!self) { g_laShape = false; Log("atlas:loadA SKIP self-check failed (first: %s)", g_firstFail); }
   Log("atlas:loadA start version %d LoaderA=%d BudgetMs=%d Verbose=%d shape %d/%d self-check %s: %s", kLaVersion, g_loaderA, g_budgetMs, g_laVerbose, ok, n, self ? "PASS" : "FAIL",
       !g_loaderA ? "off, loadA takes EA's path" : g_laShape ? "on" : "SKIP, loadA takes EA's path");
   if (bad) Log("atlas:loadA shape-mismatch at 0x%08X (first of %d)", bad, n - ok);
@@ -456,7 +456,7 @@ static void FakeTick(DWORD H) {                // as 0xD80BC0 + 0xD7FE80: 0 -> i
 }
 
 static int LaSelfCheck() {
-  int c0 = g_checks, f0 = g_fails;
+  int c0 = g_checks, f0 = g_fails; g_firstFail = NULL;
   BYTE* mem = (BYTE*)calloc(1, 0x1800); DWORD H = (DWORD)(DWORD_PTR)mem, s = H + kListNext;
   RD(s) = s; RD(s + 4) = s;
   Chk(ListWalk(H, NULL, 0) == 0, "loadA: empty ring");

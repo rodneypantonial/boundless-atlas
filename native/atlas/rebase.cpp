@@ -998,7 +998,8 @@ static int ParseRebase(const char* s, int* dx, int* dz) {
 // ---- offline self-check: fakes for every enumerator and the slice engine ----
 
 static int g_checks, g_fails;
-static void Chk(bool ok, const char* what) { g_checks++; if (!ok) { g_fails++; Log("self-check: FAIL %s", what); } }
+static const char* g_firstFail;  // the first failed check of the last self-check: named on the stand-down line
+static void Chk(bool ok, const char* what) { g_checks++; if (!ok) { g_fails++; if (!g_firstFail) g_firstFail = what; Log("self-check: FAIL %s", what); } }
 #include "rebase-tt-check.inl"
 #include "rebase-strip-check.inl"
 #include "rebase-strip-grid-check.inl"
@@ -1103,7 +1104,7 @@ static int FakeLockFail(DWORD) { return -2; }
 static void ResetRun() { memset(&g_r, 0, sizeof g_r); g_r.lastAtomic = -1; g_nSnap = 0; g_mis = 0; }
 
 static bool SelfCheck() {
-  g_checks = g_fails = 0;
+  g_checks = g_fails = 0; g_firstFail = NULL;
   double (*now0)() = g_now; void (*ri)(DWORD, DWORD) = g_reinsert; void (*lm)(DWORD, const float*) = g_lotMoved;
   int (*le)(DWORD) = g_lockEnter; void (*ll)(DWORD) = g_lockLeave; void (*bl)() = g_beforeL; void (*al)() = g_afterL;
   g_beforeL = NULL; g_afterL = NULL;
@@ -2405,7 +2406,7 @@ static DWORD WINAPI Boot(LPVOID) {
   if (stamp != kHostStamp || size != kHostSize) { Log("SKIP not TS3W.exe Steam 1.67 (link stamp 0x%08X, image size 0x%08X); EA 1.69 is not mapped", stamp, size); return 0; }
   const char* first; int ok = ShapeCheck(&first);
   if (ok != kShapeN + 1) { Log("SKIP shape %d/%d, first mismatch: %s (detoured by ts3native:%s)", ok, kShapeN + 1, first, g_detoured[0] ? g_detoured : " none"); return 0; }
-  if (!SelfCheck()) { Log("SKIP self-check failed"); return 0; }
+  if (!SelfCheck()) { Log("SKIP self-check failed (first: %s)", g_firstFail); return 0; }
   QueryPerformanceFrequency(&g_qpf);
   g_beforeL = BeforeL; g_afterL = AfterL;
   g_now = QpcNow; g_reinsert = EaReinsert; g_lotMoved = EaLotMoved; g_lockEnter = EaLockEnter; g_lockLeave = EaLockLeave;

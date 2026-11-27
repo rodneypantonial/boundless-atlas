@@ -95,13 +95,14 @@ static int ParseCmd(const char* line, u64* arg) {
 // or an access violation (seen in Inspect on a stack buffer); the other EA objects get the same alignment
 typedef __declspec(align(16)) BYTE IoSetBuf[0x80];
 static int g_checks, g_fails;
-static void Chk(bool ok, const char* what) { g_checks++; if (!ok) { g_fails++; Log("p1 self-check: FAIL %s", what); } }
+static const char* g_firstFail;  // the first failed check of the last self-check: named on the stand-down line
+static void Chk(bool ok, const char* what) { g_checks++; if (!ok) { g_fails++; if (!g_firstFail) g_firstFail = what; Log("p1 self-check: FAIL %s", what); } }
 static bool g_sawObjects;
 static void SeeObjects(DWORD type, DWORD, u64 inst, DWORD size) { if (type == kTypeObjects && inst == 0x1122334455667788ull && size == 5) g_sawObjects = true; }
 
 // Format self-check: no game needed (run at start with Probe=1, and by: rundll32 atlas.asi,AtlasSelfCheck).
 static bool SelfCheck() {
-  g_checks = g_fails = 0;
+  g_checks = g_fails = 0; g_firstFail = NULL;
   Chk(Crc32((const BYTE*)"123456789", 9) == 0xCBF43926, "crc-32 vector");
   Chk(Fnv("a") == 0xE40C292C, "fnv-1a vector");
   Chk(sizeof(PageHeader) == 64, "header is 64 bytes");
@@ -850,7 +851,7 @@ static DWORD WINAPI Boot(LPVOID) {
   g_stamp = *(const DWORD*)(nt + 8);
   DWORD size = *(const DWORD*)(nt + 0x50);
   if (g_stamp != kHostStamp || size != kHostSize) { Log("paged lots: SKIP not TS3W.exe Steam 1.67 (link stamp 0x%08X, image size 0x%08X); EA 1.69 is not mapped", g_stamp, size); return 0; }
-  if (!SelfCheck()) { Log("paged lots: SKIP self-check failed"); return 0; }
+  if (!SelfCheck()) { Log("paged lots: SKIP self-check failed (first: %s)", g_firstFail); return 0; }
   static const AtlasIcall kIcs[] = {
     { "Atlas.Native::Version", (const void*)IcVersion }, { "Atlas.Native::Log", (const void*)IcLog }, { "Atlas.Native::Poll", (const void*)IcPoll },
     { "Atlas.Native::PollArg", (const void*)IcPollArg }, { "Atlas.Native::LotCount", (const void*)IcLotCount }, { "Atlas.Native::LotObject", (const void*)IcLotObject },

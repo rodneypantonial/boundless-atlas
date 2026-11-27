@@ -532,7 +532,7 @@ static int __cdecl IcBornQuit() { GUARDED("BornQuit", BornQuitImpl()) }
 // ---- self-check and start ----
 
 static int BornSelfCheck() {
-  int c0 = g_checks, f0 = g_fails;
+  int c0 = g_checks, f0 = g_fails; g_firstFail = NULL;
   BornLot l[4];
   const char* txt = "# x\n00000000004f3a21 214 0a0b0c0d 5120\r\nzz\n0000000000000007 3\n\n";
   int n = BornParseList(txt, strlen(txt), l, 4);
@@ -611,6 +611,7 @@ static bool BornInit(const wchar_t* ini) {
   g_born = (int)GetPrivateProfileIntW(L"PagedLots", L"BornPaged", 0, ini);
   g_bornVerbose = (int)GetPrivateProfileIntW(L"PagedLots", L"Verbose", 0, ini) ? 1 : 0;
   int self = BornSelfCheck();
+  if (!self && g_born == 1) Log("atlas:born SKIP self-check failed (first: %s)", g_firstFail);
   const char* why = g_born != 1 ? "off" : !self ? "SKIP self-check failed" : NULL;
   if (!why) { why = BornSwap(kBornSlot, aLotLoad, (DWORD)(DWORD_PTR)BornThunk); g_bornLive = !why; }
   if (g_bornLive) { int k = BornPruneSaves(); if (k) Log("atlas:born prune manifests=%d of saves that no longer exist", k); }
