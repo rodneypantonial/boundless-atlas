@@ -33,12 +33,10 @@ static char g_hbBuf[kHbTripMax];
 static int g_hbLen;
 static wchar_t g_hbRoot[MAX_PATH];
 
-static void HbLog(const char* fmt, ...) {
-  wchar_t path[MAX_PATH]; _snwprintf(path, MAX_PATH, L"%satlas.log", g_hbDir); path[MAX_PATH - 1] = 0;
-  FILE* f = _wfopen(path, L"a"); if (!f) return;
-  va_list a; va_start(a, fmt); vfprintf(f, fmt, a); va_end(a);
-  fputc('\n', f); fclose(f);
-}
+// one writer for atlas.log (atlas.cpp AtlasLogV): an own "a" stream seeks to the end, then writes, and overwrote other
+// lines at the same offset (main20j smoke 11-27: the rings start line lost its first 25 bytes to "atlas:fd off")
+void AtlasLogV(const char* fmt, va_list a);
+static void HbLog(const char* fmt, ...) { va_list a; va_start(a, fmt); AtlasLogV(fmt, a); va_end(a); }
 
 static bool HbReadable(DWORD addr, SIZE_T n) { return AtlasReadable((DWORD_PTR)addr, n); }
 

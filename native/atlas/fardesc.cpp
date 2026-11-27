@@ -66,12 +66,10 @@ enum { kFdFile = 0, kFdHost = 1, kFdFellBack = 2 };
 static int g_fdMode, g_fdHostOn = 1;     // g_fdMode: where this session's store is; g_fdHostOn: [FarDesc] Host
 static DWORD g_fdWaitMs = 120000;        // [FarDesc] HostWaitMs: Begin and Commit wait at most this long for the host
 
-static void FdLog(const char* fmt, ...) {
-  wchar_t path[MAX_PATH]; _snwprintf(path, MAX_PATH, L"%satlas.log", g_fdDir); path[MAX_PATH - 1] = 0;
-  FILE* f = _wfopen(path, L"a"); if (!f) return;
-  va_list a; va_start(a, fmt); vfprintf(f, fmt, a); va_end(a);
-  fputc('\n', f); fclose(f);
-}
+// one writer for atlas.log (atlas.cpp AtlasLogV): an own "a" stream seeks to the end, then writes, and overwrote other
+// lines at the same offset (main20j smoke 11-27: the rings start line lost its first 25 bytes to "atlas:fd off")
+void AtlasLogV(const char* fmt, va_list a);
+static void FdLog(const char* fmt, ...) { va_list a; va_start(a, fmt); AtlasLogV(fmt, a); va_end(a); }
 
 // every page of [p, p+n) committed and accessible (writable when write); walks every region the range spans
 static bool FdMem(const void* p, SIZE_T n, bool write) {

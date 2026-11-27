@@ -42,12 +42,10 @@ void AtlasPagedLot(u64 id, DWORD lot, int on);         // rings.cpp: lots whose 
 // ---- log ----
 
 static wchar_t g_dir[MAX_PATH];   // folder of the asi, with a trailing backslash
-static void Log(const char* fmt, ...) {
-  wchar_t path[MAX_PATH]; _snwprintf(path, MAX_PATH, L"%satlas.log", g_dir); path[MAX_PATH - 1] = 0;
-  FILE* f = _wfopen(path, L"a"); if (!f) return;
-  va_list a; va_start(a, fmt); vfprintf(f, fmt, a); va_end(a);
-  fputc('\n', f); fclose(f);
-}
+// one writer for atlas.log (atlas.cpp AtlasLogV): an own "a" stream seeks to the end, then writes, and overwrote other
+// lines at the same offset (main20j smoke 11-27: the rings start line lost its first 25 bytes to "atlas:fd off")
+void AtlasLogV(const char* fmt, va_list a);
+static void Log(const char* fmt, ...) { va_list a; va_start(a, fmt); AtlasLogV(fmt, a); va_end(a); }
 
 // ---- page format: pagecore.h (shared with the 64-bit store plugin, native/atlas-oop; docs/025 §3.3) ----
 #include "pagecore.h"
