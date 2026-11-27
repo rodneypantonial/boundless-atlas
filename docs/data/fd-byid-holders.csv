@@ -1,122 +1,122 @@
-n,field,first_decl,class,resolution,verdict
-1,mGratefuleSimDescriptionId,Sims3.Gameplay.ActiveCareer.ActiveCareers/ActiveFireFighter.cs:396,find,SimDescription.Find,no bypass
-2,mChildSimDescId,Sims3.Gameplay.ActiveCareer.ActiveCareers/Daycare.cs:687,find,SimDescription.Find,no bypass
-3,ChildSimDescId,Sims3.Gameplay.ActiveCareer.ActiveCareers/Daycare.cs:689,find,SimDescription.Find,no bypass
-4,mWeekendDaycareChildrenSimDescIds,Sims3.Gameplay.ActiveCareer.ActiveCareers/Daycare.cs:1518,find,SimDescription.Find per id,no bypass
-5,mWeekendDaycareChildrenCallRejectedSimDescIds,Sims3.Gameplay.ActiveCareer.ActiveCareers/Daycare.cs:1520,compare-only,Contains against a live Sim's id,no bypass
-6,mDaycareOwnerId,Sims3.Gameplay.ActiveCareer.ActiveCareers/DaycareChildManagerProblemChild.cs:20,find,SimDescription.Find,no bypass
-7,ProblemChildSimDescId,Sims3.Gameplay.ActiveCareer.ActiveCareers/DaycareChildManagerProblemChild.cs:105,compare-only,equality against a live Sim's id,no bypass
-8,mSimDescIds,Sims3.Gameplay.ActiveCareer.ActiveCareers/DaycareSituation.cs:18,compare-only,Contains against a live Sim's id,no bypass
-9,mAdultSimDescId,Sims3.Gameplay.ActiveCareer.ActiveCareers/DaycareToddlerTransportSituation.cs:140,find,SimDescription.Find,no bypass
-10,mSimDescId,Sims3.Gameplay.ActiveCareer.ActiveCareers/DaycareWorkdaySituation.cs:78,find,SimDescription.Find,no bypass
-11,ActiveSimLotIds,Sims3.Gameplay.ActiveCareer.ActiveCareers/FireFightingJob.cs:86,not-sim,lot ids (ActiveSimLotIds),dropped
-12,mStoredSimDescriptionID,Sims3.Gameplay.ActiveCareer.ActiveCareers/PrivateEye.cs:102,find,SimDescription.Find,no bypass
-13,AskingSimID,Sims3.Gameplay.Actors/Sim.cs:7464,find,SimDescription.Find,no bypass
-14,LinkedSimID,Sims3.Gameplay.ActorSystems/BuffAlienBoostDrain.cs:14,find,SimDescription.Find,no bypass
-15,mSimID,Sims3.Gameplay.ActorSystems/BuffBatteriesDepleted.cs:15,find,SimDescription.Find,no bypass
-16,SimDescriptionId,Sims3.Gameplay.ActorSystems/BuffBetrayed.cs:30,find,per declaring class: BuffBetrayed via SimDescription.Find then MiniSimDescription.Find; MiniRelationship via MiniSimDescription.Find; AccessControlRecord compare-only (InteractionsDisabledComponent); GameObjectDescription getter returns 0 (no field),no bypass
-17,mTargetSimID,Sims3.Gameplay.ActorSystems/BuffJustMarried.cs:24,find,SimDescription.Find,no bypass
-18,TrendSettingSimId,Sims3.Gameplay.ActorSystems/BuffTrendsetter.cs:35,find,SimDescription.Find,no bypass
-19,mSourceSimDescriptionId,Sims3.Gameplay.ActorSystems/BuffWonderland.cs:60,find,SimDescription.Find,no bypass
-20,mSimDescriptionId,Sims3.Gameplay.ActorSystems/DeepSnowEffectManager.cs:39,find,"per declaring class (39 classes): SimDescription.Find or GetCreatedSim (story progression actions, trait chips, pet/celebrity managers, deep snow, Stereo, TV, dream nodes via Find then MiniSimDescription.Find, ChallengeNodeSubject); ResortManager VIP room via SimDescription.Find; SimSnapshot and MovieScreen buff store-only and never resolved",no bypass
-21,mOwnerSimDescId,Sims3.Gameplay.ActorSystems/OccultImaginaryFriend.cs:1104,find,SimDescription.Find,no bypass
-22,OwnerSimDescriptionId,Sims3.Gameplay.ActorSystems/OccultImaginaryFriend.cs:1188,find,SimDescription.Find,no bypass
-23,mReactedSimIds,Sims3.Gameplay.ActorSystems/OccultMermaid.cs:1119,compare-only,Contains against a live Sim's id,no bypass
-24,DadDescriptionId,Sims3.Gameplay.ActorSystems/Pregnancy.cs:1429,find,SimDescription.Find; Household.cs import lookup walks the household's own members,no bypass
-25,mProtectedSimDescriptionIds,Sims3.Gameplay.Careers/Job.cs:109,find,MiniSimDescription.Find per id (Job.RemoveStoryLineProgressionProtection),no bypass
-26,SimId,Sims3.Gameplay.Careers/JobCooldownRecord.cs:13,find,SimDescription.Find,no bypass
-27,mDirtyNameSimIds,Sims3.Gameplay.CAS/Household.cs:444,find,SimDescription.Find (FutureDescendantService name sync),no bypass
-28,PartnerSimDescriptionId,Sims3.Gameplay.CAS/MiniSimDescription.cs:112,find,SimDescription.Find / MiniSimDescription.Find,no bypass
-29,mMotherDescId,Sims3.Gameplay.CAS/MiniSimDescription.cs:129,find,MiniSimDescription.Find; the sMiniSims walk only tests non-zero,no bypass
-30,PartnerId,Sims3.Gameplay.CAS/MiniSimDescription.cs:469,find,SimDescription.Find / MiniSimDescription.Find,no bypass
-31,mOldSimDescriptionId,Sims3.Gameplay.CAS/SimDescription.cs:636,compare-only,old-to-new id map key at import,no bypass
-32,OldSimDescriptionId,Sims3.Gameplay.CAS/SimDescription.cs:1952,compare-only,old-to-new id map key at import,no bypass
-33,TargetId,Sims3.Gameplay.CelebritySystem/DisgracefulActionEvent.cs:11,find,SimDescription.Find,no bypass
-34,mOwnerDescriptionId,Sims3.Gameplay.ChildAndTeenUpdates/ScavengerManager.cs:47,find,ScavengerManager.GetSimFromDescriptionId (Find),no bypass
-35,mActorSimID,Sims3.Gameplay.Controllers/KrakenInsuranceLetter.cs:13,store-only,"written, never read",no bypass
-36,mGuestDescriptionId,Sims3.Gameplay.Controllers/ResortManager.cs:598,compare-only,equality against a live Sim's id,no bypass
-37,mSimFinderActorID,Sims3.Gameplay.Core/GoToCommunityLot.cs:17,find,"SimDescription.Find (GoToCommunityLot, VisitLot.TriggerSimFound)",no bypass
-38,mSimId,Sims3.Gameplay.Core/LotManager.cs:50,find,"SimDescription.Find (one TransmorgrifierAppDialog decl of the name is an ObjectGuid, not counted)",no bypass
-39,ActorSimID,Sims3.Gameplay.Core/LoveLetter.cs:90,find,SimDescription.Find,no bypass
-40,TargetSimID,Sims3.Gameplay.Core/LoveLetter.cs:92,find,SimDescription.Find,no bypass
-41,mNodeInstanceTreeOwnerId,Sims3.Gameplay.DreamsAndPromises/ActiveNodeBase.cs:819,not-sim,dream tree owner id,dropped
-42,mOwnerTreeId,Sims3.Gameplay.DreamsAndPromises/DreamExport.cs:28,not-sim,dream tree id,dropped
-43,OwnerTreeId,Sims3.Gameplay.DreamsAndPromises/DreamNodeInstanceBase.cs:45,not-sim,dream tree id,dropped
-44,SimOrHouseholdId,Sims3.Gameplay.EventSystem/CircumstanceFulfilledEvent.cs:14,not-sim,"challenge key (Sim or household id), keyed lookup in the challenge store",dropped
-45,mSourceSimDescriptionID,Sims3.Gameplay.EventSystem/PhotoListener.cs:9,compare-only,IsPhotoOfSim equality,no bypass
-46,mTargetSimDescriptionID,Sims3.Gameplay.EventSystem/PhotoListener.cs:11,compare-only,IsPhotoOfSim equality,no bypass
-47,mRequiredSimID,Sims3.Gameplay.EventSystem/StakeoutInteractionCompleteListener.cs:12,find,SimDescription.Find,no bypass
-48,mAffectedSimIds,Sims3.Gameplay.EventSystem/UsedAlchemyObjectListener.cs:13,compare-only,Contains against a live Sim's id,no bypass
-49,mTargetId,Sims3.Gameplay.EventSystem/VampireLifetimeEvent.cs:11,store-only,read only through TargetDescriptionId,no bypass
-50,TargetDescriptionId,Sims3.Gameplay.EventSystem/VampireLifetimeEvent.cs:19,store-only,"passed to OccultVampire.AddSimDrunkFrom/AddSimTurned: id lists, read only as counts",no bypass
-51,SimToPresentToID,Sims3.Gameplay.ObjectComponents/CatHuntingComponent.cs:687,find,SimDescription.Find,no bypass
-52,mCreatorSimId,Sims3.Gameplay.Objects.Alchemy/AlchemyPotion.cs:1529,find,SimDescription.Find,no bypass
-53,mMakerSimID,Sims3.Gameplay.Objects.Environment/Snowman.cs:1256,find,SimDescription.Find,no bypass
-54,mHelperSimID,Sims3.Gameplay.Objects.Environment/Snowman.cs:1258,find,SimDescription.Find,no bypass
-55,mContainedSimID,Sims3.Gameplay.Objects.Island/BeachTowel.cs:278,find,SimDescription.Find,no bypass
-56,SimADescID,Sims3.Gameplay.Objects.Misc/Gift.cs:18,find,SimDescription.Find,no bypass
-57,SimBDescID,Sims3.Gameplay.Objects.Misc/Gift.cs:20,find,SimDescription.Find,no bypass
-58,mDriverInTheWaterSimId,Sims3.Gameplay.Objects.Vehicles/BoatOwnable.cs:67,store-only,getter readers: KrakenManager and Boat use GetCreatedSim (Find) or compare against the actor's id,no bypass
-59,SourceSimDescriptionId,Sims3.Gameplay.Opportunities/OpportunityHistory.cs:20,find,SimDescription.Find,no bypass
-60,TargetSimDescriptionId,Sims3.Gameplay.Opportunities/OpportunityHistory.cs:22,find,SimDescription.Find,no bypass
-61,mSimDescriptionIds,Sims3.Gameplay.PetSystems/PetPool.cs:13,find,"SimDescription.Find (PetPoolManager, OccultUnicorn, UnicornPool); TownieMaker and WildHorsePool walk Household.PetHousehold members, which is a special household and never far",no bypass
-62,SimDescriptionIds,Sims3.Gameplay.PetSystems/PetPool.cs:17,find,as 61,no bypass
-63,mClothingOwnerId,Sims3.Gameplay.Pools/SkinnyDipClothingPile.cs:88,store-only,read only through ClothingOwnerId,no bypass
-64,ClothingOwnerId,Sims3.Gameplay.Pools/SkinnyDipClothingPile.cs:94,find,SimDescription.Find (SkinnyDipClothingPile) or compare,no bypass
-65,mFollowingSimId,Sims3.Gameplay.Roles/RolePaparazzi.cs:249,compare-only,equality against a live Sim's id,no bypass
-66,CurrentSimDescriptionID,Sims3.Gameplay.Services/ResortWorker.cs:24,find,SimDescription.Find,no bypass
-67,DesiredSimDescriptionID,Sims3.Gameplay.Services/ResortWorker.cs:26,find,SimDescription.Find,no bypass
-68,mHostDescriptionId,Sims3.Gameplay.Situations/HouseParty.cs:83,find,SimDescription.Find,no bypass
-69,mLongestRomanceSimDescriptionId,Sims3.Gameplay.Socializing/ReputationStatistics.cs:29,store-only,read only through LongestRomanceSimDescriptionId,no bypass
-70,LongestRomanceSimDescriptionId,Sims3.Gameplay.Socializing/ReputationStatistics.cs:39,find,SimDescription.Find then MiniSimDescription.Find (SimDescription longest romance text),no bypass
-71,mSimToLeaveId,Sims3.Gameplay.StoryProgression/SplitHousehold.cs:34,compare-only,household.FindMember on the Sim's own household (households move whole),no bypass
-72,TimeTravelerSimID,Sims3.Gameplay.TimeTravel/CauseEffectService.cs:47,find,SimDescription.Find,no bypass
-73,mAncestorsSimIds,Sims3.Gameplay.TimeTravel/FutureDescendantService.cs:50,find,"SimDescription.Find (relationship setup, TNS, RemoveDescendantMapTags)",no bypass
-74,mProgenitorSimIds,Sims3.Gameplay.TimeTravel/FutureDescendantService.cs:52,find,GetIMiniSimDescription or SimDescription.Find per id,no bypass
-75,mAncestorSimId,Sims3.Gameplay.TimeTravel/FutureDescendantService.cs:607,find,SimDescription.Find,no bypass
-76,mSimDescID,Sims3.Gameplay.UI/HudModel.cs:59,compare-only,GameStates.IsEarlyDepartureSim walks instantiated Sims (far Sims have none),no bypass
-77,SimDescID,Sims3.Gameplay.UI/HudModel.cs:93,find,SimDescription.Find (CityHall award) or compare (HUD),no bypass
-78,mOwnerId,Sims3.Gameplay.Utilities/OnlineDatingManager.cs:24,find,"SimDescription.Find (OnlineDatingManager, OnlineDatingProfile)",no bypass
-79,mFromSimDescriptionId,Sims3.Gameplay.Utilities/OnlineDatingMessage.cs:30,store-only,"read through OwnerId (see 81) and SimAcceptedDate (record key, then Find via ValidateSimDescriptionId)",no bypass
-80,mToSimDescriptionId,Sims3.Gameplay.Utilities/OnlineDatingMessage.cs:32,find,SimDescription.Find,no bypass
-81,OwnerId,Sims3.Gameplay.Utilities/OnlineDatingMessage.cs:42,find,OnlineDatingManager.ValidateSimDescriptionId (Find) or compare,no bypass
-82,mLaundryOwnerId,Sims3.Gameplay.Objects.Appliances/Dryer.cs:316,find,Dryer.TakeClothes uses SimDescription.Find; ClothingPileWet compares,no bypass
-83,LaundryOwnerId,Sims3.Gameplay.Objects.Appliances/Dryer.cs:320,compare-only,equality against a live Sim's id; WashingMachine copies it to the clothing pile,no bypass
-84,mWashCycleOwnerId,Sims3.Gameplay.Objects.Appliances/WashingMachine.cs:1157,find,SimDescription.Find,no bypass
-85,mPetToShooSimDescriptionID,Sims3.Gameplay.Objects.Beds/BedSleep.cs:163,find,SimDescription.Find,no bypass
-86,mRepresentedSimId,Sims3.Gameplay.Objects.Decorations/TimeStatue.cs:263,compare-only,TimeStatue equality; GetRepresentedSimId has no caller,no bypass
-87,mSimDescriptionOwnerId,Sims3.Gameplay.Objects.Electronics/PortfolioDigital.cs:168,find,SimDescription.Find (after old-to-new map),no bypass
-88,mSimPartnerActorID,Sims3.Gameplay.Objects.Electronics/TV.cs:1456,find,SimDescription.Find,no bypass
-89,mSummoningSimDescriptionId,Sims3.Gameplay.Objects.Environment/WeatherStone.cs:654,find,SimDescription.GetCreatedSim (Find),no bypass
-90,mCurrentSimID,Sims3.Gameplay.Objects.HobbiesSkills/BowlingLane.cs:797,find,SimDescription.Find,no bypass
-91,RecordHolderSimDescId,Sims3.Gameplay.Objects.HobbiesSkills/DrivingRangeGolfTee.cs:697,find,SimDescription.Find (RecordHolderSim),no bypass
-92,PainterSimId,Sims3.Gameplay.Objects.HobbiesSkills/ImageObject.cs:358,find,SimDescription.Find,no bypass
-93,CreatorSimId,Sims3.Gameplay.Objects.HobbiesSkills/Potion.cs:284,compare-only,equality against a live Sim's id,no bypass
-94,mPainterSimId,Sims3.Gameplay.Objects.HobbiesSkills/SketchBook.cs:363,find,SimDescription.Find,no bypass
-95,DiscoveredBySimID,Sims3.Gameplay.Objects.HobbiesSkills/Telescope.cs:46,compare-only,equality for the entry key string,no bypass
-96,mFrankenSimInventorSimId,Sims3.Gameplay.Objects.HobbiesSkills.Inventing/InventionWorkbench.cs:1659,find,SimDescription.Find,no bypass
-97,mSimUsingFairyFXId,Sims3.Gameplay.Objects.Lighting/MoodLamp.cs:483,find,SimDescription.Find,no bypass
-98,mLiveStateSimDescId,Sims3.Gameplay.Objects.Miscellaneous/ImaginaryDoll.cs:732,find,SimDescription.Find,no bypass
-99,mPlannerSimId,Sims3.Gameplay.Objects.Miscellaneous.Shopping/ClothingPedestal.cs:590,store-only,"GetPlannerSimId read by TrendsetterRecordData as a dictionary key (purchase counts), never resolved",no bypass
-100,mOwnerSimDescriptionId,Sims3.Gameplay.Objects.PerformanceObjects/SimFestTrophy.cs:18,find,SimDescription.Find,no bypass
-101,mTargetPetSimDescId,Sims3.Gameplay.Objects.Pets/PetBowl.cs:60,find,SimDescription.GetCreatedSim,no bypass
-102,mCurThrowerDescId,Sims3.Gameplay.Objects.Toys/PlayCatchObject.cs:523,find,SimDescription.Find,no bypass
-103,mCurCatcherDescId,Sims3.Gameplay.Objects.Toys/PlayCatchObject.cs:525,find,SimDescription.Find,no bypass
-104,mOwnerDescId,Store/Sims3.Store.Objects/BabyDragon.cs:3366,find,SimDescription.Find,no bypass
-105,mArgumentMemorySimDescId,Store/Sims3.Store.Objects/ChickenCoopClassic.cs:865,compare-only,Contains,no bypass
-106,simDescriptionId,Store/Sims3.Store.Objects/CrystalBall.cs:62,find,"SimDescription.Find (CrystalBall buff data, 8 classes)",no bypass
-107,mTendingSimId,Store/Sims3.Store.Objects/FVShoppingRegister.cs:555,find,SimDescription.GetCreatedSim / Find,no bypass
-108,mBuyingSimId,Store/Sims3.Store.Objects/FVShoppingRegister.cs:557,compare-only,zero tests,no bypass
-109,mBrowsingSimId,Store/Sims3.Store.Objects/FVShoppingRegister.cs:559,compare-only,zero tests,no bypass
-110,mLeftActorId,Store/Sims3.Store.Objects/HotairBalloon.cs:1559,find,SimDescription.GetCreatedSim,no bypass
-111,mRightActorId,Store/Sims3.Store.Objects/HotairBalloon.cs:1561,find,SimDescription.GetCreatedSim,no bypass
-112,actorDescriptionId,Store/Sims3.Store.Objects/Hypnotizer.cs:99,find,SimDescription.Find,no bypass
-113,targetDescriptionId,Store/Sims3.Store.Objects/Hypnotizer.cs:101,find,SimDescription.Find,no bypass
-114,mServingChefSimId,Store/Sims3.Store.Objects/IndustrialOven.cs:1464,find,SimDescription.Find,no bypass
-115,mBeingHelpedSimId,Store/Sims3.Store.Objects/LemonadeStand.cs:1268,compare-only,zero tests,no bypass
-116,mActorId,Store/Sims3.Store.Objects/MovieScreen.cs:58,find,"SimDescription.GetCreatedSim (MovieScreen buffs; Sim.mActorId is an int counter, not counted)",no bypass
-117,mOwnerSimId,Store/Sims3.Store.Objects/Turnstile.cs:133,find,SimDescription.GetCreatedSim (Turnstile) or compare; VoodooDoll travel info copied back to the doll,no bypass
-118,mOwnerHouseholdId,Store/Sims3.Store.Objects/Turnstile.cs:135,not-sim,"household id, resolved through Household.Find (hooked)",dropped
-119,mBoundSimId,Store/Sims3.Store.Objects/VoodooDoll.cs:35,find,SimDescription.Find,no bypass
-120,mChildSimId,Store/Sims3.Store.Objects/WalkerClassic.cs:989,find,SimDescription.GetCreatedSim,no bypass
-121,mAdultSimId,Store/Sims3.Store.Objects/WalkerClassic.cs:991,find,SimDescription.GetCreatedSim,no bypass
+n,field,first_decl,class,resolution,verdict,sites_read
+1,mGratefuleSimDescriptionId,Sims3.Gameplay.ActiveCareer.ActiveCareers/ActiveFireFighter.cs:396,find,SimDescription.Find,no bypass,all
+2,mChildSimDescId,Sims3.Gameplay.ActiveCareer.ActiveCareers/Daycare.cs:687,find,SimDescription.Find,no bypass,all
+3,ChildSimDescId,Sims3.Gameplay.ActiveCareer.ActiveCareers/Daycare.cs:689,find,SimDescription.Find,no bypass,all
+4,mWeekendDaycareChildrenSimDescIds,Sims3.Gameplay.ActiveCareer.ActiveCareers/Daycare.cs:1518,find,SimDescription.Find per id,no bypass,all
+5,mWeekendDaycareChildrenCallRejectedSimDescIds,Sims3.Gameplay.ActiveCareer.ActiveCareers/Daycare.cs:1520,compare-only,Contains against a live Sim's id,no bypass,n/a (not find)
+6,mDaycareOwnerId,Sims3.Gameplay.ActiveCareer.ActiveCareers/DaycareChildManagerProblemChild.cs:20,find,SimDescription.Find,no bypass,all
+7,ProblemChildSimDescId,Sims3.Gameplay.ActiveCareer.ActiveCareers/DaycareChildManagerProblemChild.cs:105,compare-only,equality against a live Sim's id,no bypass,n/a (not find)
+8,mSimDescIds,Sims3.Gameplay.ActiveCareer.ActiveCareers/DaycareSituation.cs:18,compare-only,Contains against a live Sim's id,no bypass,n/a (not find)
+9,mAdultSimDescId,Sims3.Gameplay.ActiveCareer.ActiveCareers/DaycareToddlerTransportSituation.cs:140,find,SimDescription.Find,no bypass,all
+10,mSimDescId,Sims3.Gameplay.ActiveCareer.ActiveCareers/DaycareWorkdaySituation.cs:78,find,SimDescription.Find,no bypass,all
+11,ActiveSimLotIds,Sims3.Gameplay.ActiveCareer.ActiveCareers/FireFightingJob.cs:86,not-sim,lot ids (ActiveSimLotIds),dropped,n/a (not find)
+12,mStoredSimDescriptionID,Sims3.Gameplay.ActiveCareer.ActiveCareers/PrivateEye.cs:102,find,SimDescription.Find,no bypass,all
+13,AskingSimID,Sims3.Gameplay.Actors/Sim.cs:7464,find,SimDescription.Find,no bypass,all
+14,LinkedSimID,Sims3.Gameplay.ActorSystems/BuffAlienBoostDrain.cs:14,find,SimDescription.Find,no bypass,all
+15,mSimID,Sims3.Gameplay.ActorSystems/BuffBatteriesDepleted.cs:15,find,SimDescription.Find,no bypass,all
+16,SimDescriptionId,Sims3.Gameplay.ActorSystems/BuffBetrayed.cs:30,find,per declaring class: BuffBetrayed via SimDescription.Find then MiniSimDescription.Find; MiniRelationship via MiniSimDescription.Find; AccessControlRecord compare-only (InteractionsDisabledComponent); GameObjectDescription getter returns 0 (no field),no bypass,all (MiniRelationship: 35 of 35 direct + 31 of 31 via GetOtherSimDescriptionId; other classes <=22)
+17,mTargetSimID,Sims3.Gameplay.ActorSystems/BuffJustMarried.cs:24,find,SimDescription.Find,no bypass,all
+18,TrendSettingSimId,Sims3.Gameplay.ActorSystems/BuffTrendsetter.cs:35,find,SimDescription.Find,no bypass,all
+19,mSourceSimDescriptionId,Sims3.Gameplay.ActorSystems/BuffWonderland.cs:60,find,SimDescription.Find,no bypass,all
+20,mSimDescriptionId,Sims3.Gameplay.ActorSystems/DeepSnowEffectManager.cs:39,find,"per declaring class (39 classes): SimDescription.Find or GetCreatedSim (story progression actions, trait chips, pet/celebrity managers, deep snow, Stereo, TV, dream nodes via Find then MiniSimDescription.Find, ChallengeNodeSubject); ResortManager VIP room via SimDescription.Find; SimSnapshot and MovieScreen buff store-only and never resolved",no bypass,all (ActiveNodeBase.NodeSubject: 43 of 43; other classes <=22)
+21,mOwnerSimDescId,Sims3.Gameplay.ActorSystems/OccultImaginaryFriend.cs:1104,find,SimDescription.Find,no bypass,all
+22,OwnerSimDescriptionId,Sims3.Gameplay.ActorSystems/OccultImaginaryFriend.cs:1188,find,SimDescription.Find,no bypass,all
+23,mReactedSimIds,Sims3.Gameplay.ActorSystems/OccultMermaid.cs:1119,compare-only,Contains against a live Sim's id,no bypass,n/a (not find)
+24,DadDescriptionId,Sims3.Gameplay.ActorSystems/Pregnancy.cs:1429,find,SimDescription.Find; Household.cs import lookup walks the household's own members,no bypass,all
+25,mProtectedSimDescriptionIds,Sims3.Gameplay.Careers/Job.cs:109,find,MiniSimDescription.Find per id (Job.RemoveStoryLineProgressionProtection),no bypass,all
+26,SimId,Sims3.Gameplay.Careers/JobCooldownRecord.cs:13,find,SimDescription.Find,no bypass,all
+27,mDirtyNameSimIds,Sims3.Gameplay.CAS/Household.cs:444,find,SimDescription.Find (FutureDescendantService name sync),no bypass,all
+28,PartnerSimDescriptionId,Sims3.Gameplay.CAS/MiniSimDescription.cs:112,find,SimDescription.Find / MiniSimDescription.Find,no bypass,all
+29,mMotherDescId,Sims3.Gameplay.CAS/MiniSimDescription.cs:129,find,MiniSimDescription.Find; the sMiniSims walk only tests non-zero,no bypass,all
+30,PartnerId,Sims3.Gameplay.CAS/MiniSimDescription.cs:469,find,SimDescription.Find / MiniSimDescription.Find,no bypass,all
+31,mOldSimDescriptionId,Sims3.Gameplay.CAS/SimDescription.cs:636,compare-only,old-to-new id map key at import,no bypass,n/a (not find)
+32,OldSimDescriptionId,Sims3.Gameplay.CAS/SimDescription.cs:1952,compare-only,old-to-new id map key at import,no bypass,n/a (not find)
+33,TargetId,Sims3.Gameplay.CelebritySystem/DisgracefulActionEvent.cs:11,find,SimDescription.Find,no bypass,all
+34,mOwnerDescriptionId,Sims3.Gameplay.ChildAndTeenUpdates/ScavengerManager.cs:47,find,ScavengerManager.GetSimFromDescriptionId (Find),no bypass,all
+35,mActorSimID,Sims3.Gameplay.Controllers/KrakenInsuranceLetter.cs:13,store-only,"written, never read",no bypass,n/a (not find)
+36,mGuestDescriptionId,Sims3.Gameplay.Controllers/ResortManager.cs:598,compare-only,equality against a live Sim's id,no bypass,n/a (not find)
+37,mSimFinderActorID,Sims3.Gameplay.Core/GoToCommunityLot.cs:17,find,"SimDescription.Find (GoToCommunityLot, VisitLot.TriggerSimFound)",no bypass,all
+38,mSimId,Sims3.Gameplay.Core/LotManager.cs:50,find,"SimDescription.Find (one TransmorgrifierAppDialog decl of the name is an ObjectGuid, not counted)",no bypass,all
+39,ActorSimID,Sims3.Gameplay.Core/LoveLetter.cs:90,find,SimDescription.Find,no bypass,all
+40,TargetSimID,Sims3.Gameplay.Core/LoveLetter.cs:92,find,SimDescription.Find,no bypass,all
+41,mNodeInstanceTreeOwnerId,Sims3.Gameplay.DreamsAndPromises/ActiveNodeBase.cs:819,not-sim,dream tree owner id,dropped,n/a (not find)
+42,mOwnerTreeId,Sims3.Gameplay.DreamsAndPromises/DreamExport.cs:28,not-sim,dream tree id,dropped,n/a (not find)
+43,OwnerTreeId,Sims3.Gameplay.DreamsAndPromises/DreamNodeInstanceBase.cs:45,not-sim,dream tree id,dropped,n/a (not find)
+44,SimOrHouseholdId,Sims3.Gameplay.EventSystem/CircumstanceFulfilledEvent.cs:14,not-sim,"challenge key (Sim or household id), keyed lookup in the challenge store",dropped,n/a (not find)
+45,mSourceSimDescriptionID,Sims3.Gameplay.EventSystem/PhotoListener.cs:9,compare-only,IsPhotoOfSim equality,no bypass,n/a (not find)
+46,mTargetSimDescriptionID,Sims3.Gameplay.EventSystem/PhotoListener.cs:11,compare-only,IsPhotoOfSim equality,no bypass,n/a (not find)
+47,mRequiredSimID,Sims3.Gameplay.EventSystem/StakeoutInteractionCompleteListener.cs:12,find,SimDescription.Find,no bypass,all
+48,mAffectedSimIds,Sims3.Gameplay.EventSystem/UsedAlchemyObjectListener.cs:13,compare-only,Contains against a live Sim's id,no bypass,n/a (not find)
+49,mTargetId,Sims3.Gameplay.EventSystem/VampireLifetimeEvent.cs:11,store-only,read only through TargetDescriptionId,no bypass,n/a (not find)
+50,TargetDescriptionId,Sims3.Gameplay.EventSystem/VampireLifetimeEvent.cs:19,store-only,"passed to OccultVampire.AddSimDrunkFrom/AddSimTurned: id lists, read only as counts",no bypass,n/a (not find)
+51,SimToPresentToID,Sims3.Gameplay.ObjectComponents/CatHuntingComponent.cs:687,find,SimDescription.Find,no bypass,all
+52,mCreatorSimId,Sims3.Gameplay.Objects.Alchemy/AlchemyPotion.cs:1529,find,SimDescription.Find,no bypass,all
+53,mMakerSimID,Sims3.Gameplay.Objects.Environment/Snowman.cs:1256,find,SimDescription.Find,no bypass,all
+54,mHelperSimID,Sims3.Gameplay.Objects.Environment/Snowman.cs:1258,find,SimDescription.Find,no bypass,all
+55,mContainedSimID,Sims3.Gameplay.Objects.Island/BeachTowel.cs:278,find,SimDescription.Find,no bypass,all
+56,SimADescID,Sims3.Gameplay.Objects.Misc/Gift.cs:18,find,SimDescription.Find,no bypass,all
+57,SimBDescID,Sims3.Gameplay.Objects.Misc/Gift.cs:20,find,SimDescription.Find,no bypass,all
+58,mDriverInTheWaterSimId,Sims3.Gameplay.Objects.Vehicles/BoatOwnable.cs:67,store-only,getter readers: KrakenManager and Boat use GetCreatedSim (Find) or compare against the actor's id,no bypass,n/a (not find)
+59,SourceSimDescriptionId,Sims3.Gameplay.Opportunities/OpportunityHistory.cs:20,find,SimDescription.Find,no bypass,all
+60,TargetSimDescriptionId,Sims3.Gameplay.Opportunities/OpportunityHistory.cs:22,find,SimDescription.Find,no bypass,all
+61,mSimDescriptionIds,Sims3.Gameplay.PetSystems/PetPool.cs:13,find,"SimDescription.Find (PetPoolManager, OccultUnicorn, UnicornPool); TownieMaker and WildHorsePool walk Household.PetHousehold members, which is a special household and never far",no bypass,all (28 of 28)
+62,SimDescriptionIds,Sims3.Gameplay.PetSystems/PetPool.cs:17,find,as 61,no bypass,all
+63,mClothingOwnerId,Sims3.Gameplay.Pools/SkinnyDipClothingPile.cs:88,store-only,read only through ClothingOwnerId,no bypass,n/a (not find)
+64,ClothingOwnerId,Sims3.Gameplay.Pools/SkinnyDipClothingPile.cs:94,find,SimDescription.Find (SkinnyDipClothingPile) or compare,no bypass,all
+65,mFollowingSimId,Sims3.Gameplay.Roles/RolePaparazzi.cs:249,compare-only,equality against a live Sim's id,no bypass,n/a (not find)
+66,CurrentSimDescriptionID,Sims3.Gameplay.Services/ResortWorker.cs:24,find,SimDescription.Find,no bypass,all
+67,DesiredSimDescriptionID,Sims3.Gameplay.Services/ResortWorker.cs:26,find,SimDescription.Find,no bypass,all
+68,mHostDescriptionId,Sims3.Gameplay.Situations/HouseParty.cs:83,find,SimDescription.Find,no bypass,all
+69,mLongestRomanceSimDescriptionId,Sims3.Gameplay.Socializing/ReputationStatistics.cs:29,store-only,read only through LongestRomanceSimDescriptionId,no bypass,n/a (not find)
+70,LongestRomanceSimDescriptionId,Sims3.Gameplay.Socializing/ReputationStatistics.cs:39,find,SimDescription.Find then MiniSimDescription.Find (SimDescription longest romance text),no bypass,all
+71,mSimToLeaveId,Sims3.Gameplay.StoryProgression/SplitHousehold.cs:34,compare-only,household.FindMember on the Sim's own household (households move whole),no bypass,n/a (not find)
+72,TimeTravelerSimID,Sims3.Gameplay.TimeTravel/CauseEffectService.cs:47,find,SimDescription.Find,no bypass,all
+73,mAncestorsSimIds,Sims3.Gameplay.TimeTravel/FutureDescendantService.cs:50,find,"SimDescription.Find (relationship setup, TNS, RemoveDescendantMapTags)",no bypass,all
+74,mProgenitorSimIds,Sims3.Gameplay.TimeTravel/FutureDescendantService.cs:52,find,GetIMiniSimDescription or SimDescription.Find per id,no bypass,all
+75,mAncestorSimId,Sims3.Gameplay.TimeTravel/FutureDescendantService.cs:607,find,SimDescription.Find,no bypass,all
+76,mSimDescID,Sims3.Gameplay.UI/HudModel.cs:59,compare-only,GameStates.IsEarlyDepartureSim walks instantiated Sims (far Sims have none),no bypass,n/a (not find)
+77,SimDescID,Sims3.Gameplay.UI/HudModel.cs:93,find,SimDescription.Find (CityHall award) or compare (HUD),no bypass,all
+78,mOwnerId,Sims3.Gameplay.Utilities/OnlineDatingManager.cs:24,find,"SimDescription.Find (OnlineDatingManager, OnlineDatingProfile)",no bypass,all
+79,mFromSimDescriptionId,Sims3.Gameplay.Utilities/OnlineDatingMessage.cs:30,store-only,"read through OwnerId (see 81) and SimAcceptedDate (record key, then Find via ValidateSimDescriptionId)",no bypass,n/a (not find)
+80,mToSimDescriptionId,Sims3.Gameplay.Utilities/OnlineDatingMessage.cs:32,find,SimDescription.Find,no bypass,all
+81,OwnerId,Sims3.Gameplay.Utilities/OnlineDatingMessage.cs:42,find,OnlineDatingManager.ValidateSimDescriptionId (Find) or compare,no bypass,all
+82,mLaundryOwnerId,Sims3.Gameplay.Objects.Appliances/Dryer.cs:316,find,Dryer.TakeClothes uses SimDescription.Find; ClothingPileWet compares,no bypass,all
+83,LaundryOwnerId,Sims3.Gameplay.Objects.Appliances/Dryer.cs:320,compare-only,equality against a live Sim's id; WashingMachine copies it to the clothing pile,no bypass,n/a (not find)
+84,mWashCycleOwnerId,Sims3.Gameplay.Objects.Appliances/WashingMachine.cs:1157,find,SimDescription.Find,no bypass,all
+85,mPetToShooSimDescriptionID,Sims3.Gameplay.Objects.Beds/BedSleep.cs:163,find,SimDescription.Find,no bypass,all
+86,mRepresentedSimId,Sims3.Gameplay.Objects.Decorations/TimeStatue.cs:263,compare-only,TimeStatue equality; GetRepresentedSimId has no caller,no bypass,n/a (not find)
+87,mSimDescriptionOwnerId,Sims3.Gameplay.Objects.Electronics/PortfolioDigital.cs:168,find,SimDescription.Find (after old-to-new map),no bypass,all
+88,mSimPartnerActorID,Sims3.Gameplay.Objects.Electronics/TV.cs:1456,find,SimDescription.Find,no bypass,all
+89,mSummoningSimDescriptionId,Sims3.Gameplay.Objects.Environment/WeatherStone.cs:654,find,SimDescription.GetCreatedSim (Find),no bypass,all
+90,mCurrentSimID,Sims3.Gameplay.Objects.HobbiesSkills/BowlingLane.cs:797,find,SimDescription.Find,no bypass,all
+91,RecordHolderSimDescId,Sims3.Gameplay.Objects.HobbiesSkills/DrivingRangeGolfTee.cs:697,find,SimDescription.Find (RecordHolderSim),no bypass,all
+92,PainterSimId,Sims3.Gameplay.Objects.HobbiesSkills/ImageObject.cs:358,find,SimDescription.Find,no bypass,all
+93,CreatorSimId,Sims3.Gameplay.Objects.HobbiesSkills/Potion.cs:284,compare-only,equality against a live Sim's id,no bypass,n/a (not find)
+94,mPainterSimId,Sims3.Gameplay.Objects.HobbiesSkills/SketchBook.cs:363,find,SimDescription.Find,no bypass,all
+95,DiscoveredBySimID,Sims3.Gameplay.Objects.HobbiesSkills/Telescope.cs:46,compare-only,equality for the entry key string,no bypass,n/a (not find)
+96,mFrankenSimInventorSimId,Sims3.Gameplay.Objects.HobbiesSkills.Inventing/InventionWorkbench.cs:1659,find,SimDescription.Find,no bypass,all
+97,mSimUsingFairyFXId,Sims3.Gameplay.Objects.Lighting/MoodLamp.cs:483,find,SimDescription.Find,no bypass,all
+98,mLiveStateSimDescId,Sims3.Gameplay.Objects.Miscellaneous/ImaginaryDoll.cs:732,find,SimDescription.Find,no bypass,all
+99,mPlannerSimId,Sims3.Gameplay.Objects.Miscellaneous.Shopping/ClothingPedestal.cs:590,store-only,"GetPlannerSimId read by TrendsetterRecordData as a dictionary key (purchase counts), never resolved",no bypass,n/a (not find)
+100,mOwnerSimDescriptionId,Sims3.Gameplay.Objects.PerformanceObjects/SimFestTrophy.cs:18,find,SimDescription.Find,no bypass,all
+101,mTargetPetSimDescId,Sims3.Gameplay.Objects.Pets/PetBowl.cs:60,find,SimDescription.GetCreatedSim,no bypass,all
+102,mCurThrowerDescId,Sims3.Gameplay.Objects.Toys/PlayCatchObject.cs:523,find,SimDescription.Find,no bypass,all
+103,mCurCatcherDescId,Sims3.Gameplay.Objects.Toys/PlayCatchObject.cs:525,find,SimDescription.Find,no bypass,all
+104,mOwnerDescId,Store/Sims3.Store.Objects/BabyDragon.cs:3366,find,SimDescription.Find,no bypass,all
+105,mArgumentMemorySimDescId,Store/Sims3.Store.Objects/ChickenCoopClassic.cs:865,compare-only,Contains,no bypass,n/a (not find)
+106,simDescriptionId,Store/Sims3.Store.Objects/CrystalBall.cs:62,find,"SimDescription.Find (CrystalBall buff data, 8 classes)",no bypass,all
+107,mTendingSimId,Store/Sims3.Store.Objects/FVShoppingRegister.cs:555,find,SimDescription.GetCreatedSim / Find,no bypass,all
+108,mBuyingSimId,Store/Sims3.Store.Objects/FVShoppingRegister.cs:557,compare-only,zero tests,no bypass,n/a (not find)
+109,mBrowsingSimId,Store/Sims3.Store.Objects/FVShoppingRegister.cs:559,compare-only,zero tests,no bypass,n/a (not find)
+110,mLeftActorId,Store/Sims3.Store.Objects/HotairBalloon.cs:1559,find,SimDescription.GetCreatedSim,no bypass,all
+111,mRightActorId,Store/Sims3.Store.Objects/HotairBalloon.cs:1561,find,SimDescription.GetCreatedSim,no bypass,all
+112,actorDescriptionId,Store/Sims3.Store.Objects/Hypnotizer.cs:99,find,SimDescription.Find,no bypass,all
+113,targetDescriptionId,Store/Sims3.Store.Objects/Hypnotizer.cs:101,find,SimDescription.Find,no bypass,all
+114,mServingChefSimId,Store/Sims3.Store.Objects/IndustrialOven.cs:1464,find,SimDescription.Find,no bypass,all
+115,mBeingHelpedSimId,Store/Sims3.Store.Objects/LemonadeStand.cs:1268,compare-only,zero tests,no bypass,n/a (not find)
+116,mActorId,Store/Sims3.Store.Objects/MovieScreen.cs:58,find,"SimDescription.GetCreatedSim (MovieScreen buffs; Sim.mActorId is an int counter, not counted)",no bypass,all
+117,mOwnerSimId,Store/Sims3.Store.Objects/Turnstile.cs:133,find,SimDescription.GetCreatedSim (Turnstile) or compare; VoodooDoll travel info copied back to the doll,no bypass,all
+118,mOwnerHouseholdId,Store/Sims3.Store.Objects/Turnstile.cs:135,not-sim,"household id, resolved through Household.Find (hooked)",dropped,n/a (not find)
+119,mBoundSimId,Store/Sims3.Store.Objects/VoodooDoll.cs:35,find,SimDescription.Find,no bypass,all
+120,mChildSimId,Store/Sims3.Store.Objects/WalkerClassic.cs:989,find,SimDescription.GetCreatedSim,no bypass,all
+121,mAdultSimId,Store/Sims3.Store.Objects/WalkerClassic.cs:991,find,SimDescription.GetCreatedSim,no bypass,all
