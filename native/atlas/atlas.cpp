@@ -18,7 +18,13 @@
 // B5 read-back (docs/015 §5, read only): the renderer's scene quadtree is sized from the config key SceneQuadTree when
 // the scene manager is made (0xEC9CD0). A helper thread waits for the scene manager pointer at 0x11D1860, follows
 // [+8] -> [+0x2C] to the quadtree and logs its size (f32 at +0x30 / +0x34 / +0x38) and depth (int at +0x60) once. It
-// writes nothing to the game. The pointer chain is [inferred] until the first job shows a sane line.
+// writes nothing to the game. The chain is [verified] (docs/052 §1): the only builder path is 0xEC9CD0 -> 0x6E8360 (scene
+// = [mgr+8]) -> 0x6E4770 (tree = [scene+0x2C]) -> 0x7057B0, which stores max - min at +0x30 and the depth at +0x60.
+//
+// B5 box (docs/052 §2): [WorldSize] SceneQuadTreeM / SceneQuadTreeDepth replace EA's DEFAULT box (used when no
+// SceneQuadTree ini line is parsed): the movss at 0xEC9D23 is pointed at our own float instead of 0x10795A8 (2048.0, which
+// has a second reader) and the depth immediate at 0xEC9D49 is set. Before app init only (scene manager [0x11D1860] null).
+// [Diag] ConfigProbe=1 logs what EA's config lookup returns, to tell which ini file the game really reads.
 //
 // Patch registry (docs/025 §6.1): every part of atlas.asi that changes the game (code, data, internal calls) registers
 // its install with AtlasPatchRegister: physics root and W8192 (here), rings, freeze and rebase (their boot threads, from
@@ -104,6 +110,9 @@ static bool PhysicsRoot(const char* ini) {
 
 static bool Rd(DWORD addr, void* out) { if (!Readable(addr, 4)) return false; memcpy(out, (void*)(DWORD_PTR)addr, 4); return true; }
 
+static char g_ini[MAX_PATH];
+static DWORD g_stamp;
+static void ConfigProbe();
 // One line, appended after the start-up lines: the scene quadtree the renderer built, or why it could not be read.
 static DWORD WINAPI SceneQuadTree(LPVOID) {
   const char* why = "scene manager not made in 300 s";
@@ -118,7 +127,108 @@ static DWORD WINAPI SceneQuadTree(LPVOID) {
   }
   if (ok) Log("scene quadtree: root %g x %g x %g m, depth %d", sz[0], sz[1], sz[2], depth);  // appended
   else Log("scene quadtree: SKIP %s", why);
+  if (ok && GetPrivateProfileIntA("Diag", "ConfigProbe", 0, g_ini)) ConfigProbe();
   return 0;
+}
+
+// ---- B5 box: EA's default scene quadtree box (docs/052 §2) ----
+
+static const DWORD kBoxMovss = 0x00EC9D23, kBoxDepth = 0x00EC9D49;
+static const BYTE kBoxMovssWant[8] = { 0xF3, 0x0F, 0x10, 0x05, 0xA8, 0x95, 0x07, 0x01 };  // movss xmm0, [0x10795A8]
+static const BYTE kBoxDepthWant[5] = { 0xBF, 0x06, 0x00, 0x00, 0x00 };                    // mov edi, 6
+static float g_sceneBoxM;  // what the patched movss reads
+
+static bool PutBytes(BYTE* at, const BYTE* b, int n) {
+  DWORD old = 0;
+  if (!VirtualProtect(at, n, PAGE_EXECUTE_READWRITE, &old)) return false;
+  memcpy(at, b, n);
+  VirtualProtect(at, n, old, &old);
+  FlushInstructionCache(GetCurrentProcess(), at, n);
+  return memcmp(at, b, n) == 0;
+}
+static int BoxDepthFor(int m) { int d = 6; for (int s = 2048; s < m && d < 10; s <<= 1) d++; return d; }  // capped at 10 (65536 m: 10, not 11)
+// 0 written, 1 off, -1 refused (why says it; nothing written). Addresses as parameters so the self-check uses buffers.
+static int SceneBoxPatch(BYTE* movss, BYTE* depthAt, float* cell, int m, int depth, bool made, const char** why) {
+  if (!m && !depth) return 1;
+  if (m < 2048 || m > 65536) { *why = "SceneQuadTreeM must be 2048 to 65536"; return -1; }
+  if (!depth) depth = BoxDepthFor(m);
+  if (depth < 1 || depth > 10) { *why = "SceneQuadTreeDepth must be 1 to 10"; return -1; }
+  if (made) { *why = "scene manager already made: app init ran before this install (held by [PagedLots] Oop=1?)"; return -1; }
+  if (!Readable((DWORD)(DWORD_PTR)movss, 8) || !Readable((DWORD)(DWORD_PTR)depthAt, 5) || memcmp(movss, kBoxMovssWant, 8) || memcmp(depthAt, kBoxDepthWant, 5)) {
+    *why = "not the expected bytes (other game version, or patched already)"; return -1;
+  }
+  *cell = (float)m;
+  BYTE a[8], d[5]; const DWORD p = (DWORD)(DWORD_PTR)cell;
+  memcpy(a, kBoxMovssWant, 4); memcpy(a + 4, &p, 4);
+  d[0] = 0xBF; memcpy(d + 1, &depth, 4);
+  if (!PutBytes(depthAt, d, 5)) { PutBytes(depthAt, kBoxDepthWant, 5); *why = "depth write failed (rolled back)"; return -1; }
+  if (!PutBytes(movss, a, 8)) { PutBytes(movss, kBoxMovssWant, 8); PutBytes(depthAt, kBoxDepthWant, 5); *why = "box write failed (rolled back)"; return -1; }
+  return 0;
+}
+static bool SceneBoxSelfCheck() {
+  int checks = 0, fails = 0;
+  auto ck = [&](bool ok, const char* what) { checks++; if (!ok) { fails++; Log("scene box self-check: FAIL %s", what); } };
+  BYTE mv[8], dp[5]; float cell = 0; const char* why = NULL;
+  auto reset = [&]() { memcpy(mv, kBoxMovssWant, 8); memcpy(dp, kBoxDepthWant, 5); cell = 0; why = NULL; };
+  reset(); ck(SceneBoxPatch(mv, dp, &cell, 0, 0, false, &why) == 1 && !memcmp(mv, kBoxMovssWant, 8), "off: nothing written");
+  reset(); ck(SceneBoxPatch(mv, dp, &cell, 4096, 0, false, &why) == 0 && cell == 4096.0f && dp[0] == 0xBF && *(int*)(dp + 1) == 7
+              && !memcmp(mv, kBoxMovssWant, 4) && *(DWORD*)(mv + 4) == (DWORD)(DWORD_PTR)&cell, "4096: our float, depth 7");
+  reset(); ck(SceneBoxPatch(mv, dp, &cell, 8192, 0, false, &why) == 0 && *(int*)(dp + 1) == 8, "8192: depth 8");
+  reset(); ck(SceneBoxPatch(mv, dp, &cell, 8192, 9, false, &why) == 0 && *(int*)(dp + 1) == 9, "explicit depth wins");
+  reset(); ck(SceneBoxPatch(mv, dp, &cell, 2048, 0, false, &why) == 0 && *(int*)(dp + 1) == 6, "2048: vanilla depth");
+  reset(); ck(SceneBoxPatch(mv, dp, &cell, 32768, 0, false, &why) == 0 && *(int*)(dp + 1) == 10, "32768: depth 10");
+  reset(); ck(SceneBoxPatch(mv, dp, &cell, 65536, 0, false, &why) == 0 && cell == 65536.0f && *(int*)(dp + 1) == 10, "65536: auto depth capped at 10, accepted");
+  reset(); ck(SceneBoxPatch(mv, dp, &cell, 131072, 0, false, &why) == -1 && !memcmp(mv, kBoxMovssWant, 8), "above 65536 refused");
+  reset(); ck(SceneBoxPatch(mv, dp, &cell, 1024, 0, false, &why) == -1 && !memcmp(mv, kBoxMovssWant, 8), "below 2048 refused");
+  reset(); ck(SceneBoxPatch(mv, dp, &cell, 4096, 11, false, &why) == -1 && !memcmp(dp, kBoxDepthWant, 5), "depth 11 refused");
+  reset(); ck(SceneBoxPatch(mv, dp, &cell, 4096, 0, true, &why) == -1 && !memcmp(mv, kBoxMovssWant, 8) && !memcmp(dp, kBoxDepthWant, 5), "scene manager made: refused");
+  reset(); mv[7] = 0x02; ck(SceneBoxPatch(mv, dp, &cell, 4096, 0, false, &why) == -1 && dp[1] == 6 && cell == 0, "other bytes: refused, nothing written");
+  reset(); ck(SceneBoxPatch(mv, dp, &cell, 4096, 0, false, &why) == 0 && SceneBoxPatch(mv, dp, &cell, 4096, 0, false, &why) == -1, "a second install is refused");
+  Log("scene box self-check: %s (%d checks, %d failed)", fails ? "FAIL" : "PASS", checks, fails);
+  return !fails;
+}
+#pragma comment(linker, "/EXPORT:AtlasSelfCheckSceneBox=_AtlasSelfCheckSceneBox@16")
+extern "C" void CALLBACK AtlasSelfCheckSceneBox(HWND, HINSTANCE, LPSTR, int) { SceneBoxSelfCheck(); }
+
+static bool InstallSceneBox() {
+  const int m = (int)GetPrivateProfileIntA("WorldSize", "SceneQuadTreeM", 0, g_ini), depth = (int)GetPrivateProfileIntA("WorldSize", "SceneQuadTreeDepth", 0, g_ini);
+  if (!m && !depth) { Log("scene box: off (SceneQuadTreeM=0)"); return false; }
+  if (!SceneBoxSelfCheck()) { Log("scene box: SKIP self-check failed"); return false; }
+  DWORD ref = 0, mgr = 0;
+  if (!Rd(kSceneMgrSetter + 5, &ref) || ref != kSceneMgrPtr || !Rd(kSceneMgrPtr, &mgr)) { Log("scene box: SKIP not the expected game image"); return false; }
+  const char* why = NULL;
+  const int r = SceneBoxPatch((BYTE*)(DWORD_PTR)kBoxMovss, (BYTE*)(DWORD_PTR)kBoxDepth, &g_sceneBoxM, m, depth, mgr != 0, &why);
+  if (r != 0) { Log("scene box: SKIP %s (SceneQuadTreeM=%d, SceneQuadTreeDepth=%d)", why, m, depth); return false; }
+  Log("scene box: default 2048 m depth 6 -> %g m depth %d at 0x%08lX / 0x%08lX, read back ok (an ini SceneQuadTree line still wins)",
+      g_sceneBoxM, *(const int*)(DWORD_PTR)(kBoxDepth + 1), kBoxMovss, kBoxDepth);
+  return true;
+}
+
+// ---- [Diag] ConfigProbe: what EA's own config lookup returns (docs/052 §3) ----
+// 0x58C380: thiscall(registry [0x11CDD00], section, key, const wchar_t** value), ret 0xC, al = found [verified]. The
+// registry holds the local ini path (Default.local.ini, written there by 0x58BC00) as a string at +0x2C [verified].
+typedef bool (__fastcall* CfgGetFn)(void* self, void* edx, const wchar_t* sec, const wchar_t* key, const wchar_t** out);
+static const DWORD kCfgReg = 0x011CDD00, kCfgGet = 0x0058C380;
+static const BYTE kCfgGetWant[8] = { 0x83, 0xEC, 0x2C, 0x8B, 0x44, 0x24, 0x30, 0x53 };
+static void CfgValue(DWORD reg, const wchar_t* key, char* out, int cap) {
+  const wchar_t* v = NULL; bool found = false;
+  __try { found = ((CfgGetFn)(DWORD_PTR)kCfgGet)((void*)(DWORD_PTR)reg, NULL, L"Config", key, &v); }
+  __except (EXCEPTION_EXECUTE_HANDLER) { _snprintf(out, cap, "fault"); out[cap - 1] = 0; return; }
+  if (!found) _snprintf(out, cap, "missing");
+  else if (!v || !Readable((DWORD)(DWORD_PTR)v, 2)) _snprintf(out, cap, "found, value unreadable");
+  else _snprintf(out, cap, "\"%.60ls\"", v);
+  out[cap - 1] = 0;
+}
+static void ConfigProbe() {
+  DWORD reg = 0;
+  if (!Rd(kCfgReg, &reg) || !reg || !Readable(kCfgGet, 8) || memcmp((const void*)(DWORD_PTR)kCfgGet, kCfgGetWant, 8)) { Log("config probe: SKIP not the expected game image"); return; }
+  wchar_t local[MAX_PATH] = L"?"; DWORD b = 0;
+  if (Rd(reg + 0x2C, &b) && b && Readable(b, 2)) { int i = 0; for (; i < MAX_PATH - 1 && Readable(b + i * 2, 2) && ((const wchar_t*)(DWORD_PTR)b)[i]; i++) local[i] = ((const wchar_t*)(DWORD_PTR)b)[i]; local[i] = 0; }
+  char q[96], d[96], s[96];
+  CfgValue(reg, L"SceneQuadTree", q, sizeof q);
+  CfgValue(reg, L"InstalledWorldsSubdirName", d, sizeof d);   // Default.ini [Config] only
+  CfgValue(reg, L"Stroller_MinimumPathLength", s, sizeof s);  // Sims3.ini [Config] only
+  Log("config probe: [Config] SceneQuadTree %s; Default.ini key InstalledWorldsSubdirName %s; Sims3.ini key Stroller_MinimumPathLength %s; local ini %ls", q, d, s, local);
 }
 
 // Always-on script log: Atlas.AtlasNative::Log (mods/atlas/src/AtlasNative.cs) is registered whenever atlas.asi loads on
@@ -205,8 +315,6 @@ static DWORD WINAPI AtlasNativeBoot(LPVOID) {
   return 0;
 }
 
-static char g_ini[MAX_PATH];
-static DWORD g_stamp;
 
 // ---- patch registry ----
 typedef bool (*AtlasInstallFn)();  // true: it changed the game; false: off, skipped or not this game (its own line says why)
@@ -349,6 +457,7 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD why, LPVOID) {
   strcpy(g_ini, path); g_stamp = stamp;
   Log("physics world [0x%08lX] = 0x%08lX at DllMain", kPhysicsWorld, PhysicsWorld());
   AtlasPatchRegister("physics-root", InstallPhysicsRoot);
+  AtlasPatchRegister("scene-box", InstallSceneBox);
   AtlasPatchRegister("w8192", InstallWorld8192);
   AtlasPatchRegister("terrain-pager", InstallTilePager);
   AtlasPatchRegister("paint-pager", InstallPaintPager);

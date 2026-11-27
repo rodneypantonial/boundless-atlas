@@ -36,7 +36,7 @@
 // remote call 0x7D98C0 with selector 0 and async 1, then waits on its own event (I-022-27: never EA's synchronous wait).
 // If the main thread does not run a posted slice while its frame counter stands still for FallbackMs, the sim thread
 // claims that slice and runs it itself (counter rebaseFinishOnSim), one slice at a time, only after the first write
-// (before it the gate refuses: main-not-running) and under a 30 s ceiling. A frame counter frozen past FallbackMs with our
+// (before it the gate refuses: main-not-running, after a still frame of FirstSliceMs, 2 s) and under a 30 s ceiling. A frame counter frozen past FallbackMs with our
 // job not started is taken as the main thread waiting on the sim thread [inferred]. A FAIL, a fault, a lock timeout or the
 // ceiling writes every snapshot value back (rollback, as a slice like any other); a rollback that fails or does not verify
 // marks the session damaged and blocks saves (AtlasSaveBlock, rings.cpp save guard, source 5). The route worker of
@@ -1598,6 +1598,10 @@ static RCall g_rc;
 static volatile LONG g_job;        // 0 idle, 1 posted, 2 running on main, 3 claimed by the sim thread
 static HANDLE g_ev;
 static int g_sliceMs = 8, g_fallbackMs = 200;
+// Before the first write a still frame means a refusal (nothing written), so it waits longer than the fallback: EA's frames
+// at a load or a save run past 200 ms, and a first slice that starts late on a live main thread is not a frozen one
+// (docs/052 §4). 0 = FallbackMs (the old rule).
+static int g_firstSliceMs = 2000;
 struct RwPark { DWORD magic, version; volatile LONG request, idle, held; };
 static volatile LONG g_lastFrame = -1;
 static LONG g_sameFrame;   // set by a give-back before its event
@@ -1682,9 +1686,11 @@ static bool MainOnlyPending() {
   int p = PassAt(r.dir, r.step);
   return (p == PS_V && r.n[PS_V]) || (p == PS_T && r.n[PS_T]);
 }
+static int StillMs(const RunState& r) { return !r.wrote && !r.rollingBack && g_firstSliceMs > g_fallbackMs ? g_firstSliceMs : g_fallbackMs; }
+static int g_refuseMoves;   // frame moves seen before a refusal: 0 = the main thread never ticked
 static int Drive() {
   RunState& r = g_r;
-  double t0 = g_now(), tFrame = t0; LONG fr = g_frame();
+  double t0 = g_now(), tFrame = t0; LONG fr = g_frame(); int moves = 0;
   while (!RunOver()) {
     InterlockedExchange(&g_job, 1); ResetEvent(g_ev);
     if (!g_post()) Log("ERROR remote call post failed (dir %d pass %s): waiting for the stall rule", r.dir, PassTag());
@@ -1692,16 +1698,16 @@ static int Drive() {
     for (;;) {
       bool sig = WaitForSingleObject(g_ev, 2) == WAIT_OBJECT_0;
       double now = g_now(); LONG f = g_frame();
-      if (f != fr) { fr = f; tFrame = now; }
+      if (f != fr) { fr = f; tFrame = now; moves++; }
       bool gaveBack = sig && InterlockedExchange(&g_sameFrame, 0);
       if (sig && !gaveBack) break;                                   // a slice ran on the main thread
       if (gaveBack) r.reposts++;
-      bool frozen = now - tFrame >= g_fallbackMs, late = now - t0 >= kCeilingMs;
+      bool frozen = now - tFrame >= StillMs(r), late = now - t0 >= kCeilingMs;
       if (!frozen && !late) { if (gaveBack) { Sleep(1); break; } continue; }  // given back: post again (the stall clock keeps running)
       // claim the slice: posted and not started (1), or given back (0); a slice running on the main thread (2) is waited for
       if (InterlockedCompareExchange(&g_job, 3, 1) != 1 && InterlockedCompareExchange(&g_job, 3, 0) != 0) continue;
       if (late) { Log("ERROR ceiling: %.0f ms in the %s without finishing, at dir %d pass %s cursor %d", now - t0, r.rollingBack ? "rollback" : "run", r.dir, PassTag(), r.cursor); return 2; }
-      if (!r.wrote && !r.rollingBack) return 1;
+      if (!r.wrote && !r.rollingBack) { g_refuseMoves = moves; return 1; }
       // V and T call EA's main-thread writers (model writer, road recompute): never on the sim thread. A run stops and
       // rolls back; a rollback that has V or T work waits for the main thread (the ceiling marks the session damaged)
       if (MainOnlyPending()) {
@@ -1943,7 +1949,7 @@ static int Session(int dx, int dz, int oneWay) {
   UhFrameBlock();   // UH-4: no render frame interpolates the old frame ring while the slide runs
   int d = Drive();
   if (d == 1) UhFrameEnd(0);
-  if (d == 1) { Log("RESULT REFUSED main-not-running: frame %ld frozen for %d ms before the first slice; nothing written", Frame(), g_fallbackMs); return -6; }
+  if (d == 1) { Log("RESULT REFUSED main-not-running: frame %ld frozen for %d ms before the first slice (%d frame moves before it); nothing written", Frame(), StillMs(r), g_refuseMoves); return -6; }
   // verify; the camera (main-thread state) was compared inside the L slice (AfterL)
   bool ran = r.done && !r.fault && !r.abortWhy && d == 0;
   const int kAllButCam = ((1 << H_N) - 1) & ~(1 << H_CAM);
@@ -2040,29 +2046,57 @@ static int RunImpl(int dx, int dz, int oneWay) {
 
 // ---- offline self-check of the driver: a fake main thread that runs posted jobs while the frame counter stands still ----
 
-static HANDLE g_fakeMainEv; static volatile LONG g_fakeMainOn, g_fakeMainQuit, g_fakeRuns;
-static LONG FakeFrame() { return 777; }   // frozen
+// The fake frame moves with each job the fake main thread runs until the first write, then stands still (docs/052 §4):
+// the game's frame counter moves on its own, so "frozen" must not depend on when this thread gets the CPU. In the game
+// the self-check runs at startup, where a new thread waits for the loader lock and the CPU is busy: a fixed frame from
+// the start made a late first slice look like a frozen main thread before the first write (refuse, check FAIL).
+// The fake frame is only set between passes while the fake thread is idle (g_fakeBusy 0 with g_fakeMainOn 0), and only
+// moved by that thread with interlocked calls: no store races an increment of the pass before.
+static HANDLE g_fakeMainEv, g_fakeStartedEv;
+static volatile LONG g_fakeMainOn, g_fakeMainQuit, g_fakeRuns, g_fakeFrame, g_fakeStartDelayMs, g_fakeBusy, g_fakeLatePending, g_fakeLateMs;
+static LONG FakeFrame() { return InterlockedCompareExchange(&g_fakeFrame, 0, 0); }
 static int FakePost() { SetEvent(g_fakeMainEv); return 1; }
 static DWORD WINAPI FakeMain(LPVOID) {
-  while (!g_fakeMainQuit) if (WaitForSingleObject(g_fakeMainEv, 5) == WAIT_OBJECT_0 && g_fakeMainOn) { InterlockedIncrement(&g_fakeRuns); RcRun(&g_rc, NULL); }
+  if (g_fakeStartDelayMs) Sleep(g_fakeStartDelayMs);  // self-check of the start wait: a thread that starts late
+  SetEvent(g_fakeStartedEv);
+  while (!g_fakeMainQuit) if (WaitForSingleObject(g_fakeMainEv, 5) == WAIT_OBJECT_0) {
+    InterlockedExchange(&g_fakeBusy, 1);   // set before g_fakeMainOn is read: the pass reset waits for 0
+    if (g_fakeMainOn) {
+      if (InterlockedExchange(&g_fakeLatePending, 0)) Sleep(g_fakeLateMs);  // a late first slice: the frame stands still meanwhile
+      InterlockedIncrement(&g_fakeRuns);
+      if (!g_r.wrote) InterlockedIncrement(&g_fakeFrame);
+      RcRun(&g_rc, NULL);
+    }
+    InterlockedExchange(&g_fakeBusy, 0);
+  }
   return 0;
 }
 static void SelfCheckDrive(const Item* objItems, int nObj, const Win& w) {
-  double (*now0)() = g_now; LONG (*fr0)() = g_frame; int (*po0)() = g_post; int sm0 = g_sliceMs, fb0 = g_fallbackMs;
+  double (*now0)() = g_now; LONG (*fr0)() = g_frame; int (*po0)() = g_post; int sm0 = g_sliceMs, fb0 = g_fallbackMs, fs0 = g_firstSliceMs;
   if (!g_qpf.QuadPart) QueryPerformanceFrequency(&g_qpf);
-  g_now = QpcNow; g_frame = FakeFrame; g_post = FakePost; g_sliceMs = 1; g_fallbackMs = 50;
+  g_now = QpcNow; g_frame = FakeFrame; g_post = FakePost; g_sliceMs = 1; g_fallbackMs = 50; g_firstSliceMs = 400;
   if (!g_ev) g_ev = CreateEventW(NULL, FALSE, FALSE, NULL);
-  g_fakeMainEv = CreateEventW(NULL, FALSE, FALSE, NULL); g_fakeMainQuit = 0;
+  g_fakeMainEv = CreateEventW(NULL, FALSE, FALSE, NULL); g_fakeStartedEv = CreateEventW(NULL, TRUE, FALSE, NULL); g_fakeMainQuit = 0;
+  g_fakeStartDelayMs = 2 * g_fallbackMs;  // starts later than the fallback: the wait below must cover it
   HANDLE t = CreateThread(NULL, 0, FakeMain, NULL, 0, NULL);
-  for (int k = 0; k < 3; k++) {
-    // k 0: the main thread runs jobs but the frame never moves (give-backs); k 1: it runs nothing before the first write;
-    // k 2: no main thread, a write already done and pass V next: the fallback must not run V on the sim thread
+  const bool started = t && WaitForSingleObject(g_fakeStartedEv, 10000) == WAIT_OBJECT_0;
+  Chk(started, "driver: the fake main thread starts within 10 s");
+  for (int k = 0; k < 5 && started; k++) {
+    // k 0: the main thread runs jobs; once a slice wrote the frame never moves (give-backs); k 1: it runs nothing before
+    // the first write; k 2: no main thread, a write already done and pass V next: the fallback must not run V on the sim thread;
+    // k 3: a live main thread whose first slice starts 150 ms late (3 x FallbackMs, under FirstSliceMs) with the frame still
+    // meanwhile: runs, no refusal; k 4: the same with FirstSliceMs 0 (the old rule): refused, so k 3 tells the rules apart
+    InterlockedExchange(&g_fakeMainOn, 0);
+    while (InterlockedCompareExchange(&g_fakeBusy, 0, 0)) Sleep(1);   // the fake thread is idle: no increment can race the reset
+    ResetEvent(g_fakeMainEv);
     ResetRun(); RunState& r = g_r;
+    InterlockedExchange(&g_fakeFrame, 777);
+    g_firstSliceMs = k == 4 ? 0 : 400; g_fakeLateMs = 3 * g_fallbackMs; InterlockedExchange(&g_fakeLatePending, k >= 3);
     r.nDirs = 2; r.win[0] = w; r.d[0][0] = 32; r.win[1] = Moved(w, 32, 0); r.d[1][0] = -32;
     r.items[PS_O] = (Item*)objItems; r.n[PS_O] = nObj;
     if (k == 2) { r.items[PS_V] = (Item*)objItems; r.n[PS_V] = 1; r.step = PS_V; r.wrote = 1; }
     SnapTake(objItems, nObj, -1);
-    InterlockedExchange(&g_job, 0); g_lastFrame = -1; g_sameFrame = 0; g_fakeRuns = 0; g_fakeMainOn = k == 0;
+    InterlockedExchange(&g_job, 0); g_lastFrame = -1; g_sameFrame = 0; g_fakeRuns = 0; InterlockedExchange(&g_fakeMainOn, k == 0 || k >= 3);
     double t0 = QpcNow(); int d = Drive(); double ms = QpcNow() - t0;
     if (k == 0) {
       int vs = 0;
@@ -2071,14 +2105,19 @@ static void SelfCheckDrive(const Item* objItems, int nObj, const Win& w) {
     } else if (k == 2) {
       Chk(d == 0 && r.abortWhy && !strcmp(r.abortWhy, "main-only-pass-on-sim") && r.simSlices == 0 && r.st[0][PS_V].slices == 0,
           "driver: the sim-thread fallback stops before V (main-thread writers) and asks for a rollback");
+    } else if (k == 3) {
+      Chk(d == 0 && r.done && r.slicesMain >= 1 && ms < 5000, "driver: a late first slice on a live main thread (frame still 150 ms) runs, not refused");
+    } else if (k == 4) {
+      Chk(d == 1 && !r.wrote && r.slices == 0, "driver: the same late first slice with FirstSliceMs 0 is refused (the old rule)");
     } else {
-      Chk(d == 1 && !r.wrote && r.slices == 0 && g_job == 3, "driver: no main thread before the first write refuses, nothing written");
+      Chk(d == 1 && !r.wrote && r.slices == 0 && g_job == 3 && ms >= 395 && g_refuseMoves == 0,
+          "driver: no main thread before the first write refuses after FirstSliceMs (frame never moved), nothing written");
     }
   }
-  g_fakeMainQuit = 1; if (t) { WaitForSingleObject(t, 2000); CloseHandle(t); }
-  CloseHandle(g_fakeMainEv); g_fakeMainEv = NULL;
+  InterlockedExchange(&g_fakeMainOn, 0); g_fakeMainQuit = 1; if (t) { WaitForSingleObject(t, 2000); CloseHandle(t); }
+  CloseHandle(g_fakeMainEv); g_fakeMainEv = NULL; CloseHandle(g_fakeStartedEv); g_fakeStartedEv = NULL; g_fakeStartDelayMs = 0;
   InterlockedExchange(&g_job, 0); ResetRun();
-  g_now = now0; g_frame = fr0; g_post = po0; g_sliceMs = sm0; g_fallbackMs = fb0;
+  g_now = now0; g_frame = fr0; g_post = po0; g_sliceMs = sm0; g_fallbackMs = fb0; g_firstSliceMs = fs0;
 }
 
 // ---- internal calls (cdecl) ----
@@ -2135,6 +2174,7 @@ static DWORD WINAPI Boot(LPVOID) {
   int en = (int)GetPrivateProfileIntW(L"Rebase", L"Enable", 0, ini);
   g_sliceMs = (int)GetPrivateProfileIntW(L"Rebase", L"SliceMs", 8, ini);
   g_fallbackMs = (int)GetPrivateProfileIntW(L"Rebase", L"FallbackMs", 200, ini);
+  g_firstSliceMs = (int)GetPrivateProfileIntW(L"Rebase", L"FirstSliceMs", 2000, ini);
   g_verbose = (int)GetPrivateProfileIntW(L"Rebase", L"Verbose", 0, ini);
   g_fcReset = (int)GetPrivateProfileIntW(L"Rebase", L"FindClosestReset", 0, ini) == 1;
   g_inferred = (int)GetPrivateProfileIntW(L"Rebase", L"InferredSlots", 0, ini) == 1;

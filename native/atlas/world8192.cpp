@@ -194,6 +194,7 @@ typedef void (__fastcall* ReadByteFn)(void* ctx, void* unused, BYTE* dst);  // 0
 typedef DWORD (__cdecl* WriteByteFn)(void* stream, DWORD value);            // 0x4DDA90: cdecl, writes the low byte, 1 = ok
 static ReadByteFn g_readByte = (ReadByteFn)(DWORD_PTR)0x005FE380;
 static WriteByteFn g_writeByte = (WriteByteFn)(DWORD_PTR)0x004DDA90;
+static volatile LONG g_ptNarrowRead;  // tiles read under a version-3 tag: the reader ran, the map was not wide (docs/052 §5)
 static volatile LONG g_ptWideRead, g_ptReadFail, g_ptMaxIdx, g_ptWideWritten, g_ptTagV3, g_ptTagV4, g_ptTagSmallGraph, g_ptTagPlayerSave;
 static __declspec(thread) DWORD t_saveWide;  // set by the saver's tag, read by its per-tile writes on the same thread
 
@@ -201,7 +202,7 @@ static __declspec(thread) DWORD t_saveWide;  // set by the saver's tag, read by 
 // ok" byte at +0x14), the file tag at tagOff. Returns the tile index. When the two extra bytes cannot be read the
 // context's ok byte is 0 and the stub takes the reader's own read-fail exit, as EA's check right before the site does.
 static DWORD __stdcall PaintRead(BYTE* frame, DWORD ctxOff, DWORD tagOff) {
-  if (!TagWide(*(const DWORD*)(frame + tagOff))) return PaintIdx(frame[0x12], frame[0x13], 0, 0);
+  if (!TagWide(*(const DWORD*)(frame + tagOff))) { InterlockedIncrement(&g_ptNarrowRead); return PaintIdx(frame[0x12], frame[0x13], 0, 0); }
   BYTE e[2] = { 0, 0 }; BYTE* ctx = frame + ctxOff;
   g_readByte(ctx, NULL, &e[0]); g_readByte(ctx, NULL, &e[1]);
   if (!ctx[0x14]) { InterlockedIncrement(&g_ptReadFail); return 0; }
@@ -652,6 +653,7 @@ static bool SelfCheck() {
   // 5. paint stubs on a stand-in reader frame and stream
   const ReadByteFn savedRead = g_readByte; const WriteByteFn savedWrite = g_writeByte;
   g_readByte = FakeRead; g_writeByte = FakeWrite;
+  const LONG pn0 = g_ptNarrowRead;
   const LONG p0[8] = { g_ptWideRead, g_ptReadFail, g_ptMaxIdx, g_ptWideWritten, g_ptTagV3, g_ptTagV4, g_ptTagSmallGraph, g_ptTagPlayerSave };
   const DWORD_PTR savedFail1 = g_paintFail1, savedFail2 = g_paintFail2;
   g_paintFail1 = g_paintFail2 = (DWORD_PTR)FailLand;
@@ -661,7 +663,9 @@ static bool SelfCheck() {
       memset(s_frame, 0, sizeof s_frame); s_frame[0x12] = 0xAB; s_frame[0x13] = 0xCD; s_frame[ps[i].ctxOff + 0x14] = 1;
       *(DWORD*)(s_frame + ps[i].tagOff) = mode ? 0xA5FF0400 : 0xA5FF0300;
       s_stream[0] = 0x03; s_stream[1] = 0x00; s_streamAt = 0; s_streamFailAt = mode == 2 ? 1 : -1;
+      const LONG n0 = g_ptNarrowRead;
       Seed(); s_failHit = 0; s_fn = FrameThunk; s_tag = (DWORD)(DWORD_PTR)ps[i].stub; Harness();
+      Chk(g_ptNarrowRead - n0 == (mode == 0 ? 1 : 0), "paint stub: a version-3 tile counts as a narrow read, a version-4 one does not");
       if (mode < 2) Chk(s_out[EAX] == (mode ? 0x3ABCDu : 0xABCDu) && !s_failHit, mode ? "paint stub: version 4 reads four bytes" : "paint stub: version 3 reads two bytes");
       else Chk(s_failHit == 1, "paint stub: short read takes the reader's read-fail exit at the site's stack depth");
       Chk(s_streamAt == (mode == 0 ? 0 : mode == 1 ? 2 : 1), "paint stub: stream bytes taken");
@@ -703,7 +707,7 @@ static bool SelfCheck() {
   g_ppRouteWorld = savedRw; g_ppWorldMgr = savedWm;
   t_saveWide = 0;
   g_readByte = savedRead; g_writeByte = savedWrite;
-  g_ptWideRead = p0[0]; g_ptReadFail = p0[1]; g_ptMaxIdx = p0[2]; g_ptWideWritten = p0[3]; g_ptTagV3 = p0[4]; g_ptTagV4 = p0[5]; g_ptTagSmallGraph = p0[6]; g_ptTagPlayerSave = p0[7];
+  g_ptWideRead = p0[0]; g_ptReadFail = p0[1]; g_ptMaxIdx = p0[2]; g_ptWideWritten = p0[3]; g_ptTagV3 = p0[4]; g_ptTagV4 = p0[5]; g_ptTagSmallGraph = p0[6]; g_ptTagPlayerSave = p0[7]; g_ptNarrowRead = pn0;
 
   Log("w8192 self-check: %s (%d checks, %d failed)", g_fails ? "FAIL" : "PASS", g_checks, g_fails);
   return !g_fails;
@@ -719,11 +723,11 @@ static DWORD WINAPI Counters(LPVOID) {
   LONG last = 0;
   for (;;) {
     Sleep(15000);
-    const LONG sum = g_rtRebuilt + g_rtFallback + g_ptWideRead + g_ptReadFail + g_ptWideWritten + g_ptTagV3 + g_ptTagV4 + g_ptTagSmallGraph + g_ptTagPlayerSave;
+    const LONG sum = g_rtRebuilt + g_rtFallback + g_ptWideRead + g_ptReadFail + g_ptWideWritten + g_ptTagV3 + g_ptTagV4 + g_ptTagSmallGraph + g_ptTagPlayerSave + g_ptNarrowRead;
     if (sum == last) continue;
     last = sum;
-    Log("w8192 counters: routing graph %ld x %ld chunks, rebuilt %ld (above 16383: %ld), fallback %ld; paint wide tiles read %ld (largest index %ld), read fails %ld, tags written v3 %ld v4 %ld, wide tiles written %ld; wide maps kept at v3: small graph %ld, player save %ld",
-        g_rtW, g_rtH, g_rtRebuilt, g_rtHigh, g_rtFallback, g_ptWideRead, g_ptMaxIdx, g_ptReadFail, g_ptTagV3, g_ptTagV4, g_ptWideWritten, g_ptTagSmallGraph, g_ptTagPlayerSave);
+    Log("w8192 counters: routing graph %ld x %ld chunks, rebuilt %ld (above 16383: %ld), fallback %ld; paint wide tiles read %ld (largest index %ld), read fails %ld, tags written v3 %ld v4 %ld, wide tiles written %ld; wide maps kept at v3: small graph %ld, player save %ld; paint v3 tiles read %ld",
+        g_rtW, g_rtH, g_rtRebuilt, g_rtHigh, g_rtFallback, g_ptWideRead, g_ptMaxIdx, g_ptReadFail, g_ptTagV3, g_ptTagV4, g_ptWideWritten, g_ptTagSmallGraph, g_ptTagPlayerSave, g_ptNarrowRead);
   }
 }
 
