@@ -9,12 +9,23 @@ static class ReadyTest
     static int sChecks, sFails;
     static void Check(bool ok, string what) { sChecks++; if (!ok) { sFails++; Console.WriteLine("FAIL " + what); } }
 
+    // AtlasNative.Say without the game: old = 0.3.20 (dropped before the log call), cur = with ReadyCore.EarlyLines
+    static void Say(bool logReady, ReadyCore.EarlyLines q, System.Collections.Generic.List<string> old, System.Collections.Generic.List<string> cur, string line)
+    {
+        if (logReady) old.Add(line);
+        if (!logReady) { q.Add(line); return; }
+        string sum;
+        cur.AddRange(q.Take(out sum));
+        if (sum != null) cur.Add(sum);
+        cur.Add(line);
+    }
+
     static int Main()
     {
-        int[] held = { 4, 5, 6, 7, 10 }, unheld = { 1, 2, 3, 8, 9 };
+        int[] held = { 4, 5, 6, 7, 10, 11, 13 }, unheld = { 1, 2, 3, 8, 9, 12, 14 };
         foreach (int g in held) Check(ReadyCore.Held(g), "group " + g + " is held (registry boot)");
         foreach (int g in unheld) Check(!ReadyCore.Held(g), "group " + g + " is not held");
-        for (int g = 1; g <= 10; g++)
+        for (int g = 1; g <= 14; g++)
         {
             Check(ReadyCore.Decided(true, 0, g), "group " + g + ": a set flag is decided at once");
             Check(!ReadyCore.Decided(false, 0, g), "group " + g + ": no flag, nothing final = not decided (the race: never off yet)");
@@ -87,6 +98,33 @@ static class ReadyTest
         once.Mark(null);
         Check(!once.Ran(null), "an unknown world (null) never counts as ran");
         GC.KeepAlive(w1);
+
+        // docs/052 §4.2: lines said before the log call is registered. The 0.3.20 Say dropped them (the hang left no script line);
+        // EarlyLines keeps them in order and the first Say with the log call writes them, then one summary line.
+        ReadyCore.EarlyLines early = new ReadyCore.EarlyLines();
+        string sum;
+        Check(early.Take(out sum).Length == 0 && sum == null, "nothing said early: nothing written, no summary");
+        early.Add("atlas:script pkg=x"); early.Add("atlas:oop save gate oop order 30 live"); early.Add("atlas:oop script D6 ok at script load");
+        string[] got = early.Take(out sum);
+        Check(got.Length == 3 && got[0] == "atlas:script pkg=x" && got[2] == "atlas:oop script D6 ok at script load", "early lines kept in order (pkg, save gate, D6)");
+        Check(sum == "atlas:ready 3 early lines written late (said before the log call was registered)", "summary names the count: " + sum);
+        Check(early.Count == 0 && early.Take(out sum).Length == 0 && sum == null, "each early line is written once");
+        for (int i = 0; i < ReadyCore.kEarlyMax + 5; i++) early.Add("l" + i);
+        got = early.Take(out sum);
+        Check(got.Length == ReadyCore.kEarlyMax && got[ReadyCore.kEarlyMax - 1] == "l" + (ReadyCore.kEarlyMax - 1) && sum.EndsWith(", 5 dropped over " + ReadyCore.kEarlyMax), "cap: the first kEarlyMax kept, the rest counted: " + sum);
+        Check(early.Dropped == 0, "the drop count resets with the take");
+        // the old rule (write only when the log call answers) against the new, over the 0.3.20 boot order: the script load
+        // says its lines before atlas.asi registered the log group, the world load comes later
+        System.Collections.Generic.List<string> oldLog = new System.Collections.Generic.List<string>(), newLog = new System.Collections.Generic.List<string>();
+        bool logReady = false;
+        ReadyCore.EarlyLines q = new ReadyCore.EarlyLines();
+        ReadyCore.Step[] boot = { delegate { Say(logReady, q, oldLog, newLog, "atlas:script pkg=y"); }, delegate { Say(logReady, q, oldLog, newLog, "atlas:oop script D6 ok at script load"); } };
+        foreach (ReadyCore.Step b in boot) b();
+        logReady = true;
+        Say(logReady, q, oldLog, newLog, "atlas:ready oop group 3 decided");
+        Check(oldLog.Count == 1, "old rule: the two script-load lines are lost (the 0.3.20 smoke)");
+        Check(newLog.Count == 4 && newLog[0] == "atlas:script pkg=y" && newLog[1] == "atlas:oop script D6 ok at script load" && newLog[3] == "atlas:ready oop group 3 decided", "new rule: both script-load lines written first, then the summary, then the line");
+
         Console.WriteLine("ready selftest: " + (sFails == 0 ? "PASS" : "FAIL") + " (" + sChecks + " checks, " + sFails + " failed)");
         return sFails == 0 ? 0 : 1;
     }

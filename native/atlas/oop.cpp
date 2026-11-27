@@ -54,7 +54,7 @@ static volatile LONG g_at;           // the gate check in progress (1-7), for a 
 static volatile LONG g_passed;       // the worker passed D1-D7; the sim thread arms at world load start
 static volatile LONG g_forgetAll;    // world quit: the worker tells the plugin to drop every cache entry
 static volatile LONG g_worldStarts, g_worldQuits;  // reported by the script half: OopGate with wait, OopWorldQuit
-extern const int g_verOop = 3;  // feature integer on atlas.cpp's start line (docs/031 §5.2)
+extern const int g_verOop = 4;  // 4: D6 wait lines, script first-call lines (docs/052 §4.2). Feature integer on atlas.cpp's start line (docs/031 §5.2)
 static volatile LONG g_scriptGate = -1;  // D6: -1 no report yet, 0 ok, else the script half's reason code
 static DWORD g_scriptWaitMs = 600000;
 static DWORD g_stamp;                // TS3W.exe link stamp: pages are sealed with it
@@ -239,6 +239,27 @@ static void D2Hint(char* out, int cap) {
   _snprintf(out, cap, "%ls has [ui] restart_host %s", path, v == 1 ? "= true" : v == 0 ? "= false" : "missing (off)"); out[cap - 1] = 0;
 }
 
+// D6: wait for the script half's report (AtlasOopScriptGate). Ends at the report, at a verdict forced meanwhile (the
+// world load start stood the gate down), or after maxMs; one line every beatMs while it waits and one when it ends, so
+// a job cut short still shows where the gate stood (docs/052 §4.2: 0.3.20 logged nothing after D5).
+static volatile LONG g_scriptCalls;  // calls from the script half (OopGate, OopState, OopSaveOk, OopStatus, OopWorldQuit)
+static LONG D6Wait(DWORD maxMs, DWORD stepMs, DWORD beatMs, DWORD* took) {
+  const DWORD t0 = GetTickCount();  // real time: a counted Sleep(50) runs long (timer granularity), 600 s took ~15 min
+  DWORD w = 0, beat = beatMs;
+  while (g_scriptGate < 0 && g_state == kOopGate && w < maxMs) {
+    Sleep(stepMs); w = GetTickCount() - t0;
+    if (w >= beat && w < maxMs && g_scriptGate < 0) {
+      Log("D6 waiting for the script half: %lu s of %lu s, no OopGate report yet (script calls so far %ld)", w / 1000, maxMs / 1000, g_scriptCalls);
+      beat += beatMs;
+    }
+  }
+  *took = w;
+  const LONG v = g_scriptGate;
+  Log("D6 wait ended after %lu ms: %s (script calls %ld)", w, v == 0 ? "the script half reported the save bracket live" : v > 0 ? "the script half reported a refusal" :
+      g_state != kOopGate ? "the gate was decided meanwhile" : "no report in time", g_scriptCalls);
+  return v;
+}
+
 static bool Gate() {
   g_at = 1;
   HMODULE apex = NULL;
@@ -297,7 +318,8 @@ static bool Gate() {
   Log("D5 pass: ts3native.asi, caps version %u", caps[0]);
 
   g_at = 6;
-  for (DWORD w = 0; g_scriptGate < 0 && w < g_scriptWaitMs; w += 50) Sleep(50);
+  DWORD d6 = 0;
+  D6Wait(g_scriptWaitMs, 50, 60000, &d6);
   if (g_scriptGate < 0) return StandDown(6, "the Atlas script half did not report in %lu s: install mods/atlas (atlas.package)", g_scriptWaitMs / 1000);
   if (g_scriptGate) return StandDown(6, "the script half reports the save bracket not live (SaveGame / SaveTravel swap refused, code %ld)", g_scriptGate);
   Log("D6 pass: script half reports the save bracket live (gate oop, order 30)");
@@ -578,11 +600,18 @@ void AtlasOopTestGuards(const volatile DWORD* routingWorld, const volatile DWORD
 static const DWORD kHostStamp = 0x52DEC247, kHostSize = 0x00E5A000; // as pagedlots.cpp
 
 // code: D6 from the script half (0 = save bracket live); wait 1 at world load start (blocks up to 10 s)
-static void __cdecl IcOopGate(int code, int wait) { AtlasOopScriptGate(code); if (wait) AtlasOopWaitVerdict(10000); }
-static int __cdecl IcOopState() { return AtlasOopState(); }
-static int __cdecl IcOopSaveOk(int needsCopies) { return AtlasOopSaveOk(needsCopies); }
-static int __cdecl IcOopStatus() { return AtlasOopStatus(); }
-static void __cdecl IcOopWorldQuit() { AtlasOopWorldQuit(); }
+// The first call of each from the script half is logged: tells "the script half never ran" from "it ran, lines lost" (docs/052 §4.2).
+static volatile LONG g_firstGate, g_firstState;
+static void ScriptCall(volatile LONG* first, const char* what) { InterlockedIncrement(&g_scriptCalls); if (!InterlockedExchange(first, 1)) Log("script half first call: %s", what); }
+static void __cdecl IcOopGate(int code, int wait) {
+  char w[64]; _snprintf(w, sizeof w, "OopGate(%d, %d)", code, wait); w[sizeof w - 1] = 0;
+  ScriptCall(&g_firstGate, w);
+  AtlasOopScriptGate(code); if (wait) AtlasOopWaitVerdict(10000);
+}
+static int __cdecl IcOopState() { ScriptCall(&g_firstState, "OopState"); return AtlasOopState(); }
+static int __cdecl IcOopSaveOk(int needsCopies) { InterlockedIncrement(&g_scriptCalls); return AtlasOopSaveOk(needsCopies); }
+static int __cdecl IcOopStatus() { InterlockedIncrement(&g_scriptCalls); return AtlasOopStatus(); }
+static void __cdecl IcOopWorldQuit() { InterlockedIncrement(&g_scriptCalls); AtlasOopWorldQuit(); }
 
 static wchar_t g_dir[MAX_PATH];
 
@@ -648,5 +677,43 @@ static void D2SelfCheck() {
   ck(UiRestartHost("") == -1, "toml: empty file: missing");
   Log("oop D2 self-check: %s (%d checks, %d failed)", fails ? "FAIL" : "PASS", checks, fails);
 }
+// rundll32 atlas.asi,AtlasSelfCheckOopD6: the D6 wait on its own (docs/052 §4.2). "No report" is the 0.3.20 hang: the wait
+// runs to its end with one line per beat and an end line; a report ends it at once; a verdict forced meanwhile too.
+static DWORD WINAPI LateReport(LPVOID ms) { Sleep((DWORD)(DWORD_PTR)ms); AtlasOopScriptGate(0); return 0; }
+static void D6SelfCheck() {
+  int checks = 0, fails = 0;
+  if (!g_log[0]) {
+    HMODULE m = NULL; GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)(void*)&D6Wait, &m);
+    DWORD n = GetModuleFileNameW(m, g_log, MAX_PATH); while (n && g_log[n - 1] != L'\\') n--; g_log[n] = 0; wcscat(g_log, L"atlas.log");
+  }
+  auto ck = [&](bool ok, const char* what) { checks++; if (!ok) { fails++; Log("oop D6 self-check: FAIL %s", what); } };
+  auto lines = [&](const char* needle) {  // count of lines in atlas.log holding needle
+    HANDLE f = CreateFileW(g_log, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return -1;
+    static char buf[1 << 20]; DWORD got = 0; ReadFile(f, buf, sizeof buf - 1, &got, NULL); CloseHandle(f); buf[got] = 0;
+    int k = 0; for (const char* p = buf; (p = strstr(p, needle)) != NULL; p++) k++;
+    return k;
+  };
+  const LONG st0 = g_state, sg0 = g_scriptGate;
+  DWORD took = 0;
+  const int beats0 = lines("D6 waiting for the script half"), none0 = lines(": no report in time");
+  g_state = kOopGate; g_scriptGate = -1;
+  ck(D6Wait(400, 10, 150, &took) == -1 && took >= 400 && took < 1000, "no report (the 0.3.20 hang): the wait runs to its end");
+  ck(lines("D6 waiting for the script half") - beats0 == 2, "no report: one line per beat while waiting (150 and 300 ms)");
+  ck(lines(": no report in time") - none0 == 1, "no report: one end line");
+  g_scriptGate = -1;
+  HANDLE t = CreateThread(NULL, 0, LateReport, (LPVOID)(DWORD_PTR)100, 0, NULL);
+  ck(D6Wait(5000, 10, 60000, &took) == 0 && took >= 80 && took < 2000, "a report before any world ends the wait at once (no world load needed)");
+  if (t) { WaitForSingleObject(t, 5000); CloseHandle(t); }
+  ck(lines("the script half reported the save bracket live") >= 1, "report: end line names the pass");
+  g_scriptGate = 2;
+  ck(D6Wait(5000, 10, 60000, &took) == 2 && took == 0, "a refusal reported at script load ends it at once");
+  g_scriptGate = -1; g_state = kOopStoodDown;
+  ck(D6Wait(5000, 10, 60000, &took) == -1 && took == 0 && lines("the gate was decided meanwhile") >= 1, "a verdict forced by the world load ends it at once");
+  g_state = st0; g_scriptGate = sg0;
+  Log("oop D6 self-check: %s (%d checks, %d failed)", fails ? "FAIL" : "PASS", checks, fails);
+}
+#pragma comment(linker, "/EXPORT:AtlasSelfCheckOopD6=_AtlasSelfCheckOopD6@16")
+extern "C" void CALLBACK AtlasSelfCheckOopD6(HWND, HINSTANCE, LPSTR, int) { D6SelfCheck(); }
 #pragma comment(linker, "/EXPORT:AtlasSelfCheckOopD2=_AtlasSelfCheckOopD2@16")
 extern "C" void CALLBACK AtlasSelfCheckOopD2(HWND, HINSTANCE, LPSTR, int) { D2SelfCheck(); }

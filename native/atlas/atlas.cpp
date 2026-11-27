@@ -46,7 +46,7 @@
 
 // 0.<minor>.<patch>, no feature tag (docs/031 §5.2): main bumps <patch> once per merged branch. Each feature keeps
 // its own integer, all printed on the start line; queues read back the feature integer plus "atlas 0\.3\.\d+".
-#define ATLAS_VERSION "0.3.20"
+#define ATLAS_VERSION "0.3.21"
 extern const int g_verP1, g_verLoadA, g_verW8192, g_verRings, g_verFz, g_verRb, g_verOop, g_verSeed, g_verBorn, g_verTp, g_verPp, g_verHp, g_verFd, g_verLr;  // pagedlots.cpp, loadera.inl,
                                                                     // world8192.cpp, rings.cpp, freeze.cpp, rebase.cpp, oop.cpp,
                                                                     // seedsims.cpp, fardesc.cpp
@@ -62,11 +62,20 @@ static FILE* g_log;
 static char g_logPath[MAX_PATH];
 
 // During start the file is open (g_log); later lines are appended with an open and close per line.
+// Later lines go out as one WriteFile on a FILE_APPEND_DATA handle, as oop.cpp's: the CRT's "a" mode seeks to the end
+// and then writes, so two threads could write at the same offset and one line overwrote the other (0.3.20 smoke log).
 void AtlasLogV(const char* fmt, va_list a) {
-  FILE* f = g_log ? g_log : g_logPath[0] ? fopen(g_logPath, "a") : NULL;
-  if (!f) return;
-  vfprintf(f, fmt, a); fputc('\n', f);
-  if (f == g_log) fflush(f); else fclose(f);
+  if (g_log) { vfprintf(g_log, fmt, a); fputc('\n', g_log); fflush(g_log); return; }
+  if (!g_logPath[0]) return;
+  char line[4096];
+  int n = _vsnprintf(line, sizeof line - 2, fmt, a);
+  if (n < 0 || n > (int)sizeof line - 2) n = (int)sizeof line - 2;
+  line[n++] = '\n';
+  HANDLE f = CreateFileA(g_logPath, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_ALWAYS, 0, NULL);
+  if (f == INVALID_HANDLE_VALUE) return;
+  DWORD put = 0;
+  WriteFile(f, line, (DWORD)n, &put, NULL);
+  CloseHandle(f);
 }
 static void Log(const char* fmt, ...) { va_list a; va_start(a, fmt); AtlasLogV(fmt, a); va_end(a); }
 

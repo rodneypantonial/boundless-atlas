@@ -1,8 +1,8 @@
 // Boundless Atlas script half of the region store gate (docs/025 §6). Does nothing unless atlas.asi runs with
 // [PagedLots] Oop=1: without it the internal calls below are not registered, the first one throws and this stays idle.
 //
-//   D6 report   at script load only a pass (static constructor of Instantiator; may come before the native side
-//               registered its calls, then it is dropped), and the real code at world load start with wait = 1: the
+//   D6 report   at script load the code, pass or refusal (static constructor of Instantiator; before the native side
+//               registered its calls it is retried, never with wait), and again at world load start with wait = 1: the
 //               native side then holds the sim thread up to 10 s for its verdict and, on a pass at the first world
 //               load of the process (D8: no world start or quit seen before), puts every held atlas.asi patch in on this
 //               thread before the world loads; else Atlas
@@ -44,9 +44,15 @@ namespace Atlas
         static bool sGateAdded, sToldStoodDown, sToldLost, sBigWorldRefused;
         static string sGateWhy; // null = registered with both swaps live
 
+        // wait: the world load start call (sim thread), the only one that may arm. A retry never waits: run late (in the
+        // world, from the ready task) it would put the patches in under a loaded world (docs/052 §4.2).
         public static void Report(bool wait)
         {
-            if (!AtlasNative.Decided("oop", AtlasNative.kOop, delegate { Report(wait); })) return; // not known yet (docs/031 §16.2): retried
+            if (!AtlasNative.Decided("oop", AtlasNative.kOop, delegate { Report(false); }))
+            {
+                if (wait) AtlasNative.Say("atlas:oop world load start before the oop group was known: no verdict wait this world (the native gate decides at its own D6 / D8)");
+                return; // not known yet (docs/031 §16.2): retried
+            }
             if (!AtlasNative.Has(AtlasNative.kOop)) return; // never call a missing internal call (AtlasNative.cs)
             try { Native.OopState(); }
             catch (Exception) { return; } // Oop=0, no asi, or the calls are not registered yet: nothing swapped
@@ -57,8 +63,8 @@ namespace Atlas
                 AtlasNative.Say("atlas:oop save gate oop order 30 " + (sGateWhy == null ? "live" : "NOT live: " + sGateWhy));
             }
             int code = sGateWhy == null ? 0 : 2;
-            // At script load only a pass is reported; a refused swap is reported at world load (wait 1), where it decides.
-            if (!wait && code != 0) return;
+            // Reported at script load (or its retry) too, pass or refusal: the gate is registered once, so the code is final,
+            // and the native D6 decides without a world (docs/052 §4.2). Only the world load start call (wait 1) may arm.
             try { Native.OopGate(code, wait ? 1 : 0); }
             catch (Exception) { return; }
             AtlasNative.Say("atlas:oop script D6 " + (code == 0 ? "ok" : "code " + code + " (" + SaveBracket.Status() + ")") + (wait ? " at world load" : " at script load"));

@@ -13,9 +13,29 @@ namespace Atlas
         public const int kTimeoutMs = 120000;   // in-world wait after world load finished, then the group counts as off
 
         // Groups whose boot thread starts at the patch registry's release ([PagedLots] Oop=1: world load start; atlas.cpp):
-        // freeze 4, rebase 5, rings 6, seed 7, place 10. The others (log, p1, oop, born, reader) start in DllMain or the
-        // static starters.
-        public static bool Held(int group) { return group == 4 || group == 5 || group == 6 || group == 7 || group == 10; }
+        // freeze 4, rebase 5, rings 6, seed 7, place 10, far desc 11 (fardesc.cpp FdInstall), long route 13 (its icall boot
+        // starts inside AtlasLongRouteInstall). The others (log, p1, oop, born, reader, stream, houseboat) start in DllMain
+        // or the static starters. Until 0.3.20 11 and 13 were missing here: with Oop=1 they were decided off at bit 1.
+        public static bool Held(int group) { return group == 4 || group == 5 || group == 6 || group == 7 || group == 10 || group == 11 || group == 13; }
+
+        // Lines said before the log call is registered (docs/031 §16.2): kept in order, written by the first Say or Pump
+        // that finds the log call, so a boot that ran too early still leaves its line. Capped; the rest are counted.
+        public const int kEarlyMax = 64;
+        public sealed class EarlyLines
+        {
+            readonly System.Collections.Generic.List<string> mLines = new System.Collections.Generic.List<string>();
+            public int Dropped;
+            public int Count { get { return mLines.Count; } }
+            public void Add(string line) { if (mLines.Count < kEarlyMax) mLines.Add(line); else Dropped++; }
+            // Every kept line once, in order, then the summary line (null when nothing was kept or dropped).
+            public string[] Take(out string summary)
+            {
+                string[] r = mLines.ToArray();
+                summary = r.Length + Dropped == 0 ? null : "atlas:ready " + r.Length + " early lines written late (said before the log call was registered)" + (Dropped > 0 ? ", " + Dropped + " dropped over " + kEarlyMax : "");
+                mLines.Clear(); Dropped = 0;
+                return r;
+            }
+        }
 
         // True: the group's state will not change any more (its flag is set, or the bit it needs says no boot can set it).
         public static bool Decided(bool has, int readyBits, int group)
