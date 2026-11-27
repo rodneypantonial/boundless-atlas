@@ -1,5 +1,8 @@
 # 058. Lots across page and region seams (2026-11-27)
 
+**Status (2026-11-27, branch `bugfix/lot-seam-1127`): G-661, G-662, G-663 and the lot-only option C built, offline
+self-checks pass, no game run (§6).** G-664, G-665, G-666 stay open.
+
 Rodney (2026-11-27): what happens today to a lot that straddles a page or region seam, and what is the best way to
 handle it? Static pass only: code reads of main `91f004e` (0.3.19) and lot counts from world files. No build, no
 game or CAW run. EA 1.69 is out of scope. Houseboat lots crossing seams are covered by the houseboat doc (docs/057),
@@ -154,3 +157,37 @@ The household rule is unchanged: every path above still runs through `PagedLots.
 | I-058-2 | `lot.Position` / `+0x190` is the lot corner (the stitch reading, 367 of 463 lots flat, `world-stitch.ts:233`), not the centre | read `Lot.GetCenterPosition` against `Position` in the decompile, or log both on one lot |
 | I-058-3 | players cannot create or resize lot rectangles in Edit Town | static read of the Edit Town lot-placement path (G-664) |
 | I-058-4 | the one-page-per-step limit refuses more slides than straddling does | count R-9 refusal reasons in a slide job |
+| I-058-5 | `lot.Corners` (script) are the float bounds `+0x134..+0x150`, and the integer bounds `+0x154..+0x160` are a whole-metre rounding of them, so the script box (floor of the minimum, ceiling of the maximum) holds the native box and the script pages or refuses every lot the native gate refuses (maybe a few more at fractional edges) | log both boxes for the lots of one world in a LotCells=1 slide job |
+| I-058-6 | the script window box `RebaseNative.Window(0..3)` and the native R-9 cell grid (cols x 256 m from 0) mark the same leaving strip | the same slide job: script `ordinary lots` count against native `r9-lot-in-leaving-strip` (none expected) |
+
+## 6. Build (2026-11-27, branch `bugfix/lot-seam-1127`, offline only)
+
+| Part | What changed | Switch | Check |
+|---|---|---|---|
+| G-661 | `LotCornerAny` (`rebase.cpp`, after `Slots`): the four corners of the integer bounds `+0x154..+0x160` (x1, z1 exclusive). R-9 `R9Gate` (`rebase-strip.inl`) and the one-way dropped-column test in `Precheck` share it. A lot counts as dropped when its origin or any corner is in the window and leaves it, once per lot (one unit). Only refusals change (`dropped-column-occupied`), nothing is paged or written | none: always on (refusals only, inside `[Rebase] Enable=1`) | `SelfCheckLotFoot`: 10 checks (origin stays and two corners leave, all staying, last metre `x1 - 1`, touching the line, four window-edge cases where one named corner alone leaves, a z step, a round trip); R-9: 2 checks (a lot over the strip line counts once and refuses; touching from the kept side stays) |
+| G-662 | `mods/atlas/src/LotFootprint.cs` (pure: `IntBox`, `Leaving`, `Cells`). `Rebase.LeavingLots` with LotCells=1 also takes a lot whose footprint corner leaves (box from `lot.Corners`, I-058-5), pages it out as one unit through P1 or refuses with the reason; logs how many leaving lots cross a 256 m line | `[Rebase] LotCells=0` (script reads `RebaseNative.Window(9)`) | `tools/selftest/lotseam`: 18 checks, the same one-way cases as `SelfCheckLotFoot`, the G-662 miss (origin and centre stay, a corner leaves), int box rounding (a 45 degree lot), cells (one, two, four, touching, negative) |
+| option C, lot-only | a lot belongs to every 256 m cell its footprint touches (`LotFootprint.Cells`) and pages, shifts and saves as one unit: P1 pages the whole lot, the slide shifts it rigidly, the page is the lot's own record. Household rule: with LotCells=1 a lot a `Scope.HouseholdExempt` Sim (household, selected, unknown scope) stands on or lives on refuses before P1's `Refusal` (which also refuses it); a throw refuses (unknown scope). The native half never pages a lot, so it needs no `HhExempt` | `[Rebase] LotCells=0` | as G-662; the household guard needs game types (game half) |
+| G-663 | `tools/world-empty.ts` `lotRules`: a lot counts as above chunk 16,383 by the highest chunk its rotated footprint box (`lotBox`) touches; in `--thin` / `--strip` a lot over a 2048 m region seam fails (`lotRegion`, the split's rule) | none (check tool) | `--self-check`: 8 asserts (footprint above 16,383, low lot, the same lot over the seam, touching allowed, over x 2048, a 45 degree lot with its corner inside, rotations pi and pi/2) |
+
+Not built: G-666 (`PagedLots.Dist` to the lot rectangle). `Dist` is P1's, called from Born and Predict too, and the
+script can only read LotCells through the rebase internal call, which is not registered with `[Rebase] Enable=0`.
+Left for its own P1 change.
+
+Mutations, each caught (then reverted):
+
+| Mutation | Native (`SelfCheckLotFoot`) | Script (`lotseam`) | `world-empty` |
+|---|---|---|---|
+| origin-only test back (footprint not tested) | 7 checks fail | one-point `Leaving`: 3 fail | corner chunk: footprint-above assert fails |
+| one corner dropped (x1, z1) | 1 fails (low z edge, corner (x1, z1)) | 1 fails | far z edge dropped: footprint-above assert fails |
+| straddling lot split (counted per side / per cell, seam check gone) | 2 fail (lots with both sides in the dropped column counted twice) | origin cell only: 3 fail | seam check gone: seam assert fails |
+
+Self-test set on the branch (all pass): rebase 665 (653 before, + 12), p1 30, scene box 13, reader 13, physics 14,
+config probe 15, ready 12, loader A 20, born 30, rings 41, w8192 218; native tests heights 96, long route 102, paint
+24, predict 26, tiles 24; selftest fardesc 142 + store 35, freeze 444, lotseam 18 (new), park 65, predict 57, readable
+9, ready 62, rebasewalk 27, savebracket 24, seedsims 54,572; stream reader 76; tool self-checks atlas-oop-install,
+fx-message-scan, looks-pool, lot-census, lr-cut 31, seam-band 13, strip-compare, strip-pack, world-empty, world-objects,
+world-pack, world-stitch (with regions and window), caw-b7, caw-run, caw-setup, region-chain. Native `/W4 /WX` clean;
+the script mod builds.
+
+Game half open: one LotCells=1 slide job over a straddling lot with R-9 on (I-058-5, I-058-6), and one one-way slide
+job with R-9 off over a straddler (I-058-1, now expected to refuse `dropped-column-occupied`).
