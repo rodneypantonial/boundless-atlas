@@ -58,6 +58,135 @@ namespace Atlas
             return household ? "household-boat-in-dropped-column" : "boat-in-dropped-column (no far boat model yet, docs/057 HB-4)";
         }
 
+        // HB-1 with HB-4 (FarDock=1): only household / unknown-scope hulls and seen NPC hulls refuse; an unseen NPC hull in
+        // the dropped column goes to the far state machine (park = true) instead. FarDock=0: HullRefusal above, unchanged.
+        public static string HullRefusalFar(bool dropped, bool household, bool seen, bool farOn, out bool park)
+        {
+            park = false;
+            if (!farOn) return HullRefusal(dropped, household);
+            if (!dropped) return null;
+            if (household) return "household-boat-in-dropped-column";
+            if (seen) return "seen-boat-in-dropped-column";
+            park = true;
+            return null;
+        }
+
+        // ---- HB-4 far boat (docs/057 §6.2): an unseen NPC hull leaves EA as a deterministic trip ----
+
+        // The project's unseen rule at a point (as ts3fixes FarCompute plus EA's on-screen byte): seen in map view, on
+        // screen, within reach of the camera target or position (reach = max(80, 2 |camera y - target y|)), or within 80 m
+        // of a household Sim. Distances are to the hull centre less its radius, so a long hull counts as seen early.
+        public const float kViewerM = 80f, kHullRadiusM = 16f;
+        public static float Reach(float camY, float targetY) { return Math.Max(kViewerM, 2f * Math.Abs(camY - targetY)); }
+        public static bool Seen(bool mapView, bool onScreen, float dTarget, float dCam, float reach, float dHousehold)
+        {
+            if (mapView || onScreen) return true;
+            if (float.IsNaN(dTarget) || float.IsNaN(dCam) || float.IsNaN(dHousehold) || float.IsNaN(reach)) return true;   // unreadable = seen
+            return dTarget - kHullRadiusM < reach || dCam - kHullRadiusM < reach || dHousehold - kHullRadiusM < kViewerM;
+        }
+
+        // Whether a hull may leave EA now. status: EA's Houseboat.Status (0 StationaryAtSea, 1 Routing, 2 Docked).
+        public const int kStay = 0, kParkNow = 1, kStopFirst = 2, kNoEstimate = 3;
+        public static int FarGo(bool household, bool seen, int status, bool estimateOk)
+        {
+            if (household || seen) return kStay;
+            if (status == 1) return estimateOk ? kStopFirst : kNoEstimate;   // a trip needs EA's own travel estimate
+            if (status == 0 || status == 2) return kParkNow;
+            return kStay;                                                    // unknown status: leave it to EA
+        }
+
+        // A trip: path = x,z pairs from the hull's point along EA's planned route (one pair = no trip), departing at depart
+        // and arriving at arrive (sim ticks). EA's estimate (Route.GetEstimatedTravelTime, ticks) over the whole route
+        // scales by the part still ahead.
+        public static long Arrival(long depart, float estimateTicks, float routeLen, float remaining)
+        {
+            if (!(estimateTicks > 0f) || !(routeLen > 0f) || remaining <= 0f) return depart;
+            double f = Math.Min(1.0, remaining / routeLen);
+            return depart + (long)Math.Ceiling(estimateTicks * f);
+        }
+
+        public static float PathLength(float[] path)
+        {
+            double s = 0;
+            if (path != null) for (int i = 2; i + 1 < path.Length; i += 2) { double dx = path[i] - path[i - 2], dz = path[i + 1] - path[i - 1]; s += Math.Sqrt(dx * dx + dz * dz); }
+            return (float)s;
+        }
+
+        // the computed point at now: a constant speed along the path, held at the start before depart, at the end after arrive
+        public static void At(float[] path, long depart, long arrive, long now, out float x, out float z)
+        {
+            x = float.NaN; z = float.NaN;
+            if (path == null || path.Length < 2) return;
+            x = path[0]; z = path[1];
+            if (path.Length < 4 || arrive <= depart || now <= depart) return;
+            int last = path.Length - 2;
+            if (now >= arrive) { x = path[last]; z = path[last + 1]; return; }
+            double want = PathLength(path) * (double)(now - depart) / (arrive - depart);
+            for (int i = 2; i + 1 < path.Length; i += 2)
+            {
+                double dx = path[i] - path[i - 2], dz = path[i + 1] - path[i - 1], seg = Math.Sqrt(dx * dx + dz * dz);
+                if (want <= seg && seg > 0)
+                {
+                    double f = want / seg;
+                    x = (float)(path[i - 2] + dx * f); z = (float)(path[i - 1] + dz * f);
+                    return;
+                }
+                want -= seg;
+            }
+            x = path[last]; z = path[last + 1];
+        }
+
+        // Where a parked hull comes back. arrived + a destination gangway: EA's docking steps there. Else the computed point
+        // when it is live (in the window) or the caller woke it because a viewer is near. Else (only ever unseen, e.g. at a
+        // save) the destination gangway, then the origin gangway; none of them = stay parked.
+        public const int kWakeAtPoint = 0, kWakeDockDest = 1, kWakeDockOrigin = 2, kWakeNot = 3;
+        public static int WakePlace(bool arrived, bool hasDest, bool hasOrigin, bool pointLive)
+        {
+            if (arrived && hasDest) return kWakeDockDest;
+            if (pointLive) return kWakeAtPoint;
+            if (hasDest) return kWakeDockDest;
+            if (hasOrigin) return kWakeDockOrigin;
+            return kWakeNot;
+        }
+
+        // Sidecar line (never in the .sims3): hull guid, origin gangway, destination gangway, depart, arrive, the point the
+        // hull was put at for the save (x, z), then the path pairs. All hex / invariant numbers, space separated.
+        public struct Trip { public ulong Hull, Origin, Dest; public long Depart, Arrive; public float SavedX, SavedZ; public float[] Path; }
+        public static string Line(Trip t)
+        {
+            System.Text.StringBuilder b = new System.Text.StringBuilder();
+            b.Append("boat ").Append(t.Hull.ToString("x16")).Append(' ').Append(t.Origin.ToString("x16")).Append(' ').Append(t.Dest.ToString("x16"))
+             .Append(' ').Append(t.Depart).Append(' ').Append(t.Arrive)
+             .Append(' ').Append(t.SavedX.ToString("R", System.Globalization.CultureInfo.InvariantCulture))
+             .Append(' ').Append(t.SavedZ.ToString("R", System.Globalization.CultureInfo.InvariantCulture));
+            if (t.Path != null) foreach (float f in t.Path) b.Append(' ').Append(f.ToString("R", System.Globalization.CultureInfo.InvariantCulture));
+            return b.ToString();
+        }
+        public static bool Parse(string line, out Trip t)
+        {
+            t = new Trip();
+            if (line == null) return false;
+            string[] p = line.Trim().Split(' ');
+            if (p.Length < 10 || p[0] != "boat" || (p.Length - 8) % 2 != 0) return false;
+            System.Globalization.CultureInfo inv = System.Globalization.CultureInfo.InvariantCulture;
+            System.Globalization.NumberStyles hex = System.Globalization.NumberStyles.HexNumber, flt = System.Globalization.NumberStyles.Float;
+            if (!ulong.TryParse(p[1], hex, inv, out t.Hull) || !ulong.TryParse(p[2], hex, inv, out t.Origin) || !ulong.TryParse(p[3], hex, inv, out t.Dest)) return false;
+            if (!long.TryParse(p[4], System.Globalization.NumberStyles.Integer, inv, out t.Depart) || !long.TryParse(p[5], System.Globalization.NumberStyles.Integer, inv, out t.Arrive)) return false;
+            if (!float.TryParse(p[6], flt, inv, out t.SavedX) || !float.TryParse(p[7], flt, inv, out t.SavedZ)) return false;
+            t.Path = new float[p.Length - 8];
+            for (int i = 0; i < t.Path.Length; i++) if (!float.TryParse(p[8 + i], flt, inv, out t.Path[i]) || float.IsNaN(t.Path[i]) || float.IsInfinity(t.Path[i])) return false;
+            return t.Hull != 0 && t.Arrive >= t.Depart && !float.IsNaN(t.SavedX) && !float.IsNaN(t.SavedZ);
+        }
+
+        // A sidecar trip applies at load only to the hull it names and only when that hull loaded where the trip put it for
+        // the save (within 1 m): another save of the same game shares the file, and a hull moved since is not this trip's.
+        public static bool TripMatches(Trip t, ulong hull, float x, float z)
+        {
+            if (t.Hull != hull) return false;
+            float dx = x - t.SavedX, dz = z - t.SavedZ;
+            return dx * dx + dz * dz <= 1f;
+        }
+
         // Slide check, one Sim (Rebase.cs SlideRefusal, HhWatch): readOk false = its position threw. Unknown counts as
         // household, so a throw is never skipped: kUnknown refuses the slide as pos-unknown.
         public const int kSkip = 0, kInColumn = 1, kHouseholdIn = 2, kUnknown = 3;

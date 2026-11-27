@@ -80,6 +80,78 @@ static class HouseboatTest
         Check(!HouseboatCore.UnknownNear(anchors, 5500f, 5500f, 100f), "lot far from every anchor: pageable again");
         Check(!HouseboatCore.UnknownNear(anchors, 4600f, 6000f, 100f), "exactly at the paging distance: not near (strict <, as Dist tests)");
 
+        // HB-1 with HB-4 (FarDock): household and seen hulls refuse, unseen NPC hulls park
+        bool park;
+        Check(HouseboatCore.HullRefusalFar(true, false, false, false, out park).StartsWith("boat-in-dropped-column") && !park, "FarDock=0: NPC hull refuses as before");
+        Check(HouseboatCore.HullRefusalFar(true, true, false, true, out park) == "household-boat-in-dropped-column" && !park, "FarDock=1: household hull refuses");
+        Check(HouseboatCore.HullRefusalFar(true, false, true, true, out park) == "seen-boat-in-dropped-column" && !park, "FarDock=1: seen NPC hull refuses");
+        Check(HouseboatCore.HullRefusalFar(true, false, false, true, out park) == null && park, "FarDock=1: unseen NPC hull parks");
+        Check(HouseboatCore.HullRefusalFar(false, false, false, true, out park) == null && !park, "outside the column: nothing");
+
+        // HB-4 unseen rule
+        Check(HouseboatCore.Reach(100f, 10f) == 180f && HouseboatCore.Reach(20f, 10f) == 80f, "reach: max(80, 2 |dy|)");
+        Check(!HouseboatCore.Seen(false, false, 500f, 500f, 80f, 500f), "far from everything: unseen");
+        Check(HouseboatCore.Seen(true, false, 500f, 500f, 80f, 500f), "map view: seen");
+        Check(HouseboatCore.Seen(false, true, 500f, 500f, 80f, 500f), "on screen: seen");
+        Check(HouseboatCore.Seen(false, false, 90f, 500f, 80f, 500f), "camera target within reach plus hull radius: seen");
+        Check(HouseboatCore.Seen(false, false, 500f, 90f, 80f, 500f), "camera position within reach plus hull radius: seen");
+        Check(HouseboatCore.Seen(false, false, 500f, 500f, 80f, 90f), "household Sim within 80 m plus hull radius: seen");
+        Check(!HouseboatCore.Seen(false, false, 97f, 97f, 80f, 97f), "just past reach plus radius: unseen");
+        Check(HouseboatCore.Seen(false, false, float.NaN, 500f, 80f, 500f), "unreadable distance: seen");
+
+        // HB-4 who leaves EA
+        Check(HouseboatCore.FarGo(true, false, 1, true) == HouseboatCore.kStay, "household hull never leaves");
+        Check(HouseboatCore.FarGo(false, true, 1, true) == HouseboatCore.kStay, "seen hull stays");
+        Check(HouseboatCore.FarGo(false, false, 1, true) == HouseboatCore.kStopFirst, "sailing unseen NPC: stop EA's route first");
+        Check(HouseboatCore.FarGo(false, false, 1, false) == HouseboatCore.kNoEstimate, "no EA estimate: no invented trip");
+        Check(HouseboatCore.FarGo(false, false, 0, false) == HouseboatCore.kParkNow && HouseboatCore.FarGo(false, false, 2, false) == HouseboatCore.kParkNow, "stationary or docked: park now");
+        Check(HouseboatCore.FarGo(false, false, 7, true) == HouseboatCore.kStay, "unknown status: stays with EA");
+
+        // HB-4 trip time and place
+        Check(HouseboatCore.Arrival(1000, 600f, 300f, 150f) == 1300, "half the route ahead: half EA's estimate");
+        Check(HouseboatCore.Arrival(1000, 600f, 300f, 600f) == 1600, "remaining past the length clamps to the whole estimate");
+        Check(HouseboatCore.Arrival(1000, 0f, 300f, 150f) == 1000 && HouseboatCore.Arrival(1000, float.NaN, 300f, 150f) == 1000, "no estimate: no trip time");
+        float[] path = { 0f, 0f, 100f, 0f, 100f, 100f };
+        Check(HouseboatCore.PathLength(path) == 200f, "path length");
+        float x, z;
+        HouseboatCore.At(path, 1000, 1200, 900, out x, out z);
+        Check(x == 0f && z == 0f, "before departure: at the start");
+        HouseboatCore.At(path, 1000, 1200, 1050, out x, out z);
+        Check(Math.Abs(x - 50f) < 0.01f && z == 0f, "a quarter of the time: half the first leg");
+        HouseboatCore.At(path, 1000, 1200, 1150, out x, out z);
+        Check(x == 100f && Math.Abs(z - 50f) < 0.01f, "three quarters: half the second leg");
+        HouseboatCore.At(path, 1000, 1200, 5000, out x, out z);
+        Check(x == 100f && z == 100f, "after arrival: at the end");
+        HouseboatCore.At(new float[] { 7f, 8f }, 0, 0, 50, out x, out z);
+        Check(x == 7f && z == 8f, "a one-point trip holds its point");
+        HouseboatCore.At(null, 0, 10, 5, out x, out z);
+        Check(float.IsNaN(x), "no path: no point");
+        Check(HouseboatCore.WakePlace(true, true, true, false) == HouseboatCore.kWakeDockDest, "arrived with a destination: dock there");
+        Check(HouseboatCore.WakePlace(true, true, true, true) == HouseboatCore.kWakeDockDest, "arrived, live point: still docks at the destination");
+        Check(HouseboatCore.WakePlace(false, true, true, true) == HouseboatCore.kWakeAtPoint, "mid-trip, live point: at the point");
+        Check(HouseboatCore.WakePlace(false, true, true, false) == HouseboatCore.kWakeDockDest, "point not live: destination dock");
+        Check(HouseboatCore.WakePlace(false, false, true, false) == HouseboatCore.kWakeDockOrigin, "no destination: origin dock");
+        Check(HouseboatCore.WakePlace(false, false, false, false) == HouseboatCore.kWakeNot, "nowhere: stays parked");
+
+        // HB-4 sidecar line
+        HouseboatCore.Trip trip = new HouseboatCore.Trip();
+        trip.Hull = 0x00ab00cd00ef0012UL; trip.Origin = 5; trip.Dest = 0xffffffffffffffffUL; trip.Depart = 123456789; trip.Arrive = 123460000;
+        trip.SavedX = 4100.25f; trip.SavedZ = 6123.5f; trip.Path = new float[] { 4100.25f, 6123.5f, 4200.125f, 6200f };
+        HouseboatCore.Trip back;
+        Check(HouseboatCore.Parse(HouseboatCore.Line(trip), out back) && back.Hull == trip.Hull && back.Origin == 5 && back.Dest == trip.Dest
+              && back.Depart == trip.Depart && back.Arrive == trip.Arrive && back.SavedX == trip.SavedX && back.SavedZ == trip.SavedZ
+              && back.Path.Length == 4 && back.Path[2] == 4200.125f && back.Path[3] == 6200f, "sidecar line round trip");
+        Check(!HouseboatCore.Parse("boat 1 2 3 4", out back), "short line refused");
+        Check(!HouseboatCore.Parse(HouseboatCore.Line(trip) + " 1", out back), "odd path refused");
+        Check(!HouseboatCore.Parse(HouseboatCore.Line(trip).Replace("boat ", "ship "), out back), "wrong tag refused");
+        HouseboatCore.Trip bad = trip; bad.Arrive = trip.Depart - 1;
+        Check(!HouseboatCore.Parse(HouseboatCore.Line(bad), out back), "arrival before departure refused");
+        bad = trip; bad.Path = new float[] { 1f, float.NaN };
+        Check(!HouseboatCore.Parse(HouseboatCore.Line(bad), out back), "NaN path refused");
+        Check(HouseboatCore.TripMatches(trip, trip.Hull, 4100.5f, 6123.5f), "hull where the save put it: the trip applies");
+        Check(!HouseboatCore.TripMatches(trip, trip.Hull, 4102f, 6123.5f), "hull moved since: stale");
+        Check(!HouseboatCore.TripMatches(trip, trip.Hull + 1, 4100.25f, 6123.5f), "another hull: stale");
+
         // HB-2 strip
         float[] box;
         Check(HouseboatCore.Strip(0f, 2048f, 2048f, 2048f, 4096f, out box) == "ok", "vanilla Isla Paradiso: strip fits the 4096 root exactly");

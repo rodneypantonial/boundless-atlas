@@ -15,14 +15,20 @@ namespace Atlas
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int Switch(string name);
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern void Log(string line);
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern float Strip(int i);
+        // HB-4 FarDock sidecar (houseboat.cpp, native 2): Len -1 no file, -2 error; Write / Delete 0 = ok
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int TripLen(string key);
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int TripChar(int i);
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int TripWrite(string key, string text);
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int TripDelete(string key);
     }
 
     // Houseboat guards (docs/057 §6), rules in HouseboatCore.cs:
     //   HB-0 ShownPos (default 1): household position tests see a Sim on a houseboat at its strip point and at the boat.
-    //   HB-1 HullGuard (default 1): a slide refuses while a hull is in the dropped column (household hull by scope, any
-    //        hull until a far boat model exists).
+    //   HB-1 HullGuard (default 1): a slide refuses while a hull is in the dropped column (household hull by scope; with
+    //        FarDock=0 any hull, with FarDock=1 household / unknown-scope and seen NPC hulls, unseen NPC hulls park).
     //   HB-2 StripCheck (default 0): at world load, one line with the strip box, the houseboat lot count and the physics
     //        root; Strip() answers the verdict for later houseboat features (none of them weakens HB-0 / HB-1).
+    //   HB-4 FarDock (default 0): far boat trips (FarDock.cs).
     // Both guards only refuse more than before, so they stay on without atlas.asi (Has(14) false = the defaults).
     public static class HouseboatGuard
     {
@@ -36,7 +42,7 @@ namespace Atlas
             try
             {
                 if (!AtlasNative.Has(AtlasNative.kHouseboat)) return -1;
-                sSw = new int[] { HouseboatNative.Switch("ShownPos"), HouseboatNative.Switch("HullGuard"), HouseboatNative.Switch("StripCheck") };
+                sSw = new int[] { HouseboatNative.Switch("ShownPos"), HouseboatNative.Switch("HullGuard"), HouseboatNative.Switch("StripCheck"), HouseboatNative.Switch("FarDock") };
                 return sSw[i];
             }
             catch (Exception) { return -1; }
@@ -44,6 +50,8 @@ namespace Atlas
         public static bool ShownOn { get { return HouseboatCore.On(Sw(0), true); } }
         public static bool HullOn { get { return HouseboatCore.On(Sw(1), true); } }
         public static bool StripOn { get { return HouseboatCore.On(Sw(2), false); } }
+        // HB-4 needs the native sidecar calls (native 2): an older atlas.asi answers -1 for FarDock, which keeps it off
+        public static bool FarOn { get { return HouseboatCore.On(Sw(3), false); } }
 
         public delegate bool PointTest(float x, float z);
 
@@ -116,6 +124,7 @@ namespace Atlas
         {
             Say("atlas:houseboat world quit: last boat points " + sLastBoat.Count + ", hbPosUnknown " + sPosUnknown + ", hbUnknownNear " + sUnknownNear);
             sLastBoat.Clear(); sPosUnknown = 0; sUnknownNear = 0;
+            FarDock.WorldQuit();
         }
 
         static string SafeLotId(Sim s) { try { return s.LotCurrent.LotId.ToString("X16"); } catch (Exception) { return "?"; } }
@@ -209,7 +218,10 @@ namespace Atlas
                 try { Vector3 p = hb.Position; d = dropped(p.x, p.z); } catch (Exception) { d = true; }
                 if (!d) continue;
                 inColumn++;
-                string why = HouseboatCore.HullRefusal(true, HullHousehold(hb));
+                bool hh = HullHousehold(hb), park;
+                string why = HouseboatCore.HullRefusalFar(true, hh, !hh && FarOn && FarDock.Seen(hb), FarOn, out park);
+                if (park) why = FarDock.ParkForSlide(hb);   // null = parked, else why it could not leave EA yet
+                if (why == null) { inColumn--; continue; }
                 if (first == null || why.StartsWith("household")) first = why + " (0x" + hb.ObjectId.Value.ToString("X16") + ")";
             }
             return first;
@@ -231,7 +243,7 @@ namespace Atlas
         {
             try
             {
-                string line = "atlas:houseboat " + kVersion + " ShownPos=" + (ShownOn ? 1 : 0) + " HullGuard=" + (HullOn ? 1 : 0) + " StripCheck=" + (StripOn ? 1 : 0)
+                string line = "atlas:houseboat " + kVersion + " ShownPos=" + (ShownOn ? 1 : 0) + " HullGuard=" + (HullOn ? 1 : 0) + " StripCheck=" + (StripOn ? 1 : 0) + " FarDock=" + (FarOn ? 1 : 0)
                     + (AtlasNative.Has(AtlasNative.kHouseboat) ? "" : " (defaults: " + AtlasNative.Missing(AtlasNative.kHouseboat) + ")");
                 if (StripOn)
                 {
@@ -242,6 +254,7 @@ namespace Atlas
                     line += "; strip " + v + (box != null ? " box x [" + box[0] + ", " + box[1] + ") z [" + box[2] + ", " + box[3] + ")" : "") + ", houseboat lots " + lots;
                 }
                 Say(line);
+                FarDock.OnLoadFinished();
             }
             catch (Exception) { }
         }

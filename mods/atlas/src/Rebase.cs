@@ -305,6 +305,12 @@ namespace Atlas
         static bool InBox(float[] b, float x, float z) { return x >= b[0] && x < b[1] && z >= b[2] && z < b[3]; }
         // the dropped column: in the window now, out of it after the slide
         static bool Dropped(float[] b, Vector3 p, int dx, int dz) { return InBox(b, p.x, p.z) && !InBox(b, p.x + dx, p.z + dz); }
+        // HB-4 (docs/057): a point is live when no rebase window is set or it lies in the window; unreadable = not live
+        internal static bool LivePoint(float x, float z)
+        {
+            if (!AtlasNative.Has(AtlasNative.kRebase)) return true;   // no rebase: no window, every point live
+            try { float[] b = Box(); if (!(b[1] > b[0]) || !(b[3] > b[2])) return true; return InBox(b, x, z); } catch (Exception) { return false; }
+        }
 
         // household, selected and unknown-scope Sims count as household (sims3-modernization PlayerSims.cs rule, no lift)
         internal static bool HouseholdScope(Sim s) { return Scope.HouseholdExempt(s); }   // the shared predicate (AtlasNative.cs); LongRoute.cs too (G-654)

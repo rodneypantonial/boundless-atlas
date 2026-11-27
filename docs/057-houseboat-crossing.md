@@ -276,6 +276,69 @@ household checks stricter (they add test points and refusals, never remove one),
   refuses every candidate as before; one log line per session (`hbUnknownNear`). Last boat points drop at world quit.
   Self-test 45 checks, 18/18 mutants caught.
 
+### 6.2 HB-4 far boat build (same branch, 2026-11-27, offline only, not run)
+
+`[Houseboat] FarDock=1` (default 0; needs atlas.asi native 2, an older one answers -1 and keeps it off). Script
+`mods/atlas/src/FarDock.cs`, rules in `HouseboatCore.cs`. It is a far state machine, so the seam problem is left only
+while someone looks at a boat crossing:
+
+- **Who leaves EA.** Only an NPC hull that is unseen. Scope comes from `HullHousehold` (household, selected and
+  unknown-scope hulls never leave). Unseen is `HouseboatCore.Seen`, the s3 rule (`FarCompute` plus EA's on-screen
+  byte): map view, on screen, within reach (max(80, 2 |camera y - target y|)) of the camera target or position, or
+  within 80 m of a household Sim or its shown boat point. Distances are taken less a 16 m hull radius. Anything
+  unreadable counts as seen.
+- **Sailing hull (`Status.Routing`), each sim minute.**
+  - The trip comes from EA's own route: up to 64 points from `Route.GetPointAtDistanceOnRoute` over the part still
+    ahead.
+  - The arrival is `Route.GetEstimatedTravelTime(0, hull, RouteAnimationSpec(<locomotion state of
+    GetBoatWalkStyle(false)>, 0, 0, GetBoatSpecies()))`, which is in ticks [verified: EA's callers take it through
+    `SimClock.ConvertFromTicks`]. It is scaled by the remaining distance over the route length.
+  - There is no constant boat speed and no invented trip: without an estimate the hull stays with EA (`kNoEstimate`).
+  - The destination is the port gangway when the route ends within 40 m of its lead or docking slot. That covers EA's
+    port move: `MoveToPort` sets the port first, then `ReturnToPort` [verified, `Helm.cs` `MoveToPort.Run`].
+  - EA's route is cancelled: `CancelAutopilot` with no driver, else the NPC driver's queue. Once EA has set the hull
+    stationary (the `DoRoute` finally), it is hidden: `RemoveFromWorld` sets every hidden flag, model and footprint,
+    and the boat's dynamic footprint goes off.
+- **Docked or stationary hull.** Hidden only when a slide needs it out of the dropped column. It keeps its point and
+  status.
+- **What stays.** The lot and deck are untouched.
+- **Coming back.**
+  - On arrival while unseen, the hull gets EA's docking steps at the destination gangway, as
+    `Gangway.CreateAndDockHouseboat` does them on a new hull: `SetPosition` / `SetForward` at the docking slot,
+    `AddToWorld`, `SetPortGangway`, `SetDocked`, then the dynamic footprint on again.
+  - When the computed point is seen or a viewer nears it, the hull comes back at that point (`SetPosition`,
+    `AddToWorld`, at sea). EA has no mid-route start; `DEBUG_Teleport` is the only other existing-hull move.
+  - A seen point outside the live window keeps the hull parked: a seen hull is never teleported to a dock.
+- **HB-1 narrowed (FarDock=1 only).**
+  - `HullRefusalFar` refuses `household-boat-in-dropped-column` and `seen-boat-in-dropped-column`. An unseen NPC hull
+    in the column parks instead.
+  - A sailing one refuses once as `boat-stopping` while EA's route is cancelled. The slide retries.
+  - A hull with no estimate refuses as `boat-no-travel-estimate`.
+  - The "until HB-4" NPC refusal stays only with FarDock=0.
+- **Save.**
+  - A gate (order 45) refuses a normal save while a parked hull has nowhere to come back.
+  - Pre puts every parked hull back in the world with no status change: at the point when it is live, else at the
+    destination dock, else at the origin dock. So the .sims3 holds a vanilla hull.
+  - Post writes the unfinished trips to `ts3native/atlas/<game guid>.boats.txt` (never the .sims3; the native write is
+    a temp file plus a replace) and hides the hulls again, except the ones that are seen by then.
+  - At load (first tick), a trip applies only to the hull it names, and only if that hull loaded within 1 m of where
+    the save put it: another save of the same game shares the file. Such a mid-trip boat replans with EA's planner to
+    the destination's lead slot and parks on the new trip. Every other trip is stale and dropped.
+- **Counters.** The world-quit line counts parked, woken seen and arrived, save placements, stops (failed, restarted),
+  no estimate, seen outside the window, replanned, stale and errors. Every map drops at world quit.
+- **Checks.**
+  - `node tools/selftest/houseboat/run.ts`: 90 checks PASS, 34/34 mutants caught (HB-4: household or seen hull
+    parks, FarDock=0 narrows, on-screen or unreadable unseen, hull radius, seen hull leaves, trip without an estimate,
+    estimate not scaled or clamped, no hold before departure, arrived-and-live not docked, origin fallback lost, stale
+    or foreign trip accepted, NaN path accepted).
+  - `AtlasSelfCheckHouseboat`: 15 checks PASS (sidecar key: 16 lower-case hex only).
+- **Limits [inferred, game run needed].**
+  - A hull hidden by `RemoveFromWorld` with its lot attached keeps the deck display stable.
+  - NPC autonomy does not start routes on a hidden hull. Each tick re-cancels one and counts it as `restarted`.
+  - `PlanToSlot` from an alarm callback plans as in an interaction.
+  - shortcut: a hull woken mid-trip stands at sea, because EA's cancelled route is not resumed. Upgrade: push EA's
+    `ReturnToPort` when a run shows NPC boats idling.
+
 ## 7. Open questions
 
 - Which body the hull gets (paddle boat 0xF0 or simple) and whether it owns a physics shape (rows 5-6): one static read
@@ -307,6 +370,15 @@ household checks stricter (they add test points and refusals, never remove one),
 - I-057-4 `0xC645F0` from houseboat lot creation sets `WM+0x46`. Check: read `WM+0x46` after a move-in to a houseboat.
 - I-057-5 Strip-row-0 deck Sims are returned by radial queries from land at z > 8180. Check: HB-2 job.
 - I-057-6 The jig portal record's chunk field for a strip point is as harmless at z > 8192 as at z > 2048. Check: HB-2 job.
+- V-057-9 `Route.GetEstimatedTravelTime` answers ticks: EA's callers (`MailCarrierSituation`, the paired chase socials
+  in `Sim.cs`) convert its differences with `SimClock.ConvertFromTicks(.., Minutes)` [verified decompile].
+- V-057-10 `GameObject.RemoveFromWorld` sets hidden flags `uint.MaxValue` (model and footprint) and clears `InWorld`;
+  `AddToWorld` restores the object's own hidden flags and re-adds contained objects [verified decompile].
+- V-057-11 Houseboat load (`OnStartup` path) sets Docked when the hull sits on its port's docking slot and turns the dynamic
+  footprint on unless Routing [verified decompile, `Houseboat.cs` around the `DockedStatusFixup` call].
+- I-057-7 A hull out of the world with its lot attached leaves the deck display and deck Sims stable while unseen.
+  Check: HB-4 job, park an NPC boat, walk the camera to it, `woken seen` 1, deck intact.
+- I-057-8 NPC autonomy starts no route on a hidden hull (else `restarted` counts). Check: HB-4 job counters.
 
 ## 9. Gaps (docs/030 G-670..G-679)
 
