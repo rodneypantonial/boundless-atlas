@@ -47,6 +47,8 @@
 // it is written (a value that changed since the gate aborts the run: uh-changed) and written back by the rollback.
 // Re-keyed hashes are counted and hashed (order-free) before and after.
 
+// gap sweep (rebase-gaps.inl, docs/022 §8.8.19): one-line hooks below, all no-ops with their [Rebase] switches off
+static bool GsHeldSame(); static bool GsLooseSame(); static void GsLooseRecord(); static bool GsFxQuiet(int on); static void GsBoot(const wchar_t* ini, bool (*readable)(DWORD, SIZE_T));
 static int g_uhRoute, g_uhLoose;   // UH-7, UH-8
 static long g_uhRoutes, g_uhRoutePts, g_uhLooseFps;
 static int g_uhFpN, g_uhFpComplete;   // UH-8 registry size; hooks in before the first world load
@@ -386,6 +388,52 @@ static int UhRouteList(DWORD R, DWORD* sum) {
   for (DWORD q = RD(head); q && q != head; q = RD(q)) { if (++n > 200000) return -1; DWORD m = (q * 2654435761u); h += m ^ (m >> 15); }
   *sum = h; return n;
 }
+// one route (r = node - 0x10): its points planned; < 0 refused (g_uhWhy). Also run for held routes (rebase-gaps.inl).
+static bool GsPathTypeHasPoint(DWORD ty);   // rebase-gaps.inl: [Rebase] PathTypes (G-612)
+static int UhRoute1(DWORD r, const Win& win, float dx, float dz, int oneWay, UhSeen& cs, UhSeen& ps, UhSeen& is) {
+  int rc = 0;
+  g_uhRtIn = g_uhRtOut = 0; bool ok = true;
+  if (*(const BYTE*)(DWORD_PTR)(r + 0x61)) ok &= UhRtPt(r + 0x70, win, dx, dz);
+  if (RD(r + 0x80) || RD(r + 0x88)) ok &= UhRtPt(r + 0x80, win, dx, dz);
+  if (*(const BYTE*)(DWORD_PTR)(r + 0x141)) ok &= UhRtPt(r + 0x130, win, dx, dz);
+  DWORD C = RD(r + 0x144);
+  if (ok && C && UhSeenAdd(cs, C)) {
+    int g = 0;
+    for (DWORD n = RD(C + 0x18); ok && n && n != C + 0x18; n = RD(n)) {
+      if (++g > 10000) { g_uhWhy = "uh7-goal-shape"; rc = -1; break; }
+      DWORD d = n - 4, vt = RD(d);
+      if (vt == 0x010041C8) ok &= UhRtPt(d + 0x30, win, dx, dz);
+      else if (vt == 0x0100423C) ok &= UhRtPt(d + 0x40, win, dx, dz);
+      else if (vt != 0x0100421C && vt != 0x0100425C && oneWay) { g_uhWhy = "uh7-goal-unknown"; rc = -1; break; }
+    }
+  }
+  int pc = 0;
+  for (DWORD n = RD(r + 0xE0); ok && rc >= 0 && n && n != r + 0xE0; n = RD(n)) {
+    if (++pc > 10000) { g_uhWhy = "uh7-path-shape"; rc = -1; break; }
+    for (DWORD p = RD(n + 8), sub = 0; ok && p && sub < 64; p = RD(p + 0x17C), sub++) {
+      if (!UhSeenAdd(ps, p)) continue;
+      DWORD nb = RD(p + 0x98), ne = RD(p + 0x9C);
+      if (ne < nb || (ne - nb) % 0x30 || (ne - nb) / 0x30 > 100000) { g_uhWhy = "uh7-path-shape"; rc = -1; break; }
+      for (DWORD x = nb; ok && x < ne; x += 0x30) ok &= UhRtPt(x, win, dx, dz);
+      DWORD ty = RD(p + 0xB0);
+      if (ty == kUhPortalPath || GsPathTypeHasPoint(ty)) ok &= UhRtPt(p + 0xC0, win, dx, dz);
+      else if (ty != kUhPlainPath && (RD(p + 0xC0) || RD(p + 0xC8)) && oneWay) { g_uhWhy = "uh7-path-type"; rc = -1; break; }
+      if (*(const BYTE*)(DWORD_PTR)(p + 0x144)) { ok &= UhRtPt(p + 0x110, win, dx, dz); ok &= UhRtPt(p + 0x130, win, dx, dz); }
+      int ic = 0;
+      for (DWORD m = RD(p + 0x170); ok && m && m != p + 0x170; m = RD(m)) {
+        if (++ic > 10000) { g_uhWhy = "uh7-ip-shape"; rc = -1; break; }
+        DWORD ip = RD(m + 8); if (!ip || !UhSeenAdd(is, ip)) continue;
+        ok &= UhRtPt(ip + 0x10, win, dx, dz);
+        if (RD(ip + 0x20) || RD(ip + 0x28)) ok &= UhRtPt(ip + 0x20, win, dx, dz);
+      }
+    }
+  }
+  if (!ok && rc >= 0) rc = -1;   // g_uhWhy set by UhPushF
+  if (rc >= 0 && oneWay && g_uhRtIn && g_uhRtOut) { g_uhWhy = "uh7-route-straddles"; rc = -1; }
+  g_uhRoutes++;
+  return rc;
+}
+static int GsHeldGate(const Win& win, float dx, float dz, int oneWay, UhSeen& cs, UhSeen& ps, UhSeen& is);   // rebase-gaps.inl (G-612)
 static int UhRoutes(const Win& win, float dx, float dz, int oneWay) {
   DWORD R = g_uhRouteMgr(); if (!R) return 0;
   if (g_lockEnter && g_lockEnter(R + 8) <= 0) { g_uhWhy = "uh7-lock-timeout"; return -1; }
@@ -397,46 +445,9 @@ static int UhRoutes(const Win& win, float dx, float dz, int oneWay) {
     for (DWORD q = RD(head); q && q != head && rc >= 0; q = RD(q)) {
       DWORD r = q - 0x10;
       if (RD(r) != kUhRouteVt) continue;   // route event args share the list (vt 0x100429C)
-      g_uhRtIn = g_uhRtOut = 0; bool ok = true;
-      if (*(const BYTE*)(DWORD_PTR)(r + 0x61)) ok &= UhRtPt(r + 0x70, win, dx, dz);
-      if (RD(r + 0x80) || RD(r + 0x88)) ok &= UhRtPt(r + 0x80, win, dx, dz);
-      if (*(const BYTE*)(DWORD_PTR)(r + 0x141)) ok &= UhRtPt(r + 0x130, win, dx, dz);
-      DWORD C = RD(r + 0x144);
-      if (ok && C && UhSeenAdd(cs, C)) {
-        int g = 0;
-        for (DWORD n = RD(C + 0x18); ok && n && n != C + 0x18; n = RD(n)) {
-          if (++g > 10000) { g_uhWhy = "uh7-goal-shape"; rc = -1; break; }
-          DWORD d = n - 4, vt = RD(d);
-          if (vt == 0x010041C8) ok &= UhRtPt(d + 0x30, win, dx, dz);
-          else if (vt == 0x0100423C) ok &= UhRtPt(d + 0x40, win, dx, dz);
-          else if (vt != 0x0100421C && vt != 0x0100425C && oneWay) { g_uhWhy = "uh7-goal-unknown"; rc = -1; break; }
-        }
-      }
-      int pc = 0;
-      for (DWORD n = RD(r + 0xE0); ok && rc >= 0 && n && n != r + 0xE0; n = RD(n)) {
-        if (++pc > 10000) { g_uhWhy = "uh7-path-shape"; rc = -1; break; }
-        for (DWORD p = RD(n + 8), sub = 0; ok && p && sub < 64; p = RD(p + 0x17C), sub++) {
-          if (!UhSeenAdd(ps, p)) continue;
-          DWORD nb = RD(p + 0x98), ne = RD(p + 0x9C);
-          if (ne < nb || (ne - nb) % 0x30 || (ne - nb) / 0x30 > 100000) { g_uhWhy = "uh7-path-shape"; rc = -1; break; }
-          for (DWORD x = nb; ok && x < ne; x += 0x30) ok &= UhRtPt(x, win, dx, dz);
-          DWORD ty = RD(p + 0xB0);
-          if (ty == kUhPortalPath) ok &= UhRtPt(p + 0xC0, win, dx, dz);
-          else if (ty != kUhPlainPath && (RD(p + 0xC0) || RD(p + 0xC8)) && oneWay) { g_uhWhy = "uh7-path-type"; rc = -1; break; }
-          if (*(const BYTE*)(DWORD_PTR)(p + 0x144)) { ok &= UhRtPt(p + 0x110, win, dx, dz); ok &= UhRtPt(p + 0x130, win, dx, dz); }
-          int ic = 0;
-          for (DWORD m = RD(p + 0x170); ok && m && m != p + 0x170; m = RD(m)) {
-            if (++ic > 10000) { g_uhWhy = "uh7-ip-shape"; rc = -1; break; }
-            DWORD ip = RD(m + 8); if (!ip || !UhSeenAdd(is, ip)) continue;
-            ok &= UhRtPt(ip + 0x10, win, dx, dz);
-            if (RD(ip + 0x20) || RD(ip + 0x28)) ok &= UhRtPt(ip + 0x20, win, dx, dz);
-          }
-        }
-      }
-      if (!ok && rc >= 0) rc = -1;   // g_uhWhy set by UhPushF
-      if (rc >= 0 && oneWay && g_uhRtIn && g_uhRtOut) { g_uhWhy = "uh7-route-straddles"; rc = -1; }
-      g_uhRoutes++;
+      rc = UhRoute1(r, win, dx, dz, oneWay, cs, ps, is);
     }
+    if (rc >= 0) rc = GsHeldGate(win, dx, dz, oneWay, cs, ps, is);   // held routes and paths (G-612; no-op with its switches off)
   } __finally { if (g_lockLeave) g_lockLeave(R + 8); free(cs.p); free(ps.p); free(is.p); }
   return rc;
 }
@@ -520,7 +531,7 @@ static int UhLoose(const Win& win, float dx, float dz, int oneWay) {
   }
   ReleaseSRWLockShared(&g_uhFpLock);
   qsort(plan, np, 4, UhCmp);
-  AcquireSRWLockExclusive(&g_uhFpLock); g_uhFpPlan = plan; g_uhFpPlanN = np; ReleaseSRWLockExclusive(&g_uhFpLock);
+  AcquireSRWLockExclusive(&g_uhFpLock); g_uhFpPlan = plan; g_uhFpPlanN = np; GsLooseRecord(); ReleaseSRWLockExclusive(&g_uhFpLock);
   if (rc < 0) g_uh.n = n0;
   return rc;
 }
@@ -530,7 +541,7 @@ static void UhLooseEnd() { AcquireSRWLockExclusive(&g_uhFpLock); free(g_uhFpPlan
 static int UhApplyBody(int dir);
 static int UhApply(int dir) {
   if (!g_uh.on) return 0;
-  if (g_uh.routes && !UhRoutesSame()) { g_uhChanged++; g_uhWhy = "uh7-routes-changed"; Log("ERROR UH-7: a route was made or destroyed since the gate"); return -1; }
+  if (g_uh.routes && (!UhRoutesSame() || !GsHeldSame())) { g_uhChanged++; g_uhWhy = "uh7-routes-changed"; Log("ERROR UH-7: a route was made or destroyed since the gate"); return -1; }
   if (g_uh.loose) AcquireSRWLockShared(&g_uhFpLock);   // no footprint destructor runs while the values are written
   int rc = UhApplyBody(dir);
   if (g_uh.loose) ReleaseSRWLockShared(&g_uhFpLock);
@@ -538,6 +549,7 @@ static int UhApply(int dir) {
 }
 static int UhApplyBody(int dir) {
   if (g_uh.loose && g_uhFpDead) { g_uhChanged++; g_uhWhy = "uh8-fp-destroyed"; Log("ERROR UH-8: a planned footprint was freed since the gate"); return -1; }
+  if (g_uh.loose && !GsLooseSame()) { g_uhChanged++; g_uhWhy = "uh8-cache-moved"; Log("ERROR UH-8: a planned footprint cache changed shape since the gate (G-613)"); return -1; }
   for (int i = 0; i < g_uh.n; i++) {
     const UhVal& x = g_uh.v[i];
     if (RD(x.addr) != (dir ? x.v1 : x.v0)) { g_uhChanged++; g_uhWhy = "uh-changed"; Log("ERROR UH: %s value at 0x%08lX changed since the gate (0x%08lX, planned 0x%08lX)", kUhKind[x.kind], x.addr, RD(x.addr), dir ? x.v1 : x.v0); return -1; }
@@ -770,7 +782,9 @@ static int UhFxWalk(DWORD mgr, const Win* win, float dx, float dz, int restart, 
 static int UhFxApply(const Win& win, float dx, float dz, int dir, int oneWay) {
   if (!g_uhFx || g_uhFxDir[dir].on) return 0;
   auto& rec = g_uhFxDir[dir]; rec.dx = dx; rec.dz = dz; rec.on = 1;   // marked first: a walk that stops midway is undone too
+  const bool quiet = oneWay && GsFxQuiet(1);   // G-610: no Distribute stop message while its component restarts
   int n = UhFxWalk(g_uhFxMgr(), &win, dx, dz, oneWay, dir);
+  if (quiet) GsFxQuiet(0);
   qsort(rec.ve, rec.n, 4, UhFxCmp);
   if (n >= 0 && (g_verbose || dir == 0)) Log("UH-6 dir %d: effects shifted %d (particles %ld, ribbons %ld, restarted %ld, child sources left to their owner %ld, rounded %ld)", dir, n, g_uhFxParts, g_uhFxRibbon, g_uhFxRestart, g_uhFxChild, g_uhFxInexact);
   return n;
@@ -803,7 +817,9 @@ static const char* UhLeft(int i) {
   if (i == 1) return NULL;
   return NULL;
 }
+static void GsCounters(const char* when);   // rebase-gaps.inl
 static void UhCounters(const char* when) {
+  GsCounters(when);
   if (!g_uhTree && !g_uhLot && !g_uhFrame && !g_uhScene && !g_uhFx && !g_uhRoute && !g_uhLoose) return;
   if (g_uhRoute || g_uhLoose) Log("UH-7/8 counters at %s: routes %ld, route points %ld, loose footprints %ld (registry %d)", when, g_uhRoutes, g_uhRoutePts, g_uhLooseFps, g_uhFpN);
   if (g_uhFx) Log("UH-6 counters at %s: effects %ld, particles %ld, ribbons %ld, restarted %ld, child sources %ld, rounded %ld, left shifted by a sim-thread rollback %ld", when, g_uhFxVe, g_uhFxParts, g_uhFxRibbon, g_uhFxRestart, g_uhFxChild, g_uhFxInexact, g_uhFxBackSkipped);
@@ -873,5 +889,6 @@ static void UhBoot(const wchar_t* ini, bool (*readable)(DWORD, SIZE_T)) {
     if (!g_uhFpComplete) { Log("UH-8 off: footprint registry hooks %d %d %d (before the first world load: %d)", a, b, c, early ? 1 : 0); g_uhLoose = 0; }
   }
   g_fpLevels = EaFpLevels; g_lotW2L = EaLotW2L; g_lotL2W = EaLotL2W; g_plannerFlush = EaPlannerFlush;
+  GsBoot(ini, readable);   // gap sweep switches (rebase-gaps.inl)
   Log("UH: WorldLotTree=%d LotEntries=%d FrameBlock=%d SceneMaps=%d Effects=%d RoutePaths=%d LooseFootprints=%d, sites %d/%d (one-way slides stay refused while any other holder is unmapped)", g_uhTree, g_uhLot, g_uhFrame, g_uhScene, g_uhFx, g_uhRoute, g_uhLoose, ok, n);
 }

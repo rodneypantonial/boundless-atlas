@@ -98,7 +98,7 @@
 #include "atlas_icall.h"
 #include <malloc.h>
 
-#define RB_VERSION 12   // 12: window restore (10) on the review fixes (11): one window identity path (WindowSave / WindowCheck); 11: review fixes (sidecar v2 key / ticks / witness, -9 born page-in, r9-grid-not-square); 10: window restore at load (rebase-wr.inl, [Rebase] WindowRestore)
+#define RB_VERSION 12   // 12: window restore (10) and the gap sweep (G-610 / G-612 / G-613 / G-627) on the review fixes (11): one window identity path (WindowSave / WindowCheck); 11: review fixes (sidecar v2 key / ticks / witness, -9 born page-in, r9-grid-not-square); 10: window restore at load (rebase-wr.inl, [Rebase] WindowRestore)
 extern const int g_verRb = RB_VERSION;  // atlas.cpp start line
 typedef unsigned __int64 u64;
 typedef void* P;
@@ -606,6 +606,7 @@ static int PassAt(int dir, int step) { return dir == 0 ? step : PS_N - 1 - step;
 #include "rebase-tt.inl"
 #include "rebase-strip.inl"
 #include "rebase-uh.inl"
+#include "rebase-gaps.inl"
 
 // 0 = the routing lock world+0x918 was not taken by its deadline: nothing rotated; 2 = one-way: the seam scan found
 // references the flood or A* would decode into an empty chunk (nothing flooded, the rollback restores); 3 = out of memory
@@ -952,6 +953,7 @@ static void Chk(bool ok, const char* what) { g_checks++; if (!ok) { g_fails++; L
 #include "rebase-strip-grid-check.inl"
 #include "rebase-uh-check.inl"
 static void SelfCheckWr();   // rebase-wr-check.inl (included with rebase-wr.inl before Session)
+#include "rebase-gaps-check.inl"
 static double g_fakeT;
 static double FakeNow() { return g_fakeT += 0.01; }   // 0.01 ms per read
 static int g_fakeReinserts, g_fakeLotMoves, g_fakeLocks;
@@ -1233,6 +1235,7 @@ static bool SelfCheck() {
     SelfCheckR9Grid();
     SelfCheckUh();
     SelfCheckWr();
+    SelfCheckGs();
     g_seamTaken = c0; g_seamRestored = c1; g_seamDropped = c2; g_seamUndone = c3; }
 
   free(objItems); free(shItems); free(lItems); free(g_snap); g_snap = NULL; g_capSnap = 0;

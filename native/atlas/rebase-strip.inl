@@ -214,6 +214,7 @@ static void WrReenterUndo();
 #include "rebase-strip-move.inl"
 static bool R9GridLive() { return !g_r9GridTest || g_r9gTest; }   // the grid half runs (live, or the grid self-check)
 
+static const char* GsR9Gate(const R9State& s);   // rebase-gaps.inl: [Rebase] StripReaders (G-627)
 static int R9Gate(const Item* L, int nL, int dx, int dz, int oneWay) {
   g_r9.n = 0; g_r9.built = 0; g_r9Why = NULL;
   if (!g_stripBuild || !oneWay || !g_ttActive) return 0;
@@ -257,6 +258,7 @@ static int R9Gate(const Item* L, int nL, int dx, int dz, int oneWay) {
     s.c[i].res = g_r9GetRes(s.c[i].sx, s.c[i].sz); s.c[i].ores = g_r9GetRes(s.c[i].osx, s.c[i].osz);
     if (!s.c[i].res || !s.c[i].ores) { for (int k = 0; k <= i; k++) { g_r9Release(s.c[k].res); g_r9Release(s.c[k].ores); s.c[k].res = s.c[k].ores = 0; } R9_NO("r9-resource-load"); }
   }
+  { const char* gw = GsR9Gate(s); if (gw) { for (int k = 0; k < s.n; k++) { g_r9Release(s.c[k].res); g_r9Release(s.c[k].ores); s.c[k].res = s.c[k].ores = 0; } R9_NO(gw); } }   // G-627 (rebase-gaps.inl)
   g_r9Ready++;
   Log("R-9 plan: step (%d, %d), entered %d cells, sources %d/%d, lots in the leaving strip 0 (paged shells %d): ready", dx, dz, s.n, s.found, s.need, s.shells);
   return 1;
