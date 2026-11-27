@@ -338,6 +338,7 @@ namespace Atlas
         // lot refused; an ordinary lot is paged out through P1 (out + drop), so the native gate sees an empty paged shell
         // that leaves with the step. P1 holds one page: a second ordinary lot refuses. The native gate stays the authority
         // (any live lot with a corner in the strip refuses there).
+        static string sAuditKey;   // the last slide attempt the footprint audit line was written for
         static string LeavingLots(float[] b, int dx, int dz, bool page)
         {
             PagedLots.Scope scope = PagedLots.BuildScope();
@@ -348,13 +349,27 @@ namespace Atlas
             bool cells = RebaseNative.Window(9) != 0.0f;
             List<Sim> hhSims = cells ? HouseholdSims() : null;
             if (cells && hhSims == null) return "lot-in-leaving-strip: the Sim list threw (unknown scope)";
+            // pass 1: the leaving lots (every one, before any refusal, so the audit line lists them all)
+            List<Lot> leaving = new List<Lot>();
+            int cornerOnly = 0; string ex = "";
             foreach (Lot lot in LotManager.AllLots)
             {
                 if (lot == null || lot.IsWorldLot) continue;
                 Vector3 o, c; int[] box = null;
                 try { o = lot.Position; c = lot.GetCenterPosition(); if (cells) box = Footprint(lot); } catch (Exception) { return "lot-in-leaving-strip: a lot position threw (unknown scope)"; }
-                if (!Dropped(b, o, dx, dz) && !Dropped(b, c, dx, dz) && (box == null || !LotFootprint.Leaving(b, box, dx, dz))) continue;
+                bool point = Dropped(b, o, dx, dz) || Dropped(b, c, dx, dz);
+                if (!point && (box == null || !LotFootprint.Leaving(b, box, dx, dz))) continue;
+                if (!point) cornerOnly++;
                 if (box != null && LotFootprint.Cells(box, 256).Count > 1) straddle++;   // over a 256 m line: one unit in every cell it touches
+                if (box != null && leaving.Count < 3) ex += " 0x" + lot.LotId.ToString("X16") + " [" + box[0] + " " + box[1] + " " + box[2] + " " + box[3] + "]";
+                leaving.Add(lot);
+            }
+            // I-058-5 / I-058-6 audit, once per slide attempt (step and window epoch; a real slide asks twice): joined with the
+            // native "lot footprint native:" line by lot id (native int bounds inside this box; the same leaving count)
+            string key = dx + "," + dz + "," + RebaseNative.Window(6);
+            if (cells && key != sAuditKey) { sAuditKey = key; Say("lot footprint script: leaving " + leaving.Count + ", corner-only " + cornerOnly + ", over a 256 m line " + straddle + "; first 3:" + (ex.Length > 0 ? ex : " none")); }
+            foreach (Lot lot in leaving)
+            {
                 if (PagedLots.DroppedLot() == lot.LotId) { shells++; continue; }   // P1's page is out and the lot is empty
                 string hh = cells ? HouseholdLot(lot, hhSims) : null;
                 if (hh != null) return "lot-in-leaving-strip: lot 0x" + lot.LotId.ToString("X16") + " '" + SafeLot(lot) + "': " + hh;
@@ -441,7 +456,7 @@ namespace Atlas
         // ---- Rd: the script-held positions (P3: RebaseWalk, a bounded heap walk from the live objects and the statics) ----
 
         static List<Type> sStaticTypes;
-        internal static void ForgetTypes() { sStaticTypes = null; RebaseWalk.Forget(); if (sClock != null) { try { sClock.Dispose(); } catch (Exception) { } sClock = null; } }
+        internal static void ForgetTypes() { sStaticTypes = null; sAuditKey = null; RebaseWalk.Forget(); if (sClock != null) { try { sClock.Dispose(); } catch (Exception) { } sClock = null; } }
 
         // EA's microsecond StopWatch for the walk's slices (the game's System.dll has no Stopwatch); freed at Halt
         static StopWatch sClock;

@@ -94,6 +94,7 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include "atlas_mem.h"
 #include "atlas_icall.h"
 #include <malloc.h>
@@ -783,6 +784,43 @@ static void SnapReread(int holder) {
     }
 }
 
+// I-058-5 / I-058-6 (docs/058 §6): one line per one-way run with every lot whose footprint leaves, by the one-way window
+// test and (R-8 active) the R-9 cell test, and how many have integer bounds inside the whole-metre box of their float
+// corners +0x134..+0x150 (floor of the minimum, ceiling of the maximum: the box the script builds from lot.Corners). The
+// world lot is left out, as the script leaves it out. Returns the window count.
+static int LotAudit(const Item* L, int nL, const Win& w, int dx, int dz, DWORD worldLot, char* line, int cap) {
+  int nw = 0, nc = 0, nu = 0, in = 0, shown = 0, at = 0, wl = 0, miss = 0; char ex[480]; ex[0] = 0;
+  for (int i = 0; i < nL; i++) {
+    if (L[i].holder == H_LOT && L[i].p == worldLot) {   // listed? and would R-9's four-corner gate count it (open question)
+      wl = 1 + (g_ttActive && g_tt.cols > 0 && LotCornerAny(worldLot, [&](int x, int z) { return R9InLeaving(g_tt.cols, g_tt.rows, dx, dz, x, z); }));
+      continue;
+    }
+    if (L[i].holder != H_LOT) continue;
+    const DWORD l = L[i].p;
+    const bool lw = LotCornerAny(l, [&](int x, int z) { return In(w, (float)x, (float)z) && !In(w, (float)x + dx, (float)z + dz); });
+    const bool lc = g_ttActive && g_tt.cols > 0 && LotCornerAny(l, [&](int x, int z) { return R9InLeaving(g_tt.cols, g_tt.rows, dx, dz, x, z); });
+    nw += lw; nc += lc;
+    const float ox = RF(l + 0x190), oz = RF(l + 0x198);
+    miss += lw && !(In(w, ox, oz) && !In(w, ox + dx, oz + dz));   // G-661: the old origin-only test would have let it slide
+    if (!lw && !lc) continue;
+    nu++;
+    float fx0 = RF(l + 0x134), fx1 = fx0, fz0 = RF(l + 0x138), fz1 = fz0;
+    for (int c = 1; c < 4; c++) { const float x = RF(l + 0x134 + 8 * c), z = RF(l + 0x138 + 8 * c); fx0 = x < fx0 ? x : fx0; fx1 = x > fx1 ? x : fx1; fz0 = z < fz0 ? z : fz0; fz1 = z > fz1 ? z : fz1; }
+    const int bx0 = (int)floorf(fx0), bz0 = (int)floorf(fz0), bx1 = (int)ceilf(fx1), bz1 = (int)ceilf(fz1);
+    const int x0 = (int)RD(l + 0x154), z0 = (int)RD(l + 0x158), x1 = (int)RD(l + 0x15C), z1 = (int)RD(l + 0x160);
+    in += bx0 <= x0 && bz0 <= z0 && bx1 >= x1 && bz1 >= z1;
+    if (shown < 3 && at >= 0 && at < (int)sizeof ex) {
+      const int k = _snprintf(ex + at, sizeof ex - at, " 0x%016I64X int [%d %d %d %d] corner box [%d %d %d %d]", L[i].id, x0, z0, x1, z1, bx0, bz0, bx1, bz1);
+      at = k < 0 ? -1 : at + k; shown++;
+    }
+  }
+  ex[sizeof ex - 1] = 0;
+  _snprintf(line, cap, "lot footprint native: leaving %d (window), %d (R-9 cells%s), origin test misses %d, int bounds inside the corner box %d/%d; world lot %s; first 3:%s",
+            nw, nc, g_ttActive ? "" : ", R-8 off", miss, in, nu, wl == 2 ? "listed, in the R-9 strip" : wl ? "listed, not in the strip" : "not listed", shown ? ex : " none");
+  line[cap - 1] = 0;
+  return nw;
+}
+
 struct Pre { int exact, inexact, caught, outside, dropped; const Item* first; DWORD firstOff; float firstV; const Item* firstDrop; };
 static int g_preR9Own;   // G-621: R-9's gate is ready, so its teardown (0x6E84C0 / 0x686F50 / 0xC85F10) owns the leaving column's cells
 // round-trip proof before any write: shifted items come back bit-exact; unshifted ones are not caught by the way back
@@ -799,8 +837,9 @@ static void Precheck(const Item* it, int n, const Win& w, float dx, float dz, in
     // shell outside the window is read by nothing until its page-in, docs/022 §8.8.16]
     const bool shell = it[i].holder == H_LOT && g_stripBuild && g_ttActive && g_r9Shell && g_r9Shell(it[i].p);
     const bool r9 = g_preR9Own && it[i].holder == H_CELL;   // torn down and rebuilt by R-9, not dropped
-    // G-661: a lot is dropped when its origin or any footprint corner leaves (the lot is one unit: counted once)
-    const bool lotDrop = it[i].holder == H_LOT && LotCornerAny(it[i].p, [&](int x, int z) { return In(w, (float)x, (float)z) && !In(w, (float)x + dx, (float)z + dz); });
+    // G-661: a lot is dropped when its origin or any footprint corner leaves (the lot is one unit: counted once); the
+    // world lot (WM+0xB0, bounds over the whole world) keeps the origin test only
+    const bool lotDrop = it[i].holder == H_LOT && !(g_r.wm && it[i].p == RD(g_r.wm + 0xB0)) && LotCornerAny(it[i].p, [&](int x, int z) { return In(w, (float)x, (float)z) && !In(w, (float)x + dx, (float)z + dz); });
     if (g_r.oneWay && it[i].holder != H_CAM && !shell && !r9 && ((In(w, kx, kz) && !In(w, Sh(kx, dx), Sh(kz, dz))) || lotDrop)) { pr->dropped++; if (!pr->firstDrop) pr->firstDrop = &it[i]; }
     if (!In(w, kx, kz)) {
       pr->outside++;
@@ -1013,6 +1052,34 @@ static void SelfCheckLotFoot() {
   { ResetRun(); Pre pr; memset(&pr, 0, sizeof pr);   // a round trip has no dropped column
     *(int*)(l + 0x154) = 250; *(int*)(l + 0x15C) = 320; *(float*)(l + 0x190) = 300; *(float*)(l + 0x198) = 400; *(int*)(l + 0x158) = 390; *(int*)(l + 0x160) = 420;
     Precheck(&it, 1, w, -256.0f, 0.0f, -1, &pr); Chk(pr.dropped == 0, "G-661: round trip: no dropped-column test"); }
+  { // the world lot (WM+0xB0) keeps the origin test: its bounds span the world
+    BYTE* wm = Z(0x200); *(DWORD*)(wm + 0xB0) = it.p;
+    *(int*)(l + 0x154) = 0; *(int*)(l + 0x158) = 0; *(int*)(l + 0x15C) = 1024; *(int*)(l + 0x160) = 1024; *(float*)(l + 0x190) = 512; *(float*)(l + 0x198) = 512;
+    ResetRun(); g_r.oneWay = 1; g_r.wm = (DWORD)(DWORD_PTR)wm; Pre pr; memset(&pr, 0, sizeof pr); Precheck(&it, 1, w, -256.0f, 0.0f, -1, &pr);
+    const int asWorld = pr.dropped;
+    g_r.wm = 0; memset(&pr, 0, sizeof pr); Precheck(&it, 1, w, -256.0f, 0.0f, -1, &pr);
+    Chk(asWorld == 0 && pr.dropped == 1, "G-661: the world lot keeps the origin test; the same bounds on an ordinary lot drop");
+    _aligned_free(wm); }
+  { // I-058-5 / I-058-6 audit line: lot a leaves with int bounds inside its corner box, lot b leaves with bounds outside
+    // it, lot c stays, lot d is the world lot (left out)
+    BYTE* lb[4]; Item li[4]; memset(li, 0, sizeof li);
+    static const int kB[4][4] = { { 250, 390, 320, 420 }, { 250, 390, 320, 420 }, { 290, 390, 320, 420 }, { 0, 0, 1024, 1024 } };
+    static const float kF[4][4] = { { 250.5f, 390.0f, 319.5f, 419.2f }, { 252.0f, 390.0f, 318.0f, 420.0f }, { 290, 390, 320, 420 }, { 0, 0, 1024, 1024 } };
+    for (int q = 0; q < 4; q++) {
+      lb[q] = Z(0x400); li[q].p = (DWORD)(DWORD_PTR)lb[q]; li[q].id = 0xA0 + q; li[q].holder = H_LOT;
+      for (int c = 0; c < 4; c++) { RF(li[q].p + 0x134 + 8 * c) = c == 1 || c == 2 ? kF[q][2] : kF[q][0]; RF(li[q].p + 0x138 + 8 * c) = c >= 2 ? kF[q][3] : kF[q][1]; }
+      for (int j = 0; j < 4; j++) RD(li[q].p + 0x154 + 4 * j) = (DWORD)kB[q][j];
+      RF(li[q].p + 0x190) = q == 1 ? 250.0f : 300.0f; RF(li[q].p + 0x198) = 400.0f;   // a: origin stays (the G-661 miss), b: origin leaves
+    }
+    const int savedTt = g_ttActive; g_ttActive = 0; char ln[640];
+    const int nw = LotAudit(li, 4, w, -256, 0, li[3].p, ln, sizeof ln);
+    Chk(nw == 2 && strstr(ln, "leaving 2 (window), 0 (R-9 cells, R-8 off), origin test misses 1, int bounds inside the corner box 1/2; world lot listed, not in the strip")
+        && strstr(ln, "0x00000000000000A0 int [250 390 320 420] corner box [250 390 320 420]") && strstr(ln, "corner box [252 390 318 420]") && !strstr(ln, "0x00000000000000A2"),
+        "I-058-5: audit line counts the leaving lots, the int bounds inside the corner box (1/2) and shows the first examples");
+    Chk(LotAudit(li, 3, w, 0, -256, 0, ln, sizeof ln) == 0 && strstr(ln, "leaving 0 (window)") && strstr(ln, "world lot not listed; first 3: none"), "I-058-5: audit line with no leaving lot");
+    g_ttActive = savedTt;
+    for (int q = 0; q < 4; q++) _aligned_free(lb[q]);
+  }
   ResetRun(); _aligned_free(l); g_preR9Own = savedOwn; g_stripBuild = savedSb;
 }
 #define A(p) ((DWORD)(DWORD_PTR)(p))
@@ -2002,6 +2069,7 @@ static int Session(int dx, int dz, int oneWay) {
   }
   Log("precheck: exact %d, inexact %d, caught on the way back %d, outside the window %d, physics root %g m, outside the root after the step %d",
       pr.exact, pr.inexact, pr.caught, pr.outside, root, rootOut);
+  if (oneWay) { char ln[640]; LotAudit(r.items[PS_L], r.n[PS_L], win, dx, dz, RD(wm + 0xB0), ln, sizeof ln); Log("%s", ln); }   // I-058-5 / I-058-6
   // UH (rebase-uh.inl): world-lot tree, its polygons, lot entries; planned and proved here, before any write
   if (UhGate(rw, wm, R, win, (float)dx, (float)dz, oneWay, r.nDirs, r.items[PS_L], r.n[PS_L]) < 0) return -1;
   if (oneWay) {
