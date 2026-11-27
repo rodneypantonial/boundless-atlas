@@ -196,6 +196,8 @@ namespace Atlas
         {
             List<ulong> order = new List<ulong>();
             Dictionary<ulong, bool> born = new Dictionary<ulong, bool>();
+            // Born.Tick only plans with born on; asked here too, so no path calls a missing born internal call (icall-guard-check)
+            if (!AtlasNative.Has(AtlasNative.kBorn)) return order;
             int n = Native.BornCount();
             for (int i = 0; i < n; i++) born[Native.BornId(i)] = true;
             sHead = null;

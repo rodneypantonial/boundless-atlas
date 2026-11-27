@@ -34,6 +34,17 @@ if (!csFiles.some(f => /^\[assembly:\s*Tunable\]/m.test(readFileSync(join(src, f
   console.error('no [assembly: Tunable] in mods/atlas/src: the game would never tune AtlasMod or run Atlas.Instantiator');
   process.exit(1);
 }
+// a script-half call into an internal call its group may not have registered jumps to address 0 on its second call (EIP 0
+// crash 2026-11-27, Rebase.SlideRefusal at Probe=0): every call must ask Has(group) first (tools/icall-guard-check.ts)
+{
+  const { checkSources } = await import(pathToFileURL(join(ROOT, 'tools', 'icall-guard-check.ts')).href);
+  const bad = checkSources();
+  if (bad.length) {
+    for (const b of bad.slice(0, 10)) console.error(`unguarded internal call mods/atlas/src/${b.file}:${b.line}: ${b.call}: ${b.why}`);
+    console.error(`refusing to build: ${bad.length} unguarded internal call(s) (node tools/icall-guard-check.ts)`);
+    process.exit(1);
+  }
+}
 const h = createHash('sha256');
 for (const f of csFiles) h.update(f + '\n' + readFileSync(join(src, f), 'utf8').replace(/\r\n/g, '\n') + '\n');
 const PKG_ID = h.digest('hex').slice(0, 8);
