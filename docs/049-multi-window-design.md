@@ -16,7 +16,7 @@ three EA world files with `tools/world-stitch.ts loadWorld` (scratch script, not
 
 Tags: **[verified]** = read in this pass; **[verified NNN]** = verified in that doc, not re-read; **[measured]** =
 computed in this pass from game files; **[inferred]** = reasoned from verified facts, with the check that settles
-it; **[community]** = player or modder report. Claims V-049-n / I-049-n (§12); gaps G-560..G-576 (§13, docs/030).
+it; **[community]** = player or modder report. Claims V-049-n / I-049-n (§12); gaps G-560..G-578 (§13, docs/030). MW-0 static pass 2026-11-27: §2.2, §3.2, §3.4, §3.5, §6.1, §10-13.
 
 ## 0. Verdict
 
@@ -30,34 +30,35 @@ it; **[community]** = player or modder report. Claims V-049-n / I-049-n (§12); 
 - **Dependencies (all already on the roadmap, none new):** (1) the R-9 strip builder, since one-way slides are
   refused today (docs/022 §8.8.14 hard stop); (2) a thin 8192 m game load that passes (G-002; docs/014 crash
   `0xC2C1B5`) plus its floor measured; (3) the long-route leg driver (docs/046 LR-3/6/7).
-- **New hard-stop candidates, all static first** (§10): render isolation of non-camera slots (EA's far clip is
-  3000 m on every setting, so a camera in one slot can see the others; no EA per-region render mask exists),
-  **cross-slot leakage** (lots and objects of other slots exist in the EA world at meaningless distances, so any
-  world-wide script or native search can pick them), and the EA world-lot routing trees, which permute only at
-  2048 m depth today.
+- **The three new hard-stop candidates are cleared statically (MW-0, 2026-11-27, §10):** (3) render isolation:
+  every scene draw goes through two cull loops, so one rectangle test there (plus the same test in the sim-side
+  on-screen helper) hides other slots exactly, with no sim state touched (§3.4); (4) cross-slot leakage is real
+  but fixable: 9 world-wide list funnels take one `InSameSlot` predicate in six hook groups, with no household
+  exemption needed (§3.5); quotas and "exists in the world" tests need per-slot tables (G-578); (5) the world-lot
+  routing trees permute at any depth, so 256 m steps work (§6.1).
 - **Tiers** (§2), each from EA numbers: **none** (Sim inside a rabbit hole: faded, parked at the rabbit hole
   object's position, dynamic footprint off; a lot-sized pocket, not a window); **512 m** (household Sims staying
   on one lot: lot <= 64 m plus EA's visitor spawn reach of 30-200 m); **1024 m** (short trips: home -> nearest
   community lot p90 238-617 m in three EA worlds); **2048 m+** (the camera window: far-Sim live radius 300-450 m
   plus 175 m ring plus the 350 m zoom, and the all-trips p90 690-900 m). 512 m is enough **only** for on-lot
-  stays, and its edge costs a household Sim a grow-before-plan wait when a trip starts (§2.4): use it under
-  memory pressure, not as the default.
+  stays, and its edge costs a household Sim a grow-before-plan wait when a trip starts (§2.4). **Decided
+  (Rodney):** 512 only under memory pressure, 1024 normally; the wait is accepted then.
 - **Circle of 64 m squares: yes, for content only** (§4). It keeps 79-81% of a square's content (18.8-22.2% saved
   at 512-4096 m), has 29-30% fewer edge squares, and nothing in EA assumes square or contiguous lot sets (lot
   hash, lot scoring, autonomy and far-Sim reach are all per lot or radial). Terrain stays on 256 m cells and
   routing on 512 m tiles, the slot stays square. The hitch per step does not shrink (the atom is one lot, sliced
   by loader A), but small squares cut the per-step burst and the overshoot, and let loading follow a Sim's route
   corridor first.
-- **6th split** (§6.5): recommended **merge the two nearest locations when the merged window fits one tier
-  (<= 2048 m), else a world switch with EA's loading screen for the selected Sim's group (docs/022 switch
-  mode).** Refusing the trip with EA's route-fail is out: it fakes a failure for a household Sim. **Rodney's
-  decision.**
+- **6th split** (§6.5), **decided (Rodney 2026-11-27):** merge the two nearest locations when the merged window
+  fits in 2048 m, else a world switch with EA's loading screen for the selected Sim's group (docs/022 switch
+  mode). Refusing the trip with EA's route-fail is out: it fakes a failure for a household Sim.
 - **Memory** (§9): at the docs/039 content budget middle (~690 MB) five windows fit as 2048 + 4 x 1024 only at the
   low-to-middle end of the rates; at the high end the controller drops secondaries to 512. At the floor's high
   end (budget ~260 MB) one or two windows fit. The floor is the deciding number and it is unmeasured.
-- **Confidence: medium-low** for the whole; medium for the slot geometry and tiers (built on verified numbers),
-  low for render isolation and leakage (not yet read). **Packages** (§11): MW-0..MW-10, **41-71 h** plus 9-11
-  game jobs, after the dependencies.
+- **Confidence: medium** for the whole (was medium-low); medium for the slot geometry and tiers, medium-high for
+  render isolation and the tree step (verified sites, game check pending), medium for leakage (census verified,
+  quotas open). HS-MW-1 (the 8192 floor) and HS-MW-2 (R-9) remain the deciding stops. **Packages** (§11):
+  MW-1..MW-10, **46-75 h** plus 12-14 game jobs, after the dependencies; MW-10 alone 11-14 h and 3-4 jobs.
 
 ## 1. Facts this design rests on
 
@@ -118,7 +119,13 @@ object's position unless a subclass overrides it), given the in-rabbit-hole post
 switched off; the entry events fire and ambient sound starts only for a selectable Sim. So the Sim **stays a live
 object at a real position on the rabbit hole lot**, its interaction (work, school, class) keeps running on the sim
 thread with its motives and alarms, it is not in the routing obstacle set, and it does not route while inside.
-Physics while faded is not read (G-566).
+
+**Exit (MW-0, managed side verified, G-566 narrowed):** `ExitRabbitHoleAndRouteAway` -> `AnimateExitRabbitHole`
+picks a free or random exit slot (`GetExitSlot`), sets the Sim's position and facing to that door slot, fades it in,
+leaves the use list, pops the posture, turns the dynamic footprint back on, then `RouteOutside` with the route
+forced on the lot. So the exit needs only the rabbit hole's lot and its tile, as the pocket has. While inside,
+managed code changes only opacity and the dynamic footprint, no physics call; whether the faded Sim keeps a physics
+shape needs the native fade and physics component read (still open, small).
 
 Consequence: "zero size" is right for content (no surroundings, no NPCs, no render), but the Sim's position and
 its lot must exist in EA space. **Pocket = the rabbit hole's lot (lots are atoms, <= 64 m) plus the routing tile(s)
@@ -150,8 +157,10 @@ and no footprints; a lot is out of reach until fully loaded, docs/023 §3.3). So
 ~0.62 km², 21-46 lots at 34-75 per km²: 4-35 s at 1.3-5.3 lots per second) [inferred, fact 19]. That is a timing
 change for a controlled Sim. Mitigations: grow when an interaction with a far target is queued (before the route
 starts); keep secondaries at 1024 whenever memory allows and use 512 only under pressure; the counter
-`mwGrowWaitMs` with a household share. Whether a wait of seconds is acceptable is **Rodney's call** (G-568); the
-alternative is no 512 tier for locations with household Sims that are awake and not on a fixed schedule.
+`mwGrowWaitMs` with a household share.
+
+**Decided (Rodney 2026-11-27, G-568 closed):** the 512 m tier is used **only under memory pressure**; secondaries
+run at 1024 m normally. In the pressure case the trip-start grow wait is accepted.
 
 ## 3. Slot layout
 
@@ -191,11 +200,11 @@ Between the live content (and live waypoints) of two slots: **at least 256 m of 
 | Routing references | relative steps of up to 3-4 chunks (fact 4) | guard >= 5 chunks; met by 8 | verified layout |
 | Routing goal snapping | closest-waypoint band ~100-200 m (fact 5) | guard >= 200 m; met by 256 m; seam links restore only to a tile live **in the same slot** (a change to the P3 stash rule, which today restores when the target decodes live) | inferred |
 | A* | expands only along references; empty chunks stop it | none beyond the above | verified 037 / s3 99 |
-| Physics | shapes collide only when they overlap; long raycasts (camera collision, line of sight) could hit another slot | guard 256 m plus a raycast length check (G-565) | inferred |
-| Audio | listener at the camera; emitters in other slots | mute audio components outside the camera slot (G-564) | inferred |
-| Render, LOD | far clip 3000 m on every setting (fact 9): a camera at a slot edge sees content 256 m away | **render isolation** (§3.4); fog alone would need fog end < 256 m | verified clip, design inferred |
+| Physics | shapes collide only when they overlap; segment rays (`PhysicsWorld_RayCastSegment 0x686FD0`, s3 docs/33) have caller-set ends: routing's vertical ray (`0x686CC0`, only caller `0x6583E0`) is local; camera collision and UI picking reach them through vtables and can be as long as the 350 m zoom or the 3000 m clip | guard 256 m; clip camera and pick rays to the camera slot's rectangle at `0x686FD0` (G-565) | verified sites (s3 33), pick length inferred |
+| Audio | a new sound event is dropped beyond 200 m (squared limit `[0x1043644]` = 40000 at `0x944390`) from the lot renderer camera point (`0x96B820`); the camera eye can sit over the guard at 350 m zoom, so another slot's emitters can come inside 200 m | drop events and park positions of emitters outside the camera slot at the same compare (`0x9442D0`) and the emitter position pass `0x9436A0` (G-564) | verified limit and site, eye reach inferred |
+| Render, LOD | far clip 3000 m on every setting (fact 9): a camera at a slot edge sees content 256 m away | **render isolation** (§3.4): one cull hook in the two scene cull loops; fog alone would need fog end < 256 m | verified clip and cull funnel |
 | Lot scoring | every lot scored by camera distance (fact 12): lots of a neighbouring slot can take `Max Active Lots` from far lots of the camera slot | score lots outside the camera slot as unreachable (I-patch on the distance `0xC62D80`, G-570) | verified site s3 |
-| Spatial and world-wide queries | lots and objects of other slots exist in EA's lists with EA distances that mean nothing | **leakage census** (§3.5) | inferred, open |
+| Spatial and world-wide queries | lots and objects of other slots exist in EA's lists with EA distances that mean nothing; the native road search's footpath ring reaches 346 m | `InSameSlot` filter in six hook groups (§3.5) | verified census |
 | Camera | target clamp to world bounds inset 50 m (fact 11) | clamp to the camera slot's live rectangle instead (same site `0x978CA7`, G-571) | verified site |
 
 ### 3.3 Each window follows its own Sims
@@ -208,16 +217,60 @@ leaving its window moves that window when every household Sim of the location st
 otherwise the location splits (§6.2). H-2 holds as written for the case where no split is possible (6th split,
 §6.5).
 
-### 3.4 Render isolation
+### 3.4 Render isolation (MW-0 static read, 2026-11-27)
 
-Only the camera slot is drawn. Pieces [inferred; static read G-561]: lots outside the camera slot never active (the
-lot scoring patch above) and their imposters vetoed at the show path `0xAD9F80` (the veto docs/021 §9 names for the
-imposter pager); terrain cell scene models of other slots taken out of the renderer (registered through
-`0x6E84B0` -> `0x6E6480`, V-022-73: an unregister path is needed); object and Sim scene models of other slots culled
-by a slot test at the scene cull (site not located). The camera slot's horizon is its own stand-ins (docs/041),
-whose geometry runs kilometres past its edge, over other slots' areas, so those areas must not draw at all (G-575).
-Apex's bridge path-traces only submitted draws [inferred]; anything culled before submission is absent from its
-scene. Apex owns the renderer; a proposal with proof if a bridge-side mask is needed.
+Only the camera slot is drawn. The first draft listed four pieces (lot scoring, imposter veto, terrain cell
+unregister, a scene cull test). The static read shows that **one cull test covers all scene drawing**, so the
+other pieces stay only for memory and cost, not for isolation.
+
+**The scene cull has one funnel** [verified, capstone call scan + Ghidra decompile, Steam 1.67]:
+
+| Piece | Where | What it does | Tag |
+|---|---|---|---|
+| Scene add | `0x6E84B0` (62 call sites) -> `0x6E6480` | every scene model goes into the scene object vector `Scene+0x04..+0x08`; the callers include the lot renderer and imposter range `0xAD9B60`..`0xAE5000`, the road network `0xB7D7B0`, terrain cells (V-022-73) and the stilted foundations `0xC20D24` | verified call sites; kinds per caller inferred except terrain (verified 022) |
+| Cull entry | `0x6E6530` (9 callers) and `0x6E6570` (3 callers: the main view `0x6F1C9F`, `0x6F2306`, the render-to-texture filter `0x6DFA39`) | choose the quadtree loop `0x6E4F90` (one caller) or the linear loop `0x6E5880` (one caller); all 12 callers (main view, shadow, reflection and lighting passes, thumbnails) pass through these two loops | verified |
+| Node test | quadtree query `0x705CB0` -> box vs frustum `0x68BE30` at `0x705FA4` (6 planes, returns out / partial / in), node lists `0x7064E0` / `0x7065A0` | rejects whole quadtree cells | verified |
+| Object test | in both loops: the object's flag word `model+0x40`, its world bound sphere `model+0x70` (x, y, z, r), per-part spheres (`part+0x20`) against the 8-lane plane test `0x68D130` (6 frustum planes from `0x68D9E0`, 24 callers; lanes 7-8 are padding) and box tests `0x68C780` / `0x68CCF0` / `0x68D200` | the only place each object is accepted into a render bin | verified |
+| Layer mask | linear loop only: an object is skipped unless its `model+0x44` holds every bit of the query's required mask and one of its any-mask | a per-object render bit that EA already honours | verified in `0x6E5880`; the quadtree path was not seen testing it |
+
+So the frustum has no spare plane for a slot (6 planes; the two extra SIMD lanes are padding; a slot needs four),
+and EA has no region mask. **Cheapest exact hide: a cull hook, not flag flips.**
+
+- **Hook (recommended):** in both loops, right after the object pointer is loaded (quadtree loop `0x6E5134`..
+  `0x6E515A`, the linear loop's matching fetch), test the world bound sphere `model+0x70` against the camera
+  slot's live rectangle grown by the sphere radius; outside = continue the loop. Optional second site: the node
+  test call at `0x705FA4` rejects a quadtree cell wholly outside the rectangle, which removes the other slots'
+  objects before the per-object work, so the hook is a net gain for the camera slot [inferred cost: 2-3 ns per object
+  tested, at most ~0.1-0.4 ms per pass at 20-125 thousand objects on the linear path]. Main thread only, no sim
+  state, nothing to keep in step when objects are created, moved or paged: it follows positions by itself.
+  Because every pass goes through the same loops (which caller is shadow, reflection or lighting is inferred from
+  docs/48 names), other slots also cast no shadow and add no light into the camera slot.
+- **Flag flips (rejected):** EA's per-object hide (`World_ObjectSetHiddenFlags 0x78D360`, docs/028 §2) also has
+  footprint bits (sim state) and is read by script; lot visibility does not reach imposters (docs/028 C-028-3);
+  the `+0x44` layer bit is render-only but is not tested on the quadtree path and needs a write on every create,
+  move, slot change and page-in. Each is per object and leaks the moment one writer is missed.
+- **Sim-side "on screen" tests use the same plane test** and must get the same rectangle, or EA treats Sims of
+  other slots inside the 3000 m frustum as on screen: `0x68D130` is also called by the camera visibility helper
+  `0x980D50` (3 calls from `0x980E00`, which feeds the agent on-screen byte `agent+0xC8`, s3 docs/143),
+  `IC_World_IsObjectOnScreenImpl 0x78AAB0` (`0x78ABD3`) and `0xC7BF70` (`0xC7C545`) [verified callers]. One rect
+  test in `0x980D50` and the IC answers "off screen" for other slots, which is what the player sees. Household
+  rule: on screen or off screen are both vanilla states that depend only on the camera, so this is exact; it also
+  keeps the s3 far-Sim rule "never snap in inside the frustum" (docs/355) and s3's unseen reach honest, both of
+  which must call the slot-aware test.
+- **What stays per piece:** the lot scoring I-patch (G-570) and the imposter veto `0xAD9F80` are no longer needed
+  to hide anything; they keep lots of other slots from taking `Max Active Lots` and imposter memory. Terrain cells of
+  other slots stay registered (no unregister path needed); they are culled.
+- **Not covered by the scene cull** [inferred, open as G-577]: the visual effects system (particle effects; none of
+  the 62 scene-add callers lies in the effects range `0x8D0000`..`0x910000`), sky and ocean (global, harmless), and
+  the regional fog map (a fog marker in another slot blends by camera distance, docs/028 §2). Effects of other slots
+  (fires, smoke, auras) inside the 3000 m clip would still draw until the effects path gets the same test.
+- **Stand-ins (G-575, closed):** the camera slot's stand-ins (docs/041) overlap other slots' areas; with those areas
+  culled, only the stand-ins draw there. A stand-in's bound sphere overlaps the camera slot, so the hook keeps it.
+- **Scene quadtree box:** the insert clamps objects outside its box into the edge cells (docs/041 §1.1), so an 8192
+  m world needs `SceneQuadTree=8192,512,8` for the node reject to help; without it the hook is still exact, only
+  slower.
+- **Apex:** the bridge path-traces only submitted draws [inferred]; anything culled before submission is absent from
+  its scene. Apex owns the renderer; nothing bridge-side is needed for objects and terrain.
 
 ### 3.5 Cross-slot leakage
 
@@ -230,8 +283,59 @@ Sim in slot A must see only candidates of slot A, plus candidates of other slots
 (through the long-route tile graph cost, docs/046 LR-4), never their EA distance. Vanilla equality inside a window
 requires that out-of-window candidates do not change an in-window choice that vanilla would make; vanilla-sized
 towns fit one window, so the check is "no candidate from another slot when the vanilla world is one window".
-Static work: a census like s3 docs/141 (648 route callers through 47 funnels) over distance and nearest calls on
-world-wide lists, plus the native off-screen searches (G-562).
+
+**Census (MW-0, 2026-11-27; G-562 closed statically).** Built on s3 docs/356 (1,270 whole-world sites, 303 of them
+on gameplay paths), read in the script decompile of the local copy plus one native decompile (`0xC7BF70`). File and
+line refer to that decompile (local only). Leaks are real; the only existing guards are short distance constants
+and lot-scoped queries.
+
+| Family | Entry | List / filter | Leaks to another slot | Hook | Tag |
+|---|---|---|---|---|---|
+| Services, lot choice | `Service.FindAssignment` | all lots, `NeedsAssignment` | no (the pool Sim spawns at the target lot) | - | verified |
+| Services, spawn | `CreateSim` -> `GetNPCStartPosition` -> `GetPositionInRandomLot` -> native road search | 30 m, then 200 m ring | edge band only (native row) | H3 | verified |
+| Services, virtual home | `CreateSim` swaps the lot for the Sim's `VirtualLotHome` | none | **yes** | H2 (`FindSimForAssignment`) | verified |
+| Services, null lot | `GetPositionInRandomLot(null)` searches around (0, 0, 0) (an EA bug) | none | **yes** | H2 | verified |
+| Services, leaving | `FindLotForServiceNPCToDisappearInto` (4 callers) | random residential lot | **yes** | H2 | verified |
+| Native road search | IC `0x78B680` -> `0xC7BF70` | every street, no index; ring: street midpoint within sqrt(5) r, projected point within sqrt(3) r (constants `0xFB2F6C` = 4.0, `0xF98A58` = 2.0); off screen first; the `Road` option route-checks each candidate (`Route_PlanLocked`), footpath options do not | **footpath r = 200 m reaches 346 m, past the 256 m guard: yes**; `Road`: the route check fails across the guard (no leak, wasted plans) | H3: a post-filter in the `World.FindPlaceOnRoadOffScreen` wrapper (14 callers) | verified code, sort key inferred |
+| Cars, trucks | `CarNpcManager`, `TrafficManager` (100 m), food and ice-cream trucks (150 m) | `Road` option | no [inferred] | H3 | verified calls |
+| Visitors on foot | `SimDescription.Instantiate(lot)` -> `GetPositionInRandomLot` | 30 / 200 m ring | edge band | H3 | verified |
+| Who visits, parties | `NpcParty.GetCandidateHosts`, guest lists | relationships | identity only; the trip is a docs/046 route | - | verified |
+| Party venue | `Party.ChoosePartyLocation` | random off-lot venue | **yes** | H6 | verified |
+| Meta autonomy | `Autonomy.ScoreInteractionsForMetaAutonomy` over the public meta objects and the known lots (`Lot.PlayerNeighbors`) | none | **yes** | H4: skip other-slot items in `ScoreInteractionsForMetaObject` | verified |
+| Route-time score | `InteractionScorer.TimeToRoute` | straight EA distance / 100 | **yes** (a lot 300 m away in EA space scores as 3 h whatever its Atlas distance) | H4: Atlas time or exclude | verified |
+| Local autonomy | `FindClosestLotForLocalAutonomy` (20 m), reach 15 m | distance | no | - | verified |
+| Career, school place | `Career.FindClosestCareerLocation` (25 callers) | nearest from home | only via distance, when a slot lacks the place | H6 | verified |
+| Move-ins | `LotManager.SelectRandomLotForNPCMoveIn` (12 callers), `SelectRandomLot` | predicate only | yes (population bias) | H1 | verified |
+| Story progression | `StoryAction.SelectRandomHousehold` / `SelectRandomSimDescription` | households | identity only | - | inferred |
+| Real estate | `RealEstateManager.GetPurchaseableLots`, `PurchaseAdditionalHome` | all lots | yes, in UI lists | Atlas listing | inferred |
+| Farthest lot | `LotManager.GetFarthestLot` (22 callers: abduction, travel, boarding school, police drive-off) | maximises EA distance | **almost always another slot** | H1 | verified |
+| Nearest lot, by type | `GetNearestLot` (12), `FindLotOfType`, `FindAllLotsOfType`, `GetAllCommunityLots`, `GetCommercialLots`, `GetBaseCampLot`, `TeenHangout` | type only, random or first | **yes** | H1 | verified |
+| Radial lots | `LotManager.LotsWithinRadialRange` (mail 50 m, welcome wagon 150 m) | radius | no while the radius < 256 m | - | verified |
+| Situations, events | alien abduction and visits, meteor shower, UFO invasion, protest, wild horses, strays, paparazzi, `NPCAnimal.GetRandomLotToVisit` | all lots or object lists, random | **yes** | H1 plus about 8 inline sites (H6) | verified sites |
+| Phone | `Phone.Call.GetAppropriateCallers`, `GetAllValidCallees`, invites | relationships | identity only | - | verified |
+| Pools | service pool, role pools, `FakeMetaAutonomy.FindAssignment` | descriptions | no, except the virtual home | - | verified |
+| Singleton objects | `GetObjects<T>()` then first or random: city hall, police station, school, mausoleum, train station, hideout, `Occupation.TryCreateJobCreationSpec` | world form of Queries | **yes when slots hold duplicates** | H6, about 10 sites | verified |
+| Opportunities, jobs | `OpportunityManager.GetLotTarget`, `FindValidTargets`, `ScavengerOpportunity`, `Occupation.TryGetCandidateResidentialLots` | all lots | **yes, and they target household Sims directly** | H5, 4 methods | verified |
+| World lot | `GetWorldLot()` (37 hits in 25 files) and "same lot" tests | world-lot objects | **yes: one world lot spans every slot, so a lot filter does not separate slots** | slot test inside the world-lot forms | inferred |
+
+**Funnels:** 13 distinct lists; 9 need a filter (relationships, pools, descriptions and the radius-bounded ones are
+identity or short range). **Fix shape:** one predicate `InSameSlot(a, b)` over the Atlas slot table (at most five
+rectangles), applied in H1 LotManager (9 helper bodies, ~95 call sites), H2 Service (3 methods), H3 the road
+search wrapper (1 method, 14 callers), H4 meta autonomy (2 methods; they also run inside s3's autonomy shadow
+worker, docs/122, which must get the same patch), H5 opportunities and occupation (4 methods), H6 about 18 inline
+sites. A generic alternative (an ambient slot from `Simulator.CurrentTask` applied in the Queries world forms) is
+riskier: 82 object write sites would need an allow-list.
+
+**Household rule:** the filter is the vanilla-equal path for everyone, so it needs **no** household exemption: when
+the vanilla town lies inside one window, the candidate lists and the random draws are identical; unknown-scope Sims
+are treated the same.
+
+**Not fixable by a filter** (each its own item, G-578): world-wide quotas (hot spots and dead zones,
+`CalculateTotalDesiredNumSims`, the fake meta autonomy venue fill, pool caps) spread over every loaded slot and need
+per-slot scaling; "exists in the world" tests (dreams, venue-type existence, `TeenHangout`, base camp) answer for the
+loaded slots, not the Atlas world, and need an Atlas table; cross-window travel after an identity pick belongs to
+docs/046. **Guard:** the footpath ring reaches 346 m, so either H3 ships with the first multi-slot build or the guard
+grows to two cells (512 m), which would cost slot area (§3.1 table); H3 is the choice.
 
 ## 4. Window shape: a circle of 64 m squares (Rodney 2026-11-27)
 
@@ -335,9 +439,37 @@ within the slot's chunk rectangle (records unchanged; offset table and colour in
 lot portals, finished routes and steering paths, lot fields plus EA's lot-moved call `0xAB8CF0`, road elements, ponds,
 the managed typed walk with the rect test, the household task-stack veto (docs/022 §8.5) restricted to the slot's
 Sims, and the terrain tables rotated inside the slot's cell sub-grid (R-8 rotates the whole grid today). Not covered
-by a rect mask yet: the world-lot routing trees, which permute child pointers at the 2048 m depth (docs/022 §8.2),
-so a 256 m masked step needs the deeper levels (G-563); and R-7 / R-8 site H, which subtracts one global terrain
-shift: it becomes a per-cell lookup (R-7 already keeps a per-cell side table) [inferred].
+by a rect mask yet: R-7 / R-8 site H, which subtracts one global terrain shift: it becomes a per-cell lookup (R-7
+already keeps a per-cell side table) [inferred].
+
+**World-lot routing trees at 256 m (G-563, closed statically, MW-0).** Read: insert `0x6653A0` (recursive, three
+callers `0x66563E`, `0x66570A`, `0x665E72`), the bounds setter `0x6646F0` and the walk cursor `0x66A040` [verified].
+
+- The insert walks down by the cursor's depth (`+0x18 >> 28`). On an internal node it recurses into the four
+  children. On a leaf or empty child above the deepest level it asks the footprint (virtual `+0x38`) whether the
+  entry covers the whole cell: if not, the leaf is **split** (internal node made by `0x628B70` [inferred name],
+  old entries re-inserted into the children) and the insert goes on; if it does, the entry is stored there with a
+  full mask. At the deepest level (`levels - 1`) the sub-cell mask is computed (`0x662FF0`). An emptied internal
+  node is collapsed on the way back up. [verified control flow]
+- So **every partly covering entry sits in a leaf at the deepest level**; only entries that cover a whole cell can
+  sit higher. Nodes store no coordinate (docs/022 §8.7.8), so the docs/022 method P works at **any** depth whose
+  cell side divides the step: for 256 m with c = 1 it is d = levels - 9 (levels 14 for an 8192 m tree: d = 5).
+  A masked 256 m step rewrites, for every depth-d subtree inside the slot's rectangle, the child slot in its
+  depth d - 1 parent and the subtree root's parent link `+0x08`; parents missing on the destination side are made
+  with the split path's node maker, parents left empty are collapsed as EA's insert does. The root, its origin and
+  its side stay. Cost: at most (slot cells)^2 = 9 x 9 subtrees for a 2048 m slot, microseconds.
+- **Alignment:** a 256 m step moves each depth-d cell by exactly one index whatever the root origin, and live
+  content sits at least one guard (256 m) inside its slot, so a depth-d cell that crosses the slot edge holds only
+  guard (empty) [inferred from the guard rule]. No alignment of the slot grid to the tree is needed.
+- **The one case P cannot move:** a whole-cell entry stored above depth d (a footprint covering an aligned cell of
+  512 m or more). It would straddle the step. None is expected on the world lot (off-lot objects are trees, rocks
+  and street objects, all far below 512 m) [inferred]; the step counts entries above depth d once per slot
+  (`mwTreeHighEntries`) and, if any, re-inserts that footprint with EA's per-object re-make `0x8334A0` (the docs/022
+  fallback) instead of moving it.
+- **Correction to docs/022 §8.7.8 item 1:** `0x664CE0` is a reference release (clear the pointer, drop the refcount
+  byte `+0x07`, delete at zero), not the node constructor [verified body]. The node maker on the split path is the
+  call before it, `0x628B70` [inferred from the split sequence].
+- Per level: the world lot has one tree per floor level (docs/022 §8.2); each gets the same pass.
 
 ### 6.2 Split: a location becomes two
 
@@ -380,8 +512,10 @@ Options, applied when a 6th location would form or when the required tiers do no
 | (c) refuse the trip with EA's route-fail | a fake failure caused by us for a household Sim: breaks "never faked" | none | **out** |
 | (d) a 6th slot (geometry allows: 2048 + 5 x 512 = 126 cells) | exact | over Rodney's cap of 5 | not without Rodney |
 
-**Recommendation: (b), else (a). Rodney's decision** (G-573). The trigger is a household Sim's plan that would
-leave its window with no merge possible; the leg driver asks the policy before the first leg.
+**Decided (Rodney 2026-11-27, G-573 closed): (b), else (a)**: merge the two nearest locations when the merged
+window fits in 2048 m; otherwise a world switch with EA's loading screen for the selected Sim's group. The trigger
+is a household Sim's plan that would leave its window with no merge possible; the leg driver asks the policy
+before the first leg.
 
 ### 6.6 The camera jumps to another location
 
@@ -424,8 +558,10 @@ render row). If the new location's slot is too small for 2048, the packer moves 
   the 512 tier (a timing change, §2.4, Rodney's call); the 6th-split fallback (EA's travel freeze).
 - **`[Experimental] HouseholdToo`** changes nothing in this design: it lifts exemptions only on realistic-only
   sites, and windows are not one.
-- **Leakage** (§3.5) is the open risk to the proof: until the census is done, "vanilla inside the window" holds
-  only for decisions that do not read world-wide lists.
+- **Leakage** (§3.5): the census found the world-wide picks; with the `InSameSlot` filter in H1-H6 the candidate
+  lists equal vanilla when the vanilla town lies in one window, so the filter needs no household exemption. Until
+  MW-10 is built, "vanilla inside the window" holds only for decisions that do not read world-wide lists; the
+  quota and "exists in the world" items (G-578) stay open.
 
 ## 9. Memory per configuration [inferred; rates of fact 20; the 8192 floor is outside these numbers]
 
@@ -460,13 +596,15 @@ one camera window at 2048 plus pockets is the honest capacity. The floor (G-002,
 |---|---|---|---|---|---|
 | HS-MW-1 | 8192 m EA world: no thin load has passed (G-002, crash `0xC2C1B5`), floor +233-607 MB unmeasured | the whole design (Q needs an 8192 m world) | medium | docs/008 P0 thin load with `[MemDiag]`; filler terrain in [0, 4096) measured separately (G-560) | inferred |
 | HS-MW-2 | one-way slides refused until a strip builder exists | every resize, slide, cut | certain today | R-9 (in progress on `feature/rebase-terrain-slide-1127`) | verified 022 |
-| HS-MW-3 | render isolation: no per-region render mask in EA; far clip 3000 m | packing (without isolation the guard must exceed the fog end, and Q holds two windows at most) | medium | static read of the scene cull, terrain cell unregister, imposter veto (G-561) | verified clip, rest inferred |
-| HS-MW-4 | cross-slot leakage in world-wide searches | household vanilla equality | medium | census of distance / nearest calls on world-wide lists and native off-screen searches (G-562) | inferred |
-| HS-MW-5 | world-lot routing trees permute only at 2048 m depth | 256 m masked steps | low-medium | static read of the world-lot tree levels below 2048 m (G-563) | verified 022 row, depth inferred |
-| HS-MW-6 | grow-before-plan wait at the 512 tier | the 512 tier for awake household Sims | design rule | Rodney's call; measure page-in (docs/023 timers, G-034) | inferred |
-| - | audio of other slots | polish | low | mute outside the camera slot (G-564) | inferred |
-| - | long physics raycasts across slots | rare wrong hits | low | raycast length census (G-565) | inferred |
-| - | rabbit-hole Sim physics and exit placement | pocket size | low | read `ExitRabbitHole` placement and the faded Sim's physics (G-566) | verified entry |
+| HS-MW-3 | render isolation: no per-region render mask in EA; far clip 3000 m | packing | **cleared statically (MW-0)**: one cull hook in the two scene loops covers every scene draw, plus the same test in the sim-side on-screen helper; effects path left (G-577) | static done; game check in MW-6 (T-MW3) | verified funnel, cost inferred |
+| HS-MW-4 | cross-slot leakage in world-wide searches | household vanilla equality | **not a hard stop (MW-0)**: 9 funnels need one `InSameSlot` predicate in six hook groups (MW-10, 11-14 h); quotas and "exists in the world" tests need per-slot tables (G-578) | MW-10 build + 3-4 jobs | verified census |
+| HS-MW-5 | world-lot routing trees permute only at 2048 m depth | 256 m masked steps | **cleared statically (MW-0)**: partly covering entries sit only at the deepest level, so the pointer permute works at depth levels - 9; whole-cell entries above it are re-made | MW-2 round trip | verified insert |
+| HS-MW-6 | grow-before-plan wait at the 512 tier | the 512 tier for awake household Sims | **decided** (Rodney 2026-11-27): 512 only under memory pressure, wait accepted then | measure page-in (docs/023 timers, G-034) | decision |
+| - | audio of other slots | polish | low | slot test at the 200 m drop compare `0x944390` and the emitter pass (G-564, static closed) | verified site |
+| - | long physics raycasts across slots | rare wrong hits, picks of another slot | low | clip camera and pick rays at `0x686FD0` to the camera slot; vtable caller census open (G-565) | verified sites, length inferred |
+| - | rabbit-hole Sim physics and exit placement | pocket size | low | exit placement read (door slot, route forced on the lot: pocket is enough); faded physics shape still native-open (G-566) | verified managed |
+| - | effects, regional fog outside the scene cull | other slots' fires and smoke drawn | low-medium | effects draw path read (G-577) | inferred |
+| - | world-wide quotas, "exists in the world" tests | NPC density and dream checks skewed across slots | medium | per-slot scaling and an Atlas table (G-578) | verified census |
 | - | Apex memory numbers | controller accuracy | low | ask Apex (G-567) | - |
 | - | shrink never returns address space | controller model | known | stress run of grow / shrink cycles (G-572) | verified mechanism 039 |
 
@@ -477,18 +615,18 @@ realistic big-world judgments). All after HS-MW-1 and HS-MW-2 clear, except the 
 
 | Package | Work | Hours | Game jobs |
 |---|---|---|---|
-| MW-0 | static: leakage census (§3.5), render isolation sites (§3.4), world-lot tree depth, lot scoring and camera clamp I-patch shapes | 4-7 | 0 |
+| MW-0 | static: leakage census (§3.5), render isolation sites (§3.4), world-lot tree depth (§6.1), audio, rays, rabbit-hole exit. **Done 2026-11-27**; lot scoring and camera clamp shapes left to MW-6 | done | 0 |
 | MW-1 | slot packer on the 16 x 16 cell grid, guard rules, re-pack by moves; offline self-check (random splits and merges never overlap, never leave Q) | 3-5 | 0 |
 | MW-2 | masked slide: rect test in every pass, sub-grid rotation for terrain, chunks, G, paint; per-cell site H; self-check against the whole-world slide on a full-Q rect | 8-14 | 1 (round trip, hashes) |
 | MW-3 | location tracker (managed): household scope incl. pets, babies, toddlers, unknown = household; clustering; rabbit-hole and empty-home pockets; tier rules and dwell | 4-7 | 1 |
 | MW-4 | content pager per 64 m square: square map of lots and world-lot objects, disc union, hysteresis, corridor order, loader A budget | 5-8 | 1 |
 | MW-5 | budget controller: inputs, high-water model, sizing order, rate limits, fog and ring follow | 3-5 | 1 (grow / shrink stress) |
-| MW-6 | render isolation build (from MW-0): lot scoring, imposter veto, cell model unregister, scene cull, camera clamp per slot, camera cut | 5-9 | 2 |
+| MW-6 | render isolation build (from MW-0): cull hook in `0x6E4F90` / `0x6E5880` (+ optional node reject at `0x705FA4`), on-screen test in `0x980D50` and `0x78AAB0`, audio drop, ray clip, lot scoring, camera clamp per slot, camera cut; no cell unregister | 4-7 | 2 |
 | MW-7 | split cut and merge with routes and the leg driver; seam restore only within a slot | 5-9 | 2 |
 | MW-8 | sidecar `slots`, load rebuild, damaged-session rule | 2-4 | 1 |
 | MW-9 | 6th-split policy (after Rodney decides) and counters (`mwSplits`, `mwMerges`, `mwCutVetoed`, `mwGrowWaitMs`, `mw6thSwitch`) | 1-2 | 0 |
-| MW-10 | leakage fixes from MW-0 (size unknown until the census; 1 h is the floor) | 1+ | 0-1 |
-| **total** | | **41-71** (MW-10 open-ended) | **9-11** |
+| MW-10 | leakage fixes (§3.5): `InSameSlot` predicate and slot table 1 h, H1 1.5 h, H2 + H3 1 h, H4 1 h (+ shadow worker), H5 + H6 4.5 h, world-lot review 1.5 h, counters, self-check, docs 1.5 h; quotas and the Atlas table (G-578) not included | 11-14 | 3-4 |
+| **total** | | **46-75** after MW-0 (G-577 and G-578 not included) | **12-14** |
 
 Order: MW-0 now (static, no build); MW-1 offline; MW-2 after R-9; MW-3/4 in parallel; MW-5; MW-6 and MW-7; MW-8;
 MW-9 when decided. Tests: T-MW1 split and merge with two household groups, every household transform byte-equal to
@@ -510,19 +648,42 @@ T-MW5 save with three locations and reload, sidecar rebuild.
   home -> nearest community p90 238-617 m in Sunset Valley, Bridgeport, Isla Paradiso.
 - I-049-2 Any move by whole 256 m cells between rectangles inside [4096, 8192)^2 is exact in f32 (from fact 1).
 - I-049-3 A 256 m guard of empty chunks keeps routing references, snapping and A* from joining two slots.
-- I-049-4 Render isolation needs lot scoring, imposter, terrain cell and scene cull pieces; EA has no region mask.
+- I-049-4 (superseded by V-049-6) Render isolation needs lot scoring, imposter, terrain cell and scene cull pieces.
 - I-049-5 Content of a 64 m square circle is 78-81% of the square's; the peak hitch is set by the lot atom, not the
   square size.
 - I-049-6 The grow before a household plan at the 512 tier costs 4-35 s of waiting.
 - I-049-7 Five windows fit Q's 256 cells as 2048 + 4 x 1024 (181 cells), not as 2048 + 4 x 1536.
+- V-049-6 Every scene draw is accepted in one of two loops, `0x6E4F90` (quadtree) or `0x6E5880` (linear), reached
+  only from `0x6E6530` / `0x6E6570` (12 callers); scene models enter through `0x6E84B0` -> `0x6E6480` (62 call
+  sites); the frustum has 6 planes (`0x68D9E0`; `0x68D130` tests 8 SIMD lanes, 2 padding).
+- V-049-7 `0x68D130` is also called by the camera visibility helper `0x980D50`, `IC_World_IsObjectOnScreenImpl`
+  `0x78AAB0` and `0xC7BF70`.
+- V-049-8 The world-lot tree insert `0x6653A0` splits any partly covered leaf down to the deepest level; only
+  whole-cell entries stop higher. `0x664CE0` is a reference release.
+- V-049-9 Sound events are dropped beyond 200 m (`[0x1043644]` = 40000, squared, at `0x944390`).
+- V-049-10 The native road search `0xC7BF70` takes streets within sqrt(5) r (midpoint) and sqrt(3) r (projected
+  point); only the `Road` option route-checks candidates; footpath r = 200 m reaches 346 m.
+- V-049-11 `LotManager.GetFarthestLot` maximises EA distance; meta autonomy scores public and known lots with no
+  distance filter; `InteractionScorer.TimeToRoute` uses straight EA distance.
+- V-049-12 Rabbit-hole exit places the Sim at an exit slot of the door and routes out forced on the lot.
+- I-049-8 A rectangle test of `model+0x70` in the two loops hides other slots from every pass at 2-3 ns per object
+  tested; game check T-MW3.
+- I-049-9 A 256 m step of the world-lot trees by pointer permute at depth levels - 9 is exact when no whole-cell
+  entry sits above that depth (expected none on the world lot).
+- I-049-10 The `InSameSlot` filter gives vanilla-equal candidate lists when the vanilla town is in one window, so
+  it needs no household exemption.
 
 ## 13. Gaps (registered in docs/030)
 
-G-560..G-576: 8192 floor with filler terrain; render isolation sites; leakage census; world-lot tree depth; audio
+G-560..G-578: 8192 floor with filler terrain; render isolation sites; leakage census; world-lot tree depth; audio
 of other slots; long raycasts; rabbit-hole physics and exit; Apex memory numbers; 512 grow wait; world-lot objects
 per square; lot scoring I-patch; camera clamp per slot and cut; high-water shrink model; 6th-split decision; sidecar
 `slots` and fallback; stand-in horizon over other slots; tile clipping for guard fit (a 512 m tile entered only in
-part, the rest stashed as seam links, if snapped centres prove too coarse).
+part, the rest stashed as seam links, if snapped centres prove too coarse); effects and regional fog outside the
+scene cull (G-577); world-wide quotas and "exists in the world" tests (G-578).
+
+Closed by MW-0 (statically) or by Rodney on 2026-11-27: G-561, G-562, G-563, G-564, G-568 (decision), G-573
+(decision), G-575. Narrowed: G-565 (vtable ray callers), G-566 (native faded physics only).
 
 ## 14. Method
 
@@ -531,3 +692,9 @@ of the local game copy (never committed) for the rabbit hole enter path, the pos
 `GraphicsRules.sgr` lines for draw distance, fog, Sim and tree LOD; a scratch Node script over three EA world files
 (lot centres from the lot records, rotation applied) for lot distances; a scratch script for the circle and grid
 counts of §4.1. No disassembly was needed beyond what the cited docs verified; no game, CAW or REA session ran.
+
+MW-0 (2026-11-27): Ghidra headless decompiles (s3 `tools/ghidra/DecompileTo.java`, read-only project) and a
+capstone call scan of the Steam 1.67 `TS3W.exe` copy in `game-copy/` for the scene cull, the frustum helpers, the
+world-lot tree insert, the audio drop compare and the native road search; the script decompile for the leakage
+census, built on s3 docs/356's site list (one agent pass); EA 1.69 not checked. Nothing EA or decompiled is
+committed.
