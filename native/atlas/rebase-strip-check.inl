@@ -70,6 +70,9 @@ static void SelfCheckR9() {
   g_r9ShellLot = li.p;
   Chk(R9Gate(&li, 1, -256, 0, 1) == 1 && g_r9.shells == 1 && g_r9.lots == 0, "r9 gate: an empty paged shell in the leaving column leaves with the step (P1 drop / born paged)");
   R9Free(); g_r9ShellLot = 0;
+  RD(li.p + 0x154) = 200; RD(li.p + 0x15C) = 300;   // G-661: straddles the strip line x 256, one corner pair in column 0
+  Chk(R9Gate(&li, 1, -256, 0, 1) == -1 && !strcmp(g_r9Why, "r9-lot-in-leaving-strip") && g_r9.lots == 1, "r9 gate: a lot over the strip line counts once and refuses (shared footprint helper)");
+  RD(li.p + 0x154) = 256; Chk(R9Gate(&li, 1, -256, 0, 1) == 1 && g_r9.lots == 0, "r9 gate: a lot touching the strip line from the kept side stays"); R9Free();
   RD(li.p + 0x154) = 300; RD(li.p + 0x15C) = 340;
   g_r9ShapeOk = 0; Chk(R9Gate(&li, 1, -256, 0, 1) == -1 && !strcmp(g_r9Why, "r9-shape"), "r9 gate: an EA builder that does not match refuses"); g_r9ShapeOk = 1;
   g_r9SrcMax = 1024; Chk(R9Gate(&li, 1, -256, 0, 1) == -1 && !strcmp(g_r9Why, "r9-no-source") && g_r9.found == 0, "r9 gate: entered keys with no database refuse (sources 0/12)"); g_r9SrcMax = 2048;

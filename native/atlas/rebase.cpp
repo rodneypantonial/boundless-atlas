@@ -147,6 +147,7 @@ struct Item { DWORD p, a; u64 id; BYTE holder; DWORD ox, oz; };
 struct SlotRef { DWORD addr; BYTE axis, isInt; WORD off; };  // axis 0 = x, 1 = z; off = field offset for the log
 static int g_ttActive;      // R-8 (rebase-tt.inl): terrain tables move this run (TerrainSlide=1, whole-cell step)
 static int g_ttShift[2];    // metres the terrain tables stand shifted (site H subtracts it); 0 at world load
+static int g_lotCells;      // [Rebase] LotCells (docs/058 option C, lot-only): the script R-9 pre-page tests a lot by its footprint
 static int g_wrLoading;     // window restore (rebase-wr.inl): the load-time run is in progress (G is built after load, not moved)
 bool AtlasPaintPagerHolds(const void* blendMap);   // paintpager.cpp: the pager has entries of this map paged
 static int g_uhScene;       // UH-5 (rebase-uh.inl, [Rebase] SceneMaps): SceneModelArray models are left out of V
@@ -190,6 +191,14 @@ static int Slots(const Item& it, SlotRef* s) {
   return n;
 }
 static const int kMaxSlots = 16;
+// a lot's footprint test (docs/058 §4, G-661): f(x, z) on the four corners of its integer bounds +0x154..+0x160 (x1, z1
+// exclusive, so the last metre is x1 - 1). Shared by the R-9 strip gate (R9Gate) and the one-way dropped-column test
+// (Precheck); the strip and the dropped column are whole rows or columns, so a box reaches in iff one of its corners does,
+// as long as the corner tested lies inside the window (a box over the window edge needs all four)
+template <class F> static bool LotCornerAny(DWORD lot, F f) {
+  const int x0 = (int)RD(lot + 0x154), z0 = (int)RD(lot + 0x158), x1 = (int)RD(lot + 0x15C) - 1, z1 = (int)RD(lot + 0x160) - 1;
+  return f(x0, z0) || f(x1, z0) || f(x0, z1) || f(x1, z1);
+}
 // a key point coordinate: float, or whole metres (terrain cell)
 static float KeyF(const SlotRef& s) { return s.isInt ? (float)(int)RD(s.addr) : RF(s.addr); }
 static volatile LONG g_r7Shifted;
@@ -790,7 +799,9 @@ static void Precheck(const Item* it, int n, const Win& w, float dx, float dz, in
     // shell outside the window is read by nothing until its page-in, docs/022 §8.8.16]
     const bool shell = it[i].holder == H_LOT && g_stripBuild && g_ttActive && g_r9Shell && g_r9Shell(it[i].p);
     const bool r9 = g_preR9Own && it[i].holder == H_CELL;   // torn down and rebuilt by R-9, not dropped
-    if (g_r.oneWay && it[i].holder != H_CAM && !shell && !r9 && In(w, kx, kz) && !In(w, Sh(kx, dx), Sh(kz, dz))) { pr->dropped++; if (!pr->firstDrop) pr->firstDrop = &it[i]; }
+    // G-661: a lot is dropped when its origin or any footprint corner leaves (the lot is one unit: counted once)
+    const bool lotDrop = it[i].holder == H_LOT && LotCornerAny(it[i].p, [&](int x, int z) { return In(w, (float)x, (float)z) && !In(w, (float)x + dx, (float)z + dz); });
+    if (g_r.oneWay && it[i].holder != H_CAM && !shell && !r9 && ((In(w, kx, kz) && !In(w, Sh(kx, dx), Sh(kz, dz))) || lotDrop)) { pr->dropped++; if (!pr->firstDrop) pr->firstDrop = &it[i]; }
     if (!In(w, kx, kz)) {
       pr->outside++;
       if ((dx != 0.0f || dz != 0.0f) && !g_r.oneWay) if (In(back, kx, kz)) { pr->caught++; if (!pr->first) { pr->first = &it[i]; pr->firstOff = s[0].off; pr->firstV = kx; } }
@@ -972,6 +983,38 @@ static void FakeElemFix(DWORD e) {
 }
 static void FakeFlood(DWORD) { g_fakeFloods++; }
 static BYTE* Z(size_t n) { BYTE* p = (BYTE*)_aligned_malloc(n, 16); if (p) memset(p, 0, n); return p; }
+
+// G-661 (docs/058 §4): the one-way dropped-column test by the lot footprint (LotCornerAny, shared with R-9). Window
+// [0, 1024)^2. The same cases are in tools/selftest/lotseam/LotSeamTest.cs (script half, G-662).
+static void ResetRun();
+static void SelfCheckLotFoot() {
+  const int savedOwn = g_preR9Own, savedSb = g_stripBuild; g_preR9Own = 0; g_stripBuild = 0;
+  BYTE* l = Z(0x400); Item it; memset(&it, 0, sizeof it); it.p = (DWORD)(DWORD_PTR)l; it.id = 0x58; it.holder = H_LOT;
+  const Win w = { 0.0f, 1024.0f, 0.0f, 1024.0f };
+  struct Case { float ox, oz; int x0, z0, x1, z1, dx, dz, dropped; const char* what; };
+  static const Case k[] = {
+    { 300, 400, 250, 390, 320, 420, -256, 0, 1, "G-661: origin stays, two corners in the dropped column: dropped once (one unit, not per corner)" },
+    { 300, 400, 290, 390, 320, 420, -256, 0, 0, "G-661: footprint all in the staying cells: not dropped" },
+    { 300, 400, 250, 390, 256, 420, -256, 0, 1, "G-661: last metre x1 - 1 = 255 in the dropped column: dropped" },
+    { 300, 400, 256, 390, 320, 420, -256, 0, 0, "G-661: touching the line (x0 = 256) is not crossing it" },
+    { 290, 5, 200, -10, 300, 20, -256, 0, 1, "G-661: over the low z edge, only corner (x0, z1) leaves" },
+    { 290, 1015, 200, 1010, 300, 1040, -256, 0, 1, "G-661: over the high z edge, only corner (x0, z0) leaves" },
+    { 720, 5, 700, -10, 800, 20, 256, 0, 1, "G-661: over the low z edge, only corner (x1, z1) leaves" },
+    { 720, 1015, 700, 1010, 800, 1040, 256, 0, 1, "G-661: over the high z edge, only corner (x1, z0) leaves" },
+    { 400, 300, 390, 250, 420, 320, 0, -256, 1, "G-661: z step, a corner row in the dropped row: dropped" },
+  };
+  for (int c = 0; c < (int)(sizeof k / sizeof k[0]); c++) {
+    *(float*)(l + 0x190) = k[c].ox; *(float*)(l + 0x198) = k[c].oz;
+    *(int*)(l + 0x154) = k[c].x0; *(int*)(l + 0x158) = k[c].z0; *(int*)(l + 0x15C) = k[c].x1; *(int*)(l + 0x160) = k[c].z1;
+    ResetRun(); g_r.oneWay = 1; Pre pr; memset(&pr, 0, sizeof pr);
+    Precheck(&it, 1, w, (float)k[c].dx, (float)k[c].dz, -1, &pr);
+    Chk(pr.dropped == k[c].dropped && (!k[c].dropped || pr.firstDrop == &it), k[c].what);
+  }
+  { ResetRun(); Pre pr; memset(&pr, 0, sizeof pr);   // a round trip has no dropped column
+    *(int*)(l + 0x154) = 250; *(int*)(l + 0x15C) = 320; *(float*)(l + 0x190) = 300; *(float*)(l + 0x198) = 400; *(int*)(l + 0x158) = 390; *(int*)(l + 0x160) = 420;
+    Precheck(&it, 1, w, -256.0f, 0.0f, -1, &pr); Chk(pr.dropped == 0, "G-661: round trip: no dropped-column test"); }
+  ResetRun(); _aligned_free(l); g_preR9Own = savedOwn; g_stripBuild = savedSb;
+}
 #define A(p) ((DWORD)(DWORD_PTR)(p))
 
 static bool FakeIsTs3n(DWORD a) { return a >= 0x10000000 && a < 0x10100000; }
@@ -1236,6 +1279,7 @@ static bool SelfCheck() {
     SelfCheckUh();
     SelfCheckWr();
     SelfCheckGs();
+    SelfCheckLotFoot();
     g_seamTaken = c0; g_seamRestored = c1; g_seamDropped = c2; g_seamUndone = c3; }
 
   free(objItems); free(shItems); free(lItems); free(g_snap); g_snap = NULL; g_capSnap = 0;
@@ -2214,6 +2258,7 @@ static float __cdecl IcWindow(int i) {
   if (i == 6) return (float)g_epoch;
   if (i == 7) return (float)g_nSeam;
   if (i == 8) return g_stripBuild && g_terrainSlide ? 1.0f : 0.0f;   // R-9: the script half classifies leaving-strip lots
+  if (i == 9) return g_lotCells ? 1.0f : 0.0f;   // [Rebase] LotCells (docs/058 option C): the script half tests lot footprints
   if (!wm || !rw || i < 0 || i > 3) return 0.0f;
   int w = (int)RD(rw + 0x54), h = (int)RD(rw + 0x58);
   float ox = RF(wm + 0xB4), oz = RF(wm + 0xB8);
@@ -2258,6 +2303,7 @@ static DWORD WINAPI Boot(LPVOID) {
   g_cellKeys = (int)GetPrivateProfileIntW(L"Rebase", L"CellKeys", 0, ini) == 1;
   g_terrainSlide = (int)GetPrivateProfileIntW(L"Rebase", L"TerrainSlide", 0, ini) == 1;
   g_stripBuild = (int)GetPrivateProfileIntW(L"Rebase", L"StripBuild", 0, ini) == 1;
+  g_lotCells = (int)GetPrivateProfileIntW(L"Rebase", L"LotCells", 0, ini) == 1;
   GetPrivateProfileStringW(L"Rebase", L"StripPack", L"", g_r9Pack, MAX_PATH, ini);
   R9PackPath();   // a bare set name: the pack under the user's game folder (rebase-strip.inl)
   g_r9Proven = (int)GetPrivateProfileIntW(L"Rebase", L"StripProve", 0, ini) == 1;   // test only (the live comparison job)
@@ -2295,6 +2341,7 @@ static DWORD WINAPI Boot(LPVOID) {
         g_gridKeys && !g_gridShape ? ", off: shape" : "", r7, kR7N, g_cellKeys, g_inferred);
     if (g_terrainSlide && (!g_cellKeys || !g_gridKeys || !g_gridShape)) { Log("R-8 off: TerrainSlide=1 needs CellKeys=1 and GridKeys=1 (G shape %s); terrain tables not moved", g_gridShape ? "ok" : "bad"); g_terrainSlide = 0; }
     g_r7Sites = kR7N + (g_terrainSlide ? 1 : 0);   // R-8: site H joins the R-7 install (all eight or none)
+    Log("LotCells=%d (docs/058: script R-9 pre-page by the lot footprint; the one-way test always tests it)", g_lotCells);
     Log("R-8: TerrainSlide=%d (terrain tables move on whole-cell steps; one-way slides stay refused: entered strip)", g_terrainSlide);
     R9Start();
     R7Install();

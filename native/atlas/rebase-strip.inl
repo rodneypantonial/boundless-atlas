@@ -229,9 +229,8 @@ static int R9Gate(const Item* L, int nL, int dx, int dz, int oneWay) {
   if (R9Plan(s.cols, s.rows, dx, dz, g_ttShift) < 0) R9_NO("r9-strip-too-large");
   for (int i = 0; i < nL; i++) {
     if (L[i].holder != H_LOT) continue;
-    const DWORD l = L[i].p; const int x0 = (int)RD(l + 0x154), z0 = (int)RD(l + 0x158), x1 = (int)RD(l + 0x15C), z1 = (int)RD(l + 0x160);
-    if (R9InLeaving(s.cols, s.rows, dx, dz, x0, z0) || R9InLeaving(s.cols, s.rows, dx, dz, x1 - 1, z0) ||
-        R9InLeaving(s.cols, s.rows, dx, dz, x0, z1 - 1) || R9InLeaving(s.cols, s.rows, dx, dz, x1 - 1, z1 - 1)) {
+    const DWORD l = L[i].p;
+    if (LotCornerAny(l, [&](int x, int z) { return R9InLeaving(s.cols, s.rows, dx, dz, x, z); })) {   // the one-way test's helper (G-661)
       // an empty shell the pager made (P1 drop, born paged) leaves with the step; a live lot of any scope refuses (the
       // script half pages out ordinary lots first and refuses household, active, near, selected and unknown-scope ones)
       if (g_r9Shell && g_r9Shell(l)) s.shells++; else s.lots++;

@@ -332,7 +332,8 @@ namespace Atlas
             return RebaseNative.Window(8) != 0.0f ? LeavingLots(b, dx, dz, page) : null;
         }
 
-        // R-9 (docs/022 §8.8.16): lots in the leaving strip (origin or centre in the dropped column). P1's Refusal keeps
+        // R-9 (docs/022 §8.8.16): lots in the leaving strip (origin or centre in the dropped column; with [Rebase] LotCells=1
+        // also any corner of the footprint, docs/058 G-662). P1's Refusal keeps
         // every household, active, home, property, Sim-held, near (household Sim or camera within FarM) and unknown-scope
         // lot refused; an ordinary lot is paged out through P1 (out + drop), so the native gate sees an empty paged shell
         // that leaves with the step. P1 holds one page: a second ordinary lot refuses. The native gate stays the authority
@@ -341,19 +342,27 @@ namespace Atlas
         {
             PagedLots.Scope scope = PagedLots.BuildScope();
             List<Lot> pageable = new List<Lot>();
-            int shells = 0;
+            int shells = 0, straddle = 0;
+            // [Rebase] LotCells=1 (docs/058 option C lot-only, G-662): the lot leaves when any corner of its footprint does, as
+            // the native gate tests it; 0 keeps the origin-or-centre test (the native gate then refuses a corner-only lot)
+            bool cells = RebaseNative.Window(9) != 0.0f;
+            List<Sim> hhSims = cells ? HouseholdSims() : null;
+            if (cells && hhSims == null) return "lot-in-leaving-strip: the Sim list threw (unknown scope)";
             foreach (Lot lot in LotManager.AllLots)
             {
                 if (lot == null || lot.IsWorldLot) continue;
-                Vector3 o, c;
-                try { o = lot.Position; c = lot.GetCenterPosition(); } catch (Exception) { return "lot-in-leaving-strip: a lot position threw (unknown scope)"; }
-                if (!Dropped(b, o, dx, dz) && !Dropped(b, c, dx, dz)) continue;
+                Vector3 o, c; int[] box = null;
+                try { o = lot.Position; c = lot.GetCenterPosition(); if (cells) box = Footprint(lot); } catch (Exception) { return "lot-in-leaving-strip: a lot position threw (unknown scope)"; }
+                if (!Dropped(b, o, dx, dz) && !Dropped(b, c, dx, dz) && (box == null || !LotFootprint.Leaving(b, box, dx, dz))) continue;
+                if (box != null && LotFootprint.Cells(box, 256).Count > 1) straddle++;   // over a 256 m line: one unit in every cell it touches
                 if (PagedLots.DroppedLot() == lot.LotId) { shells++; continue; }   // P1's page is out and the lot is empty
+                string hh = cells ? HouseholdLot(lot, hhSims) : null;
+                if (hh != null) return "lot-in-leaving-strip: lot 0x" + lot.LotId.ToString("X16") + " '" + SafeLot(lot) + "': " + hh;
                 string why = PagedLots.Refusal(lot, scope);
                 if (why != null) return "lot-in-leaving-strip: lot 0x" + lot.LotId.ToString("X16") + " '" + SafeLot(lot) + "': " + why;
                 pageable.Add(lot);
             }
-            Say("hub: R-9 leaving strip: ordinary lots " + pageable.Count + ", paged shells " + shells + (page ? "" : " (classified only)"));
+            Say("hub: R-9 leaving strip: ordinary lots " + pageable.Count + ", paged shells " + shells + (cells ? ", over a 256 m line " + straddle + " (LotCells=1)" : "") + (page ? "" : " (classified only)"));
             if (pageable.Count == 0 || !page) return null;
             if (pageable.Count > 1) return "leaving-strip-lots-over-pager: " + pageable.Count + " ordinary lots, P1 holds one page";
             ulong id = pageable[0].LotId;
@@ -364,6 +373,44 @@ namespace Atlas
             Say("hub: R-9 leaving strip: lot 0x" + id.ToString("X16") + " paged out (P1 out + drop); a later refusal leaves it paged out ('p1 in' brings it back)");
             return null;
         }
+        // the lot's integer footprint box from its four corners (LotFootprint.IntBox); throws when the corners are missing
+        static int[] Footprint(Lot lot)
+        {
+            Corners k = lot.Corners;
+            if (k == null) throw new InvalidOperationException("no corners");
+            float[] xs = new float[4], zs = new float[4];
+            for (int i = 0; i < 4; i++) { Vector3 p = k[i]; xs[i] = p.x; zs[i] = p.z; }
+            return LotFootprint.IntBox(xs, zs);
+        }
+
+        // every Sim Scope.HouseholdExempt names (household, selected, unknown scope); null when the list throws
+        static List<Sim> HouseholdSims()
+        {
+            try
+            {
+                List<Sim> l = new List<Sim>();
+                foreach (Sim s in Sims3.Gameplay.Queries.GetObjects<Sim>()) if (s != null && HouseholdScope(s)) l.Add(s);   // the selected Sim included
+                return l;
+            }
+            catch (Exception) { return null; }
+        }
+
+        // LotCells: a lot a household-scope Sim stands on or lives on is never paged while controlled (household rule,
+        // before P1's Refusal, which also refuses it); any doubt refuses
+        static string HouseholdLot(Lot lot, List<Sim> hh)
+        {
+            foreach (Sim s in hh)
+            {
+                try
+                {
+                    if (s.LotCurrent == lot) return "household-scope Sim " + SafeName(s) + " on the lot";
+                    if (s.LotHome == lot) return "home lot of household-scope Sim " + SafeName(s);
+                }
+                catch (Exception) { return "household-scope Sim check threw (unknown scope)"; }
+            }
+            return null;
+        }
+
         static string SafeLot(Lot l) { try { return l.Name; } catch (Exception) { return "?"; } }
 
         static string SafeName(Sim s) { try { return s.FullName; } catch (Exception) { return "?"; } }
