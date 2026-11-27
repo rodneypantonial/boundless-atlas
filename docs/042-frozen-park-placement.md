@@ -167,15 +167,15 @@ call sites.
 
 | Id | Claim | Tag | Check |
 |---|---|---|---|
-| C-042-1 | `HiddenFlags.Model` hides a Sim and `FadeIn` is the only script path that clears it | API [verified]; picture [inferred] | queue: screenshot step and `rehide 0` |
-| C-042-2 | A parked Sim runs nothing of its own: low-LOD skip, queue closed, pump held | [inferred] | queue: `guard hits pump`, `insert`, `lod`; check PASS |
-| C-042-3 | Park and unpark leave every value they touch as it was | [offline] rules; [inferred] in game, **unproven** (§14: no longer a reason to touch household Sims) | queue: check PASS with the park items, diffs 0 |
-| C-042-4 | The four swaps go in at tuning time (not compiled yet, not inlined) | [inferred] | queue: `hooks 4/4`, no `hook-refused` |
-| C-042-5 | The game clock after a load equals the clock written at the save | [inferred] | queue: `atlas:place load ... status=ok` on the reload job |
-| C-042-6 | NPC autonomy does not target a Sim whose pie menu is off | [inferred] | queue: `insert` count and the partner's actions |
-| C-042-7 | A social aimed at a parked Sim ends when its partner insert is refused, and the NPC's queue drains | [inferred] | queue: inserts job, `probeNpcQueue` 0 within 120 sim-minutes |
-| C-042-8 | The Sim does not run between the save's Pre and Post, so the re-park needs no safe point | [inferred], **unproven** (§14) | queue: save job `parked again 1/1` |
-| C-042-9 | After the forced restore of a travel save no park value reaches the `.sims3`, or the damage is named and repaired at the next load | [offline] codes, file fields, repair direction; [inferred] in game | needs a travel job (none yet: the queue has no EA travel step); `travel-damage` is forbidden in every job |
+| C-042-1 | `HiddenFlags.Model` hides a Sim and `FadeIn` is the only script path that clears it | API [verified]; picture [inferred] | queue: screenshot step and `rehide 0`; **suspended 2026-11-27**: FZ-1 and the park stood down, §15; untestable until a non-household FZ-1 exists |
+| C-042-2 | A parked Sim runs nothing of its own: low-LOD skip, queue closed, pump held | [inferred] | queue: `guard hits pump`, `insert`, `lod`; check PASS; **suspended 2026-11-27**: FZ-1 and the park stood down, §15; untestable until a non-household FZ-1 exists |
+| C-042-3 | Park and unpark leave every value they touch as it was | [offline] rules; [inferred] in game, **unproven** (§14: no longer a reason to touch household Sims) | queue: check PASS with the park items, diffs 0; **suspended 2026-11-27**: FZ-1 and the park stood down, §15; untestable until a non-household FZ-1 exists |
+| C-042-4 | The four swaps go in at tuning time (not compiled yet, not inlined) | [inferred] | queue: `hooks 4/4`, no `hook-refused`; **suspended 2026-11-27**: FZ-1 and the park stood down, §15; untestable until a non-household FZ-1 exists |
+| C-042-5 | The game clock after a load equals the clock written at the save | [inferred] | queue: `atlas:place load ... status=ok` on the reload job; **suspended 2026-11-27**: FZ-1 and the park stood down, §15; untestable until a non-household FZ-1 exists |
+| C-042-6 | NPC autonomy does not target a Sim whose pie menu is off | [inferred] | queue: `insert` count and the partner's actions; **suspended 2026-11-27**: FZ-1 and the park stood down, §15; untestable until a non-household FZ-1 exists |
+| C-042-7 | A social aimed at a parked Sim ends when its partner insert is refused, and the NPC's queue drains | [inferred] | queue: inserts job, `probeNpcQueue` 0 within 120 sim-minutes; **suspended 2026-11-27**: FZ-1 and the park stood down, §15; untestable until a non-household FZ-1 exists |
+| C-042-8 | The Sim does not run between the save's Pre and Post, so the re-park needs no safe point | [inferred], **unproven** (§14) | queue: save job `parked again 1/1`; **suspended 2026-11-27**: FZ-1 and the park stood down, §15; untestable until a non-household FZ-1 exists |
+| C-042-9 | After the forced restore of a travel save no park value reaches the `.sims3`, or the damage is named and repaired at the next load | [offline] codes, file fields, repair direction; [inferred] in game | needs a travel job (none yet: the queue has no EA travel step); `travel-damage` is forbidden in every job; **suspended 2026-11-27**: FZ-1 and the park stood down, §15; untestable until a non-household FZ-1 exists |
 
 ## 11. Open
 
@@ -235,10 +235,43 @@ damage further without a repair). No game run yet; the queue has no EA travel st
   predicate `Scope.HouseholdExempt` (`mods/atlas/src/AtlasNative.cs`) names: active household, selectable, selected, no
   description, no household, no active household, a Sim object that is not the description's, any throw. The minute
   tick releases a parked Sim that became household scope. The machinery (hide, queue refusal, decay, autonomy, aging,
-  save bracket, placement) stays for Sims the player does not control. FZ-1 itself holds only active-household Sims
-  (`Freeze.cs` `not-active-household`), so the park has no Sim to act on until a non-household hold exists [inferred
-  from the code]. Self-check: park 65/65 (all 256 refusal combinations).
+  save bracket, placement) stays for Sims the player does not control. FZ-1 is stood down with it (§15). Self-check:
+  park 65/65 (all 256 refusal combinations).
 - **F7, travel saves (docs/030 G-634).** A trip now runs every save gate as kind `travel-start` inside EA's
   `TravelUtil.FinalBoardingCall`; the park gate counts it as refusable (damage pending, a park that cannot be undone),
   so a trip is refused where its travel save could not be (SaveBracket header). C-042-9's forced restore stays for
   return trips, which are not gated.
+
+## 15. FZ-1 stood down; what a non-household FZ-1 needs (2026-11-27, G-633)
+
+Decision (coordinator, 2026-11-27): a household Sim is never frozen or held. It never counts as unseen, even off screen,
+and [Experimental] HouseholdToo cannot lift a freeze. Multi-window gives every household location its own live window
+(cap 8), so the left-behind design of FZ-1 (docs/022 §6.3, §11) has no target.
+
+Built (`Freeze.cs` `0.2.2-fz3`, park `0.3.1-pk4`): `Freeze.Hold` refuses every Sim `Scope.HouseholdExempt` names
+(refusal `household`), the same set the park refuses. `[Regions] FreezeLeftBehind=1` stands down: one
+`atlas:freeze stood-down` line with the reason (`Freeze.kStandDown`), no swap, every hold refused `off`, and
+the frozen park stays off with it, because `Park.Boot` runs only with FZ-1 on. Default stays 0. The placement file
+(`Placement=1`) re-holds nothing.
+
+Why not retarget now: FZ-1 is built around the active household. Its H2 description-list sites and hooks
+(`GetActorsOfType`, `GetGuestFromActiveHousehold`, `HasTeensInActiveHousehold`, `OnPushDatesToActiveHousehold`,
+the firefighter check), its alarm, field and pair census (§11.3 H1-H5) and its travel facts were all read for a
+household home copy. None of that was read for NPCs. So switching the scope test alone would hold NPCs with unreviewed
+side effects. What a non-household FZ-1 (far NPCs outside every live window) needs:
+
+1. Caller and target set: far NPCs outside every live window of multi-window, picked by the sims3-modernization far-Sim
+   machine (docs/046 §2.3, G-500), the same set the park uses. No household, selectable, selected or unknown-scope Sim.
+2. A census of what moves an NPC without its own update: story progression (EA's, and NRaas StoryProgression, which is a
+   stand-down today), situations and services (`GoToVirtualHome`, carpools, service timers), NPC household moves and
+   merges, and townie culling. Each one is either hooked or releases the hold first.
+3. The alarm, field and pair census of §11.3 redone for NPC object graphs. The current lists were read for household
+   members.
+4. Release rule R checked against far-model time: does a far NPC catch up by rule R, or by the far model's computed
+   state?
+5. Save and load: no mod data in `.sims3` (sidecar only), the placement key per save (already `PlaceKey`), and a load
+   cleanup of anything the hold left behind.
+6. The FZ-1 offline check extended to NPC object graphs, then one queue that holds and releases one far NPC and reports
+   zero diffs.
+
+Then `kStandDown` goes to null and C-042-1..9 are retested on non-household Sims.

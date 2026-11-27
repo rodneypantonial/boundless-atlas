@@ -77,7 +77,7 @@ namespace Atlas
 
     public static class Park
     {
-        public const string kVersion = "0.3.0-pk3";
+        public const string kVersion = "0.3.1-pk4";   // pk4: household and unknown scope never parked (G-633)
         const BindingFlags kInst = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
 
         static bool sOn, sVerbose;
