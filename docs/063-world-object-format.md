@@ -308,3 +308,11 @@ that lot (`lot:` target, radius 3), answers `FailedBecausePlannerAborted`; the S
 **Why CAW rewrote only 182 lots** [verified correlation, cause inferred]: all 182 have a name in their lot record, all 279
 skipped ones have a blank name (Setra 130, Great Sunset Valley 77, Champs 62, Isla Paradiso Bridges 10); CAW names its lot
 files `<lot name>_<id>.lot` and appears to skip a lot with no name. Fix to test: give blank lots a name before injection.
+
+**Run f (diagnostic, same world, PASS)** [verified, harness log]: the household Sim stands inside 325Oak (x 2969, z 1220.5,
+level 1). `lot:` target plans (`PlanToPointRadius` to the Lot object, whose position is x 2972.7, z 1213.5) answer
+`FailedBecausePlannerAborted` for 325Oak, for 42_vacant (lot routing present) and for the Setra lot (no lot routing) alike;
+point plans past 2048 m succeed (the 325Oak corner x 2948.8, z 1220.7, and terrain 20 m out). So the run e failure is the
+target form, not the area past 2048 m and not the missing lot routing [verified for these three lots]. (800, 800) from the
+Sim, a 2.2 km plan across the seam, answers `FailedBecauseNoPathToDestination` [cause not known]. Stitcher: step 8 now
+names a lot with a blank record name `<source world> <last 6 hex of the id>` (`setLotName`), not packed or run yet.

@@ -32,7 +32,7 @@ import { join, basename } from 'node:path';
 import { parseArgs } from 'node:util';
 import { deflateSync, inflateSync, crc32 } from 'node:zlib';
 import { createHash } from 'node:crypto';
-import { LAYER_TYPES, T_OBJLIST, T_REFS, LOT_LOCAL_TYPES, T_LOTROUTING, T_LOTPOINTS, shiftObjectList, synthObjectList, parseObjectList, translateLot, type LotRes } from './world-objects.ts';
+import { LAYER_TYPES, T_OBJLIST, T_REFS, LOT_LOCAL_TYPES, T_LOTROUTING, T_LOTPOINTS, shiftObjectList, synthObjectList, parseObjectList, translateLot, lotPosAt, type LotRes } from './world-objects.ts';
 
 const T_LAYER = 0x90624c1b, T_HEIGHT = 0x2ad195f2, T_LOT = 0xd063545b;
 const T_BOUNDS2 = 0x06ce4804, T_BLEND = 0x3d8632d0, T_MASK = 0x05da8af6, T_WTXT = 0x9063660d, T_ROAD = 0x9063660e;
@@ -111,6 +111,12 @@ export function unpackSims3Pack(buf: Buffer): Buffer {
 }
 
 export type Lot = { name: string; x: number; y: number; z: number; rot: number; sx: number; sz: number; id?: bigint };
+// A copy of the lot record with its first string (the name) set; CAW saves no lot with a blank name (docs/063 §13: 279 of 461).
+export function setLotName(b: Buffer, name: string): Buffer {
+  const n = b.readUInt32LE(26), s = Buffer.from(name, 'utf16le'), len = Buffer.alloc(4); len.writeUInt32LE(name.length);
+  if (n > 512) throw new Error(`lot record: string 0 length ${n}`);
+  return Buffer.concat([b.subarray(0, 26), len, s, b.subarray(30 + 2 * n)]);
+}
 export function parseLot(b: Buffer): Lot {
   let o = 26, name = '';
   for (let i = 0; i < 3; i++) {
@@ -665,7 +671,7 @@ export function carry(worlds: World[], layout: number[], shifts: number[] = [0, 
   // lot id and imposters stay, routing 0x046A7235 is dropped (the loader accepts it missing, V-063-6; CAW rebuilds it).
   // keep undefined: every lot with an id. A type outside the lot-local list is not read, so it is not carried.
   step('8 lots whole', () => {
-    let lots = 0, resN = 0, objs = 0, routing = 0, skipped = 0;
+    let lots = 0, resN = 0, objs = 0, routing = 0, skipped = 0, named = 0;
     for (const { w, c, r } of order) {
       const dy = shifts[worlds.indexOf(w)] ?? 0, by = new Map<bigint, LotRes[]>();
       for (const x of w.res) if (LOT_STEP.has(x.type)) { const a = by.get(x.instance) ?? []; a.push({ type: x.type, group: x.group, instance: x.instance, data: x.body }); by.set(x.instance, a); }
@@ -673,11 +679,12 @@ export function carry(worlds: World[], layout: number[], shifts: number[] = [0, 
         const rs = l.id === undefined || (keep && !keep.has(l.id)) ? [] : by.get(l.id) ?? [];
         if (!rs.some(x => x.type === T_LOT)) { skipped++; continue; }
         const t = translateLot(rs, c * S, dy, r * S);
+        if (rs.find(x => x.type === T_LOT)!.data.readUInt32LE(26) === 0) { const x = t.res.find(x => x.type === T_LOT)!; x.data = setLotName(x.data, `${w.name} ${hex(l.id!, 16).slice(-6)}`); named++; } // source world's name + id tail
         for (const x of t.res) files[`res/${hex(x.type).slice(2)}-${hex(x.group).slice(2)}-${hex(x.instance, 16).slice(2)}.bin`] = x.data;
         lots++; resN += t.res.length; routing += t.dropped.length; objs += t.objects?.moved ?? 0;
       }
     }
-    report.push(`8 lots whole: ${lots} lots, ${resN} resources moved (quadrant offset + sea lift), ${objs} placed roots moved, ${routing} lot routing dropped, lots not carried (blend dropped them or no lot record): ${skipped}`);
+    report.push(`8 lots whole: ${lots} lots, ${resN} resources moved (quadrant offset + sea lift), ${objs} placed roots moved, ${routing} lot routing dropped, lots not carried (blend dropped them or no lot record): ${skipped}, blank lot names set: ${named}`);
   });
   report.push('routing: not merged; Create a World rebuilds it');
   return { files, report };
@@ -708,6 +715,8 @@ function selfCheck() {
   const tail = Buffer.alloc(24); tail.writeFloatLE(100.5, 0); tail.writeFloatLE(12, 4); tail.writeFloatLE(40, 8); tail.writeFloatLE(1.5, 12); tail.writeUInt32LE(30, 16); tail.writeUInt32LE(20, 20);
   const rec = Buffer.concat([Buffer.alloc(26, 7), str('Lot A'), str(''), str('x'), tail]);
   assert.deepEqual(parseLot(rec), { name: 'Lot A', x: 100.5, y: 12, z: 40, rot: 1.5, sx: 30, sz: 20 });
+  assert.deepEqual(parseLot(setLotName(rec, 'Setra 37A500')), { name: 'Setra 37A500', x: 100.5, y: 12, z: 40, rot: 1.5, sx: 30, sz: 20 });
+  assert.ok(setLotName(setLotName(rec, ''), 'Lot A').equals(rec));
   tail.writeUInt32LE(65, 16); assert.throws(() => parseLot(Buffer.concat([Buffer.alloc(26), str(''), str(''), str(''), tail])), /not as decoded/);
 
   assert.equal(permutations([0, 1, 2, 3]).length, 24);
@@ -918,7 +927,8 @@ function selfCheck() {
     const cws8 = cws.map((w, i) => i !== 1 ? w : { ...w, res: [...w.res, { type: T_LOT, group: 0, instance: 101n, body: lotRec }, { type: 0x00b2d882, group: 7, instance: 101n, body: Buffer.from('img') }, { type: T_LOTROUTING, group: 0, instance: 101n, body: Buffer.from('route') }] });
     const w8 = carry(cws8, id4, [0, 2.5, 0, 0], new Set([101n])), r8 = w8.report.join('\n'), lf = w8.files['res/D063545B-00000000-0000000000000065.bin'] as Buffer;
     assert.ok(r8.includes('8 lots whole: 1 lots, 4 resources moved (quadrant offset + sea lift), 0 placed roots moved, 1 lot routing dropped'), r8);
-    assert.deepEqual([lf.readFloatLE(38), lf.readFloatLE(42), lf.readFloatLE(46)], [276, 7.5, 20]);
+    const lo = lotPosAt(lf); assert.deepEqual([lf.readFloatLE(lo), lf.readFloatLE(lo + 4), lf.readFloatLE(lo + 8)], [276, 7.5, 20]);
+    assert.equal(lf.toString('utf16le', 30, 30 + 2 * lf.readUInt32LE(26)), 'w1 000065'); assert.ok(r8.includes('blank lot names set: 1'), r8); // blank name -> world + id tail
     assert.ok(w8.files['res/00B2D882-00000007-0000000000000065.bin'] && !Object.keys(w8.files).some(k => k.startsWith('res/046A7235-')));
     assert.ok(carry(cws8, id4, [0, 2.5, 0, 0], new Set()).report.join('\n').includes('8 lots whole: 0 lots')); }
   const raised = carry(cws, id4, [0, 2.5, 0, 0]); assert.equal(parseObjectList(raised.files[Object.keys(raised.files).filter(k => k.startsWith('res/4D1A5589-'))[1]] as Buffer).recs[0].pos[1], 7.5, 'sea shift lifts the roots');
