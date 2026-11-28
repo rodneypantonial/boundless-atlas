@@ -224,3 +224,36 @@ searches is the direct lever [inferred].
   hand-off both ways, 2-4 h once the far-sim packages exist. Total **10-18 h** plus 2-3 game jobs on Atlas test worlds.
   **Depends on:** the far-sim packages (FX-1 / FO / FS / FM, Dalexlol), LR-3 and SP-2 (§6.5), and the docs/050
   predictor. Without the far model, NPCs out there would need routing and this rule cannot ship [inferred].
+
+## 7. References: existing libraries and games (checked online 2026-11-28)
+
+"verified" = the source page or file was opened this pass; "unverified" = seen only in search listings or third-party
+pages. Licenses only for code. Papers, blogs and talks are read and cite only.
+
+### 7.1 Libraries and papers
+
+| Item | URL | License | What it does / how it maps | Check |
+|---|---|---|---|---|
+| Recast/Detour | https://github.com/recastnavigation/recastnavigation | zlib | Tiled navmesh. `dtNavMesh::addTile` / `removeTile` add and remove tiles at run time (`Detour/Include/DetourNavMesh.h`); `DetourTileCache` streams tiles and stamps obstacles. Maps to the sparse tiles (§6.1) and window tiles (§3): a reference for tile-local data, seam links and run-time add/remove | verified (README, header) |
+| HPA*: Botea, Müller, Schaeffer, "Near Optimal Hierarchical Path-Finding", J. Game Development 1(1), 2004 | https://webdocs.cs.ualberta.ca/~mmueller/ps/hpastar.pdf (now redirects to a 404); listing https://papersdb.cs.ualberta.ca/~papersdb/view_publication.php?pub_id=585 | paper | Clusters with entrances and precomputed crossing costs form an abstract graph; plan abstract, refine locally. This is the design of the baked routes (§6.2) | unverified (PDF 404, listing 502; citation from search listings) |
+| `hierarchical_pathfinding` (Rust) | https://github.com/mich101mich/hierarchical_pathfinding | MIT | HPA* and hierarchical Dijkstra on grids, after the 2004 paper. A clean reference for the entrance and cost tables of §6.2 | verified (repo page) |
+| Jump Point Search: Harabor, Grastien, "Online Graph Pruning for Pathfinding on Grid Maps", AAAI 2011 | https://ojs.aaai.org/index.php/AAAI/article/view/7994 | paper | Optimal pruning of symmetric paths on uniform-cost grids. It fits EA's waypoint graph poorly (not a uniform grid) [inferred]; at most useful for an offline per-tile cost bake on a 4 m grid | unverified (AAAI page blocked by a bot check; citation from search listings) |
+
+### 7.2 Games and talks
+
+| Item | URL | What it does / how it maps | Check |
+|---|---|---|---|
+| Factorio Friday Facts #317, "New pathfinding algorithm" (2019-10-18) | https://factorio.com/blog/post/fff-317 | Each 32 x 32 chunk is reduced to connected components, stored only for edge tiles, to make an abstract graph. A reverse, resumable A* on that graph gives the base A* its heuristic, and the base search still routes around real obstacles. **Our model for §6.2**: abstract per-tile components, exact EA search for the detail | verified |
+| RimWorld regions (Tynan Sylvester, "Reachability at last", 2013) | https://ludeon.com/blog/2013/07/reachability-at-last | The map is flood-filled into walkable regions, and A* is skipped when start and goal regions differ, so it avoids costly failed searches. Maps to a cheap "no path" answer before the worker runs a doomed long search (the docs/367 pattern) [inferred] | verified |
+| Nathan Sturtevant, sector abstraction for Dragon Age: Origins (AIIDE 2010 comparison paper; AIIDE 2007 talk slides) | https://www.cs.du.edu/~sturtevant/papers/sturtevant2010comparison.html ; https://webdocs.cs.ualberta.ca/~nathanst/aaai_tut2.pdf | Shipped a minimal-memory sector abstraction under tight memory, with an extra abstraction level and a post-mortem. Maps to the 32-bit memory budget of the baked graph | verified (paper page names DA:O and its abstraction); slides unverified |
+| Supreme Commander 2 / Planetary Annihilation flow fields (Elijah Emerson, Game AI Pro ch. 23) | http://www.gameaipro.com/GameAIPro/GameAIPro_Chapter23_Crowd_Pathfinding_and_Steering_Using_Flow_Field_Tiles.pdf | Sector / portal high-level path plus cached flow-field tiles for hundreds to thousands of agents. Maps to NPC crowds and far-model travel: one field per goal tile shared by many NPCs [inferred]. EA's per-Sim planner stays for household Sims | verified (chapter opened; PA use from third-party pages, unverified) |
+| Cities: Skylines pathfinding threads | https://colossalorder.fi/?p=1597 (CS2 diary) | Colossal Order says the original game runs pathfinding as its own workload beside the simulation, the main thread, audio and water. The page opened is the Cities: Skylines II traffic diary ("pathfinding and simulation take advantage of all the available processing power"). Maps to the s3 route worker off the sim thread | CS2 page verified; the original game's thread split unverified (forum quote only) |
+| OpenTS3 | no public repository found; news: https://notebookcheck.net/The-Sims-3-may-get-biggest-upgrade-in-years-thanks-to-new-mod.1439056.0.html | 64-bit engine project for TS3 that keeps the original gameplay code, in development, no release date. Relevant if it replaces EA's router; contact planned (s3 handoff) | unverified (news only, no source) |
+
+### 7.3 Usage (agreed with Rodney 2026-11-28)
+
+- Write the HPA*-style baked routes ourselves, following Factorio's FFF-317 design (§6.2) [design].
+- Use Recast/Detour's tile design as a reference; embed its code (zlib) only if that is cheaper than our own, judged
+  by its 32-bit memory cost in TS3W.exe [design].
+- Licenses: zlib and MIT code may be embedded with notice; papers and blogs are read and cite only [design].
+- Household routes stay on EA's planner (§6.2) [design].
