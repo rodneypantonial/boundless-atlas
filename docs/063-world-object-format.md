@@ -415,3 +415,11 @@ Destination content, kept as is [verified names and classes; behaviour in a home
 
 These are WA script classes that a home world with WA installed can load. None was dropped. A base camp in a home world
 is expected to be an ordinary community lot without its travel role [inferred; the render job shows the lots load].
+
+**WN2 pack (2026-11-28) [verified].** CAW job `stitched-4096-wn2` (`tools/caw/jobs/stitched-4096-wn2.json`, CAW-4096 copy, hold
+file set) PASSED. Run 1 made the terrain from the PNG. Run 2 opened with lots=459, set the sea to 28.0736 m and rebuilt
+routing (`rebuilt=1`), and the save took 432 s. MEM PASS: peak committed 2,277 MB, LAA in effect. CAW rewrote all 459 lots
+under its own names. Our 459 injected files were moved aside (CAW files win per id), then packed with `world-pack.ts pack`:
+`AtlasCawStitchedWN2_4096.world` holds 35,383 resources (393.0 MB). Lot index: 459 of 459 lot records listed (kind 1),
+2 headers byte-identical. Lot routing 459 of 459. Wall data per quadrant: Setra 108 of 129, Great Sunset Valley 62 of 169,
+Isla Paradiso 62 of 101, France 53 of 60. Imposters 459 of 459. Sea record 28.0736 m.
