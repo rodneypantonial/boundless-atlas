@@ -316,3 +316,14 @@ point plans past 2048 m succeed (the 325Oak corner x 2948.8, z 1220.7, and terra
 target form, not the area past 2048 m and not the missing lot routing [verified for these three lots]. (800, 800) from the
 Sim, a 2.2 km plan across the seam, answers `FailedBecauseNoPathToDestination` [cause not known]. Stitcher: step 8 now
 names a lot with a blank record name `<source world> <last 6 hex of the id>` (`setLotName`), not packed or run yet.
+
+**Run g (named lots, PASS)** [verified]: with the 279 blank names set (`setLotName`), CAW rewrites all 461 lots and the
+pack `AtlasCawStitchedWN_4096.world` (347.8 MB) holds `0x046A7235` for 461 of 461 (V-063-11 cause confirmed: blank name =
+not saved). Note: CAW writes the id without leading zeros in its file names. In game: point plans to the lot centres
+(corner + rotated half size; equals `Lot.Position` for 325Oak) succeed onto 325Oak and onto 42_vacant (x 437, z 2968, a
+cross-quadrant plan from x 2987, z 1217); `lot:` targets still abort on every lot. The ts3agent `sim_route_to` passes the
+Lot itself as the destination object of `PlanToPointRadius(IHasScriptProxy, ...)` (SimIFace Route) while its own `go_here`
+uses `Lot.GetCenterPosition()`; no stock-world result of the `lot:` form exists in our logs, so "the form aborts on every
+world" is [inferred]. Open: the Setra quadrant: its lot centre answers `FailedBecauseNoDestinationSpecified` and (800, 800)
+`FailedBecauseNoPathToDestination`; the straight line from the Sim crosses 833 m below sea level 29 m in the PNG, so water
+between the quadrants is the first suspect, not roads (walking plans need no road) [inferred].
