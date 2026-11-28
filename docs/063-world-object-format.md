@@ -300,3 +300,11 @@ CAW. That is the §11 blocker: the injector wrote 461 `Lots/*.lot` files and no 
 | V-063-12 | The CAW host process is LAA once the host exe carries `0x20`: user range 4,095 MB | verified (host mem lines) |
 | I-063-4 | The run d crash in `0xC23580` comes from missing per-lot paint blocks in `0x9063660D` | inferred; the CAW-saved pack (with blocks) is the test |
 | I-063-5 | CAW rewrites only lots it marks dirty; the other 279 need a dirty mark (or the game's `0x82B810` at load) | inferred |
+
+**Run e (2026-11-28, `AtlasCawStitchedWR_4096.world`, the CAW-saved pack)** [verified, harness log]: loads in 165 s; the
+library household buys 42_vacant (the run d lot) with **no crash** (supports I-063-4); `make_household` on 325OakGBLFNoSim
+(x 2949, z 1221, lot routing present) and `switch_household` work: **move-in past 2048 m works**. The first route plan, onto
+that lot (`lot:` target, radius 3), answers `FailedBecausePlannerAborted`; the Setra plan (no lot routing) did not run.
+**Why CAW rewrote only 182 lots** [verified correlation, cause inferred]: all 182 have a name in their lot record, all 279
+skipped ones have a blank name (Setra 130, Great Sunset Valley 77, Champs 62, Isla Paradiso Bridges 10); CAW names its lot
+files `<lot name>_<id>.lot` and appears to skip a lot with no name. Fix to test: give blank lots a name before injection.
