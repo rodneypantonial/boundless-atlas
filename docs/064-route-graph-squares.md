@@ -129,8 +129,68 @@ list 2-4 h; LR-6 walk legs 7-11 h; LR-7 cars and boats 7-11 h; total 24-40 h plu
 
 - V-064-1 [verified docs/046 §6, §4.8]: tile leave/enter (LR-2 compaction half, LR-3) is not built.
 - V-064-2 [verified s3 docs/89, docs/670]: the four stalling ICs take `world+0x918` (GetOption through the hook).
-- I-064-1 [inferred]: the 2-6 s stalls are waits on a route-worker job, not work inside the ICs. Test: docs/367 step 1.
+- I-064-1 [inferred, then measured s3 docs/367 §1e, see §6.0]: the 2-6 s stalls are waits on a route-worker job, not
+  work inside the ICs.
 - I-064-2 [inferred]: boats with no lot pay the all-lots branch of `0x635700`, linear in lots.
 - Q-064-1: layout of per-lot routing `0x046A7235`. Q-064-2: why the pan (not idle play) triggers the jobs: lot
   activation from the camera, or boats starting routes as the camera moves. Q-064-3: is `[RouteAsync]` on in the
   docs/367 build (the GetOption frame says yes) [inferred].
+
+## 6. Rodney's design (2026-11-28): static sparse tiles, corridors, baked routes
+
+Tags in this section: [design] = Rodney's decision, not built; [inferred] = reasoned, not read or measured.
+
+### 6.0 Measured cause (s3 docs/367 §1e)
+
+On the stitched 4096 m world the route worker holds `world+0x918` for up to 6.0 s (172.7 s in total over 4 min); the
+sim thread waits up to 5.1 s; 11 stalls per minute. Sunset Valley's longest hold is 0.2 s [measured, s3 docs/367 §1e].
+This confirms §2.3 row 1: the stall is the worker's job length on the large graph, so shrinking the graph the worker
+searches is the direct lever [inferred].
+
+### 6.1 Static sparse tiles
+
+- Besides the window rule of §3 (LR-2 / LR-3), a tile with no lots that lies far from every lot and household Sim is
+  **inactive by default**, whatever the windows say [design].
+- **Corridors stay live:** tiles carrying roads, sidewalks and seam crossings keep their routing, so cross-quadrant
+  travel, joggers and cars still work [design]. Corridor tiles come from the road network and seam bands the stitcher
+  already knows (docs/032 roads, docs/046 §4.7 seam bands) [inferred].
+- **Household exemption:** a tile with a household Sim on it, or on a household Sim's planned route, is always fully
+  live; a Sim of unknown scope counts as household [design].
+- Why it helps the stall: the worker's A* then cannot expand into the empty sea and wild land between the four towns,
+  which is most of the stitched graph's extra size [inferred].
+
+### 6.2 Baked routes (HPA*-style), at build time in the stitcher
+
+- Per tile: entry / exit portals on its edges and the cost between each pair, which together make an abstract graph
+  [design]. This is the docs/046 §3.1 host tile graph (LR-4, built) fed from the stitcher's cut (LR-9, built) instead
+  of only at run time [inferred].
+- A long NPC route plans on the abstract graph first, then runs EA's detailed search only inside the start and end
+  tiles; the middle follows the baked legs [design]. The legs run through the docs/046 leg drivers (LR-6 walk, LR-7
+  cars, service vehicles and boats) [design].
+- **Coarse or baked routes are for NPCs only.** Household routes always use EA's full graph [design].
+
+### 6.3 Order
+
+1. Window tiles (LR-2 compaction + LR-3) + static sparse tiles + corridors [design].
+2. Then baking (abstract graph and leg use) [design].
+3. Optional later, not needed now: a static measurement of the share of the stitched graph that lies in empty tiles,
+   and the share of worker search time spent there [design].
+
+### 6.4 Risks
+
+| Risk | Effect | Answer |
+|---|---|---|
+| Route through an inactive tile | NPC plan fails or snaps to the tile edge (I-046-2) | LR-5 guard refuses; a leg through a corridor or a baked leg; household routes never see one (§6.1) [inferred] |
+| Corridor gap (a road or path whose tile was marked inactive) | joggers and cars stranded or route-failing | corridors from the road and seam data, plus a build-time connectivity check per mode (walk, car, boat) [inferred] |
+| Cars and boats | car mode walls non-road edges; boat routes cross open water | separate corridor sets per mode; open water tiles stay live for boat lanes or get baked boat legs (docs/057) [inferred] |
+| Portal costs stale after a lot edit | baked legs too cheap or blocked | re-bake the touched tiles on save and in CAW; a lot edit marks its tiles dirty until then [design] |
+
+### 6.5 Effort (Claude with agents; game jobs separate)
+
+| Package | Work | Hours | Game jobs |
+|---|---|---|---|
+| SP-1 | static sparse-tile and corridor mark in the stitcher (lots, roads, sidewalks, seam bands, water lanes), per-mode connectivity check | 3-5 | 0 (offline) |
+| SP-2 | inactive-by-default in game on top of LR-3 (needs P3 compaction 3-6 h + LR-3 5-8 h first), household / route pin exemption | 3-5 | 2 (stitched pan + cross-town NPC routes) |
+| BK-1 | bake portals and costs per tile into the host store (extends LR-4 / LR-9), re-bake on save and CAW | 4-7 | 0 (offline vs full A*) |
+| BK-2 | NPC long routes: abstract plan + detailed start / end search through LR-6 / LR-7 | counted in LR-6 / LR-7 (14-22 h) | 2-3 |
+| **total** | SP-1 + SP-2 + BK-1, plus P3 + LR-3 (8-14 h); LR-6 / LR-7 as in docs/046 | **18-31 h** before the leg drivers | **4-5** |
