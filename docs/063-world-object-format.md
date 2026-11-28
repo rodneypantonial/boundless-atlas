@@ -327,3 +327,29 @@ uses `Lot.GetCenterPosition()`; no stock-world result of the `lot:` form exists 
 world" is [inferred]. Open: the Setra quadrant: its lot centre answers `FailedBecauseNoDestinationSpecified` and (800, 800)
 `FailedBecauseNoPathToDestination`; the straight line from the Sim crosses 833 m below sea level 29 m in the PNG, so water
 between the quadrants is the first suspect, not roads (walking plans need no road) [inferred].
+
+**Render check (2026-11-28, jobs `atlas-cawstitched-render-1128` / `render2-1128`, `AtlasCawStitchedWN_4096.world`): carried
+lots draw; the "bare 325Oak" shots do not show 325Oak.**
+
+- **Build data of 325Oak is complete [verified, file diff].** Source Great Sunset Valley lot `0x6C11001FE4606BD0` has 73
+  resources; the pre-CAW pack `AtlasCawStitchedW_4096` has 72 (lot routing dropped), the CAW-saved `WR` and `WN` packs 72
+  (lot routing rebuilt, `0x01C06880` dropped). Every wall, wall-side, floor-grid, roof, stair, compositor and imposter key
+  is present under the same instance. Pre-CAW, every body equals the source except the lot record (x + 2048.0 at +68, the
+  only change) and the object list. CAW re-encodes `0xF12E5E12` (small index fields renumbered), `0x0563919E`,
+  `0x05ED1226` group 0 and one `0x0553EAD4` grid, as on any CAW save; none holds a world x / z (§3).
+- **`0x01C06880` is not needed to draw [verified]:** CAW drops it for every lot (307 in the W pack, 0 in WN), and EA's
+  Sunset Valley holds it for none of its 92 lots.
+- **Moved lots draw walls and roofs [inferred, strong, from the shots].** The "325oak-200m" shot (run 1) and the
+  "oak-source-200m" shot (run 2, camera asked for x 815..925) show the same scene: Sims on bare ground with pastel
+  houses and palm lots around. That is the Baker household on Isla Paradiso Bridges 42_vacant (x 445, z 2941; a vacant lot,
+  so bare ground) among its moved neighbours (64_DinerGrocery, 86_ArtGallery, 97_Salon, quadrant 0-1, moved dz + 2048),
+  which draw with walls, roofs and night lights. So the camera step's pose did not hold until the screenshot 25 s later
+  (`camera` reads the pose back at once), and no shot shows 325Oak up close. The "nothing at the source" shot is the same
+  scene.
+- **No stitcher change.** Next check: one daytime job, `camera {lot: "325OakGBLFNoSim"}`, read the camera back right
+  before the screenshot and refuse the shot when it is more than 50 m off the lot.
+
+| id | Claim | Tag |
+|---|---|---|
+| V-063-13 | Every build resource of moved lot 325Oak is in the WN pack under the same instance; lot-local bodies equal the source or a CAW re-encode | verified (file diff) |
+| I-063-6 | The render shots show the household lot 42_vacant, not 325Oak; carried moved lots draw buildings | inferred (shot contents); the read-back job above confirms |
