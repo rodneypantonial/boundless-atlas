@@ -53,7 +53,7 @@ node tools/world-build.ts --self-check
 ```
 `build` stitches, makes the CAW copy (`caw-copy\`, never your install) with the 4096 size patch, runs CAW job `stitched-4096-wn2` (terrain from the PNG, 459 lots injected, sea 28.0736 m, routing rebuild, save: 1.5-2 h), moves our injected lot files aside (CAW's own win per id), packs with `world-pack.ts`, and with `--install` copies `AtlasCawStitchedWN2_4096.world` into `InstalledWorlds`. The output is `game-copy\world-build\AtlasCawStitchedWN2_4096.world` (about 393 MB).
 
-Checked 2026-11-28: with our copies of the sources, the stitch step is byte-identical to the WN2 run (PNG, lots.csv, cells.csv, report.txt; 459 lots, coast gate 44 of 44). The CAW part was not re-run for this draft (hours); it is the same job that produced WN2. A byte-equal final `.world` is not expected and not required. Different versions of a community world change the lot count: the script then stops after the stitch.
+Checked 2026-11-28: with our copies of the sources, the stitch step is byte-identical to the WN2 run (PNG, lots.csv, cells.csv, report.txt; 459 lots, coast gate 44 of 44). Full run 2026-11-28 (`build --name AtlasWB_4096`, Windows 11, i7-11800H): 10 min 46 s end to end (stitch 30 s, CAW job about 10 min, pack). Result `AtlasWB_4096.world`: 412,110,337 B (393 MB; WN2 412,123,344 B), 35,383 resources with the same count per type as WN2, 459 lots all listed in the lot index, 2 layer headers byte-identical to their re-encoding, imposters 1098 models / 4176 images as WN2, sea 28.07 m, coast gate 44 of 44. In game (queue run, Apex stack): load, make_household in The Ivy House, switch, save: PASS; the save took about 80 s. Byte-equal output is not expected and not required. Different versions of a community world change the lot count: the script then stops after the stitch.
 
 Stock-EA substitute (proposal, not built): Sunset Valley or Bridgeport (base game), Isla Paradiso (Island Paradise) and France instead of the three community worlds. It is a different world: the 459 / 44 checks, the lot ids and the gate would need a new validated run.
 
@@ -77,7 +77,7 @@ In the sims3-modernization checkout, on a quiet machine with no game running: `n
 
 ## Checklist (before the tag)
 - [ ] Rodney's go for the tag `v0.4.0` and the private pre-release (marked pre-release).
-- [ ] CAW part of `world-build.ts build` run once end to end on a clean machine (stitch step verified).
+- [x] `world-build.ts build` run end to end 2026-11-28 (see above). Still to do: once on a clean machine (a contributor's own CAW install).
 - [ ] Rebuild the asi from main, compare sha256 with `aa50842e...`, or re-run the gate on the new hash.
 - [ ] Zip asi, ini and package; record sha256 in the release page.
 - [ ] Confirm the install paths above on a clean machine.

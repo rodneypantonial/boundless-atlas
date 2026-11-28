@@ -2,7 +2,7 @@
 // own or download. The world file holds EA and community content, so it is never shipped or committed (docs/release).
 //   node tools/world-build.ts check  [--sources <dir>] [--sims3 <dir>]       sources and tools found? (reads only)
 //   node tools/world-build.ts stitch [--sources <dir>] [--sims3 <dir>]       step 1 only: stitch + carry, report checks (minutes)
-//   node tools/world-build.ts build  [--sources <dir>] [--sims3 <dir>] [--caw <CAW install>] [--install] [--force]
+//   node tools/world-build.ts build  [--name <world name>] [--sources <dir>] [--sims3 <dir>] [--caw <CAW install>] [--install] [--force]
 //                                                                           everything; CAW runs for about 1.5-2 h (save 7 min, routing up to 90 min)
 //   node tools/world-build.ts --self-check                                  names, report checks, move-aside rule; no game data
 // Layout = the WN2 world (docs/063): Isla Paradiso Bridges (0,1), France (1,1), Great Sunset Valley (1,0), Setra (0,0), i.e.
@@ -88,8 +88,8 @@ function stitch(srcDir: string, sims3: string | undefined, work: string) {
   return carry;
 }
 
-function build(o: { sources: string; sims3?: string; caw?: string; install: boolean; force: boolean }) {
-  const work = join(ROOT, 'game-copy', 'world-build'), out = join(work, `${WORLD_NAME}.world`);
+function build(o: { name?: string; sources: string; sims3?: string; caw?: string; install: boolean; force: boolean }) {
+  const name = o.name ?? WORLD_NAME, work = join(ROOT, 'game-copy', 'world-build'), out = join(work, `${name}.world`);
   mkdirSync(work, { recursive: true });
   if (existsSync(out) && !o.force) throw new Error(`${out} exists: use --force to rebuild`);
   const carry = stitch(o.sources, o.sims3, work);
@@ -117,8 +117,8 @@ function build(o: { sources: string; sims3?: string; caw?: string; install: bool
   if (o.install) {
     const dest = join(process.env.TS3_USER ?? join(homedir(), 'Documents', 'Electronic Arts', 'The Sims 3'), 'InstalledWorlds');
     mkdirSync(dest, { recursive: true });
-    if (existsSync(join(dest, `${WORLD_NAME}.world`)) && !o.force) throw new Error('already installed: use --force');
-    copyFileSync(out, join(dest, `${WORLD_NAME}.world`));
+    if (existsSync(join(dest, `${name}.world`)) && !o.force) throw new Error('already installed: use --force');
+    copyFileSync(out, join(dest, `${name}.world`));
     console.log(`installed to ${dest}`);
   }
 }
@@ -143,12 +143,12 @@ function selfCheck() {
 if (import.meta.main) {
   const { values: o, positionals: [cmd] } = parseArgs({ allowPositionals: true, options: {
     'self-check': { type: 'boolean' }, sources: { type: 'string', default: join(ROOT, 'game-copy', 'world-sources') }, sims3: { type: 'string' },
-    caw: { type: 'string' }, install: { type: 'boolean' }, force: { type: 'boolean' } } });
+    caw: { type: 'string' }, name: { type: 'string' }, install: { type: 'boolean' }, force: { type: 'boolean' } } });
   try {
     if (o['self-check']) selfCheck();
     else if (cmd === 'check') process.exitCode = check(o.sources!, o.sims3) ? 0 : 1;
     else if (cmd === 'stitch') { mkdirSync(join(ROOT, 'game-copy', 'world-build'), { recursive: true }); stitch(o.sources!, o.sims3, join(ROOT, 'game-copy', 'world-build')); }
-    else if (cmd === 'build') build({ sources: o.sources!, sims3: o.sims3, caw: o.caw, install: !!o.install, force: !!o.force });
+    else if (cmd === 'build') build({ name: o.name, sources: o.sources!, sims3: o.sims3, caw: o.caw, install: !!o.install, force: !!o.force });
     else throw new Error('usage: check | stitch | build | --self-check (see the file header)');
   } catch (e) { console.error(String((e as Error).message ?? e)); process.exitCode = 1; }
 }
