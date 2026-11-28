@@ -132,6 +132,7 @@ list 2-4 h; LR-6 walk legs 7-11 h; LR-7 cars and boats 7-11 h; total 24-40 h plu
 - I-064-1 [inferred, then measured s3 docs/367 §1e, see §6.0]: the 2-6 s stalls are waits on a route-worker job, not
   work inside the ICs.
 - I-064-2 [inferred]: boats with no lot pay the all-lots branch of `0x635700`, linear in lots.
+- Q-064-4: lot-graph owner, holders and save path for unloading (§6.8).
 - Q-064-1: layout of per-lot routing `0x046A7235`. Q-064-2: why the pan (not idle play) triggers the jobs: lot
   activation from the camera, or boats starting routes as the camera moves. Q-064-3: is `[RouteAsync]` on in the
   docs/367 build (the GetOption frame says yes) [inferred].
@@ -248,6 +249,57 @@ searches is the direct lever [inferred].
   hand-off both ways, 2-4 h once the far-sim packages exist. Total **10-18 h** plus 2-3 game jobs on Atlas test worlds.
   **Depends on:** the far-sim packages (FX-1 / FO / FS / FM, Dalexlol), LR-3 and SP-2 (§6.5), and the docs/050
   predictor. Without the far model, NPCs out there would need routing and this rule cannot ship [inferred].
+
+### 6.8 Unloading switched-off route tiles (Rodney 2026-11-28: "design it and add to plan")
+
+**Measured** [verified, file index of `AtlasCawStitchedWN2_4096.world`, 779 MB uncompressed]:
+
+| Resource | Entries | Uncompressed | Compressed |
+|---|---|---|---|
+| lot routing `0x046A7235` | 459 | 63.9 MB | 15.8 MB |
+| world routing `0x05CD4BB3` | - | 2.2 MB | - |
+| terrain paint `0x9063660D` | - | 3.6 MB | - |
+| `0x0DC1E525` | - | about 0 | - |
+| for scale: `0x00B2D882` / `0xB125533A` / object lists `0x4D1A5589` | - | 249 / 123 / 79 MB | - |
+
+So the lot graphs, not the world graph, are the bulk of routing data on disk [verified, same index]. The live
+in-memory graph is about 1.5-3x the file size, so about 100-200 MB at 4096 m and 0.5-1 GB at 8192 m [inferred,
+unmeasured].
+
+**Design** [design unless tagged]:
+
+1. **Unit: the 512 m route tile** (§3). Unloading a tile frees its lots' routing graphs: through P1 lot paging where
+   the lot is paged (docs/007, docs/016), through a routing-only unload where the lot stays resident. World-graph
+   records inside the tile go too only if EA's world graph can be split per tile; docs/046 §4.4 leave (compaction into
+   the tile, LR-2) suggests it can [inferred]; otherwise only lot graphs go. To verify statically before building
+   (Q-064-4: the lot graph's owner, allocator tags and every holder of a lot-graph pointer).
+2. **States: live -> switched off -> unloaded.** Switched off = in memory, not searched (LR-3, §6.1, §6.6). Unloaded
+   = freed. A tile unloads only after it has been off for N minutes (start 5 min) and lies outside every window plus
+   a margin of one tile (hysteresis). Reload comes before switch-on: the docs/050 predictor stages it ahead of a
+   household trip (stage S2). Reload reads the tile from the world package, or from a host-side cache (docs/046
+   LR-4 store) when the host has it.
+3. **Corridors and the baked graph stay resident.** They are small (§6.1, §6.2) [inferred]; long routes and far-model
+   travel times never need an unloaded tile.
+4. **Household rule.** A tile with a household Sim on it, or on a household route (§6.7), is never unloaded; a Sim of
+   unknown scope counts as household. Reload must finish before a household Sim enters; otherwise the trip waits at
+   its start (realistic, no teleport, no fake).
+5. **Safety.**
+   - No leaks: drop on destroy, reset on world quit, size counters (tiles live / off / unloaded, bytes freed), queue
+     check of the counters.
+   - Live references into a freed graph are the main risk: pending route jobs, Sims holding path handles, the
+     FindClosest cache `W+0xE0` and per-chunk cache `W+0xC0` (docs/046 §4.7.3, §4.3), lot portal entries `W+0xA0`.
+     Cancel or drain them before freeing. Route jobs hold `world+0x918` (§2.2), so unload runs under that lock with
+     the s3 route worker drained, like LR-3 enter [inferred].
+   - Saves: no mod data in `.sims3`. An unloaded tile must save the same as a live one: lot routing is rebuilt from the
+     world package, not saved per lot [inferred, to verify with the save path]; a sidecar only if the save writes it.
+6. **Measurement plan (when built):** live routing bytes per tile from MemDiag and our counters, MB freed at 4096 m and
+   8192 m, reload time per tile, and the sim-thread hitch on reload (p99 / max).
+7. **Order:** after LR-3 (switch-off) and with or after P1 lot paging. Worth it at 8192 m and above; at 4096 m a small
+   gain, about 2-5% of the 4 GB address space [inferred].
+8. **Effort** (Claude with agents; game jobs separate): static pass Q-064-4 (lot-graph owner, holders, save path)
+   2-3 h; unload / reload under `+0x918` with drain and cache resets 4-7 h; hysteresis, predictor hook and household
+   gate 2-3 h; counters, MemDiag rows and selftests 1-2 h. Total **9-15 h** plus 2-3 game jobs on Atlas test worlds
+   (4096 m stitched, then 8192 m).
 
 ## 7. References: existing libraries and games (checked online 2026-11-28)
 
