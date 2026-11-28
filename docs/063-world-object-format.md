@@ -389,3 +389,11 @@ Great Sunset Valley 0.9 m low. Fix: `loadWorld` reads the sea record and `--sea`
 when an override is 0.5 m off the file. Stitched sea = the highest source sea (28.07 m), lifts +0.69 / +2.89 / 0 /
 +18.07 m; each lot keeps its source height above the water (80_BeachLocal 0.24 m, 79_BeachSurf 1.52 m). The CAW
 job must set the sea to 28.0736 m, not 29.
+
+**Coast gate (2026-11-28) [verified, runs].** `coastGate` in `world-stitch.ts` runs on every stitch and fails it with the lot
+ids: each kept lot whose lowest terrain is within 0.5 m of its source sea record, or whose name says beach / sand / cay /
+shore / pier / dock / cove, must keep its height above the water within 1 m after stitching. Self-check: a synthetic
+shoreline lot passes with the file sea levels and fails at 2 m off with a wrong `--sea`. On the four current sources
+(Isla Paradiso Bridges, Champs Empty, Great Sunset Valley, Setra; layout 3,2,0,1), the old estimates fail 29 of 43 coast
+lots (28 Isla Paradiso, e.g. 80_BeachLocal -4.77 -> +2.61 m, and 1 Champs). The file sea levels pass 44 of 44. With France in
+1-1 it also passes 44 of 44. The lot ids (461) and the object ids of the 543 object lists (59,823) are unique.

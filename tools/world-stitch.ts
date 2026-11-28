@@ -259,6 +259,29 @@ export function lotFlat(w: World, l: Lot): number {
   return pts.filter(([x, z]) => x >= 0 && z >= 0 && x <= w.size && z <= w.size && Math.abs(w.h[Math.round(z) * n + Math.round(x)] - l.y) < 0.15).length / pts.length;
 }
 
+// Coast gate: a kept lot that touches its source sea (lowest terrain under it within `margin` of the sea record, or a
+// beach / sand / cay name) must keep its height above the water in the stitched world within `tol` m. It catches a
+// lift that does not match the sea step (docs/063 beach check: Isla Paradiso lifted 9 m, sea up 1.6 m -> beaches inland).
+// A world with no sea record (sea NaN) is skipped.
+export const COAST_NAME = /beach|sand|cay|shore|pier|dock|cove/i;
+export function coastGate(worlds: World[], layout: number[], stitchedSea: number, h: Float32Array, n: number, keep: Set<bigint>, margin = 0.5, tol = 1) {
+  const S = worlds[0].size, q = S + 1, checked: string[] = [], failed: string[] = [];
+  QUADS.forEach(([c, r], slot) => {
+    const w = worlds[layout[slot]];
+    if (!Number.isFinite(w.sea)) return;
+    for (const l of w.lots) {
+      if (l.id === undefined || !keep.has(l.id)) continue;
+      const pts = lotPoints(l).map(([x, z]) => [Math.min(S, Math.max(0, Math.round(x))), Math.min(S, Math.max(0, Math.round(z)))]);
+      const src = Math.min(...pts.map(([x, z]) => w.h[z * q + x])) - w.sea;
+      if (src > margin && !COAST_NAME.test(l.name)) continue;
+      const out = Math.min(...pts.map(([x, z]) => h[(z + r * S) * n + x + c * S])) - stitchedSea;
+      const row = `${hex(l.id, 16)} ${l.name || '(blank)'} (${w.name}): ${src.toFixed(2)} -> ${out.toFixed(2)} m above the sea`;
+      checked.push(row); if (Math.abs(out - src) > tol) failed.push(row);
+    }
+  });
+  return { checked, failed };
+}
+
 export function stitch(worlds: World[], sea: number[], layout: number[] | undefined, band: number, maxHeight: number, opts: SeamOpts = {}) {
   if (worlds.length !== 4 || sea.length !== 4) throw new Error('need four worlds and four sea levels');
   const S = worlds[0].size;
@@ -289,6 +312,8 @@ export function stitch(worlds: World[], sea: number[], layout: number[] | undefi
       rows.push([w.name, `${c}-${r}`, l.name, moved.x.toFixed(2), moved.y.toFixed(2), moved.z.toFixed(2), l.rot.toFixed(4), l.sx, l.sz, status, l.id === undefined ? '' : hex(l.id, 16)].map(v => `"${String(v).replace(/"/g, '""')}"`).join(','));
     }
   });
+  const coast = coastGate(worlds, layout, Math.max(...sea), h, n, keepIds);
+  if (coast.failed.length) throw new Error(`coast gate: ${coast.failed.length} of ${coast.checked.length} coast lots moved more than 1 m against the water (sea levels: pass none, or --sea equal to the files):\n  ${coast.failed.join('\n  ')}`);
   const stats = seamStats(worlds, shifts, layout);
   const report = [
     `size ${side} m (four ${S} m worlds), seam band ${band} m each side (widest used ${reach} m), max height ${maxHeight} m, sea level ${Math.max(...sea)} m`,
@@ -301,6 +326,7 @@ export function stitch(worlds: World[], sea: number[], layout: number[] | undefi
     `height step 16 m either side of the seam lines after blending:`,
     ...seamSteps(h, n, Math.min(16, S >> 2)).map(s => `  ${s.seam}: max ${s.max.toFixed(1)} m at ${s.at}, mean ${s.mean.toFixed(1)} m`),
     `highest point ${top.toFixed(1)} m; samples clamped at ${maxHeight} m: ${clamped} (${(100 * clamped / px.length).toFixed(2)}%)`,
+    `coast gate: ${coast.checked.length} coast lots keep their height above the water within 1 m (source sea record vs stitched sea ${Math.max(...sea).toFixed(2)} m)`,
     `lots: keep ${counts.keep}, dropped because the blend moved their terrain ${counts.seam}, dropped above max height ${counts.high}`,
     `layouts ranked (mean seam mismatch, m): ${ranked.slice(0, 5).map(r => `${r.layout.join('')}=${r.score.toFixed(2)}`).join(' ')} ... worst ${ranked[23].score.toFixed(2)}`,
   ];
@@ -768,6 +794,15 @@ function selfCheck() {
   assert.ok(rows.includes('"w","0-0","L0","2.00","0.00","2.00","0.0000","2","2","keep",""'));
   assert.throws(() => stitch([...flat.slice(0, 3), synth(8, () => 0)], [0, 0, 0, 0], undefined, 4, 25), /sizes differ/);
   assert.throws(() => stitch(flat, [0, 0, 0, 0], [0, 0, 1, 2], 4, 25), /each of 0,1,2,3/);
+  // coast gate: a shoreline lot (terrain 1..4 m under it, its sea at 2 m) keeps -1 m above the water when the lift
+  // matches the sea step (sea levels from the files), and fails the stitch when a wrong --sea lifts it by 2 m more
+  const shore = { ...synth(16, x => x), sea: 2 }; shore.lots = [{ name: 'Beach', x: 1, y: 1, z: 1, rot: 0, sx: 3, sz: 3, id: 7n }];
+  const land = () => ({ ...synth(16, () => 9), sea: 5 }), coastWorlds = [shore, land(), land(), land()];
+  const okCoast = stitch(coastWorlds, coastWorlds.map(w => w.sea), [0, 1, 2, 3], 2, 50);
+  assert.ok(okCoast.keep.has(7n) && okCoast.report.some(l => /coast gate: 1 coast lots keep/.test(l)));
+  assert.throws(() => stitch(coastWorlds, [0, 5, 5, 5], [0, 1, 2, 3], 2, 50), /coast gate: 1 of 1 .*0000000000000007 Beach .*-1\.00 -> 1\.00/s);
+  const inland = { ...synth(16, () => 9), sea: 2 }; inland.lots = [{ name: 'house', x: 1, y: 9, z: 1, rot: 0, sx: 3, sz: 3, id: 8n }];
+  assert.equal(coastGate([inland, land(), land(), land()], [0, 1, 2, 3], 5, inland.h, 17, new Set([8n])).checked.length, 0); // 7 m up: not a coast lot
 
   // lot rectangle: the position is a corner, a quarter turn sends the x side towards -z
   const pts = lotPoints({ name: '', x: 10, y: 0, z: 10, rot: Math.PI / 2, sx: 4, sz: 2 }).map(p => p.map(v => Math.round(v * 1e6) / 1e6));
