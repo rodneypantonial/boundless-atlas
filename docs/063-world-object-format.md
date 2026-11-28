@@ -353,3 +353,13 @@ lots draw; the "bare 325Oak" shots do not show 325Oak.**
 |---|---|---|
 | V-063-13 | Every build resource of moved lot 325Oak is in the WN pack under the same instance; lot-local bodies equal the source or a CAW re-encode | verified (file diff) |
 | I-063-6 | The render shots show the household lot 42_vacant, not 325Oak; carried moved lots draw buildings | inferred (shot contents); the read-back job above confirms |
+
+**Imposter models are lot-local [verified, file decode, WN pack].** `0x01661233` is an RCOL with MODL, two MLOD, VBUF
+(stride 24, f32 position first), IBUF, VRTF. 325Oak (moved +2048 m): 4,173 vertices in x -0.5..30.5, y -1.55..12.83,
+z -0.5..40.5 (its 30 x 40 lot), equal to the MODL box; Setra `0x464D003FD337A500` (unmoved): 1,668 vertices in
+-0.5..20.5 / -0.5..30.5 (its 20 x 30 lot). All 1,163 imposter models of the 461 lots: every non-empty MODL box lies within
+200 m of 0 (pond and holiday-light models with no geometry carry an empty FLT_MAX box). The five images are
+textures. The show path builds its keys from the lot id alone (docs/021 §2), so no world-level imposter index or cell key
+exists to rewrite. `translateLot` needs no imposter rule. The zoomed-out shot "render-1-2000-1200-east" (camera
+x 2274 -> 2434) shows imposters drawn on lots past 2048 m. If world view misses some, the cause lies outside the
+carried data, for example lot scoring or the camera pose problem above [inferred].
