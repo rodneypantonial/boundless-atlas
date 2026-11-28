@@ -167,7 +167,31 @@ searches is the direct lever [inferred].
 - A long NPC route plans on the abstract graph first, then runs EA's detailed search only inside the start and end
   tiles; the middle follows the baked legs [design]. The legs run through the docs/046 leg drivers (LR-6 walk, LR-7
   cars, service vehicles and boats) [design].
-- **Coarse or baked routes are for NPCs only.** Household routes always use EA's full graph [design].
+- **Coarse or baked routes are for NPCs, plus household long routes on Atlas worlds (§6.7).** Household local legs
+  near start and end, and every nearby household route, use EA's full graph [design; superseded 2026-11-28 wording
+  "NPCs only"].
+
+### 6.7 Household long routes on the world planner (Rodney 2026-11-28): an exception to the household rule
+
+- **Decision:** a household Sim's long or world-level route may use our world planner (the baked HPA* abstract graph of
+  §6.2) to pick the corridor and the legs; the local legs near start and end, and all nearby routes, fall back to
+  EA's planner [design].
+- **Scope:** Atlas large worlds only. There EA's planner cannot route across off or unvisited tiles at all (§6.1,
+  §6.6, docs/046 §1), so a long route has no vanilla result to match [design]. On vanilla-size worlds household
+  routing stays pure EA [design].
+- **Conditions** [design]:
+  - the world planner only picks the corridor or legs; the Sim walks every leg with EA's own route and animations;
+  - no teleports, skips or fakes;
+  - the arrival time stays realistic, within normal walking (or driving) speed;
+  - the selected-Sim and household safety guards stay (H-2 window pin, world switch at the edge, docs/046 §3.4).
+- **Where it sits:** an exception to the household-untouched rule, specific to Atlas long routes. It is not under
+  s3's `[Experimental] HouseholdToo` switch (s3 docs/271, default 0, realistic-only sites on vanilla worlds): it is
+  **on by default on Atlas worlds**, because no vanilla path exists there to stay equal to [design]. On a world where
+  EA could route the whole trip (vanilla size, or every tile on the way live), the household route stays EA's
+  [inferred: the gate is "EA has no path", not world size alone].
+- Effect on §6.5: BK-2 also serves household long routes through LR-6 / LR-7; the household test there becomes
+  "nearby or EA-routable = EA; Atlas long route = legs" [inferred]; no extra package, +1-2 h for the gate and its
+  tests.
 
 ### 6.3 Order
 
@@ -256,4 +280,5 @@ pages. Licenses only for code. Papers, blogs and talks are read and cite only.
 - Use Recast/Detour's tile design as a reference; embed its code (zlib) only if that is cheaper than our own, judged
   by its 32-bit memory cost in TS3W.exe [design].
 - Licenses: zlib and MIT code may be embedded with notice; papers and blogs are read and cite only [design].
-- Household routes stay on EA's planner (§6.2) [design].
+- Household routes stay on EA's planner, except household long routes on Atlas worlds, whose corridor and legs come
+  from our world planner while every leg is EA's route (§6.7) [design; updated 2026-11-28].
