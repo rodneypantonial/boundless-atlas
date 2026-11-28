@@ -363,3 +363,18 @@ textures. The show path builds its keys from the lot id alone (docs/021 §2), so
 exists to rewrite. `translateLot` needs no imposter rule. The zoomed-out shot "render-1-2000-1200-east" (camera
 x 2274 -> 2434) shows imposters drawn on lots past 2048 m. If world view misses some, the cause lies outside the
 carried data, for example lot scoring or the camera pose problem above [inferred].
+
+**World-view check of the quadrants (2026-11-28) [verified, file decode; the shot mapping is inferred].**
+
+- **Champs quadrant (1-1) is empty by choice:** docs/004 picked "V1 Champs Les Sims - Unpopulated Empty" (MTS 685445).
+  None of its 62 source lots has wall data (`0x312E7545` 264 bytes = empty), and they hold 0-3 objects. Their imposter
+  models are 2,044-byte flat plates. The WN pack carries them unchanged: all 62 main imposter images are byte-identical
+  to the source. The flat tan squares are these lots as the source made them.
+- **Imposter keys complete for 461 of 461 lots:** model plus the four lot images, main image DDS (DXT5). Each model's
+  material names its own lot's images. The pond image `0x001DA7E9` is absent for most lots in the source as well.
+  No Champs main image averages to purple, so the purple lots are not an imposter image fault. Next suspect: per-lot
+  terrain paint (CAW-written blocks of `0x9063660D`, paint layers joined 46 of 256) naming a layer whose texture is
+  missing [inferred, open].
+- **Plain green squares in the GSV quadrant:** the blank-named GSV lots (e.g. `0x82FE00E899A5A7F0` x 2648 z 762,
+  `0x82FE00E899A5A840`) are empty in the source: 264-byte wall data, 2,044-byte imposter.
+- A populated France world is the fix for empty Champs lots (a source change, not a stitcher bug).
