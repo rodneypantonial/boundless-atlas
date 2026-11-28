@@ -378,3 +378,14 @@ carried data, for example lot scoring or the camera pose problem above [inferred
 - **Plain green squares in the GSV quadrant:** the blank-named GSV lots (e.g. `0x82FE00E899A5A7F0` x 2648 z 762,
   `0x82FE00E899A5A840`) are empty in the source: 264-byte wall data, 2,044-byte imposter.
 - A populated France world is the fix for empty Champs lots (a source change, not a stitcher bug).
+
+**Beaches inland (2026-11-28) [verified, file decode].** The sea level sits in each world's sea record `0xB074ACE6`
+(u16 version, f32 level at +2; the CAW host's `GetSeaLevel` read 28.07357 for Great Sunset Valley, the same value).
+Read values vs the `--sea` estimates of docs/004 §3.6: Isla Paradiso Bridges 27.38 (estimate 20), Champs / France 25.18 (23),
+Great Sunset Valley 28.07 (29), Setra 10.00 (9.5). With the estimates, Isla Paradiso was lifted 9 m while the stitched sea
+stayed at 29 m, so its coast ended 7.4 m above the water: in the source, its beach lots sit 0.2-1.5 m above the sea
+(80_BeachLocal 27.62, 6HI_Cay 28.15, 79_BeachSurf 28.90), and in WN 7.6-8.9 m above it. Champs sat 2.2 m high and
+Great Sunset Valley 0.9 m low. Fix: `loadWorld` reads the sea record and `--sea` only overrides it, with a warning
+when an override is 0.5 m off the file. Stitched sea = the highest source sea (28.07 m), lifts +0.69 / +2.89 / 0 /
++18.07 m; each lot keeps its source height above the water (80_BeachLocal 0.24 m, 79_BeachSurf 1.52 m). The CAW
+job must set the sea to 28.0736 m, not 29.

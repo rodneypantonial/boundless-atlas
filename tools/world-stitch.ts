@@ -14,11 +14,11 @@
 //   the lot position is the corner the rectangle grows from: x = lot.x + u cos r + v sin r, z = lot.z - u sin r + v cos r
 //     for u in 0..size x, v in 0..size z; the lot id is the resource instance
 //   Step 2 formats (0x3D8632D0, 0x05DA8AF6, 0x9063660D, 0x9063660E, 0x03D86EA4, 0x04A4D951): at their parsers below
-// Not known: where the sea level is stored (docs/004 Q4), so --sea is given per world.
+// Sea level per world: read from its sea record 0xB074ACE6 (docs/063); --sea a,b,c,d overrides.
 //
 // Usage: node tools/world-stitch.ts info <world>...
-//        node tools/world-stitch.ts layout --sea a,b,c,d <w1> <w2> <w3> <w4>
-//        node tools/world-stitch.ts stitch --out <dir> --sea a,b,c,d [--layout i,j,k,l] [--seam 96] [--max-height 300]
+//        node tools/world-stitch.ts layout [--sea a,b,c,d] <w1> <w2> <w3> <w4>
+//        node tools/world-stitch.ts stitch --out <dir> [--sea a,b,c,d] [--layout i,j,k,l] [--seam 96] [--max-height 300]
 //          [--slope 0.5] [--smooth 16] [--no-carry] <w1> <w2> <w3> <w4>
 //        node tools/world-stitch.ts split|repair|check ...   region files of a world set (docs/022 §3-§5): tools/world-regions.ts
 //        node tools/world-stitch.ts window cut|merge ...    seam window of a set (docs/047 CW-3): tools/world-window.ts
@@ -130,11 +130,15 @@ export function parseLot(b: Buffer): Lot {
   return lot;
 }
 
-export type World = { name: string; size: number; h: Float32Array; lots: Lot[]; badLots: number; res: Res[] }; // h: (size + 1)^2 metres, row = z
+export type World = { name: string; size: number; sea: number; h: Float32Array; lots: Lot[]; badLots: number; res: Res[] }; // h: (size + 1)^2 metres, row = z
+// Sea record 0xB074ACE6: u16 version, f32 sea level (docs/063 beach check; the CAW host's GetSeaLevel agrees: Great Sunset Valley 28.07).
+export const T_SEA = 0xb074ace6;
+export const seaLevelOf = (b: Buffer) => b.readFloatLE(2);
 export function loadWorld(file: string): World {
   let buf = readFileSync(file);
   if (buf.toString('latin1', 0, 4) !== 'DBPF') buf = unpackSims3Pack(buf);
-  const res = readResources(buf, [T_LAYER, T_HEIGHT, T_LOT, ...STEP2_TYPES]);
+  const res = readResources(buf, [T_LAYER, T_HEIGHT, T_LOT, T_SEA, ...STEP2_TYPES]);
+  const seaRec = res.find(r => r.type === T_SEA)?.body;
   const layer = res.find(r => r.type === T_LAYER)?.body, hm = res.find(r => r.type === T_HEIGHT)?.body;
   if (!layer || !hm) throw new Error(`${file}: no bounds or heightmap resource`);
   const size = layer.readUInt32LE(10), w = hm.readUInt32LE(0), scale = hm.readFloatLE(8);
@@ -143,7 +147,7 @@ export function loadWorld(file: string): World {
   for (let i = 0; i < h.length; i++) h[i] = hm.readUInt16LE(20 + i * 2) * scale;
   const lots: Lot[] = []; let badLots = 0;
   for (const r of res) if (r.type === T_LOT) { try { const l = { ...parseLot(r.body), id: r.instance }; if (l.x < 0 || l.x > size || l.z < 0 || l.z > size) throw new Error('outside'); lots.push(l); } catch { badLots++; } }
-  return { name: basename(file).replace(/\.(sims3pack|world|package)$/i, ''), size, h, lots, badLots, res };
+  return { name: basename(file).replace(/\.(sims3pack|world|package)$/i, ''), size, sea: seaRec ? seaLevelOf(seaRec) : NaN, h, lots, badLots, res };
 }
 
 const QUADS = [[0, 0], [1, 0], [0, 1], [1, 1]]; // (column x, row z) per layout slot
@@ -692,13 +696,13 @@ export function carry(worlds: World[], layout: number[], shifts: number[] = [0, 
 
 function info(w: World): string {
   const s = Float32Array.from(w.h).sort(), pc = (p: number) => s[Math.floor((s.length - 1) * p)].toFixed(2), ys = w.lots.map(l => l.y).sort((a, b) => a - b);
-  return `${w.name}: ${w.size} m, heights min ${pc(0)} p10 ${pc(0.1)} p25 ${pc(0.25)} median ${pc(0.5)} max ${pc(1)} m; lots ${w.lots.length}${w.badLots ? ` (+${w.badLots} unread)` : ''}, lowest lot heights ${ys.slice(0, 6).map(v => v.toFixed(2)).join(' ')}`;
+  return `${w.name}: ${w.size} m, sea ${w.sea.toFixed(2)} m, heights min ${pc(0)} p10 ${pc(0.1)} p25 ${pc(0.25)} median ${pc(0.5)} max ${pc(1)} m; lots ${w.lots.length}${w.badLots ? ` (+${w.badLots} unread)` : ''}, lowest lot heights ${ys.slice(0, 6).map(v => v.toFixed(2)).join(' ')}`;
 }
 
 function synth(size: number, f: (x: number, z: number) => number, lots: Lot[] = []): World {
   const n = size + 1, h = new Float32Array(n * n);
   for (let z = 0; z < n; z++) for (let x = 0; x < n; x++) h[z * n + x] = f(x, z);
-  return { name: 'w', size, h, lots, badLots: 0, res: [] };
+  return { name: 'w', size, sea: 0, h, lots, badLots: 0, res: [] };
 }
 function selfCheck() {
   // regex: Sims3Pack part list
@@ -721,6 +725,7 @@ function selfCheck() {
 
   assert.equal(permutations([0, 1, 2, 3]).length, 24);
   assert.deepEqual(seaShifts([5, 20, 0, 20]), [15, 0, 20, 0]);
+  assert.equal(seaLevelOf(Buffer.from([4, 0, 0, 0, 0x20, 0x41])), 10); // the sea record world-empty.ts writes
 
   // layout: world 0 is high on its x-max edge only, world 1 high on its x0 edge only, 2 and 3 flat: 0 left of 1 wins
   const S = 16, ramp = (x: number) => (x / S) * 40;
@@ -953,7 +958,10 @@ async function main() {
   if (cmd === 'info') return files.forEach(f => console.log(info(loadWorld(f))));
   if (cmd !== 'layout' && cmd !== 'stitch') throw new Error('usage: info | layout | stitch | --self-check (see the file header)');
   if (files.length !== 4) throw new Error('need four world files');
-  const worlds = files.map(loadWorld), sea = nums(o.sea, '--sea');
+  // Sea levels from the files; --sea only overrides. Estimates 20/23/29/9.5 put Isla Paradiso's coast 7.4 m above the water.
+  const worlds = files.map(loadWorld), sea = o.sea ? nums(o.sea, '--sea') : worlds.map(w => w.sea);
+  if (sea.some(v => !Number.isFinite(v))) throw new Error('a world has no sea record 0xB074ACE6: pass --sea');
+  worlds.forEach((w, i) => { if (Math.abs(w.sea - sea[i]) > 0.5) console.warn(`${w.name}: --sea ${sea[i]} m, file ${w.sea.toFixed(2)} m: its coast moves ${(w.sea - sea[i]).toFixed(2)} m against the water`); });
   if (cmd === 'layout') {
     for (const r of rankLayouts(worlds, seaShifts(sea)).slice(0, 3)) console.log(`${r.layout.join(',')} mean ${r.score.toFixed(2)} m: ${r.seams.map(s => `${s.seam} ${s.mean.toFixed(1)}`).join('; ')}`);
     return;
