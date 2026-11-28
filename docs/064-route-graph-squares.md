@@ -194,3 +194,33 @@ searches is the direct lever [inferred].
 | BK-1 | bake portals and costs per tile into the host store (extends LR-4 / LR-9), re-bake on save and CAW | 4-7 | 0 (offline vs full A*) |
 | BK-2 | NPC long routes: abstract plan + detailed start / end search through LR-6 / LR-7 | counted in LR-6 / LR-7 (14-22 h) | 2-3 |
 | **total** | SP-1 + SP-2 + BK-1, plus P3 + LR-3 (8-14 h); LR-6 / LR-7 as in docs/046 | **18-31 h** before the leg drivers | **4-5** |
+
+### 6.6 Unvisited far tiles stay off (Rodney 2026-11-28)
+
+- **Rule:** tiles farther out than the home lot's window that no household Sim has visited start route-disabled and
+  stay so until a household Sim's trip or window reaches them (lazy activation) [design].
+- **Rationale:** far Sims are deterministic far-model state machines (far-sim track: Dalexlol's FX-1 / FO / FS / FM;
+  docs/060). Their movement is computed, not routed, so they never need EA routing out there [design].
+- **Activation:** a household trip or long route (docs/046) to an unvisited tile turns on its tiles and the corridor
+  ahead in stages before the Sim arrives (docs/050 stage S2 routing tile, leads from the predictor). The cost is an
+  activation wait at the trip start when the predictor misses (docs/050 stutter model: 0 on a hit) [design].
+- **Hand-off:** a far Sim entering a live window goes live at the window edge under the go-live rules (unseen only;
+  docs/046, docs/049). A live NPC that leaves every window hands back to the far model [design].
+- **Household rule:** household and unknown-scope Sims are never modeled instead of routed; their tiles are always
+  live (§6.1) [design].
+- **Interplay:** with the static sparse tiles (§6.1) and baked routes (§6.2), the baked abstract graph gives far-model
+  travel times (LR-8) without turning any tile on [design].
+- **Risks:**
+  - First-visit hitch: the first trip into a never-visited area pays the whole enter sequence (docs/046 §4.4 steps,
+    one atomic step per tile, G-646 cost unknown) [inferred]. Answer: predictive staging; fall back to a short
+    activation wait, never a faked household route [design].
+  - NPC services (carpool, mail, visitors) whose source is in an off tile and whose target is in a window: they spawn
+    at the window edge instead of routing in from the source [design]. EA's spawn search reaches 346 m on footpaths
+    (docs/049 §3.5), so the edge spawn must pick a live corridor point [inferred].
+  - A household Sim's trip that turns around mid-way leaves activated tiles behind; they fall back under the window
+    rule (§3), not the unvisited rule [inferred].
+- **Effort** (Claude with agents; game jobs separate): visited-tile set and lazy-activation gate on top of SP-2 and
+  LR-3, 2-4 h; staged activation through the docs/050 planner, 3-5 h; window-edge spawn for services, 3-5 h; far-model
+  hand-off both ways, 2-4 h once the far-sim packages exist. Total **10-18 h** plus 2-3 game jobs on Atlas test worlds.
+  **Depends on:** the far-sim packages (FX-1 / FO / FS / FM, Dalexlol), LR-3 and SP-2 (§6.5), and the docs/050
+  predictor. Without the far model, NPCs out there would need routing and this rule cannot ship [inferred].
