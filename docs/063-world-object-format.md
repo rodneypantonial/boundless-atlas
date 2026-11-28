@@ -397,3 +397,21 @@ shoreline lot passes with the file sea levels and fails at 2 m off with a wrong 
 (Isla Paradiso Bridges, Champs Empty, Great Sunset Valley, Setra; layout 3,2,0,1), the old estimates fail 29 of 43 coast
 lots (28 Isla Paradiso, e.g. 80_BeachLocal -4.77 -> +2.61 m, and 1 Champs). The file sea levels pass 44 of 44. With France in
 1-1 it also passes 44 of 44. The lot ids (461) and the object ids of the 543 object lists (59,823) are unique.
+
+**Quadrant 1-1 swapped to EA France (2026-11-28).** docs/004 §1 chose "V1 Champs Les Sims - Unpopulated Empty" because it
+ships CAW source files (`Lots/`, `Layers/`) and the brief asked for MTS worlds. Its 62 lots hold no buildings (above). EA's
+`France.world` (World Adventures, copied into `game-copy/worlds/france/`) has the same 2048 m heightmap and sea record
+(25.18 m), and 60 lots: 53 with wall data, all 60 with an imposter [verified]. Stitch (layout 3,2,0,1, sea levels from the
+files): 461 lot ids, no duplicate; 59,823 lot object ids, no duplicate; 459 lots carried (2 seam drops as before); 256
+blank names set; coast gate 44 of 44.
+Destination content, kept as is [verified names and classes; behaviour in a home world inferred]:
+- Base camps: BaseCamp_329RueDesMargs, RosesMIniCamp, TulipMiniCamp.
+- Tomb lots: Cemetary_1000RueDesTulips, FaerieTomb_01, FaerieTomb_02, CelticMound, Louvre_2200BlvdCeleste,
+  104RueDesRoses_Town_Tomb.
+- Lots with tomb objects: ChateauLandgraab, abandonedNectary, others.
+- Tomb and adventure objects: `TombObjects.*` (FloorSwitch 142, FloorTrap 141, PushableStatue 177, TombRoomMarker 354,
+  TreasureSpawnPoint 171, treasure chests 79, sarcophagi 21 and others).
+- The nectary lots: NectarMaker 7, nectar racks.
+
+These are WA script classes that a home world with WA installed can load. None was dropped. A base camp in a home world
+is expected to be an ordinary community lot without its travel role [inferred; the render job shows the lots load].
