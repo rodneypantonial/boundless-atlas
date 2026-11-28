@@ -214,7 +214,8 @@ export function memSummary(runs: { stepMem: RunLog['stepMem']; addr?: RunLog['ad
   const ad = runs.map(r => r.addr).filter((x): x is RunLog['addr'] => !!x && x.maxAppMB > 0), maxAppMB = Math.max(0, ...ad.map(x => x.maxAppMB)), highMB = Math.max(0, ...ad.map(x => x.highMB)), minFreeTotalMB = ad.length ? Math.min(...ad.map(x => x.freeTotalMBmin)) : null;
   // Large Address Aware is in effect when the process may use addresses above 2 GB (a 4 GB range on a 64-bit Windows)
   const laa = maxAppMB ? (maxAppMB > 2048 ? 'LAA in effect (user range ' + maxAppMB + ' MB)' : 'NOT Large Address Aware (user range ' + maxAppMB + ' MB)') : 'unknown';
-  return { verdict: memVerdict(peakCommitMB, minFreeMaxMB, oom), peakCommitMB, minFreeMaxMB, minFreeTotalMB, highMB, maxAppMB, laa, oom, fixFirst: worst ? `run ${worst.run} step ${worst.step} (${worst.op})` : null, perStep: per };
+  // no mem sample at all (11-28: the sampler threw past 2 GB) is no measurement, not a PASS
+  return { verdict: per.length || oom ? memVerdict(peakCommitMB, minFreeMaxMB, oom) : 'VOID' as const, peakCommitMB, minFreeMaxMB, minFreeTotalMB, highMB, maxAppMB, laa, oom, fixFirst: worst ? `run ${worst.run} step ${worst.step} (${worst.op})` : null, perStep: per };
 }
 
 export function judge(job: Job, runs: (RunLog & { stopped: string; processExit: number | null; b7Log?: string; b7Fail?: string })[], files: { path: string; bytes: number | null; minBytes?: number }[]): { verdict: 'PASS' | 'FAIL' | 'VOID'; why: string[] } {
@@ -444,7 +445,7 @@ function selfCheck(): void {
   t('memVerdict', memVerdict(2900, 300, false) === 'PASS' && memVerdict(2900, 200, false) === 'WARN' && memVerdict(3100, 900, false) === 'WARN' && memVerdict(3584, 900, false) === 'WARN' && memVerdict(3585, 900, false) === 'FAIL' && memVerdict(1000, 900, true) === 'FAIL');
   const mm = readRun(['2026-11-27T21:50:20.000 host start version=1', '2026-11-27T21:50:21.000 step begin n=2 op=save', '2026-11-27T21:50:22.000 mem sample privMB=800 virtMB=1500 peakVirtMB=1500 wsMB=700 commitMB=1400 reserveMB=90 freeMaxMB=400 step=2', '2026-11-27T21:50:23.000 mem sample privMB=828 virtMB=1500 peakVirtMB=1500 wsMB=700 commitMB=1450 reserveMB=90 freeMaxMB=380 step=2'].join('\n'));
   const ad = readRun(['2026-11-27T21:50:20.000 host start version=1', '2026-11-27T21:50:22.000 mem sample privMB=800 virtMB=1500 peakVirtMB=1500 wsMB=700 commitMB=1400 reserveMB=90 freeMaxMB=400 freeTotalMB=2300 highMB=3100 maxAppMB=4095 step=0', '2026-11-27T21:50:23.000 mem sample privMB=800 virtMB=1500 peakVirtMB=1500 wsMB=700 commitMB=1400 reserveMB=90 freeMaxMB=400 freeTotalMB=2100 highMB=3300 maxAppMB=4095 step=0'].join(String.fromCharCode(10)));
-  t('addrSpace', memSummary([ad]).laa.startsWith('LAA in effect') && memSummary([ad]).highMB === 3300 && memSummary([ad]).minFreeTotalMB === 2100 && memSummary([mm]).laa === 'unknown');
+  t('addrSpace', memSummary([ad]).laa.startsWith('LAA in effect') && memSummary([ad]).highMB === 3300 && memSummary([ad]).minFreeTotalMB === 2100 && memSummary([mm]).laa === 'unknown' && memSummary([{ stepMem: {}, exceptions: [], dialogs: [] }]).verdict === 'VOID');
   t('stepMem', mm.stepMem[2].commitMB === 1450 && mm.stepMem[2].freeMaxMBmin === 380 && mm.stepMem[2].op === 'save' && memSummary([mm]).verdict === 'PASS');
   // REAL_LINES
   const real = [

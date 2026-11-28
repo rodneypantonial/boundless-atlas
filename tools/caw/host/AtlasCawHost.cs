@@ -751,9 +751,10 @@ static class AtlasCawHost
         try
         {
             Process me = Process.GetCurrentProcess();
-            long commit = 0, reserve = 0, freeMax = 0, a = 0, freeTotal = 0, high = 0, top = MaxAppAddress();
+            long commit = 0, reserve = 0, freeMax = 0, a = 0, freeTotal = 0, high = 0, top = UserTop();
             MEMORY_BASIC_INFORMATION mbi;
-            while (a < top && VirtualQuery((IntPtr)(uint)a, out mbi, (UIntPtr)Marshal.SizeOf(typeof(MEMORY_BASIC_INFORMATION))) != UIntPtr.Zero)
+            // new IntPtr(long) throws past 2 GB in a 32-bit process: the walk above 0x7FFFFFFF (LAA) needs the int form
+            while (a < top && VirtualQuery(new IntPtr(unchecked((int)(uint)a)), out mbi, (UIntPtr)Marshal.SizeOf(typeof(MEMORY_BASIC_INFORMATION))) != UIntPtr.Zero)
             {
                 long sz = (long)(uint)mbi.RegionSize;
                 if (mbi.State == 0x1000) commit += sz; else if (mbi.State == 0x2000) reserve += sz; else if (mbi.State == 0x10000) { freeTotal += sz; if (sz > freeMax) freeMax = sz; }
@@ -762,14 +763,22 @@ static class AtlasCawHost
             }
             Log("mem", "sample", "privMB", me.PrivateMemorySize64 >> 20, "virtMB", me.VirtualMemorySize64 >> 20,
                 "peakVirtMB", me.PeakVirtualMemorySize64 >> 20, "wsMB", me.WorkingSet64 >> 20, "commitMB", commit >> 20, "reserveMB", reserve >> 20,
-                "freeMaxMB", freeMax >> 20, "freeTotalMB", freeTotal >> 20, "highMB", high >> 20, "maxAppMB", (top + 1) >> 20, "step", sBusy ? (int)sStepNo : 0);
+                "freeMaxMB", freeMax >> 20, "freeTotalMB", freeTotal >> 20, "highMB", high >> 20, "maxAppMB", a >> 20, "wow64", sWow64 ? 1 : 0, "imageLaa", ImageLaa() ? 1 : 0, "step", sBusy ? (int)sStepNo : 0);
         }
         catch { }
     }
-    // top of the user address space of this process: 0x7FFEFFFF without Large Address Aware, 0xFFFEFFFF on a 64-bit Windows with it
+    // GetSystemInfo top of the user range: used only outside WOW64 (UserTop)
     [StructLayout(LayoutKind.Sequential)] struct SYSTEM_INFO32 { public uint OemId, PageSize, MinApp, MaxApp, ActiveMask, Processors, ProcType, AllocGran; public ushort Level, Rev; }
     [DllImport("kernel32.dll")] static extern void GetSystemInfo(out SYSTEM_INFO32 si);
     static long MaxAppAddress() { SYSTEM_INFO32 si; GetSystemInfo(out si); return (long)si.MaxApp; }
+    // The walk asks up to 0xFFFEFFFF under WOW64 (the 4 GB user range a Large Address Aware image gets) and stops where VirtualQuery
+    // refuses: the end of the walk is the real user range of this process (the host process, CAW runs inside it), whatever the
+    // system info says. imageLaa = IMAGE_FILE_LARGE_ADDRESS_AWARE in the header of this process image (the host exe, not CAW.exe).
+    [DllImport("kernel32.dll")] static extern bool IsWow64Process(IntPtr h, out bool wow64);
+    static readonly bool sWow64 = Wow64();
+    static bool Wow64() { bool w; try { return IsWow64Process(Process.GetCurrentProcess().Handle, out w) && w; } catch { return false; } }
+    static long UserTop() { return sWow64 ? 0xFFFEFFFFL : MaxAppAddress(); }
+    static bool ImageLaa() { IntPtr b = Process.GetCurrentProcess().MainModule.BaseAddress; int pe = Marshal.ReadInt32(b, 0x3C); return (Marshal.ReadInt16(b, pe + 22) & 0x20) != 0; }
     [StructLayout(LayoutKind.Sequential)] struct MEMORY_BASIC_INFORMATION { public IntPtr BaseAddress, AllocationBase; public uint AllocationProtect; public IntPtr RegionSize; public uint State, Protect, Type; }
     [DllImport("kernel32.dll")] static extern UIntPtr VirtualQuery(IntPtr addr, out MEMORY_BASIC_INFORMATION mbi, UIntPtr len);
     static void Log(string kind, string what, params object[] kv)

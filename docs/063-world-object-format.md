@@ -235,3 +235,68 @@ total free, highest address and user range.
 - **CAW address space [verified]:** the host process is not Large Address Aware (user range 2047 MB, highest address in use 2047 MB,
   min total free 634 MB, min largest free block 257 MB at this size, peak committed 1181 MB with no lots). The 4 GB range needs the
   CAW.exe flag set in the copy (a PE header bit) before a lots-heavy memory number means anything.
+
+## 12. The lot index (2026-11-28)
+
+**Answer: the world's lot list is the entry list of the layer headers `0x03D86EA4`** [verified, decompile + 9 packages]. A
+`.lot` package (or a lot record `0xD063545B` in a packed world) that no layer header names is never made, in the game or in
+CAW. That is the §11 blocker: the injector wrote 461 `Lots/*.lot` files and no index entry.
+
+- **Format** [verified]: u16 version 4, u32 name length, UTF-16 name, u32 n, n x (u64 id, u32 kind); kind 1 = lot,
+  kind 2 = nested layer. CAW's own layer `Layers/<world>_<id>.layer` holds its lots (449 x kind 1 in the `caw-mem-4096`
+  save, 5,398 bytes); `GlobalLayer_*` holds none; an empty layer is 10 bytes.
+- **EA code** [verified, Ghidra decompile of the game-copy `TS3W.exe` Steam 1.67]: `0xAAA190` opens `0x03D86EA4` under the
+  layer instance, reads the version (< 5), the name, the count and per entry the id (u64 from version 2) and the kind, and
+  calls `0xC64420(kind, id)`, which allocates `"Lot/ObjMgr - Lot"` (`0xAC19F0`) for kind 1 and `"Lot/ObjMgr - Layer"`
+  (`0xAA9370`) for kind 2, anything else nothing. The world file loader `0xC65E00` (`WorldManager_CreateLotsFromLayer`) reads
+  the layer list from `0x90624C1B`; only world versions below 4 listed lots there directly. Other readers of the type:
+  `0xAA91D0`, `0xAAA360`. CAW runs the same engine DLL, so this also explains CAW's `lots=0` [inferred from the shared
+  engine; confirmed by the run in §13 if CAW reports 461].
+- **Not the index:** `0x05CD4BB3` (world routing graph) and `0xB074ACE6` (sea) only grow with lots. The per-cell blocks of
+  the paint header `0x9063660D` DO carry the lot ids (decompressed: the first 20 CAW lot ids are all in it; the §11 scan read
+  the compressed body): per cell a u32 entry count, then per lot u64 lot id, u32 1 or 2, u16 1, u8 n, n paint layer
+  numbers, u32 m, m x u32, and in EA worlds (version 2) a second block not decoded. That is per-lot terrain paint, written by
+  CAW on save, not a registration [inferred: the loader of lots is `0xAAA190` alone]. The whole-lot pack leaves it out.
+- **Self-check** (`node tools/world-lots-inject.ts roundtrip <world>...`): every layer header decodes and encodes byte for
+  byte, and the kind-1 entries equal the lot records exactly, in Sunset Valley (42 headers, 92 lots), Bridgeport (15, 82),
+  Isla Paradiso (20, 119), Setra (15, 131), Great Sunset Valley (43, 169), Isla Paradiso Bridges (20, 101), Champs Les Sims
+  (6, 62), the packed 449-lot CAW save (2, 449) and the whole-lot pack (2, 461) [verified]. Kind 2 appears 9 + 1 + 9 + 1 times.
+- **Encoder:** `encodeLayerHeader` / `registerLots` in `tools/world-lots-inject.ts`; `inject` now adds the carried lot ids
+  (kind 1) to the save's own layer before it writes the `.lot` files (refuses unless exactly one non-global layer).
+- **Game pack:** copy of the `stitched-4096-wholelots` run 2 save, injected, `world-pack.ts pack` ->
+  `game-copy/worlds/p0/AtlasCawStitchedW_4096.world` (474.8 MB, 34,920 resources, 461 lots indexed), installed with
+  `world-gen.ts install`; lot routing still dropped (V-063-6).
+
+## 13. Game load, CAW reopen and CAW memory with the lot index (2026-11-28)
+
+- **Game, offline pack `AtlasCawStitchedW_4096.world`** (s3 queue `atlas-cawstitched-4096-1127`, main20n, P1 off, four
+  runs) [verified, harness logs]: the world loads in 155-164 s with the lots (in world; the family picker lists the carried
+  lot 325OakGBLFNoSim as "Ye Olde Tudor - 3br, 2.5ba", 86,387 unfurnished). Runs a-b: a world with residential lots opens
+  the family picker, so camera and `make_household` are refused (LiveModeState only); run c: the Baker library household
+  (20,500) cannot buy that lot, Play ends in live mode with no family; run d: **crash** `C0000005` at `0x00C235C1` in
+  `TerrainBlendMap_CompactLayers 0xC23580` (stack `0xC23813`, `0xC2D1B7`, `0xC81A73`, `0xC82061`) right after Play on Isla
+  Paradiso Bridges 42_vacant `0x08F300519EC0E440` (x 445, z 2941). No household move-in past 2048 m and no route plan yet.
+  The crash is in terrain paint, not routing; the offline pack has no per-lot paint blocks in `0x9063660D` (§12) [inferred
+  link, not shown].
+- **CAW reopen** (job `caw-mem-4096-wholelots`, CAW-4096 copy) [verified]: CAW opens the injected save with `lots=461`
+  (before: 0), `RebuildRoutingData` rebuilt=1, save OK. The save writes the per-cell lot paint blocks of `0x9063660D` (104
+  cells, 3.77 MB) and rewrites 182 of the 461 lots under its own names (`<lot name>_<id>.lot`), each with `0x046A7235`; the
+  other 279 keep our files without it. Packed (CAW files win per id): `AtlasCawStitchedWR_4096.world`, 413.1 MB, 461 lots
+  indexed, 182 with lot routing, including 325Oak and 42_vacant, not the Setra lot `0x464D003FD337A500`. Q-063-1 is
+  answered **in part**: CAW's rebuild writes lot routing only for the lots it saves.
+- **Address space** [verified]: CAW runs inside the host process `AtlasCawHost.exe`, so its PE flag sets the range, not
+  CAW.exe's (CAW.exe has `0x122`; the csc-built host had no `0x20`). `caw-setup.ts` now sets the flag on the host after the
+  build; the sampler walks `VirtualQuery` to `0xFFFEFFFF` under WOW64 (`IsWow64Process`) and logs `wow64`, `imageLaa`. Fix on
+  the way: `new IntPtr(long)` throws above 2 GB in a 32-bit process, which silenced every sample (and the memory verdict
+  then said PASS with no data: it is VOID now). Result on the whole-lots world (open, routing, save): **LAA in effect, user
+  range 4,095 MB**, peak committed 1,953 MB, highest address in use 4,086 MB, min largest free block 1,765 MB, min total
+  free 1,898 MB, peak private 1,577 MB: PASS.
+
+| id | Claim | Tag |
+|---|---|---|
+| V-063-9 | The world lot list is the layer header entries (kind 1 = lot, 2 = layer), read by `0xAAA190`, made by `0xC64420` | verified (decompile; 8 worlds + 2 CAW packs round-trip) |
+| V-063-10 | CAW reopens a save with lots only when the layer header lists them (0 before, 461 after) | verified (two CAW runs) |
+| V-063-11 | CAW's save writes `0x046A7235` for the lots it rewrites (182 of 461), not for the rest | verified (one run) |
+| V-063-12 | The CAW host process is LAA once the host exe carries `0x20`: user range 4,095 MB | verified (host mem lines) |
+| I-063-4 | The run d crash in `0xC23580` comes from missing per-lot paint blocks in `0x9063660D` | inferred; the CAW-saved pack (with blocks) is the test |
+| I-063-5 | CAW rewrites only lots it marks dirty; the other 279 need a dirty mark (or the game's `0x82B810` at load) | inferred |

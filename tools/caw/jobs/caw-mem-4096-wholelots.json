@@ -1,0 +1,22 @@
+{
+  "id": "caw-mem-4096-wholelots",
+  "note": "docs/063 §12-13, Q-063-1 and the memory profile with whole lots: the stitched 4096 m CAW save with the 461 whole lots in Lots/*.lot AND in the lot index (layer header 0x03D86EA4 of the save's own layer, tools/world-lots-inject.ts), routing 0x046A7235 dropped. CAW opens it (info must say lots=461), rebuilds routing and saves; the offline check afterwards: every lot package holds 0x046A7235 again. memVerdict with the host LAA (imageLaa, user range from the VirtualQuery walk). ${pack} = the folder that holds Stitched4096W.world and Stitched4096W/ (default: <modernization>/game-copy/worlds/stitched-whole-pack). Needs a quiet machine.",
+  "readyTimeoutS": 300,
+  "timeoutMin": 180,
+  "copyFiles": ["${pack}/Stitched4096W.world", "${pack}/Stitched4096W"],
+  "runs": [
+    {
+      "steps": [
+        { "op": "open", "path": "${out}/Stitched4096W.world", "timeoutS": 1800 },
+        { "op": "info", "expect": { "sizeX": 4096, "sizeZ": 4096, "lots": 461 } },
+        { "op": "routing", "timeoutS": 5400 },
+        { "op": "save", "timeoutS": 1800 },
+        { "op": "info" },
+        { "op": "close" }
+      ]
+    }
+  ],
+  "expect": { "files": [ { "path": "${out}/Stitched4096W.world", "minBytes": 1000000 } ] },
+  "memVerdict": true,
+  "closeTimeoutS": 120
+}

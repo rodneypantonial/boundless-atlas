@@ -84,12 +84,20 @@ const hostStamp = () => sha256(readFileSync(HOST_SRC)).slice(0, 16);
 const stampFile = () => join(COPY, 'AtlasCawHost.stamp');
 export const hostCurrent = () => existsSync(join(COPY, HOST_EXE)) && existsSync(stampFile()) && readFileSync(stampFile(), 'utf8').trim() === hostStamp();
 
+// IMAGE_FILE_LARGE_ADDRESS_AWARE (0x20) in the PE characteristics; csc 3.5 has no switch for it. Returns the old flags.
+export function setLargeAddressAware(file: string): number {
+  const b = readFileSync(file), pe = b.readUInt32LE(0x3c);
+  if (b.readUInt32LE(pe) !== 0x4550) throw new Error(`${file}: no PE header`); // 'PE' + two zero bytes
+  const old = b.readUInt16LE(pe + 22); b.writeUInt16LE(old | 0x20, pe + 22); writeFileSync(file, b); return old;
+}
+
 export function buildHost(): string {
   if (hostCurrent()) return 'host: up to date';
   // .NET Framework 3.5 compiler: C# 3 for CLR 2, the runtime CAW.exe is built for. It ships with the .NET 3.5 Windows feature CAW needs anyway.
   const csc = join(process.env.WINDIR ?? 'C:\\Windows', 'Microsoft.NET', 'Framework', 'v3.5', 'csc.exe');
   if (!existsSync(csc)) throw new Error(`${csc} not found: enable the Windows feature ".NET Framework 3.5"`);
   execFileSync(csc, ['-nologo', '-platform:x86', '-target:winexe', '-optimize+', `-out:${join(COPY, HOST_EXE)}`, '-r:System.Windows.Forms.dll', '-r:System.Drawing.dll', HOST_SRC], { timeout: 120000, stdio: ['ignore', 'pipe', 'pipe'] });
+  setLargeAddressAware(join(COPY, HOST_EXE)); // CAW runs inside the host process: its header, not CAW.exe's, sets the 4 GB user range (docs/063 §13)
   // same app config as CAW.exe: it carries the `bin` probing path and the user-settings section CAW reads
   copyFileSync(join(COPY, 'CAW.exe.config'), join(COPY, `${HOST_EXE}.config`));
   writeFileSync(stampFile(), hostStamp() + '\n');
