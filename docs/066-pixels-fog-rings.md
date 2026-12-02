@@ -164,3 +164,30 @@ run at boot as `atlas:pixels self-check`; a FAIL keeps every Pixels switch off a
   reading (`tools/world-stitch.ts`, docs/004) [inferred from a verified reading].
 - **Untested in game:** the bounds read at the moment of the build, `GetCenterPosition` against the census centre,
   the build time at world load, the summary line on the stitched world (game job: load it, read the line).
+
+### 7.2 PX-2 ring evaluator: built
+
+- **Switch** `[Pixels] Rings=1` (builds the table too; Tick bit 32), tiers `R0=6`, `R1=9`, `R2=0` (pixels; `R2=0` =
+  no R3: one EA world is one window until the docs/049 windows set it; a bad set falls back to 6 / 9 / 0). The
+  script half's pager update (every 30 sim ticks, `Rings.PagerUpdate`) now also runs for Rings alone; it feeds the
+  same viewer points (camera target, active-household Sims, selected Sim, unknown-scope Sims, houseboat shown points)
+  and skips the lot walk and exemptions when the imposter pager is off. Native `PxCommit` rates every pixel by its
+  Chebyshev distance to the nearest viewer pixel, with one pixel of hysteresis (a tier steps up at once and steps
+  down only past its edge + 1 pixel, docs/049 §4.4). Rated only with the pager reason `ok`; map view, saves, travel,
+  not-live and no household keep the last tiers (no demotion on a lifted update). Viewer list full (64): every pixel
+  R0. Viewer pixels are R0 by construction, so household, selected and unknown-scope Sims never leave R0 [inferred
+  from the rule; PX-5 reads the tiers]. Rings version 4, script build `rings-5`.
+- **Log:** `atlas:pixels rings update= viewers= R0= R1= R2= R3= changes= flaps=` on a change (first 20, then counted;
+  every update with `[Rings] Verbose=1`); the rings summary line (5 min, world quit) carries `pixels WxH rings
+  updates= changes= flaps= R0..R3`. `flaps` = a pixel back to its old tier on the next update.
+- **Check:** `native\atlas\test-pixels\build.cmd`: 9 synthetic checks (tier edges, hysteresis both edges, first
+  rating, oscillation across one pixel edge = one change per edge pixel, jump and back counted as flaps, viewer
+  pixels R0, overflow all R0) and a replay of six deterministic synthetic tracks on a 4096 m grid (walk 1,500
+  updates, drive 600 with and without R3, edge oscillation 300, camera jitter with three random-walking Sims 600,
+  camera pan 400): every pixel's tier checked each update against a breadth-first Chebyshev distance
+  (`TierOf(d - 1) <= tier <= TierOf(d)`), every viewer pixel R0, 0 flaps on every track; PASS. No recorded viewer
+  tracks exist (the docs/050 M-1 replay is synthetic too). Mutation: demoting without the extra pixel fails 6 checks
+  (both edges, the oscillation, and the edge, jitter and pan tracks flap).
+- **Untested in game:** the cost of the update (pixels x viewers: 4,096 x up to 64 at 4096 m, about 16,000 x 64 at
+  8192 m; a distance transform if it shows in the tick), the ring log over 60 min of natural play (game job), and
+  whether the houseboat shown points need their own rule.

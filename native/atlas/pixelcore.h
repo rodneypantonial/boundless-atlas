@@ -99,6 +99,66 @@ static inline void PxStats(const PxTable* t, int* busy, int* most, long long* by
   *bytes = ((long long)t->w * t->h + 1) * (long long)sizeof(int) + (long long)t->lots * (long long)(sizeof(px_u64) + sizeof(PxIdPix));
 }
 
+// ---- PX-2 ring evaluator ----
+// Ring distance d = Chebyshev distance in pixels to the nearest viewer pixel. Viewer points are docs/029's: camera
+// target, every active-household Sim, the selected Sim, every unknown-scope Sim, so their own pixels are always R0.
+// Tiers (docs/066 §3): R0 Live d <= r0, R1 Parked d <= r1, R2 Desc d <= r2, R3 past r2 (r2 0 = no R3: one EA world is
+// one window until the docs/049 windows set it).
+struct PxRingCfg { int r0, r1, r2; };
+static inline int PxTierOf(const PxRingCfg* c, int d) { return d <= c->r0 ? 0 : d <= c->r1 ? 1 : (!c->r2 || d <= c->r2) ? 2 : 3; }
+// one pixel of hysteresis (docs/049 §4.4: drop past R + 64 m): a tier steps up at once and steps down only when the
+// distance is past the tier's edge by more than one pixel; cur -1 = not evaluated yet
+static inline int PxTierStep(const PxRingCfg* c, int cur, int d) {
+  int up = PxTierOf(c, d);
+  if (cur < 0 || up <= cur) return up;
+  int down = PxTierOf(c, d - 1);
+  return down > cur ? down : cur;
+}
+
+struct PxRings {
+  signed char* tier;   // per pixel, -1 = not evaluated
+  signed char* prev;   // the tier before the last change
+  int* changedAt;      // update number of the last change
+  int cells, updates, changes, flaps, count[4];  // flaps: A -> B -> A on two updates in a row
+};
+static inline void PxRingsFree(PxRings* r) { free(r->tier); free(r->prev); free(r->changedAt); memset(r, 0, sizeof *r); }
+
+// One update (every 30 sim ticks, with the pager). vx / vz = viewer pixels (PxFloor of metres). No viewer: nothing
+// changes (no household, nothing to rate). overflow (more viewers than the caller holds): every pixel R0, never a
+// demotion on a partial set. Returns the tier changes of this update, -1 without a table or memory.
+// shortcut: pixels x viewers per update (4,096 x 64 at 4096 m); a two-pass distance transform if 8192 m shows in the tick.
+static inline int PxRingsUpdate(PxRings* r, const PxTable* t, const PxRingCfg* c, const int* vx, const int* vz, int nv, int overflow) {
+  int cells = t->w * t->h;
+  if (!t->start || cells <= 0) return -1;
+  if (r->cells != cells) {
+    PxRingsFree(r);
+    r->tier = (signed char*)malloc((size_t)cells); r->prev = (signed char*)malloc((size_t)cells); r->changedAt = (int*)malloc((size_t)cells * sizeof(int));
+    if (!r->tier || !r->prev || !r->changedAt) { PxRingsFree(r); return -1; }
+    memset(r->tier, -1, (size_t)cells); memset(r->prev, -1, (size_t)cells);
+    for (int p = 0; p < cells; p++) r->changedAt[p] = -2;
+    r->cells = cells;
+  }
+  if (!nv && !overflow) return 0;
+  int n = 0;
+  r->count[0] = r->count[1] = r->count[2] = r->count[3] = 0;
+  for (int p = 0; p < cells; p++) {
+    int px = t->x0 + p % t->w, pz = t->z0 + p / t->w, d = 0x7FFFFFFF;
+    if (overflow) d = 0;
+    else for (int i = 0; i < nv; i++) { int dx = abs(px - vx[i]), dz = abs(pz - vz[i]), e = dx > dz ? dx : dz; if (e < d) d = e; }
+    int cur = r->tier[p], nt = PxTierStep(c, cur, d);
+    if (nt != cur) {
+      if (cur >= 0) {
+        n++;
+        if (r->changedAt[p] == r->updates - 1 && r->prev[p] == nt) r->flaps++;
+      }
+      r->prev[p] = (signed char)cur; r->tier[p] = (signed char)nt; r->changedAt[p] = r->updates;
+    }
+    r->count[nt]++;
+  }
+  r->updates++; r->changes += n;
+  return n;
+}
+
 // ---- self-check on synthetic input (shared by test-pixels and the boot check in rings.cpp) ----
 typedef void (*PxChk)(bool ok, const char* what);
 static inline void PxSelfCheck(PxChk chk) {
@@ -122,5 +182,27 @@ static inline void PxSelfCheck(PxChk chk) {
   chk(busy == 4 && most == 3 && bytes > 0, "PX-1 stats");
   chk(PxBuild(&t, 0, 0, 0, 100, lots, n) == -1 && !t.start, "PX-1 empty bounds refused");
   chk(PxBuild(&t, 0, 0, 64, 64, lots, 0) == 0 && t.w == 1 && t.lots == 0 && t.inside == 0, "PX-1 no lots");
+  // PX-2 on a 20 x 3 pixel strip
+  PxRingCfg rc = { 6, 9, 0 }, rc3 = { 6, 9, 20 };
+  chk(PxTierOf(&rc, 6) == 0 && PxTierOf(&rc, 7) == 1 && PxTierOf(&rc, 9) == 1 && PxTierOf(&rc, 10) == 2 && PxTierOf(&rc, 100000) == 2 && PxTierOf(&rc3, 20) == 2 && PxTierOf(&rc3, 21) == 3,
+      "PX-2 tiers R0 0-6, R1 7-9, R2, R3 only past r2");
+  chk(PxTierStep(&rc, -1, 7) == 1 && PxTierStep(&rc, 0, 7) == 0 && PxTierStep(&rc, 0, 8) == 1 && PxTierStep(&rc, 1, 6) == 0, "PX-2 one pixel of hysteresis at the R0 edge");
+  chk(PxTierStep(&rc, 1, 10) == 1 && PxTierStep(&rc, 1, 11) == 2 && PxTierStep(&rc3, 0, 30) == 3 && PxTierStep(&rc3, 3, 0) == 0, "PX-2 hysteresis at the R1 edge, jumps both ways");
+  PxRings r; memset(&r, 0, sizeof r);
+  PxBuild(&t, 0, 0, 1280, 192, lots, 0);
+  int vx[2] = { 0, 0 }, vz[2] = { 1, 1 };
+  chk(PxRingsUpdate(&r, &t, &rc, vx, vz, 0, 0) == 0 && r.tier[0] == -1, "PX-2 no viewer: nothing rated");
+  chk(PxRingsUpdate(&r, &t, &rc, vx, vz, 1, 0) == 0 && r.tier[20] == 0 && r.tier[6] == 0 && r.tier[7] == 1 && r.tier[10] == 2 && r.count[0] == 21 && r.count[1] == 9 && r.count[2] == 30,
+      "PX-2 first rating: Chebyshev rings from the viewer");
+  int ch = 0;
+  for (int k = 0; k < 10; k++) { vx[0] = k & 1 ? 0 : 1; ch += PxRingsUpdate(&r, &t, &rc, vx, vz, 1, 0); }
+  chk(ch == 6 && r.flaps == 0 && r.tier[7] == 0 && r.tier[10] == 1, "PX-2 a viewer oscillating across one pixel edge: one change per edge pixel, no flap");
+  vx[0] = 19; PxRingsUpdate(&r, &t, &rc, vx, vz, 1, 0); vx[0] = 0; PxRingsUpdate(&r, &t, &rc, vx, vz, 1, 0);
+  chk(r.flaps > 0 && r.tier[0] == 0, "PX-2 a jump and back counts as flaps");
+  vx[0] = 5; vx[1] = 15; vz[1] = 2;
+  PxRingsUpdate(&r, &t, &rc, vx, vz, 2, 0);
+  chk(r.tier[20 + 5] == 0 && r.tier[40 + 15] == 0, "PX-2 every viewer's own pixel (household, selected, unknown scope) is R0");
+  chk(PxRingsUpdate(&r, &t, &rc, vx, vz, 2, 1) >= 0 && r.count[0] == 60, "PX-2 viewer list overflow: every pixel R0");
+  PxRingsFree(&r);
   PxFree(&t);
 }

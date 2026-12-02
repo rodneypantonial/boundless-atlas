@@ -114,7 +114,7 @@ namespace Atlas
                 Rings.EveryTick();
                 if (++n % kPagerEvery == 0)
                 {
-                    if ((live & 2) != 0) Rings.PagerUpdate();
+                    if ((live & (2 | 32)) != 0) Rings.PagerUpdate(live);   // 32: docs/066 PX-2 rates pixels from the same viewer points
                     Rings.CloudsUpdate((live & 8) != 0);
                 }
                 Simulator.Sleep(1);
@@ -125,7 +125,7 @@ namespace Atlas
 
     public static class Rings
     {
-        public const string kBuild = "rings-4"; // read back by the queue
+        public const string kBuild = "rings-5"; // read back by the queue
         const int kOk = 0, kNotLive = 1, kMapView = 2, kNoHousehold = 3, kSave = 4, kTravel = 7;
         static int sFaults;
         static bool sPagerOff;
@@ -239,21 +239,23 @@ namespace Atlas
             return ids;
         }
 
-        public static void PagerUpdate()
+        // live bit 2: the imposter pager (lots and exemptions); bit 32: pixel rings (viewer points only)
+        public static void PagerUpdate(int live)
         {
             if (sPagerOff) return;
             try
             {
                 Household hh = Household.ActiveHousehold;
                 int why = LiftWhy(hh);
+                bool pager = (live & 2) != 0;
                 List<Sim> sims = new List<Sim>();
                 List<Vector3> views = why == kOk ? Viewers(hh, sims) : null;
-                Dictionary<ulong, bool> exempt = why == kOk ? ExemptLots(hh, sims) : null;
+                Dictionary<ulong, bool> exempt = why == kOk && pager ? ExemptLots(hh, sims) : null;
                 RingsNative.Begin();
                 if (why == kOk)
                 {
                     foreach (Vector3 p in views) Viewer(p);
-                    foreach (object o in LotManager.AllLots)
+                    if (pager) foreach (object o in LotManager.AllLots)
                     {
                         Lot lot = o as Lot;
                         if (lot == null || lot.IsWorldLot) continue;

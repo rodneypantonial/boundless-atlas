@@ -43,6 +43,11 @@
 //                         world load from every lot's centre (the script half walks LotManager.AllLots) and the world
 //                         bounds WM+0xB4..+0xC0 read at that moment; one summary line. Our own allocation, freed at world
 //                         start and quit. The pure part is pixelcore.h (offline check native/atlas/test-pixels).
+// [Pixels] Rings=1        docs/066 PX-2: every pager update (30 sim ticks) rates each pixel by its Chebyshev distance in
+//                         pixels to the nearest viewer point (the pager's viewer set: camera target, household, selected
+//                         and unknown-scope Sims): R0 <= R0 (6), R1 <= R1 (9), R2 <= R2 (0 = no R3), else R3, with one
+//                         pixel of hysteresis. Rated only when the pager's reason is "ok" (live mode, a household): map
+//                         view, saves, travel and no household keep the last tiers. A log only until PX-5 reads it.
 //
 // Log (atlas.log, tags atlas:rings / atlas:fog / atlas:imp / atlas:saveguard): start line with the switches read back,
 // the shape check and the self-check; one line per decision (fog apply / restore, veto / reshow / drop / shown per lot,
@@ -62,7 +67,7 @@
 #include <math.h>
 #include "pixelcore.h"
 
-#define RINGS_VERSION 3  // 2: the save guard decides in the managed SaveBracket gate; 0x742A50 is the backstop; 3: [Pixels] Table (docs/066 PX-1)
+#define RINGS_VERSION 4  // 2: the save guard decides in the managed SaveBracket gate; 0x742A50 is the backstop; 3: [Pixels] Table (docs/066 PX-1); 4: [Pixels] Rings (PX-2)
 extern const int g_verRings = RINGS_VERSION;  // atlas.cpp start line
 typedef unsigned __int64 u64;
 
@@ -78,7 +83,7 @@ static void Log(const char* fmt, ...) {
 }
 
 // ---- rate limit: first kFirst lines of a kind, then counted ----
-enum { kFogApply, kFogReadback, kImpVeto, kImpReshow, kImpDrop, kImpShown, kSaveDecide, kRegen, kDirtyHeld, kScript, kKinds };
+enum { kFogApply, kFogReadback, kImpVeto, kImpReshow, kImpDrop, kImpShown, kSaveDecide, kRegen, kDirtyHeld, kScript, kPxRings, kKinds };
 static volatile LONG g_lines[kKinds], g_quiet;
 static const LONG kFirst = 20;
 static bool Allow(int kind) {
@@ -209,6 +214,7 @@ static void SetClear(IdSet* s) { if (s->keys) memset(s->keys, 0, s->cap * sizeof
 // ---- rings (pure, self-checked) ----
 static const int kMaxViewers = 64;
 static int g_vx[kMaxViewers], g_vz[kMaxViewers], g_viewers; static bool g_viewerOverflow;
+static int g_vpx[kMaxViewers], g_vpz[kMaxViewers];  // the same viewer points as 64 m pixels (docs/066 PX-2)
 static int Sq(float v) { return (int)floorf(v / (float)g_squareM); }
 static int RingOf(int sx, int sz) {
   int best = 0x7FFFFFFF;
@@ -232,12 +238,14 @@ static int LotIsD0(float x, float z, int exempt) {
 }
 
 // ---- pixels (docs/066; pure part in pixelcore.h). Sim thread only: the script half's tick and pager update ----
-static int g_pxTableOn;              // [Pixels] Table read at boot
+static int g_pxTableOn, g_pxRingsOn;  // [Pixels] Table, Rings read at boot
+static PxRingCfg g_pxCfg = { 6, 9, 0 };
+static PxRings g_pxRings;
 static bool g_pxLive;                // a Pixels switch on and the pixel self-check passed
 static PxTable g_px;                 // built at world load; empty before and after
 static PxLot* g_pxIn; static int g_pxInN, g_pxInCap;  // lot centres fed by the script half, consumed by the build
 
-static void PxReset() { PxFree(&g_px); free(g_pxIn); g_pxIn = NULL; g_pxInN = g_pxInCap = 0; }
+static void PxReset() { PxFree(&g_px); PxRingsFree(&g_pxRings); free(g_pxIn); g_pxIn = NULL; g_pxInN = g_pxInCap = 0; }
 static int g_pxChecks, g_pxFails; static const char* g_pxFirstFail;
 static void PxBootChk(bool ok, const char* what) { g_pxChecks++; if (!ok) { g_pxFails++; if (!g_pxFirstFail) g_pxFirstFail = what; Log("atlas:pixels self-check FAIL %s", what); } }
 
@@ -634,9 +642,10 @@ extern "C" void CALLBACK AtlasSelfCheckRings(HWND, HINSTANCE, LPSTR, int) { Self
 static ULONGLONG g_lastSummary;
 static void Summary(const char* tag) {
   Log("atlas:rings summary tag=%s fog applies=%ld reapplies=%ld restores=%ld kept=%ld readback=%s; imp d0=%lu vetoes=%ld drops=%ld shown=%ld skip-build=%ld skip-active=%ld set-changes=%ld; "
-      "saveguard refused=%ld allowed=%ld travel=%ld regen-blocked=%ld dirty-held=%ld paged=%d; quiet=%ld faults=%ld",
+      "saveguard refused=%ld allowed=%ld travel=%ld regen-blocked=%ld dirty-held=%ld paged=%d; pixels %dx%d rings updates=%d changes=%d flaps=%d R0=%d R1=%d R2=%d R3=%d; quiet=%ld faults=%ld",
       tag, g_fogApplies, g_fogReapplies, g_fogRestores, g_fogKept, g_fogRead, g_d0.n, g_vetoes, g_drops, g_shown, g_skipBuild, g_skipActive, g_setChanges,
-      g_refused, g_allowed, g_travel, g_regenBlocked, g_dirtyHeld, g_pagedN, g_quiet, g_faults);
+      g_refused, g_allowed, g_travel, g_regenBlocked, g_dirtyHeld, g_pagedN, g_px.w, g_px.h, g_pxRings.updates, g_pxRings.changes, g_pxRings.flaps,
+      g_pxRings.count[0], g_pxRings.count[1], g_pxRings.count[2], g_pxRings.count[3], g_quiet, g_faults);
 }
 
 // ---- internal calls (cdecl; u64 as low, high; sim thread) ----
@@ -666,7 +675,16 @@ static int __cdecl IcTick() {
     if (now - g_lastSummary > 300000) { g_lastSummary = now; Summary("periodic"); }
     if (g_verbose && g_fogLive && g_ticks % 3600 == 0 && g_fog.have) FogReadback(g_fog.sky);
   } __except (Fault("fog", "tick", GetExceptionInformation())) { g_fogLive = false; g_fogFaulted = true; Log("atlas:fog FAULT fog writes off for the session"); }
-  return (g_fogLive ? 1 : 0) | (g_impLive ? 2 : 0) | (g_guardLive ? 4 : 0) | (g_cloudsLive ? 8 : 0) | (g_pxLive ? 16 : 0);
+  return (g_fogLive ? 1 : 0) | (g_impLive ? 2 : 0) | (g_guardLive ? 4 : 0) | (g_cloudsLive ? 8 : 0) | (g_pxLive ? 16 : 0) | (g_pxLive && g_pxRingsOn == 1 ? 32 : 0);
+}
+// PX-2: the tiers from this update's viewer points (the pager's Begin / Viewer), only with the reason "ok"
+static void PxCommit(int why) {
+  if (g_pxRingsOn != 1 || !g_px.start || why != 0) return;
+  int n = PxRingsUpdate(&g_pxRings, &g_px, &g_pxCfg, g_vpx, g_vpz, g_viewers, g_viewerOverflow ? 1 : 0);
+  if (n < 0) { if (Allow(kPxRings)) Log("atlas:pixels rings FAILED no memory for %dx%d tiers", g_px.w, g_px.h); return; }
+  if ((n > 0 && Allow(kPxRings)) || g_verbose)
+    Log("atlas:pixels rings update=%d viewers=%d%s R0=%d R1=%d R2=%d R3=%d changes=%d flaps=%d", g_pxRings.updates, g_viewers, g_viewerOverflow ? " (list full: all R0)" : "",
+        g_pxRings.count[0], g_pxRings.count[1], g_pxRings.count[2], g_pxRings.count[3], n, g_pxRings.flaps);
 }
 // PX-1: one lot centre (whole metres, as Lot) for the table the next PxBuild makes
 static int __cdecl IcPxLot(DWORD lo, DWORD hi, int x, int z) {
@@ -713,7 +731,8 @@ static void __cdecl IcBegin() { SetClear(&g_build); g_viewers = 0; g_viewerOverf
 // metres as int: the Mono internal-call ABI for int is certain, for float it is not checked here
 static void __cdecl IcViewer(int x, int z) {
   if (g_viewers >= kMaxViewers) { g_viewerOverflow = true; return; }
-  g_vx[g_viewers] = Sq((float)x); g_vz[g_viewers] = Sq((float)z); g_viewers++;
+  g_vx[g_viewers] = Sq((float)x); g_vz[g_viewers] = Sq((float)z);
+  g_vpx[g_viewers] = PxFloor((float)x); g_vpz[g_viewers] = PxFloor((float)z); g_viewers++;
 }
 static int __cdecl IcLot(DWORD lo, DWORD hi, int x, int z, int exempt) {
   int d0 = LotIsD0((float)x, (float)z, exempt);
@@ -721,8 +740,9 @@ static int __cdecl IcLot(DWORD lo, DWORD hi, int x, int z, int exempt) {
   return d0;
 }
 static int __cdecl IcCommit(int why) {
-  if (!g_impLive) return 0;
   if (why < 0 || why >= (int)(sizeof kLiftWhy / sizeof kLiftWhy[0])) why = 1;
+  if (g_pxLive) __try { PxCommit(why); } __except (Fault("pixels", "commit", GetExceptionInformation())) { g_pxLive = false; Log("atlas:pixels FAULT pixels off for the session"); }
+  if (!g_impLive) return 0;
   __try { Commit(why); } __except (Fault("imp", "commit", GetExceptionInformation())) { g_impLive = false; g_impFaulted = true; Log("atlas:imp FAULT pager off for the session"); }
   return (int)g_d0.n;
 }
@@ -796,11 +816,15 @@ static DWORD WINAPI Boot(LPVOID) {
   if (g_d1Rings < 1 || g_d1Rings > 64) g_d1Rings = 4;
   g_fogStart = (float)((g_d1Rings - 1) * g_squareM); g_fogEnd = (float)(g_d1Rings * g_squareM);
   g_pxTableOn = (int)GetPrivateProfileIntA("Pixels", "Table", 0, g_ini);
-  bool pxOn = g_pxTableOn == 1;
+  g_pxRingsOn = (int)GetPrivateProfileIntA("Pixels", "Rings", 0, g_ini);
+  g_pxCfg.r0 = (int)GetPrivateProfileIntA("Pixels", "R0", 6, g_ini); g_pxCfg.r1 = (int)GetPrivateProfileIntA("Pixels", "R1", 9, g_ini);
+  g_pxCfg.r2 = (int)GetPrivateProfileIntA("Pixels", "R2", 0, g_ini);
+  if (g_pxCfg.r0 < 0 || g_pxCfg.r1 <= g_pxCfg.r0 || (g_pxCfg.r2 && g_pxCfg.r2 <= g_pxCfg.r1)) { g_pxCfg.r0 = 6; g_pxCfg.r1 = 9; g_pxCfg.r2 = 0; }
+  bool pxOn = g_pxTableOn == 1 || g_pxRingsOn == 1;  // Rings needs the table
   char head[200];
   _snprintf(head, sizeof head, "atlas:rings start version %d Fog=%d ImposterPager=%d SaveGuard=%d EdgeClouds=%d MaxClouds=%d Verbose=%d SquareM=%d D1Rings=%d fog %.0f-%.0f m",
             RINGS_VERSION, g_fogOn, g_impOn, g_guardOn, g_cloudsOn, g_maxClouds, g_verbose, g_squareM, g_d1Rings, g_fogStart, g_fogEnd);
-  Log("atlas:pixels start Table=%d", g_pxTableOn);
+  Log("atlas:pixels start Table=%d Rings=%d R0=%d R1=%d R2=%d", g_pxTableOn, g_pxRingsOn, g_pxCfg.r0, g_pxCfg.r1, g_pxCfg.r2);
   if (g_fogOn != 1 && g_impOn != 1 && g_guardOn != 1 && g_cloudsOn != 1 && !pxOn) { Log("%s: off", head); return 0; }
   const BYTE* img = (const BYTE*)GetModuleHandleA(NULL);
   const BYTE* nt = img + *(const LONG*)(img + 0x3C);
