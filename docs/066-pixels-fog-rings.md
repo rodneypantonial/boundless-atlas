@@ -1,0 +1,139 @@
+# 066. Pixels: 64 m load cells inside the 512 m squares, receding fog, and far-sim rings (2026-12-02)
+
+Design only: no build, no run. It builds on docs/029 (rings, fog, imposter pager), 044 (terrain pager), 049 (windows),
+050 (staged streaming), 060 (far machine, branch `design/far-state-machine-1127`) and 064 (route squares). Tags:
+**[verified NNN]** = shown in that doc; **[community]** = public reports about other games, not checked online this
+pass; **[inferred]** = reasoned here.
+
+## 0. Short answer
+
+- **Two grains, one hierarchy.** The 512 m square stays the unit of every budget: memory headroom, routing tiles,
+  CPU share, the imposter pager. A new **pixel** of 64 m (64 per square, 4,096 on a 4096 m world) is the unit of
+  *state and order*: what is loaded, in what order it loads, which far tier a Sim in it gets. 64 m is not new: the
+  paint pager and the object queue already key on 64 m squares, and window edges already keep one 64 m square of
+  hysteresis [verified 044, 049, 050 S1/S4].
+- **Pixels change the order and the waste, not the price.** A lot is still the atomic load (Lot_Load, sync renderer
+  create on main) [verified 050 S3]. A pixel never loads half a lot: a lot belongs to the pixel of its centre, and
+  its tier is the nearest tier of any pixel it covers.
+- **Receding fog.** On the switch from map view to live mode, pixels load in rings out from the camera target, and
+  EA's fog distance follows the loaded radius outward (docs/029 `Fog=1` writes those inputs). In map view nothing new
+  loads, nothing unloads, and EA's imposters show the rest, as today [verified 029].
+- **Sim rings in pixels.** One scope test, ring distance in pixels from the viewer set, picks the docs/060 tier:
+  Live, then Parked, then Desc, then Stored or Generated (the state machines). Household Sims, the selected Sim and
+  unknown scope are always Live [verified 060 §0].
+- **What other games teach** (§4): keep sim distance and render distance separate (Minecraft 1.18), draw the map
+  from a cache rather than live (Factorio), never freeze the far world (Minecraft chunk edges, Skyrim's unloaded
+  NPCs), and calibrate the far model against the live one (X4's out-of-sector combat).
+
+## 1. Grains
+
+| Grain | Size | Count at 4096 m | Owns | Exists today |
+|---|---|---|---|---|
+| Pixel | 64 m | 4,096 | load state, load order, fog frontier, far tier | as the paint and object queue key [verified 044, 050] |
+| Cell | 256 m | 256 | window centre moves | [verified 049 §4] |
+| Square | 512 m | 64 | memory budget, routing tile, CPU share, imposter pager, ring geometry of docs/029 | [verified 029, 064] |
+
+- The grains nest by powers of two, so a pixel's square is `pixel >> 3` on each axis [inferred].
+- **Why 64 m and not smaller:** a TS3 lot is up to 64 m on a side [community], so a smaller pixel only splits lots.
+  It would add bookkeeping and give no finer load. **Why not 128 m:** the order would be coarser, and nothing already
+  keys on 128 m except the D3 render estimate [verified 050 S5].
+- A pixel record is a few bytes: state, tier, last-seen tick, lot list offset. That is under 100 KB at 4096 m and
+  under 400 KB at 8192 m. It sits in our own allocation, never in the Mono heap [inferred].
+
+## 2. Receding fog: map view and back to live
+
+### 2.1 Map view (no change to EA's view)
+
+- Loading **holds** while the map is open: no new page-ins, no demotions. docs/029 already lifts the pager in map
+  view, and EA shows every imposter [verified 029 §1].
+- Routing stays as docs/064 sets it: no tile turns on because the camera panned. The pan stall came from route ICs on
+  the stitched graph, not from rendering [verified 064 §2.2].
+- Optional marker: pixels never loaded this session can carry Island Paradise's hidden-island cloud effect (docs/029
+  `EdgeClouds`), up to `MaxClouds`. It tells the player "not seen yet", Factorio-chart style. It does not hide work,
+  because nothing loads in map view [inferred].
+
+### 2.2 Back to live
+
+1. The camera target's pixel and every pixel holding a household Sim load first. They are the docs/050 TTV-0 set.
+2. Then rings out from the camera target, nearest first, within the per-frame slice docs/050 already uses for S4.
+3. EA's fog end follows the **loaded radius**: the largest radius whose pixels are all published (S4p). The fog
+   start is 512 m inside it. The fog recedes as rings finish and never comes closer than the docs/029 defaults
+   (1536 / 2048 m) once everything is in [inferred; inputs verified 029 §2].
+4. A pixel that loads but is then not needed is kept, not dropped. Under pressure the 512 m square budget demotes by
+   least recently viewed. The camera-jump replay measured 0.0 s mean wait for keep against 15.3 s for always-demote
+   [verified 050 §13.4, synthetic].
+
+- **Limit:** EA has one fog distance around the camera, not a fog per pixel. The frontier is therefore a circle: the
+  nearest unloaded pixel in any direction sets it. Clouds can mark a few frontier pixels, but no more than
+  `MaxClouds` [inferred].
+- **Limit:** pixels hold script objects resident, or parked under docs/060. The Boehm heap never returns memory
+  [verified 050 §13.3 from 045], so a pixel that churns Sim or object creation grows the heap and frees nothing.
+  Pixel demotion pages only render data, terrain and our own allocations.
+
+## 3. Far-sim rings in pixels
+
+Ring distance = Chebyshev distance in pixels from the nearest viewer point. Viewer points come from docs/029: the
+camera target, every active household Sim, the selected Sim, every Sim of unknown scope. Hysteresis is one pixel each
+way, as the window edges have [verified 049].
+
+| Ring (pixels) | Distance | Tier (docs/060) | What runs |
+|---|---|---|---|
+| R0: 0-6 | up to ~400 m | Live | EA, untouched; the far-Sim live radius 300-450 m [verified 049] |
+| R1: 7-9 | ~450-600 m | Parked | Sim object kept, scheduler asleep, alarms held; go-live is cheap [verified 060 §1.2] |
+| R2: rest of the windows | window | Desc | description only; travel by the baked graph's times (LR-8), no EA routing [verified 064 §6.6] |
+| R3: beyond every window | - | Stored / Generated | state machine `F(seed, snapshot, inputs, t)`, evaluated only when observed [verified 060 §0] |
+
+- **One test replaces seven.** docs/060 §0 counts seven Atlas pieces, each with its own distance test. The ring test
+  is that single scope test. FM-6, the bridge to sims-3-modernization, reads the tier from the pixel table.
+- **Household rule:** a household Sim's pixel is always R0. A trip moves R0 with the Sim, so the destination pixels
+  stage ahead of time (docs/050 predictor, docs/046 H-2 window hold) [verified 050, 046].
+- **The R1 band exists to hide the go-live cost.** A Desc Sim that walks into R0 would create its Sim object in view.
+  R1 holds Parked objects, so crossing into R0 only wakes them [inferred from 060 §4.3 order].
+
+## 4. Other games: what went right and what went wrong [community]
+
+| Game | What they did | Result | Rule for us |
+|---|---|---|---|
+| Minecraft (Java 1.18) | split "simulation distance" from render distance | players see far without paying to simulate it | rings (§3) are not render rings; fog and imposters are separate |
+| Minecraft chunk edges | entities and redstone stop at unloaded chunks | farms break, mobs stall at the edge | the far world never freezes: R2/R3 keep a clock (060 §1.4) |
+| Skyrim | 5 x 5 loaded cells, prebuilt distant LOD; NPCs in unloaded cells run a coarse schedule | far land always visible; NPCs go missing, get stuck, quests break on bad handoff | handoff at R1 is to a defined state with a position on a known path, never "teleport and hope" |
+| X4 / X3 | out-of-sector combat resolved by simpler rules | far results differ from near results; players exploit it | fit far transition rates to live logs; a game job compares far and live statistics (PX-6) |
+| SimCity (2013) | agent sim everywhere, small plots, cities in a region exchange by server | agents take the nearest, not the best; it does not scale; region sync broke | no per-agent sim past R1; regions exchange by deterministic records, not live sync |
+| Cities: Skylines | full agent sim; stuck agents despawn | despawn hides failures; with despawn off, the gridlock is real | never delete a stuck far Sim; log it (a TS3 Sim is persistent) |
+| Cities: Skylines II | shipped without enough LOD | high render cost at launch | imposters and stand-ins (S0) before any bigger world |
+| Factorio | map view drawn from a charted cache; radar charts chunk by chunk | map view is cheap and honest about what is known | map view loads nothing (§2.1); "not seen yet" is a marker |
+| RimWorld / Mount & Blade | world map parties and caravans are state machines; a full map only where the player is | scales; clean handoff on arrival | R3 as state machines; cap live areas (a split household = several R0 discs, docs/049 windows) |
+| RimWorld, Dwarf Fortress | many fully simulated maps or units | frame rate falls with live count ("FPS death") | cap the R0 pixel count; over the cap, the oldest-viewed disc goes to Parked |
+| The Sims 3 + NRaas StoryProgression | off-screen Sims driven by rules | town changes without full sim; whole-town autonomy still lags | rules for R3; EA autonomy only in R0 |
+| The Sims 4 | small loaded lots; no story progression at launch | cheap, but the world felt static | far Sims must progress (R2/R3 run), not just pause |
+| Star Citizen (entity streaming) | streaming persistent items and entities | long-running item-loss and stuck-entity bugs | far state is save data: sidecar files, atomic writes, a reload check per package (060 §3) |
+
+Our own record points the same way:
+
+- Keep beats demote [verified 050 §13.4].
+- The script heap never shrinks [verified 045].
+- The map-view stall was routing, not render [verified 064].
+- A stitched world must be checked for input oddities. Today's find: two Obsidian Falls bridge pieces lie past its
+  world edge, one 525 m out, and `tools/seam-roads.ts` now leaves them out.
+
+## 5. Packages (all default off, each with an automated check and a game job)
+
+| Id | What | Check | Game job |
+|---|---|---|---|
+| PX-1 | pixel table from lot positions at world load (lot -> centre pixel, pixel -> lots) | self-check on a synthetic lot list; counts match `lots.csv` | load the stitched world, log the table summary |
+| PX-2 | ring evaluator: viewer set, Chebyshev rings, one-pixel hysteresis, every 30 ticks like the pager | replay of recorded viewer tracks: no flapping | 60 min natural, ring log |
+| PX-3 | progressive fill and receding fog on map-to-live | order test (nearest first, TTV-0 first) | map round trips; time to fully loaded, fog log |
+| PX-4 | map view hold (no loads, no demotions) and the optional "not seen" clouds | unit test of the hold | pan the map 2 min; no page-in lines, no route stall |
+| PX-5 | ring to docs/060 tier through FM-6; household Sims and unknown scope pinned to R0 | scope test against 060's census | 60 min with far Sims in R1-R3; no household Sim ever leaves Live |
+| PX-6 | calibration: live transition counts per state, compared with the far model's | statistics script | two 60 min runs, far against live |
+
+Order: PX-1, PX-2, PX-4, PX-3, PX-5, PX-6. PX-4 comes before PX-3 because holding in map view is the cheaper win and
+removes a stall source. PX-5 waits for docs/060's FM-6 bridge.
+
+## 6. Open questions
+
+- G-066-1: the cost of one `Lot_Load` on main decides how many pixels per frame PX-3 can publish (docs/050 S3: cost
+  unknown).
+- G-066-2: whether EA's fog end can move every 30 ticks without visible pumping. docs/029 writes it only when it
+  differs; PX-3 needs a rate limit.
+- G-066-3: whether R1 Parked Sims cost enough memory to make the R1 width a budget question (unmeasured, docs/050 S6).
