@@ -216,6 +216,98 @@ static inline int PxUnseen(const PxTable* t, const unsigned char* seen, int cx, 
   return n;
 }
 
+// ---- PX-3 progressive fill and receding fog (map view -> live, docs/066 §2.2) ----
+// pend[p] = lots of pixel p still to load (born lots not paged in yet), capped at 255
+static inline void PxPendMap(const PxTable* t, unsigned char* pend, const px_u64* ids, int n) {
+  memset(pend, 0, (size_t)t->w * t->h);
+  for (int i = 0; i < n; i++) { int p = PxLotPixel(t, ids[i]); if (p >= 0 && pend[p] < 255) pend[p]++; }
+}
+// The fill order: the TTV-0 set first (the camera pixel, then each household-viewer pixel, docs/050), then the rings
+// out from the camera pixel up to `rings`, nearest first (ring order). Pixels off the grid are left out. Returns the count.
+static inline int PxFillOrder(const PxTable* t, int cx, int cz, const int* hx, const int* hz, int nh, int rings, int* out, int cap) {
+  int n = 0, head;
+  for (int i = -1; i < nh; i++) {
+    int x = (i < 0 ? cx : hx[i]) - t->x0, z = (i < 0 ? cz : hz[i]) - t->z0, dup = 0;
+    if (x < 0 || z < 0 || x >= t->w || z >= t->h) continue;
+    for (int k = 0; k < n; k++) dup |= out[k] == z * t->w + x;
+    if (!dup && n < cap) out[n++] = z * t->w + x;
+  }
+  head = n;
+  for (int r = 0; r <= rings; r++)
+    for (int i = 0; i < PxRingLen(r); i++) {
+      int dx, dz; PxRingAt(r, i, &dx, &dz);
+      int x = cx + dx - t->x0, z = cz + dz - t->z0, dup = 0;
+      if (x < 0 || z < 0 || x >= t->w || z >= t->h) continue;
+      for (int k = 0; k < head; k++) dup |= out[k] == z * t->w + x;
+      if (!dup && n < cap) out[n++] = z * t->w + x;
+    }
+  return n;
+}
+// complete rings around the camera pixel: k = rings 0 .. k - 1 hold no pending lot; rings + 1 = all in
+static inline int PxLoadedRings(const PxTable* t, const unsigned char* pend, int cx, int cz, int rings) {
+  for (int r = 0; r <= rings; r++)
+    for (int i = 0; i < PxRingLen(r); i++) {
+      int dx, dz; PxRingAt(r, i, &dx, &dz);
+      int x = cx + dx - t->x0, z = cz + dz - t->z0;
+      if (x >= 0 && z >= 0 && x < t->w && z < t->h && pend[z * t->w + x]) return r;
+    }
+  return rings + 1;
+}
+// fog end the loaded radius allows: complete rings x 64 m (at least one pixel, so EA's -1 / (end - start) stays
+// finite), at most the docs/029 end; the docs/029 end once every ring is in
+static inline float PxFogTarget(int loaded, int rings, float defEnd) {
+  if (loaded > rings) return defEnd;
+  float m = (float)(loaded > 0 ? loaded : 1) * kPxM;
+  return m < defEnd ? m : defEnd;
+}
+// inward at once (an unloaded ring is never shown), outward at most step metres per update (G-066-2)
+static inline float PxFogStep(float cur, float target, float step) { return target <= cur ? target : cur + step < target ? cur + step : target; }
+
+struct PxFill {
+  int on, rings, loaded, updates, n, cap;
+  int* order;                       // this update's fill order (pixels)
+  float defStart, defEnd, step;     // the docs/029 fog pair and the outward rate limit
+  float fogStart, fogEnd;           // fogEnd < 0: not set yet, the first update takes the target at once
+};
+static inline void PxFillFree(PxFill* f) { free(f->order); memset(f, 0, sizeof *f); }
+static inline void PxFillStart(PxFill* f, int rings, float defStart, float defEnd, float step) {
+  f->on = 1; f->rings = rings; f->loaded = 0; f->updates = 0; f->n = 0;
+  f->defStart = defStart; f->defEnd = defEnd; f->step = step; f->fogStart = defStart; f->fogEnd = -1;
+}
+// One update (every 30 sim ticks with the viewer points). Returns 1 while the fill runs, 0 once it is over: every ring
+// in and the fog end back at the docs/029 end (or no memory for the order: the fog goes back at once).
+static inline int PxFillUpdate(PxFill* f, const PxTable* t, const unsigned char* pend, int cx, int cz, const int* hx, const int* hz, int nh) {
+  if (!f->on) return 0;
+  int need = (2 * f->rings + 1) * (2 * f->rings + 1) + nh + 1;
+  if (need > f->cap) {
+    int* o = (int*)realloc(f->order, (size_t)need * sizeof(int));
+    if (!o) { f->on = 0; f->fogStart = f->defStart; f->fogEnd = f->defEnd; return 0; }
+    f->order = o; f->cap = need;
+  }
+  f->n = PxFillOrder(t, cx, cz, hx, hz, nh, f->rings, f->order, f->cap);
+  f->loaded = PxLoadedRings(t, pend, cx, cz, f->rings);
+  float target = PxFogTarget(f->loaded, f->rings, f->defEnd);
+  f->fogEnd = f->fogEnd < 0 ? target : PxFogStep(f->fogEnd, target, f->step);
+  float gap = f->defEnd - f->defStart;
+  f->fogStart = f->fogEnd - gap > 0 ? f->fogEnd - gap : 0;
+  f->updates++;
+  if (f->loaded > f->rings && f->fogEnd >= f->defEnd) f->on = 0;
+  return f->on;
+}
+// the nth lot still to load in fill order; pending(id) is the fresh answer (pend may be one update old)
+typedef int (*PxPending)(px_u64 id, void* ctx);
+struct PxIdList { const px_u64* ids; int n; };
+static inline int PxInList(px_u64 id, void* ctx) { const PxIdList* l = (const PxIdList*)ctx; for (int i = 0; i < l->n; i++) if (l->ids[i] == id) return 1; return 0; }
+static inline px_u64 PxFillNext(const PxFill* f, const PxTable* t, const unsigned char* pend, int nth, PxPending pending, void* ctx) {
+  for (int i = 0; i < f->n; i++) {
+    int p = f->order[i];
+    if (!pend[p]) continue;
+    const px_u64* ids; int c = PxLotsIn(t, p, &ids);
+    for (int k = 0; k < c; k++) if (pending(ids[k], ctx) && nth-- == 0) return ids[k];
+  }
+  return 0;
+}
+
 // ---- self-check on synthetic input (shared by test-pixels and the boot check in rings.cpp) ----
 typedef void (*PxChk)(bool ok, const char* what);
 static inline void PxSelfCheck(PxChk chk) {
@@ -300,5 +392,44 @@ static inline void PxSelfCheck(PxChk chk) {
   chk(seen[0] && seen[2 * 10 + 2] && !seen[3] && !seen[30], "PX-4 seen: the square of r pixels around a viewer");
   int nu = PxUnseen(&t, seen, 5, 5, un, 8);
   chk(nu == 3 && un[0] == 55 && (un[1] == 5 || un[1] == 99) && PxUnseen(&t, seen, 5, 5, un, 1) == 1, "PX-4 unseen pixels with lots, nearest the camera first, capped");
+  // PX-3 on an 11 x 11 pixel world, camera pixel (5, 5) = 60, a household Sim in pixel (0, 0); lots 21 ring 0, 22 ring 2,
+  // 23 ring 3, 24 the household pixel (ring 5), 25 ring 5
+  PxLot fl[] = { { 21, 330, 330 }, { 22, 453, 325 }, { 23, 325, 517 }, { 24, 5, 5 }, { 25, 645, 645 } };
+  PxBuild(&t, 0, 0, 704, 704, fl, 5);
+  unsigned char pend[121];
+  px_u64 live[5] = { 21, 22, 23, 24, 25 };
+  PxIdList L = { live, 5 };
+  PxPendMap(&t, pend, live, 5);
+  chk(pend[60] == 1 && pend[0] == 1 && pend[1] == 0 && pend[5 * 11 + 7] == 1, "PX-3 pending lots per pixel");
+  int ord[128], hx[1] = { 0 }, hz[1] = { 0 };
+  int no = PxFillOrder(&t, 5, 5, hx, hz, 1, 3, ord, 128);
+  bool mono = no > 2;
+  for (int i = 3; i < no; i++) {
+    int a = ord[i - 1], b = ord[i], da = abs(a % 11 - 5) > abs(a / 11 - 5) ? abs(a % 11 - 5) : abs(a / 11 - 5), db = abs(b % 11 - 5) > abs(b / 11 - 5) ? abs(b % 11 - 5) : abs(b / 11 - 5);
+    if (da > db) mono = false;
+  }
+  chk(no == 50 && ord[0] == 60 && ord[1] == 0 && mono, "PX-3 order: camera pixel, household pixel (TTV-0), then rings out, nearest first");
+  chk(PxLoadedRings(&t, pend, 5, 5, 3) == 0, "PX-3 camera pixel pending: no ring complete");
+  chk(PxFogTarget(0, 32, 2048) == 64 && PxFogTarget(2, 32, 2048) == 128 && PxFogTarget(33, 32, 2048) == 2048 && PxFogTarget(40, 50, 2048) == 2048,
+      "PX-3 fog target: the loaded radius (one pixel at least), the docs/029 end at most and once every ring is in");
+  chk(PxFogStep(1000, 200, 64) == 200 && PxFogStep(200, 1000, 64) == 264 && PxFogStep(980, 1000, 64) == 1000, "PX-3 fog step: inward at once, outward 64 m per update");
+  PxFill f; memset(&f, 0, sizeof f);
+  PxFillStart(&f, 3, 192, 256, 64);
+  PxFillUpdate(&f, &t, pend, 5, 5, hx, hz, 1);
+  chk(f.on && f.loaded == 0 && f.fogEnd == 64 && f.fogStart == 0, "PX-3 first update: the fog end at the loaded radius at once");
+  chk(PxFillNext(&f, &t, pend, 0, PxInList, &L) == 21 && PxFillNext(&f, &t, pend, 1, PxInList, &L) == 24 && PxFillNext(&f, &t, pend, 2, PxInList, &L) == 22,
+      "PX-3 TTV-0 lots first (camera pixel, household pixel), then the nearest ring");
+  bool fogOk = true; int steps = 0; float lastEnd = f.fogEnd;
+  while (f.on && steps++ < 20) {
+    px_u64 id = PxFillNext(&f, &t, pend, 0, PxInList, &L);
+    for (int i = 0; i < L.n; i++) if (live[i] == id) { live[i] = live[--L.n]; break; }
+    PxPendMap(&t, pend, live, L.n);
+    PxFillUpdate(&f, &t, pend, 5, 5, hx, hz, 1);
+    if (f.fogEnd > PxFogTarget(f.loaded, f.rings, f.defEnd) || f.fogEnd > lastEnd + f.step || (f.loaded > f.rings && f.fogEnd < lastEnd)) fogOk = false;
+    lastEnd = f.fogEnd;
+  }
+  chk(!f.on && steps == 4 && L.n == 1 && live[0] == 25 && f.fogEnd == 256 && f.fogStart == 192 && fogOk,
+      "PX-3 fill: four lots in order, ring 5 left, the fog follows the loaded radius and ends at the docs/029 pair");
+  PxFillFree(&f);
   PxFree(&t);
 }

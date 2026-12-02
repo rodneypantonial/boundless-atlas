@@ -68,6 +68,9 @@ namespace Atlas
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int PxAsk(int kind);
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int PxClouds(int x, int z, int max);
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int PxCloudAt(int i, int axis);
+        // docs/066 PX-3: born lots to page in this second for the map-to-live fill (0 = none running), and the nth in fill order
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int PxFillLots();
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern ulong PxFillNext(int nth);
     }
 
     public class RingsTask : Task
@@ -133,7 +136,7 @@ namespace Atlas
 
     public static class Rings
     {
-        public const string kBuild = "rings-6"; // read back by the queue
+        public const string kBuild = "rings-7"; // read back by the queue
         const int kOk = 0, kNotLive = 1, kMapView = 2, kNoHousehold = 3, kSave = 4, kTravel = 7;
         static int sFaults;
         static bool sPagerOff;
@@ -205,7 +208,8 @@ namespace Atlas
 
         static void Viewer(Vector3 p) { if (!AtlasNative.Has(AtlasNative.kRings)) return; RingsNative.Viewer((int)Math.Floor(p.x), (int)Math.Floor(p.z)); }
 
-        // viewer points: camera target, selected Sim, household Sims, Sims of unknown scope
+        // viewer points: camera target, selected Sim, household Sims, Sims of unknown scope. The camera target stays first:
+        // docs/066 PX-3 (rings.cpp PxFillTick) takes viewer 0 as the camera and the rest as the TTV-0 Sims
         static List<Vector3> Viewers(Household hh, List<Sim> sims)
         {
             List<Vector3> v = new List<Vector3>();
@@ -316,6 +320,18 @@ namespace Atlas
                 RingsNative.PxView(on ? 1 : 0);
             }
             catch (Exception e) { Fault("map-view", e); }
+        }
+
+        // [Pixels] Fill: lots Born may page in this second for the fill, 0 when none runs; the nth lot in fill order
+        internal static int FillLots()
+        {
+            if (!AtlasNative.Has(AtlasNative.kRings)) return 0; // never call a missing internal call (icall-guard-check)
+            try { return RingsNative.PxFillLots(); } catch (Exception) { return 0; }
+        }
+        internal static ulong FillNext(int nth)
+        {
+            if (!AtlasNative.Has(AtlasNative.kRings)) return 0; // never call a missing internal call (icall-guard-check)
+            try { return RingsNative.PxFillNext(nth); } catch (Exception) { return 0; }
         }
 
         // false while the map view hold holds this kind of work; true when the hold is off or not built

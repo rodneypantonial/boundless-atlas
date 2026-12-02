@@ -55,6 +55,14 @@
 // [Pixels] MapClouds=1    docs/066 PX-4 marker: in map view, Island Paradise's cloud effect (EdgeClouds' effect, up to
 //                         MaxClouds) on the pixels holding a lot that no viewer had within R0 pixels in live mode this
 //                         session, nearest the camera target first; placed again when the camera changes square.
+// [Pixels] Fill=1         docs/066 PX-3: when the map view closes a fill starts: born lots (docs/036; the only lots that
+//                         page in during play) load in pixel order, the TTV-0 set first (camera target's pixel, then
+//                         each household-viewer pixel), then rings out from the camera pixel, nearest first, up to
+//                         FillM (0 = the docs/029 fog end, D1Rings x SquareM). Born.Tick takes FillLots lots per second
+//                         (its own one-per-second slot) through PxFillNext. With [Rings] Fog=1 the fog end follows the
+//                         loaded radius (complete rings x 64 m, start 512 m inside it): inward at once, outward at most
+//                         FogStepM per update (30 ticks); the fill ends when every ring is in and the fog is back at the
+//                         docs/029 pair, after FillMaxS seconds, or when the map opens again (fog back at once).
 //
 // Log (atlas.log, tags atlas:rings / atlas:fog / atlas:imp / atlas:saveguard): start line with the switches read back,
 // the shape check and the self-check; one line per decision (fog apply / restore, veto / reshow / drop / shown per lot,
@@ -74,7 +82,7 @@
 #include <math.h>
 #include "pixelcore.h"
 
-#define RINGS_VERSION 5  // 2: the save guard decides in the managed SaveBracket gate; 0x742A50 is the backstop; 3: [Pixels] Table (docs/066 PX-1); 4: [Pixels] Rings (PX-2); 5: MapHold, MapClouds (PX-4)
+#define RINGS_VERSION 6  // 2: the save guard decides in the managed SaveBracket gate; 0x742A50 is the backstop; 3: [Pixels] Table (docs/066 PX-1); 4: [Pixels] Rings (PX-2); 5: MapHold, MapClouds (PX-4); 6: Fill (PX-3)
 extern const int g_verRings = RINGS_VERSION;  // atlas.cpp start line
 typedef unsigned __int64 u64;
 
@@ -90,7 +98,7 @@ static void Log(const char* fmt, ...) {
 }
 
 // ---- rate limit: first kFirst lines of a kind, then counted ----
-enum { kFogApply, kFogReadback, kImpVeto, kImpReshow, kImpDrop, kImpShown, kSaveDecide, kRegen, kDirtyHeld, kScript, kPxRings, kKinds };
+enum { kFogApply, kFogReadback, kImpVeto, kImpReshow, kImpDrop, kImpShown, kSaveDecide, kRegen, kDirtyHeld, kScript, kPxRings, kPxFill, kKinds };
 static volatile LONG g_lines[kKinds], g_quiet;
 static const LONG kFirst = 20;
 static bool Allow(int kind) {
@@ -134,17 +142,18 @@ static DWORD Sky() {
   DWORD sky = RD(wm + 0x64);
   return Readable(sky + 0x790, 0xF0) ? sky : 0;
 }
-static struct { DWORD sky; bool have; float orig[8]; int readbackIn; } g_fog;
-static volatile LONG g_fogApplies, g_fogReapplies, g_fogRestores, g_fogKept;
+static struct { DWORD sky; bool have; float orig[8], last[8]; int readbackIn; } g_fog;  // last: what we wrote last
+static volatile LONG g_fogApplies, g_fogReapplies, g_fogRestores, g_fogKept, g_fogMoves;
+static float g_wantS, g_wantE;       // what FogTick writes: the docs/029 pair, or PX-3's while a fill runs
 static char g_fogRead[64] = "none";
 
 static void FogReadback(DWORD sky) {
   float s = 0, e = 0;
   if (!FogDecode((const float*)(DWORD_PTR)(sky + 0x7A0), &s, &e)) { _snprintf(g_fogRead, sizeof g_fogRead, "undecodable"); return; }
-  bool match = fabsf(s - g_fogStart) < 1.0f && fabsf(e - g_fogEnd) < 1.0f;
+  bool match = fabsf(s - g_wantS) < 1.0f && fabsf(e - g_wantE) < 1.0f;
   _snprintf(g_fogRead, sizeof g_fogRead, "%.0f-%.0f %s", s, e, match ? "match" : "differs");
   if (Allow(kFogReadback) || g_verbose)
-    Log("atlas:fog readback sky=0x%08lX FogParams start=%.0f end=%.0f want=%.0f-%.0f %s", sky, s, e, g_fogStart, g_fogEnd,
+    Log("atlas:fog readback sky=0x%08lX FogParams start=%.0f end=%.0f want=%.0f-%.0f %s", sky, s, e, g_wantS, g_wantE,
         match ? "match" : "differs (camera zoomed in below 200 m, weather or regional fog nearer, or under water)");
 }
 
@@ -152,30 +161,34 @@ static void FogTick() {
   DWORD sky = Sky();
   if (!sky) return;
   float* cur = (float*)(DWORD_PTR)(sky + 0x840);
-  float want[8]; FogWant(g_fogStart, g_fogEnd, want);
+  float want[8]; FogWant(g_wantS, g_wantE, want);
   if (sky != g_fog.sky) { g_fog.sky = sky; g_fog.have = false; }
   if (!memcmp(cur, want, sizeof want)) {
     if (g_fog.readbackIn > 0 && --g_fog.readbackIn == 0) FogReadback(sky);
     return;
   }
+  if (g_fog.have && !memcmp(cur, g_fog.last, sizeof want)) {  // our own last write: the want moved (PX-3 fill), EA's originals stay
+    memcpy(cur, want, sizeof want); memcpy(g_fog.last, want, sizeof want);
+    InterlockedIncrement(&g_fogMoves);
+    return;
+  }
   const char* why = g_fog.have ? "config-reread" : "first";
   memcpy(g_fog.orig, cur, sizeof want); g_fog.have = true;
-  memcpy(cur, want, sizeof want);
+  memcpy(cur, want, sizeof want); memcpy(g_fog.last, want, sizeof want);
   InterlockedIncrement(why[0] == 'f' ? &g_fogApplies : &g_fogReapplies);
   g_fog.readbackIn = 30;
   if (Allow(kFogApply))
-    Log("atlas:fog apply why=%s sky=0x%08lX near %.0f-%.0f far %.0f-%.0f -> %.0f-%.0f", why, sky, g_fog.orig[0], g_fog.orig[1], g_fog.orig[4], g_fog.orig[5], g_fogStart, g_fogEnd);
+    Log("atlas:fog apply why=%s sky=0x%08lX near %.0f-%.0f far %.0f-%.0f -> %.0f-%.0f", why, sky, g_fog.orig[0], g_fog.orig[1], g_fog.orig[4], g_fog.orig[5], g_wantS, g_wantE);
 }
 
 static void FogRestore(const char* why) {
   if (!g_fog.have) return;
   g_fog.have = false;
   DWORD sky = Sky();
-  float want[8]; FogWant(g_fogStart, g_fogEnd, want);
   if (!sky || sky != g_fog.sky) { InterlockedIncrement(&g_fogKept); Log("atlas:fog restore-skip why=%s sky gone (the world's own values come with the next load)", why); return; }
   float* cur = (float*)(DWORD_PTR)(sky + 0x840);
-  if (memcmp(cur, want, sizeof want)) { InterlockedIncrement(&g_fogKept); Log("atlas:fog restore-skip why=%s EA re-read its config since (its values are in place)", why); return; }
-  memcpy(cur, g_fog.orig, sizeof want);
+  if (memcmp(cur, g_fog.last, sizeof g_fog.last)) { InterlockedIncrement(&g_fogKept); Log("atlas:fog restore-skip why=%s EA re-read its config since (its values are in place)", why); return; }
+  memcpy(cur, g_fog.orig, sizeof g_fog.orig);
   InterlockedIncrement(&g_fogRestores);
   Log("atlas:fog restore why=%s sky=0x%08lX near %.0f-%.0f far %.0f-%.0f", why, sky, g_fog.orig[0], g_fog.orig[1], g_fog.orig[4], g_fog.orig[5]);
 }
@@ -250,13 +263,24 @@ static PxHold g_hold;                // PX-4: on while the map view is open (Map
 static ULONGLONG g_holdSince;
 static unsigned char* g_seen;        // PX-4 marker: pixels a viewer had within R0 in live mode this session
 static int g_cloudPix[256], g_cloudPixN;
+static int g_pxFillOn, g_fillLots = 1, g_fillM, g_fillMaxS = 120, g_fogStepM = 64;  // [Pixels] Fill and its tunables
+static PxFill g_fill;                // PX-3: the fill running since the map view closed
+static ULONGLONG g_fillSince;
+static int g_fills;                  // fills started this session (summary)
+static unsigned char* g_pend;        // PX-3: lots still to load per pixel, refreshed each update
+static const int kPendCap = 1024;    // born keeps at most 512 (kBornMax)
+static u64 g_pendIds[kPendCap];
+int AtlasBornPending(u64* out, int cap);  // born.inl
 static PxRingCfg g_pxCfg = { 6, 9, 0 };
 static PxRings g_pxRings;
 static bool g_pxLive;                // a Pixels switch on and the pixel self-check passed
 static PxTable g_px;                 // built at world load; empty before and after
 static PxLot* g_pxIn; static int g_pxInN, g_pxInCap;  // lot centres fed by the script half, consumed by the build
 
-static void PxReset() { PxFree(&g_px); PxRingsFree(&g_pxRings); free(g_seen); g_seen = NULL; g_cloudPixN = 0; PxHoldSet(&g_hold, 0); free(g_pxIn); g_pxIn = NULL; g_pxInN = g_pxInCap = 0; }
+static void PxReset() {
+  PxFillFree(&g_fill); free(g_pend); g_pend = NULL; g_wantS = g_fogStart; g_wantE = g_fogEnd;
+  PxFree(&g_px); PxRingsFree(&g_pxRings); free(g_seen); g_seen = NULL; g_cloudPixN = 0; PxHoldSet(&g_hold, 0); free(g_pxIn); g_pxIn = NULL; g_pxInN = g_pxInCap = 0;
+}
 static int g_pxChecks, g_pxFails; static const char* g_pxFirstFail;
 static void PxBootChk(bool ok, const char* what) { g_pxChecks++; if (!ok) { g_pxFails++; if (!g_pxFirstFail) g_pxFirstFail = what; Log("atlas:pixels self-check FAIL %s", what); } }
 
@@ -652,11 +676,11 @@ extern "C" void CALLBACK AtlasSelfCheckRings(HWND, HINSTANCE, LPSTR, int) { Self
 // ---- summary ----
 static ULONGLONG g_lastSummary;
 static void Summary(const char* tag) {
-  Log("atlas:rings summary tag=%s fog applies=%ld reapplies=%ld restores=%ld kept=%ld readback=%s; imp d0=%lu vetoes=%ld drops=%ld shown=%ld skip-build=%ld skip-active=%ld set-changes=%ld; "
-      "saveguard refused=%ld allowed=%ld travel=%ld regen-blocked=%ld dirty-held=%ld paged=%d; pixels %dx%d rings updates=%d changes=%d flaps=%d R0=%d R1=%d R2=%d R3=%d holds=%d; quiet=%ld faults=%ld",
-      tag, g_fogApplies, g_fogReapplies, g_fogRestores, g_fogKept, g_fogRead, g_d0.n, g_vetoes, g_drops, g_shown, g_skipBuild, g_skipActive, g_setChanges,
+  Log("atlas:rings summary tag=%s fog applies=%ld reapplies=%ld moves=%ld restores=%ld kept=%ld readback=%s; imp d0=%lu vetoes=%ld drops=%ld shown=%ld skip-build=%ld skip-active=%ld set-changes=%ld; "
+      "saveguard refused=%ld allowed=%ld travel=%ld regen-blocked=%ld dirty-held=%ld paged=%d; pixels %dx%d rings updates=%d changes=%d flaps=%d R0=%d R1=%d R2=%d R3=%d holds=%d fills=%d; quiet=%ld faults=%ld",
+      tag, g_fogApplies, g_fogReapplies, g_fogMoves, g_fogRestores, g_fogKept, g_fogRead, g_d0.n, g_vetoes, g_drops, g_shown, g_skipBuild, g_skipActive, g_setChanges,
       g_refused, g_allowed, g_travel, g_regenBlocked, g_dirtyHeld, g_pagedN, g_px.w, g_px.h, g_pxRings.updates, g_pxRings.changes, g_pxRings.flaps,
-      g_pxRings.count[0], g_pxRings.count[1], g_pxRings.count[2], g_pxRings.count[3], g_hold.holds, g_quiet, g_faults);
+      g_pxRings.count[0], g_pxRings.count[1], g_pxRings.count[2], g_pxRings.count[3], g_hold.holds, g_fills, g_quiet, g_faults);
 }
 
 // ---- internal calls (cdecl; u64 as low, high; sim thread) ----
@@ -686,16 +710,42 @@ static int __cdecl IcTick() {
     if (now - g_lastSummary > 300000) { g_lastSummary = now; Summary("periodic"); }
     if (g_verbose && g_fogLive && g_ticks % 3600 == 0 && g_fog.have) FogReadback(g_fog.sky);
   } __except (Fault("fog", "tick", GetExceptionInformation())) { g_fogLive = false; g_fogFaulted = true; Log("atlas:fog FAULT fog writes off for the session"); }
-  return (g_fogLive ? 1 : 0) | (g_impLive ? 2 : 0) | (g_guardLive ? 4 : 0) | (g_cloudsLive ? 8 : 0) | (g_pxLive ? 16 : 0) | (g_pxLive && (g_pxRingsOn == 1 || g_pxCloudsOn == 1) ? 32 : 0)
-       | (g_pxLive && g_pxHoldOn == 1 ? 64 : 0) | (g_pxLive && g_pxCloudsOn == 1 ? 128 : 0);
+  return (g_fogLive ? 1 : 0) | (g_impLive ? 2 : 0) | (g_guardLive ? 4 : 0) | (g_cloudsLive ? 8 : 0) | (g_pxLive ? 16 : 0) | (g_pxLive && (g_pxRingsOn == 1 || g_pxCloudsOn == 1 || g_pxFillOn == 1) ? 32 : 0)
+       | (g_pxLive && (g_pxHoldOn == 1 || g_pxFillOn == 1) ? 64 : 0) | (g_pxLive && g_pxCloudsOn == 1 ? 128 : 0);
+}
+// PX-3: a fill starts when the map view closes and ends when every ring is in, after FillMaxS or when the map opens
+static void PxFillBegin() {
+  int rings = (g_fillM > 0 ? g_fillM : g_d1Rings * g_squareM) / kPxM;
+  PxFillStart(&g_fill, rings, g_fogStart, g_fogEnd, (float)g_fogStepM);
+  g_fillSince = GetTickCount64(); g_fills++;
+  Log("atlas:pixels fill start (map view closed) rings=%d (%d m) FillLots=%d FogStepM=%d FillMaxS=%d fog %s", rings, rings * kPxM, g_fillLots, g_fogStepM, g_fillMaxS,
+      g_fogLive ? "follows the loaded radius" : "not written ([Rings] Fog off)");
+}
+static void PxFillEnd(const char* why) {
+  g_fill.on = 0; g_wantS = g_fogStart; g_wantE = g_fogEnd;
+  Log("atlas:pixels fill %s after %llu ms: %d updates, rings complete %d of %d, fog back at %.0f-%.0f", why, GetTickCount64() - g_fillSince, g_fill.updates,
+      g_fill.loaded > g_fill.rings ? g_fill.rings + 1 : g_fill.loaded, g_fill.rings + 1, g_fogStart, g_fogEnd);
+}
+static void PxFillTick() {
+  if (!g_pend && !(g_pend = (unsigned char*)malloc((size_t)g_px.w * g_px.h))) { PxFillEnd("ended (no memory)"); return; }
+  int n = AtlasBornPending(g_pendIds, kPendCap);
+  PxPendMap(&g_px, g_pend, g_pendIds, n > 0 ? n : 0);
+  int loaded = g_fill.loaded; float end = g_fill.fogEnd;
+  int more = PxFillUpdate(&g_fill, &g_px, g_pend, g_vpx[0], g_vpz[0], g_vpx + 1, g_vpz + 1, g_viewers - 1);  // viewer 0 = camera target (Rings.Viewers)
+  if (((loaded != g_fill.loaded || end != g_fill.fogEnd) && Allow(kPxFill)) || g_verbose)
+    Log("atlas:pixels fill update=%d pending=%d rings complete %d of %d fog %.0f-%.0f", g_fill.updates, n, g_fill.loaded, g_fill.rings + 1, g_fill.fogStart, g_fill.fogEnd);
+  if (more) { g_wantS = g_fill.fogStart; g_wantE = g_fill.fogEnd; } else PxFillEnd("done");
 }
 // PX-2: the tiers from this update's viewer points (the pager's Begin / Viewer), only with the reason "ok"
 static void PxCommit(int why) {
+  // checked under every reason: a fill held by a save, travel or no household never keeps the fog near
+  if (g_fill.on && GetTickCount64() - g_fillSince > (ULONGLONG)g_fillMaxS * 1000) PxFillEnd("gave up (FillMaxS)");
   if (!g_px.start || why != 0) return;
   if (g_pxCloudsOn == 1) {
     if (!g_seen) g_seen = (unsigned char*)calloc((size_t)g_px.w * g_px.h, 1);
     if (g_seen) PxSeenMark(g_seen, &g_px, g_vpx, g_vpz, g_viewerOverflow ? 0 : g_viewers, g_pxCfg.r0);
   }
+  if (g_pxFillOn == 1 && g_fill.on && g_viewers > 0) PxFillTick();
   if (g_pxRingsOn != 1) return;
   int n = PxRingsUpdate(&g_pxRings, &g_px, &g_pxCfg, g_vpx, g_vpz, g_viewers, g_viewerOverflow ? 1 : 0);
   if (n < 0) { if (Allow(kPxRings)) Log("atlas:pixels rings FAILED no memory for %dx%d tiers", g_px.w, g_px.h); return; }
@@ -705,7 +755,12 @@ static void PxCommit(int why) {
 }
 // PX-4: the script half reports each change of the map view (1 open, 0 closed); returns the hold state
 static int __cdecl IcPxView(int on) {
-  if (!g_pxLive || g_pxHoldOn != 1 || (on != 0) == (g_hold.on != 0)) return g_hold.on;
+  if (!g_pxLive) return 0;
+  if (g_pxFillOn == 1 && g_px.start) {  // PX-3: the map shows the docs/029 fog; a fill starts each time it closes
+    if (on && g_fill.on) PxFillEnd("cancelled (map view)");
+    else if (!on && !g_fill.on) PxFillBegin();
+  }
+  if (g_pxHoldOn != 1 || (on != 0) == (g_hold.on != 0)) return g_hold.on;
   ULONGLONG now = GetTickCount64();
   if (on) { PxHoldSet(&g_hold, 1); g_holdSince = now; Log("atlas:pixels hold on (map view): no camera or speculative page-in, no fill, no demotion; holds=%d", g_hold.holds); }
   else {
@@ -714,6 +769,16 @@ static int __cdecl IcPxView(int on) {
         g_hold.held[kPxWorkCamera], g_hold.held[kPxWorkSpeculative], g_hold.held[kPxWorkFill], g_hold.held[kPxWorkDemote]);
   }
   return g_hold.on;
+}
+// PX-3: born lots Born.Tick may page in this second for the fill (FillLots), 0 = no fill running or the hold is on
+static int __cdecl IcPxFillLots() { return g_pxLive && g_pxFillOn == 1 && g_fill.on && !g_hold.on ? g_fillLots : 0; }
+// PX-3: the nth born lot still to load in fill order (pending checked now), 0 = none or held
+static u64 __cdecl IcPxFillNext(int nth) {
+  if (!g_pxLive || !g_fill.on || !g_pend || nth < 0 || !PxHoldAsk(&g_hold, kPxWorkFill)) return 0;
+  int n = AtlasBornPending(g_pendIds, kPendCap);
+  if (n <= 0) return 0;
+  PxIdList l = { g_pendIds, n };
+  return PxFillNext(&g_fill, &g_px, g_pend, nth, PxInList, &l);
 }
 // PX-4: 1 = start this kind of work now (1 camera, 2 speculative, 3 fill), 0 = held by the map view
 static int __cdecl IcPxAsk(int kind) { return g_pxLive ? PxHoldAsk(&g_hold, kind) : 1; }
@@ -865,15 +930,22 @@ static DWORD WINAPI Boot(LPVOID) {
   g_pxRingsOn = (int)GetPrivateProfileIntA("Pixels", "Rings", 0, g_ini);
   g_pxHoldOn = (int)GetPrivateProfileIntA("Pixels", "MapHold", 0, g_ini);
   g_pxCloudsOn = (int)GetPrivateProfileIntA("Pixels", "MapClouds", 0, g_ini);
+  g_pxFillOn = (int)GetPrivateProfileIntA("Pixels", "Fill", 0, g_ini);
+  g_fillLots = (int)GetPrivateProfileIntA("Pixels", "FillLots", 1, g_ini); if (g_fillLots < 1 || g_fillLots > 4) g_fillLots = 1;
+  g_fillM = (int)GetPrivateProfileIntA("Pixels", "FillM", 0, g_ini); if (g_fillM < 0 || g_fillM > 65536) g_fillM = 0;
+  g_fillMaxS = (int)GetPrivateProfileIntA("Pixels", "FillMaxS", 120, g_ini); if (g_fillMaxS < 10 || g_fillMaxS > 3600) g_fillMaxS = 120;
+  g_fogStepM = (int)GetPrivateProfileIntA("Pixels", "FogStepM", 64, g_ini); if (g_fogStepM < 8 || g_fogStepM > 2048) g_fogStepM = 64;
+  g_wantS = g_fogStart; g_wantE = g_fogEnd;
   g_pxCfg.r0 = (int)GetPrivateProfileIntA("Pixels", "R0", 6, g_ini); g_pxCfg.r1 = (int)GetPrivateProfileIntA("Pixels", "R1", 9, g_ini);
   g_pxCfg.r2 = (int)GetPrivateProfileIntA("Pixels", "R2", 0, g_ini);
   if (g_pxCfg.r0 < 0 || g_pxCfg.r1 <= g_pxCfg.r0 || (g_pxCfg.r2 && g_pxCfg.r2 <= g_pxCfg.r1)) { g_pxCfg.r0 = 6; g_pxCfg.r1 = 9; g_pxCfg.r2 = 0; }
-  const bool pxWant = g_pxTableOn == 1 || g_pxRingsOn == 1 || g_pxHoldOn == 1 || g_pxCloudsOn == 1;  // any switch builds the table
+  const bool pxWant = g_pxTableOn == 1 || g_pxRingsOn == 1 || g_pxHoldOn == 1 || g_pxCloudsOn == 1 || g_pxFillOn == 1;  // any switch builds the table
   bool pxOn = pxWant;
   char head[200];
   _snprintf(head, sizeof head, "atlas:rings start version %d Fog=%d ImposterPager=%d SaveGuard=%d EdgeClouds=%d MaxClouds=%d Verbose=%d SquareM=%d D1Rings=%d fog %.0f-%.0f m",
             RINGS_VERSION, g_fogOn, g_impOn, g_guardOn, g_cloudsOn, g_maxClouds, g_verbose, g_squareM, g_d1Rings, g_fogStart, g_fogEnd);
-  Log("atlas:pixels start Table=%d Rings=%d R0=%d R1=%d R2=%d MapHold=%d MapClouds=%d", g_pxTableOn, g_pxRingsOn, g_pxCfg.r0, g_pxCfg.r1, g_pxCfg.r2, g_pxHoldOn, g_pxCloudsOn);
+  Log("atlas:pixels start Table=%d Rings=%d R0=%d R1=%d R2=%d MapHold=%d MapClouds=%d Fill=%d FillLots=%d FillM=%d FillMaxS=%d FogStepM=%d", g_pxTableOn, g_pxRingsOn,
+      g_pxCfg.r0, g_pxCfg.r1, g_pxCfg.r2, g_pxHoldOn, g_pxCloudsOn, g_pxFillOn, g_fillLots, g_fillM, g_fillMaxS, g_fogStepM);
   if (g_fogOn != 1 && g_impOn != 1 && g_guardOn != 1 && g_cloudsOn != 1 && !pxOn) { Log("%s: off", head); return 0; }
   const BYTE* img = (const BYTE*)GetModuleHandleA(NULL);
   const BYTE* nt = img + *(const LONG*)(img + 0x3C);
@@ -920,7 +992,8 @@ static DWORD WINAPI Boot(LPVOID) {
     { "Atlas.RingsNative::BlockSource", (const void*)IcBlockSource }, { "Atlas.RingsNative::PxLot", (const void*)IcPxLot },
     { "Atlas.RingsNative::PxBuild", (const void*)IcPxBuild }, { "Atlas.RingsNative::PxView", (const void*)IcPxView },
     { "Atlas.RingsNative::PxAsk", (const void*)IcPxAsk }, { "Atlas.RingsNative::PxClouds", (const void*)IcPxClouds },
-    { "Atlas.RingsNative::PxCloudAt", (const void*)IcPxCloudAt } };
+    { "Atlas.RingsNative::PxCloudAt", (const void*)IcPxCloudAt }, { "Atlas.RingsNative::PxFillLots", (const void*)IcPxFillLots },
+    { "Atlas.RingsNative::PxFillNext", (const void*)IcPxFillNext } };
   if (!AtlasIcallsAdd(kIcGroupRings, "rings", kIcs, (int)(sizeof kIcs / sizeof kIcs[0]))) { Log("atlas:rings FAULT step=icalls not registered (script half idle; hooks stay inert)"); return 0; }
   Log("atlas:rings icalls %d registered", (int)(sizeof kIcs / sizeof kIcs[0]));
   return 0;

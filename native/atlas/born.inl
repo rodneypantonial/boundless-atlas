@@ -219,6 +219,14 @@ static void BornSummary() {
 static int BornCountImpl() { if (!g_bornLive) return -1; BornSummary(); return g_setN; }
 static int __cdecl IcBornCount() { GUARDED("BornCount", BornCountImpl()) }
 static u64 __cdecl IcBornId(int i) { return i >= 0 && i < g_setN ? g_set[i].id : 0; }
+// rings.cpp PX-3 (docs/066): ids of the lots still empty (skipped at load, not paged in yet, the one in flight
+// included), at most cap; -1 when born paging is off. Sim thread, as the born internal calls.
+int AtlasBornPending(u64* out, int cap) {
+  if (!g_bornLive) return -1;
+  int n = g_setN < cap ? g_setN : cap;
+  for (int i = 0; i < n; i++) out[i] = g_set[i].id;
+  return n;
+}
 static DWORD __cdecl IcBornExpect(DWORD lo, DWORD hi, int what) {
   int k = BornFind(g_set, g_setN, lo | (u64)hi << 32);
   return k < 0 ? 0 : what == 3 ? g_set[k].flags : what == 2 ? g_set[k].worth : what ? g_set[k].census : g_set[k].count;

@@ -141,8 +141,72 @@ static void Jitter(int u, Viewers* v) {
 // the camera panning back and forth over 1000 m at 25 m per update, the household at home
 static void Pan(int u, Viewers* v) { int k = u % 80; v->x[0] = 1000 + 25.0f * (k < 40 ? k : 80 - k); v->z[0] = 1200; v->x[1] = 900; v->z[1] = 900; v->n = 2; }
 
+// PX-3 on a 4096 m world: 300 deterministic lots, 120 of them still to load (born lots), the camera at a fixed
+// point, two household Sims; one lot per update in fill order, the docs/029 pair 1536-2048 m, 64 m per update. The
+// map view hold (PX-4) comes on for 10 updates in the middle: no lot loads, the next lot is the same after it.
+static void FillReplay(bool moving) {
+  std::vector<PxLot> lots;
+  std::vector<px_u64> live;
+  g_seed = 777;
+  for (int i = 0; i < 300; i++) {
+    PxLot l = { 0x1000ull + i, Rnd() * 4095, Rnd() * 4095 };
+    lots.push_back(l);
+    if (i % 5 < 2) live.push_back(l.id);
+  }
+  PxLot own[3] = { { 0x2001, 1910, 2110 }, { 0x2002, 510, 2990 }, { 0x2003, 3610, 810 } };  // in the camera's and the household pixels
+  for (const PxLot& l : own) { lots.push_back(l); live.push_back(l.id); }
+  PxTable t; memset(&t, 0, sizeof t);
+  PxBuild(&t, 0, 0, 4096, 4096, lots.data(), (int)lots.size());
+  std::vector<unsigned char> pend(t.w * t.h);
+  PxIdList L = { live.data(), (int)live.size() };
+  float cxm = 1900, czm = 2100;
+  int hx[2] = { PxFloor(500), PxFloor(3600) }, hz[2] = { PxFloor(3000), PxFloor(800) };  // household pixels, far out
+  PxFill f; memset(&f, 0, sizeof f);
+  PxFillStart(&f, 32, 1536, 2048, 64);
+  PxHold hold; memset(&hold, 0, sizeof hold);
+  int updates = 0, loaded = 0, orderBad = 0, fogBad = 0, holdBad = 0, lastDist = -1, ttv0 = 0;
+  float lastEnd = -1; px_u64 beforeHold = 0;
+  PxPendMap(&t, pend.data(), live.data(), L.n);
+  while (updates < 2000) {
+    int cx = PxFloor(cxm), cz = PxFloor(czm);
+    if (!PxFillUpdate(&f, &t, pend.data(), cx, cz, hx, hz, 2) && updates) break;
+    updates++;
+    if (f.fogEnd > PxFogTarget(f.loaded, f.rings, f.defEnd) + 0.01f) fogBad++;                 // never past the loaded radius
+    if (lastEnd >= 0 && f.fogEnd > lastEnd + f.step + 0.01f) fogBad++;                         // rate limit outward
+    if (f.fogStart != (f.fogEnd > 512 ? f.fogEnd - 512 : 0)) fogBad++;                         // start 512 m inside the end
+    if (!f.on && (f.fogEnd != 2048 || f.fogStart != 1536)) fogBad++;                           // complete: the docs/029 pair
+    lastEnd = f.fogEnd;
+    if (updates == 40) { beforeHold = PxFillNext(&f, &t, pend.data(), 0, PxInList, &L); PxHoldSet(&hold, 1); }
+    if (updates == 50) { PxHoldSet(&hold, 0); if (PxFillNext(&f, &t, pend.data(), 0, PxInList, &L) != beforeHold) holdBad++; }
+    if (!f.on) break;
+    if (!PxHoldAsk(&hold, kPxWorkFill)) continue;                                              // the hold: nothing loads
+    px_u64 id = PxFillNext(&f, &t, pend.data(), 0, PxInList, &L);
+    if (moving) { cxm += 12; czm -= 6; }
+    if (!id) continue;
+    int p = PxLotPixel(&t, id), px = p % t.w + t.x0, pz = p / t.w + t.z0;
+    bool hh = (px == hx[0] && pz == hz[0]) || (px == hx[1] && pz == hz[1]), cam = px == cx && pz == cz;
+    int d = abs(px - cx) > abs(pz - cz) ? abs(px - cx) : abs(pz - cz);
+    if (hh || cam) { if (!moving && lastDist >= 0) orderBad++; ttv0++; }                                  // TTV-0 lots before any ring lot
+    else { if (!moving && d < lastDist) orderBad++; lastDist = d; }                           // then nearest first
+    for (int i = 0; i < L.n; i++) if (live[i] == id) { live[i] = live[--L.n]; break; }
+    loaded++;
+    PxPendMap(&t, pend.data(), live.data(), L.n);
+  }
+  char what[160];
+  const char* tag = moving ? "moving camera" : "fixed camera";
+  _snprintf(what, sizeof what, "PX-3 fill replay (%s): TTV-0 first, then nearest first", tag); Chk(orderBad == 0 && (moving || ttv0 > 0), what);
+  _snprintf(what, sizeof what, "PX-3 fill replay (%s): fog end within the loaded radius, rate-limited, docs/029 pair at the end", tag); Chk(fogBad == 0, what);
+  _snprintf(what, sizeof what, "PX-3 fill replay (%s): nothing loads in the hold, the same lot is next after it", tag); Chk(holdBad == 0 && beforeHold != 0, what);
+  _snprintf(what, sizeof what, "PX-3 fill replay (%s): the fill ends", tag); Chk(!f.on, what);
+  printf("fill %-13s: %d lots to load, %d loaded (%d TTV-0) in %d updates, fog %0.f-%0.f, %d left (outside 2048 m)\n",
+         tag, (int)live.size(), loaded, ttv0, updates, f.fogStart, f.fogEnd, L.n);
+  PxFillFree(&f); PxFree(&t);
+}
+
 int main(int argc, char** argv) {
   PxSelfCheck(Chk);
+  FillReplay(false);
+  FillReplay(true);
   PxRingCfg c = { 6, 9, 0 }, c3 = { 6, 9, 20 };
   Track("walk", c, 1500, Walk);
   Track("drive", c, 600, Drive);

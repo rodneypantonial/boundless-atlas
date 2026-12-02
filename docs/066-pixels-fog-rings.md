@@ -129,7 +129,8 @@ Our own record points the same way:
 | PX-6 | calibration: live transition counts per state, compared with the far model's | statistics script | two 60 min runs, far against live |
 
 Order: PX-1, PX-2, PX-4, PX-3, PX-5, PX-6. PX-4 comes before PX-3 because holding in map view is the cheaper win and
-removes a stall source. PX-5 waits for docs/060's FM-6 bridge.
+removes a stall source. PX-5 waits for docs/060's FM-6 bridge. Build state 2026-12-02: PX-1, PX-2, PX-4, PX-3 built
+offline (§7.1-7.4); PX-5 and PX-6 blocked (§7.5).
 
 ## 6. Open questions
 
@@ -141,6 +142,20 @@ removes a stall source. PX-5 waits for docs/060's FM-6 bridge.
 - G-066-4 (PX-4 build): the hold lets a page-in through in map view when a household, selected or unknown-scope Sim
   needs the lot (the household rule wins over "map view loads nothing"). Open: whether such a page-in in map view
   ever stalls the pan, and whether it should wait for the map to close when the Sim is not about to arrive.
+- G-066-5 (PX-3 build): G-066-1 is a tunable only: `[Pixels] FillLots=1` lot per second in Born's own slot, not a
+  per-frame slice. Measure one fill page-in at the map close before raising it.
+- G-066-6 (PX-3 build): G-066-2 is a tunable only: `FogStepM=64` m per 30-tick update outward, inward at once.
+  Whether either direction pumps visibly is a look job.
+- G-066-7 (PX-3 build): the fill applies no memory or retention gate of its own: it loads the born lots docs/036
+  would load anyway when the camera comes near, and keeps them (keep beats demote, §2.2 item 4). The 512 m square
+  budget that demotes by least recently viewed is not built.
+- G-066-8 (PX-4 build): in the hold the imposter pager still lifts as docs/029 does in map view (EA shows every
+  imposter); the terrain, paint and height pagers still serve EA's own reads. Whether either costs a stall during a
+  2 min pan is the PX-4 game job.
+- G-066-9 (PX-4 build): "seen" for the marker = a pixel within `R0` pixels of a viewer point in live mode this
+  session, a proxy for "loaded and looked at"; it is not saved, so every load starts unseen.
+- G-066-10 (PX-3 build): the fill orders from `CameraController.GetTarget()` as the map closes; whether that is the
+  map's look-at point or the live camera's last target is not verified [inferred: the same controller].
 
 ## 7. Build status (branch `feature/pixels-1202`, 2026-12-02; offline checks only, no game run)
 
@@ -223,3 +238,48 @@ run at boot as `atlas:pixels self-check`; a FAIL keeps every Pixels switch off a
 - **Untested in game:** the map view flag as the player opens and closes the map (and in Edit Town or build mode,
   where Born pages everything in anyway), the 2 min map pan job (no page-in lines, no route stall), whether the
   cloud effect reads well at the map zoom, and the effect cost of placing up to 48 effects per camera square.
+
+### 7.4 PX-3 progressive fill and receding fog: built
+
+- **Switch** `[Pixels] Fill=1` (Tick bits 32 and 64), tunables `FillLots=1` (lots per second, 1..4; G-066-1 open,
+  so the conservative 1 that Born already uses), `FillM=0` (reach in metres; 0 = the docs/029 fog end, `D1Rings` x
+  `SquareM`), `FillMaxS=120` (give up), `FogStepM=64` (outward fog step per update, G-066-2 open).
+- **What it does:** each time the map view closes (the PX-4 edge, so it needs no `MapHold`) a fill starts. The lots
+  it loads are the born lots still empty (docs/036: the only lots that page in during play; `AtlasBornPending` in
+  `born.inl` hands rings.cpp the pending ids, the one in flight included). Every pager update (30 sim ticks) it
+  rebuilds the order: the TTV-0 set first (the camera target's pixel, then each other viewer point's pixel: household,
+  selected and unknown-scope Sims and shown houseboats), then the rings out from the camera pixel, nearest first, up
+  to the reach. `Born.Tick` (once per second) keeps its reasons in their order (household refusal, hurry, a Sim on
+  the lot), then takes `FillLots` lots in fill order through `Rings.FillNext` (backed-off lots skipped, reason
+  `pixels fill`), then the docs/050 speculative head; `camera near` page-ins wait while a fill runs, since the fill
+  orders the camera's lots itself. Opening the map again cancels the fill (the PX-4 hold also stops it).
+- **Fog** (only with `[Rings] Fog=1`): the end is the loaded radius = complete rings around the camera pixel x 64 m
+  (at least one pixel, so EA's fog curve keeps a nonzero width), at most the docs/029 end; the start is the docs/029
+  gap (512 m at the defaults) inside it, never below 0. It moves inward at once (an unloaded ring is never shown
+  clear) and outward at most `FogStepM` per update. Once every ring is in, the end climbs back to the docs/029 end and
+  the fill ends there, so the fog is never nearer than the docs/029 pair after a complete fill; at `FillMaxS` or a
+  cancel it goes back to the pair at once. `FogTick` now writes the current want and keeps a copy of its own last
+  write, so its own moves are not mistaken for an EA config re-read (EA's originals stay saved for the restore at
+  quit; the restore compares with that last write).
+- **Log:** `atlas:pixels fill start (map view closed) rings= FillLots= FogStepM= FillMaxS= fog ...`,
+  `atlas:pixels fill update= pending= rings complete k of n fog s-e` (rate-limited), `atlas:pixels fill done |
+  gave up (FillMaxS) | cancelled (map view) after N ms`, born `page-in ... why=pixels fill`; summary `moves=` (fog)
+  and `fills=`. Rings version 6, script build `rings-7`.
+- **Check:** `native\atlas\test-pixels\build.cmd`: 9 core checks (pending map, order with the camera and household
+  pixels first then rings, loaded rings, fog target, fog step, first update, TTV-0 lots first, a small fill to the
+  end) and a replay on a 4096 m world (300 lots, 123 pending, two household Sims far out, a 10-update hold in the
+  middle), fixed and moving camera: TTV-0 lots before any ring lot, nearest first, fog end never past the loaded
+  radius, never more than 64 m outward per update, start 512 m inside the end, the docs/029 pair at the end, nothing
+  loads in the hold and the same lot is next after it, the fill ends. PASS (65 checks in all). Mutations: no outward
+  rate limit fails 3 checks, household pixels dropped from the TTV-0 head fails 4.
+- **Untested in game:** the map round trip job (time to fully loaded, fog log), whether the fog moving every 30 ticks
+  pumps (G-066-2), the cost of one fill page-in per second at the map close (G-066-1), whether the camera target in
+  map view is the map's look-at point (the fill orders from where the map leaves the camera; inferred), and the
+  fill against Apex's fog writes on the bridge (docs/021).
+
+### 7.5 PX-5 and PX-6: blocked, not built
+
+- PX-5 (ring to docs/060 tier through FM-6) waits for docs/060's FM-6 bridge, which is not on this branch's base
+  (docs/060 lives on `design/far-state-machine-1127`). PX-2's tiers are logged only until then.
+- PX-6 (calibration of far transition rates against live) needs the far model and two 60 min game runs; no far
+  model to compare is built.
