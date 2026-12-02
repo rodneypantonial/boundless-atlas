@@ -3,6 +3,8 @@
 // (world-stitch.ts stitch --out), writes a carved heightmap, a plan report and a CAW job; CAW lays the junctions and
 // roads (host ops `junction` and `road`) and rebuilds routing.
 //   node tools/seam-roads.ts plan <carry> --sea <m> --out <dir> [--template <job.json>] [--id <job id>] [--max-height 300]
+// The carry folder's grid.json (world-stitch.ts carry) gives the grid: every inner seam of a cols x rows grid of slots
+// is planned, and R1 leaves out a road piece past its own world's edge. A carry folder without it is a 2 x 2 grid.
 //   node tools/seam-roads.ts --self-check        synthetic terrain and network; no game data
 // Why the whole network: the stitch carries the merged road resource (res/9063660E.bin), but the CAW job makes a new
 // world from the PNG and the lot injector adds lots only, so without this the stitched world has no roads at all
@@ -19,7 +21,7 @@ import { lotPoints, parseRoads, png16, type Lot, type Roads } from './world-stit
 // One decision per seam, in this order. Printed in the report so every connector can be traced to its rule.
 export const RULES = [
   'L1 layout first: stitch with the layout that has the fewest land seams (world-stitch.ts layout --prefer-water), so worlds meet on their water sides as islands; land seams only where no all-water layout exists',
-  'S1 water seam: a side whose seam band (20-150 m in) is under 15% land gets no road and no corridor; the shared sea joins the worlds (Island Paradise boats and water taxi [community-reported; check in game])',
+  'S1 water seam: a sea slot on a side, or a side whose seam band (20-150 m in) is under 15% land, gets no road and no corridor; the shared sea joins the worlds (Island Paradise boats and water taxi [community-reported; check in game])',
   'S2 road seam: both sides have a road end (a dead-end road or a junction with a free port) within 600 m (then 1000 m) of the seam: up to 2 road connectors',
   'S3 spacing: the second connector crosses the seam at least max(400 m, a quarter of the seam) from the first and uses other road ends',
   'S4 walk seam: no road connector fits (no ends on a side, or every pair refused): if the seam is already walkable in 2 places 400 m apart, nothing is made; otherwise up to 2 walk corridors',
@@ -29,7 +31,7 @@ export const RULES = [
   'C4 lots: never through a lot or within 15 m of one; terrain under a lot (and 3 m around it) is never changed',
   'C5 roads: never across another road, except within 40 m of the corridor ends',
   'C6 width: road corridor 10 m each side of the centre line (road and sidewalks), walk corridor 4 m',
-  'R1 re-lay: every source junction, then every chain; left out: bridge chains with a knot over water (the road op lays no bridge) and chains past the world edge',
+  'R1 re-lay: every source junction, then every chain; left out: bridge chains with a knot over water (the road op lays no bridge) and chains past their own world\'s edge (past the stitched edge when the carry has no grid.json)',
 ];
 
 type V2 = [number, number];
@@ -62,7 +64,7 @@ export function hAt(g: Grid, x: number, z: number): number {
 
 // --- road network: chains of pieces between junctions or dead ends ---------------------------------------------------
 export type Term = { kind: 'junction'; node: number } | { kind: 'dead' };
-export type Chain = { list: 0 | 1; pts: V2[]; a: Term; b: Term; bridge: boolean };
+export type Chain = { list: 0 | 1; pts: V2[]; a: Term; b: Term; bridge: boolean; piece: number }; // piece: one of its pieces (index in its list)
 export function chains(r: Roads, list: 0 | 1): Chain[] {
   const n0 = r.nodes[0].length, n1 = r.nodes[1].length, p0 = r.pieces[0].length;
   const nodeBase = list ? n0 : 0, pieceBase = n0 + n1 + (list ? p0 : 0), J = r.nodes[list], P = r.pieces[list];
@@ -85,7 +87,7 @@ export function chains(r: Roads, list: 0 | 1): Chain[] {
       if (q < 0 || seen[q]) { b = term(cur, exit); break; }
       cur = q; enter = l!.flag;
     }
-    out.push({ list, pts, a, b, bridge });
+    out.push({ list, pts, a, b, bridge, piece: s });
   }
   return out;
 }
@@ -210,16 +212,24 @@ export function carve(g: Grid, keep: Uint8Array, c: Corr, half: number): number 
 }
 
 // --- the plan ---------------------------------------------------------------------------------------------------------
-type Seam = { name: string; axis: 'x' | 'z'; at: number; from: number; to: number };
-const seamsOf = (S: number): Seam[] => [
-  { name: `x=${S}, z 0..${S}`, axis: 'x', at: S, from: 0, to: S }, { name: `x=${S}, z ${S}..${2 * S}`, axis: 'x', at: S, from: S, to: 2 * S },
-  { name: `z=${S}, x 0..${S}`, axis: 'z', at: S, from: 0, to: S }, { name: `z=${S}, x ${S}..${2 * S}`, axis: 'z', at: S, from: S, to: 2 * S }];
+type Seam = { name: string; axis: 'x' | 'z'; at: number; from: number; to: number; sea?: boolean }; // sea: a side is a sea slot
+// grid.json of a carry folder (world-stitch.ts carry); world null = a sea slot; pieces[list] = [first, end) of the slot's
+// pieces in the merged list
+export type GridInfo = { cols: number; rows: number; slotM: number; slots: { c: number; r: number; world: string | null; pieces: number[][] | null }[] };
+export const grid2 = (n: number): GridInfo => ({ cols: 2, rows: 2, slotM: n / 2, slots: [[0, 0], [1, 0], [0, 1], [1, 1]].map(([c, r]) => ({ c, r, world: '?', pieces: null })) });
+// x lines row by row, then z lines (the 2 x 2 order: x = S over rows 0 and 1, then z = S over columns 0 and 1)
+export const seamsOf = (G: GridInfo): Seam[] => {
+  const S = G.slotM, out: Seam[] = [], sea = (c: number, r: number) => G.slots.find(x => x.c === c && x.r === r)?.world === null;
+  for (let r = 0; r < G.rows; r++) for (let c = 1; c < G.cols; c++) out.push({ name: `x=${c * S}, z ${r * S}..${(r + 1) * S}`, axis: 'x', at: c * S, from: r * S, to: (r + 1) * S, sea: sea(c - 1, r) || sea(c, r) });
+  for (let r = 1; r < G.rows; r++) for (let c = 0; c < G.cols; c++) out.push({ name: `z=${r * S}, x ${c * S}..${(c + 1) * S}`, axis: 'z', at: r * S, from: c * S, to: (c + 1) * S, sea: sea(c, r - 1) || sea(c, r) });
+  return out;
+};
 const across = (s: Seam, p: V2) => (s.axis === 'x' ? p[0] : p[1]) - s.at; // < 0: side A
 const along = (s: Seam, p: V2) => s.axis === 'x' ? p[1] : p[0];
 const pt = (s: Seam, u: number, off: number): V2 => s.axis === 'x' ? [s.at + off, u] : [u, s.at + off];
 
-export function plan(g: Grid, roads: Roads, lots: Lot[], sea: number) {
-  const S = g.n / 2, report: string[] = [...RULES.map(r => '  ' + r)], ops: Record<string, unknown>[] = [];
+export function plan(g: Grid, roads: Roads, lots: Lot[], sea: number, grid: GridInfo = grid2(g.n)) {
+  const report: string[] = [...RULES.map(r => '  ' + r)], ops: Record<string, unknown>[] = [];
   const rc = chains(roads, 0), sc = chains(roads, 1), all = [...rc, ...sc];
   const m = masks(g.n, lots, all.map(c => c.pts));
   // road ends: dead chain ends and junctions with a free port
@@ -236,14 +246,17 @@ export function plan(g: Grid, roads: Roads, lots: Lot[], sea: number) {
   });
   const usedChain = new Set<number>(), usedNode = new Set<number>(), connectors: { corr: Corr; a: End; b: End; seam: string }[] = [];
   const key = (e: End) => 'chain' in e.ref ? `c${e.ref.chain}` : `n${e.ref.node}`;
-  for (const s of seamsOf(S)) {
-    const land = (side: number) => { let k = 0, t = 0; for (let u = s.from + 8; u < s.to; u += 16) for (let off = 20; off <= 150; off += 26) { const p = pt(s, u, side * off); t++; if (hAt(g, p[0], p[1]) > sea + 0.5) k++; } return k / t; };
+  // the distances below were set for 2048 m worlds; on smaller slots they stop at the neighbouring slot (no change at 2048 m)
+  const S = grid.slotM, near1 = (m: number) => Math.min(m, S);
+  for (const s of seamsOf(grid)) {
+    const land = (side: number) => { let k = 0, t = 0; for (let u = s.from + 8; u < s.to; u += 16) for (let off = 20; off <= Math.min(150, S - 20); off += 26) { const p = pt(s, u, side * off); t++; if (hAt(g, p[0], p[1]) > sea + 0.5) k++; } return k / t; };
     const la = land(-1), lb = land(1);
+    if (s.sea) { report.push(`seam ${s.name}: S1 water seam (a sea slot), nothing made`); continue; }
     if (la < 0.15 || lb < 0.15) { report.push(`seam ${s.name}: S1 water seam (land ${(100 * la).toFixed(0)}% | ${(100 * lb).toFixed(0)}%), nothing made`); continue; }
     const made: { u: number; a: End; b: End }[] = [], refused: string[] = [];
-    for (const R of [600, 1000]) {
+    for (const R of [near1(600), near1(1000)]) {
       if (made.length) break;
-      const near = (side: number) => ends.filter(e => { const d = across(s, [e.x, e.z]) * side, u = along(s, [e.x, e.z]); return d > 0 && d <= R && u >= s.from - 200 && u < s.to + 200; });
+      const near = (side: number) => ends.filter(e => { const d = across(s, [e.x, e.z]) * side, u = along(s, [e.x, e.z]); return d > 0 && d <= R && u >= s.from - Math.min(200, S / 4) && u < s.to + Math.min(200, S / 4); });
       const A = near(-1), B = near(1);
       if (!A.length || !B.length) continue;
       const pairs = A.flatMap(a => B.map(b => ({ a, b, d: Math.hypot(a.x - b.x, a.z - b.z) - 60 * (Math.max(0, a.dx * (s.axis === 'x' ? 1 : 0) + a.dz * (s.axis === 'z' ? 1 : 0)) + Math.max(0, -(b.dx * (s.axis === 'x' ? 1 : 0) + b.dz * (s.axis === 'z' ? 1 : 0)))) })))
@@ -280,7 +293,7 @@ export function plan(g: Grid, roads: Roads, lots: Lot[], sea: number) {
     if (spread) { report.push(`seam ${s.name}: S4 already walkable at ${ok.length} of ${Math.floor((s.to - s.from - 80) / 16)} checks (${ok[0]}..${ok[ok.length - 1]} m), nothing made${refused.length ? `; road pairs refused: ${refused.slice(0, 4).join('; ')}` : ''}`); continue; }
     let walks = 0;
     for (const u of [s.from + (s.to - s.from) * 0.3, s.from + (s.to - s.from) * 0.7]) {
-      const c = corridor(g, m, pt(s, u, -150), pt(s, u, 150), { ...WALK, sea });
+      const c = corridor(g, m, pt(s, u, -near1(150)), pt(s, u, near1(150)), { ...WALK, sea });
       if (typeof c === 'string') { report.push(`seam ${s.name}: S4 walk corridor at ${u.toFixed(0)} m refused: ${c}`); continue; }
       carve(g, m.keep, c, WALK.half); walks++;
       report.push(`seam ${s.name}: S4 walk corridor at ${u.toFixed(0)} m: ${c.len.toFixed(0)} m, grade max ${(100 * c.maxGrade).toFixed(0)}%, cut max ${c.maxCut.toFixed(1)} m, fill max ${c.maxFill.toFixed(1)} m`);
@@ -293,7 +306,11 @@ export function plan(g: Grid, roads: Roads, lots: Lot[], sea: number) {
   const oriented = (ci: number, endLast: 'a' | 'b') => endLast === 'b' ? rc[ci].pts : [...rc[ci].pts].reverse();
   const joined = new Set<number>(); let skipped = 0, off = 0;
   // a source piece past its world's edge (Obsidian Falls has two bridge pieces up to 525 m out) is not laid
-  const outside = (c: Chain) => c.pts.some(q => q[0] < 0 || q[1] < 0 || q[0] > g.n - 1 || q[1] > g.n - 1);
+  const slotOf = (c: Chain) => grid.slots.find(x => x.pieces && c.piece >= x.pieces[c.list][0] && c.piece < x.pieces[c.list][1]);
+  const outside = (c: Chain) => {
+    const sl = slotOf(c), x0 = sl ? sl.c * S : 0, z0 = sl ? sl.r * S : 0, x1 = sl ? x0 + S : g.n - 1, z1 = sl ? z0 + S : g.n - 1;
+    return c.pts.some(q => q[0] < x0 || q[1] < z0 || q[0] > x1 || q[1] > z1);
+  };
   for (const k of connectors) {
     const p: V2[] = [];
     if ('chain' in k.a.ref) { p.push(...oriented(k.a.ref.chain, k.a.ref.end)); joined.add(k.a.ref.chain); }
@@ -322,15 +339,16 @@ function main() {
     'self-check': { type: 'boolean' }, sea: { type: 'string' }, out: { type: 'string' }, template: { type: 'string' }, id: { type: 'string' }, 'max-height': { type: 'string', default: '300' } } });
   if (o['self-check']) return selfCheck();
   if (cmd !== 'plan' || !carryDir || !o.sea || !o.out) throw new Error('usage: plan <carry> --sea <m> --out <dir> [--template <job.json>] [--id <job id>] | --self-check');
-  const sea = +o.sea, maxH = +o['max-height']!, png = readPng16(readFileSync(join(carryDir, 'stitched-4096.png')));
+  const gf = join(carryDir, 'grid.json'), gj = existsSync(gf) ? JSON.parse(readFileSync(gf, 'utf8')) as GridInfo & { sideM: number } : undefined;
+  const sea = +o.sea, maxH = +o['max-height']!, png = readPng16(readFileSync(join(carryDir, `stitched-${gj?.sideM ?? 4096}.png`)));
   if (png.w !== png.h) throw new Error('square heightmap expected');
   const g = gridFrom(png.px, png.w, maxH), roads = parseRoads(readFileSync(join(carryDir, 'res', '9063660E.bin'))), lots = readLots(readFileSync(join(carryDir, 'lots.csv'), 'utf8'));
-  const before = Float32Array.from(g.h), r = plan(g, roads, lots, sea);
+  const before = Float32Array.from(g.h), r = plan(g, roads, lots, sea, gj ?? grid2(g.n));
   let moved = 0, under = 0; const keep = masks(g.n, lots, []).keep;
   for (let i = 0; i < g.h.length; i++) if (g.h[i] !== before[i]) { moved++; if (keep[i]) under++; }
   assert.equal(under, 0, 'terrain under a lot changed');
   mkdirSync(o.out, { recursive: true });
-  const outPng = join(o.out, 'stitched-4096-roads.png');
+  const outPng = join(o.out, `stitched-${g.n}-roads.png`);
   writeFileSync(outPng, png16(toPx(g), g.n, g.n));
   r.report.push(`terrain: ${moved} samples changed (${(100 * moved / g.h.length).toFixed(2)}%), none under a lot; heightmap ${outPng}`);
   if (o.template) {
@@ -339,6 +357,8 @@ function main() {
     job.note = `${job.note ?? ''} Roads: tools/seam-roads.ts (re-laid network + seam connectors), carved heightmap ${outPng}.`;
     const newStep = job.runs[0].steps.find((s: { op: string }) => s.op === 'new'); if (!newStep) throw new Error('template run 1 has no new step');
     newStep.image = outPng.replace(/\\/g, '/');
+    const info = job.runs[0].steps.find((s: { op: string; expect?: Record<string, number> }) => s.op === 'info' && s.expect);
+    if (info) { info.expect.sizeX = g.n; info.expect.sizeZ = g.n; }
     const r2 = job.runs[1].steps, at = r2.findIndex((s: { op: string }) => s.op === 'sea');
     if (at < 0) throw new Error('template run 2 has no sea step');
     r2.splice(at, 0, ...r.ops, { op: 'info' });
