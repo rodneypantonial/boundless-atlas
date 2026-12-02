@@ -1,6 +1,6 @@
 // Boundless Atlas script half of the rings build (docs/029): drives the fog tick, feeds the imposter pager its viewer
 // points and lots, and owns the script side of the paged-lot save guard. Native half: native/atlas/rings.cpp. Idle
-// unless atlas.asi runs with [Rings] Fog=1, [Rings] ImposterPager=1 or [PagedLots] SaveGuard=1 (the internal calls are
+// unless atlas.asi runs with [Rings] Fog=1, [Rings] ImposterPager=1, [PagedLots] SaveGuard=1 or a [Pixels] switch (the internal calls are
 // registered only then; the first call throws and the task never starts).
 //
 // Household Sims: every Sim of the active household, the selected Sim and every Sim of unknown scope (no household or
@@ -59,6 +59,9 @@ namespace Atlas
         // SaveBracket gate: 0 allow, else the refusal code (travel = 1: logged only, the save runs); block source, -1 none
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern uint Gate(int travel);
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int BlockSource();
+        // docs/066 PX-1 ([Pixels] Table=1, Tick bit 16): one lot centre per call in whole metres, then the build (0 = built)
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int PxLot(ulong lotId, int x, int z);
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int PxBuild();
     }
 
     public class RingsTask : Task
@@ -79,6 +82,7 @@ namespace Atlas
             Rings.CloudsClear(null);
             try { RingsNative.WorldStart(); } catch (Exception e) { Rings.Fault("world-start", e); }
             if ((live & 4) != 0) Rings.RegisterGate();
+            if ((live & 16) != 0) Rings.PixelsBuild();
             sInstance = new RingsTask();
             Simulator.AddObject(sInstance);
             Rings.Say("atlas:rings script ready (" + Rings.kBuild + ") live=" + live);
@@ -121,7 +125,7 @@ namespace Atlas
 
     public static class Rings
     {
-        public const string kBuild = "rings-3"; // read back by the queue
+        public const string kBuild = "rings-4"; // read back by the queue
         const int kOk = 0, kNotLive = 1, kMapView = 2, kNoHousehold = 3, kSave = 4, kTravel = 7;
         static int sFaults;
         static bool sPagerOff;
@@ -264,6 +268,24 @@ namespace Atlas
                 Fault("pager", e);
                 try { RingsNative.Commit(kNotLive); } catch (Exception) { } // nothing vetoed on a half-read update
             }
+        }
+
+        // docs/066 PX-1: the pixel table from every lot's centre, once per world load (the same lot walk as the pager)
+        internal static void PixelsBuild()
+        {
+            if (!AtlasNative.Has(AtlasNative.kRings)) return; // never call a missing internal call (icall-guard-check)
+            try
+            {
+                foreach (object o in LotManager.AllLots)
+                {
+                    Lot lot = o as Lot;
+                    if (lot == null || lot.IsWorldLot) continue;
+                    Vector3 c = lot.GetCenterPosition();
+                    RingsNative.PxLot(lot.LotId, (int)Math.Floor(c.x), (int)Math.Floor(c.z));
+                }
+                RingsNative.PxBuild();
+            }
+            catch (Exception e) { Fault("pixels-build", e); }
         }
 
         // ---- EdgeClouds: Island Paradise's hidden-island cloud effect along the D1 / D0 border around the camera ----

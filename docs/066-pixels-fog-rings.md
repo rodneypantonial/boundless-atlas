@@ -1,7 +1,8 @@
 # 066. Pixels: 64 m load cells inside the 512 m squares, receding fog, and far-sim rings (2026-12-02)
 
-Design only: no build, no run. It builds on docs/029 (rings, fog, imposter pager), 044 (terrain pager), 049 (windows),
-050 (staged streaming), 060 (far machine, branch `design/far-state-machine-1127`) and 064 (route squares). Tags:
+Design 2026-12-02; packages built offline on branch `feature/pixels-1202`, no game run (§7). It builds on docs/029
+(rings, fog, imposter pager), 044 (terrain pager), 049 (windows), 050 (staged streaming), 060 (far machine, branch
+`design/far-state-machine-1127`) and 064 (route squares). Tags:
 **[verified NNN]** = shown in that doc; **[community]** = public reports about other games, not checked online this
 pass; **[inferred]** = reasoned here.
 
@@ -137,3 +138,29 @@ removes a stall source. PX-5 waits for docs/060's FM-6 bridge.
 - G-066-2: whether EA's fog end can move every 30 ticks without visible pumping. docs/029 writes it only when it
   differs; PX-3 needs a rate limit.
 - G-066-3: whether R1 Parked Sims cost enough memory to make the R1 width a budget question (unmeasured, docs/050 S6).
+
+## 7. Build status (branch `feature/pixels-1202`, 2026-12-02; offline checks only, no game run)
+
+Code: the pure core `native/atlas/pixelcore.h` (no EA types, no Windows calls), wired into `native/atlas/rings.cpp`
+(the `rings` internal-call group) and the script half `mods/atlas/src/Rings.cs`. Section `[Pixels]` in `atlas.ini`,
+every switch 0. Offline check: `native\atlas\test-pixels\build.cmd [--lots <lots.csv>]`. The same synthetic checks
+run at boot as `atlas:pixels self-check`; a FAIL keeps every Pixels switch off and names the first failed check
+(`tools/selfcheck-standdown-check.ts` audits the site). The rest of rings is unaffected by a pixel FAIL.
+
+### 7.1 PX-1 pixel table: built
+
+- **Switch** `[Pixels] Table=1` (rings `Tick` bit 16). At world load the script half feeds every non-world lot's
+  centre (`Lot.GetCenterPosition`, whole metres, the pager's lot walk) through `RingsNative.PxLot`; `PxBuild` then
+  reads the world bounds `WM+0xB4..+0xC0` [verified 021 §8] at that moment and builds the grid (min floored, max
+  ceiled to 64 m), lot -> centre pixel (sorted by id, binary search) and pixel -> lots (offset list). A centre outside
+  the bounds (the houseboat strip past the far z edge, docs/057) is counted `outside` and sits in no pixel; id 0 and
+  duplicate ids are skipped and counted. Freed at world start and quit. Rings version 3, script build `rings-4`.
+- **Log:** `atlas:pixels start Table=..`, `atlas:pixels self-check PASS (n checks)`, `atlas:pixels table
+  pixels=WxH bounds .. lots= inside= outside= skipped= busy= most= kb=`, or `atlas:pixels table FAILED rc=..`.
+- **Check:** `native\atlas\test-pixels\build.cmd --lots ..\build\carry\lots.csv` from the repo root (the
+  stitcher's census of the 4096 m test set, kept beside the repo): synthetic 10 checks and census 5 checks, PASS. Census: 491 rows, 489 kept
+  (2 `drop-seam`), 64 x 64 pixels, 489 inside, 0 outside, 0 skipped, 352 pixels hold a lot, at most 4 lots in one
+  pixel, 27 KB [verified offline]. The census gives corners; the test takes centres with the stitcher's rotation
+  reading (`tools/world-stitch.ts`, docs/004) [inferred from a verified reading].
+- **Untested in game:** the bounds read at the moment of the build, `GetCenterPosition` against the census centre,
+  the build time at world load, the summary line on the stitched world (game job: load it, read the line).

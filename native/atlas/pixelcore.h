@@ -1,0 +1,126 @@
+// Pure part of the pixel grain (docs/066): 64 m pixels inside the 512 m squares.
+//   PX-1 pixel table: lot -> centre pixel, pixel -> lots, built once per world load from the lot centres and the world
+//        bounds read at that moment (no world-size constant).
+// No EA types, no Windows calls: native/atlas/test-pixels checks it offline, and rings.cpp runs PxSelfCheck before any
+// [Pixels] switch goes live. Every array is our own allocation (CRT heap of atlas.asi), never the Mono heap.
+#pragma once
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+
+typedef unsigned long long px_u64;
+enum { kPxM = 64 };  // pixel edge in metres: a TS3 lot is at most 64 m on a side (docs/066 §1)
+
+static inline int PxFloor(float m) { return (int)floorf(m / (float)kPxM); }
+
+// ---- PX-1 pixel table ----
+struct PxLot { px_u64 id; float x, z; };  // lot centre in metres
+struct PxIdPix { px_u64 id; int pix; };
+struct PxTable {
+  int x0, z0, w, h;   // pixel of the min corner, grid size in pixels
+  int* start;         // w * h + 1 offsets into ids: the lots of pixel p are ids[start[p] .. start[p + 1])
+  px_u64* ids;        // lot ids grouped by pixel, ascending within a pixel
+  PxIdPix* byId;      // lot -> centre pixel, sorted by id; pix -1 = centre outside the bounds
+  int lots, inside, outside, skipped;  // skipped: id 0 or a duplicate id
+};
+
+static inline void PxFree(PxTable* t) { free(t->start); free(t->ids); free(t->byId); memset(t, 0, sizeof *t); }
+
+// pixel index of a point, -1 outside the grid
+static inline int PxPixelAt(const PxTable* t, float x, float z) {
+  int px = PxFloor(x) - t->x0, pz = PxFloor(z) - t->z0;
+  return px < 0 || pz < 0 || px >= t->w || pz >= t->h ? -1 : pz * t->w + px;
+}
+
+static inline int PxCmpId(const void* a, const void* b) {
+  px_u64 x = ((const PxIdPix*)a)->id, y = ((const PxIdPix*)b)->id;
+  return x < y ? -1 : x > y ? 1 : 0;
+}
+static inline int PxCmpPix(const void* a, const void* b) {
+  const PxIdPix* x = (const PxIdPix*)a, * y = (const PxIdPix*)b;
+  if (x->pix != y->pix) return x->pix < y->pix ? -1 : 1;
+  return x->id < y->id ? -1 : x->id > y->id ? 1 : 0;
+}
+
+// Builds the table from the bounds (metres; max exclusive) and the lot centres. 0 = built; -1 bounds not usable,
+// -2 out of memory. A lot whose centre lies outside the bounds (EA's houseboat strip past the far z edge, docs/057) is
+// kept in byId with pix -1 and counted in outside.
+static inline int PxBuild(PxTable* t, float minX, float minZ, float maxX, float maxZ, const PxLot* lots, int n) {
+  PxFree(t);
+  if (!(maxX > minX) || !(maxZ > minZ) || n < 0) return -1;
+  t->x0 = PxFloor(minX); t->z0 = PxFloor(minZ);
+  long long w = (long long)-PxFloor(-maxX) - t->x0, h = (long long)-PxFloor(-maxZ) - t->z0;
+  if (w <= 0 || h <= 0 || w * h > (1 << 22)) return -1;  // guard against unreadable bounds (4M pixels, 131 km a side), not a size limit
+  t->w = (int)w; t->h = (int)h;
+  int cells = t->w * t->h, cap = n ? n : 1;
+  t->start = (int*)calloc((size_t)cells + 1, sizeof(int));
+  t->byId = (PxIdPix*)malloc((size_t)cap * sizeof(PxIdPix));
+  t->ids = (px_u64*)malloc((size_t)cap * sizeof(px_u64));
+  PxIdPix* tmp = (PxIdPix*)malloc((size_t)cap * sizeof(PxIdPix));
+  if (!t->start || !t->byId || !t->ids || !tmp) { free(tmp); PxFree(t); return -2; }
+  int m = 0;
+  for (int i = 0; i < n; i++) {
+    if (!lots[i].id) { t->skipped++; continue; }
+    t->byId[m].id = lots[i].id; t->byId[m].pix = PxPixelAt(t, lots[i].x, lots[i].z); m++;
+  }
+  qsort(t->byId, (size_t)m, sizeof(PxIdPix), PxCmpId);
+  int k = 0;
+  for (int i = 0; i < m; i++) { if (k && t->byId[k - 1].id == t->byId[i].id) { t->skipped++; continue; } t->byId[k++] = t->byId[i]; }
+  t->lots = k;
+  memcpy(tmp, t->byId, (size_t)k * sizeof(PxIdPix));
+  qsort(tmp, (size_t)k, sizeof(PxIdPix), PxCmpPix);  // outside (-1) first, then by pixel and id
+  int o = 0;
+  while (o < k && tmp[o].pix < 0) o++;
+  t->outside = o; t->inside = k - o;
+  for (int i = o; i < k; i++) { t->ids[i - o] = tmp[i].id; t->start[tmp[i].pix + 1]++; }
+  for (int p = 0; p < cells; p++) t->start[p + 1] += t->start[p];
+  free(tmp);
+  return 0;
+}
+
+// centre pixel of a lot: -1 outside the bounds, -2 not in the table
+static inline int PxLotPixel(const PxTable* t, px_u64 id) {
+  int lo = 0, hi = t->lots;
+  while (lo < hi) { int mid = (lo + hi) / 2; if (t->byId[mid].id < id) lo = mid + 1; else hi = mid; }
+  return lo < t->lots && t->byId[lo].id == id ? t->byId[lo].pix : -2;
+}
+
+// the lots whose centre is in pixel p
+static inline int PxLotsIn(const PxTable* t, int p, const px_u64** out) {
+  if (p < 0 || p >= t->w * t->h) { *out = 0; return 0; }
+  *out = t->ids + t->start[p];
+  return t->start[p + 1] - t->start[p];
+}
+
+// pixels holding a lot, the most lots in one pixel, bytes held
+static inline void PxStats(const PxTable* t, int* busy, int* most, long long* bytes) {
+  *busy = *most = 0;
+  for (int p = 0; p < t->w * t->h; p++) { int c = t->start[p + 1] - t->start[p]; if (c) (*busy)++; if (c > *most) *most = c; }
+  *bytes = ((long long)t->w * t->h + 1) * (long long)sizeof(int) + (long long)t->lots * (long long)(sizeof(px_u64) + sizeof(PxIdPix));
+}
+
+// ---- self-check on synthetic input (shared by test-pixels and the boot check in rings.cpp) ----
+typedef void (*PxChk)(bool ok, const char* what);
+static inline void PxSelfCheck(PxChk chk) {
+  PxTable t; memset(&t, 0, sizeof t);
+  // a 256 x 192 m world from (-64, 0): 4 x 3 pixels, pixel x index -1 .. 2
+  PxLot lots[] = { { 11, -64.0f, 0.0f }, { 12, -0.5f, 10.0f }, { 13, 0.0f, 0.0f }, { 14, 63.9f, 63.9f }, { 15, 64.0f, 64.0f },
+                   { 16, 191.0f, 191.0f }, { 17, 50.0f, 300.0f }, { 13, 1.0f, 1.0f }, { 0, 5.0f, 5.0f }, { 18, 10.0f, 5.0f } };
+  int n = (int)(sizeof lots / sizeof lots[0]);
+  chk(PxBuild(&t, -64.0f, 0.0f, 192.0f, 192.0f, lots, n) == 0 && t.w == 4 && t.h == 3 && t.x0 == -1 && t.z0 == 0, "PX-1 grid from the bounds (floor / ceil to 64 m)");
+  chk(t.lots == 8 && t.skipped == 2, "PX-1 id 0 and a duplicate id skipped");
+  chk(t.outside == 1 && t.inside == 7 && PxLotPixel(&t, 17) == -1, "PX-1 centre past the bounds kept as outside");
+  chk(PxLotPixel(&t, 11) == 0 && PxLotPixel(&t, 12) == 0 && PxLotPixel(&t, 13) == 1 && PxLotPixel(&t, 14) == 1, "PX-1 lot -> centre pixel (floor, negative side)");
+  chk(PxLotPixel(&t, 15) == 1 * 4 + 2 && PxLotPixel(&t, 16) == 2 * 4 + 3 && PxLotPixel(&t, 99) == -2, "PX-1 pixel edges and an unknown lot");
+  const px_u64* ids = 0;
+  int c = PxLotsIn(&t, 1, &ids);
+  chk(c == 3 && ids[0] == 13 && ids[1] == 14 && ids[2] == 18, "PX-1 pixel -> lots, ascending ids");
+  int sum = 0; for (int p = 0; p < t.w * t.h; p++) sum += PxLotsIn(&t, p, &ids);
+  chk(sum == t.inside && PxLotsIn(&t, -1, &ids) == 0 && PxLotsIn(&t, 12, &ids) == 0, "PX-1 pixel lists cover every inside lot once");
+  int busy, most; long long bytes;
+  PxStats(&t, &busy, &most, &bytes);
+  chk(busy == 4 && most == 3 && bytes > 0, "PX-1 stats");
+  chk(PxBuild(&t, 0, 0, 0, 100, lots, n) == -1 && !t.start, "PX-1 empty bounds refused");
+  chk(PxBuild(&t, 0, 0, 64, 64, lots, 0) == 0 && t.w == 1 && t.lots == 0 && t.inside == 0, "PX-1 no lots");
+  PxFree(&t);
+}

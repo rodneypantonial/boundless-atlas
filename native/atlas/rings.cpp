@@ -39,6 +39,10 @@
 //                         removed at world quit, outside live mode, in map view and on switch-off. A visual only; no
 //                         World_SetUnchartedLot (its radius never shrinks and discovery hands the lot over).
 // [Rings] Verbose=1       one set line per pager update and a fog read-back per minute. Default 0: lines only on change.
+// [Pixels] Table=1        docs/066 PX-1: the pixel table (64 m pixels: lot -> centre pixel, pixel -> lots) built once per
+//                         world load from every lot's centre (the script half walks LotManager.AllLots) and the world
+//                         bounds WM+0xB4..+0xC0 read at that moment; one summary line. Our own allocation, freed at world
+//                         start and quit. The pure part is pixelcore.h (offline check native/atlas/test-pixels).
 //
 // Log (atlas.log, tags atlas:rings / atlas:fog / atlas:imp / atlas:saveguard): start line with the switches read back,
 // the shape check and the self-check; one line per decision (fog apply / restore, veto / reshow / drop / shown per lot,
@@ -56,8 +60,9 @@
 #include "atlas_mem.h"
 #include "atlas_icall.h"
 #include <math.h>
+#include "pixelcore.h"
 
-#define RINGS_VERSION 2  // 2: the save guard decides in the managed SaveBracket gate; 0x742A50 is the backstop
+#define RINGS_VERSION 3  // 2: the save guard decides in the managed SaveBracket gate; 0x742A50 is the backstop; 3: [Pixels] Table (docs/066 PX-1)
 extern const int g_verRings = RINGS_VERSION;  // atlas.cpp start line
 typedef unsigned __int64 u64;
 
@@ -225,6 +230,16 @@ static int LotIsD0(float x, float z, int exempt) {
   if (exempt || !g_viewers || g_viewerOverflow) return 0;
   return RingOf(Sq(x), Sq(z)) > g_d1Rings ? 1 : 0;
 }
+
+// ---- pixels (docs/066; pure part in pixelcore.h). Sim thread only: the script half's tick and pager update ----
+static int g_pxTableOn;              // [Pixels] Table read at boot
+static bool g_pxLive;                // a Pixels switch on and the pixel self-check passed
+static PxTable g_px;                 // built at world load; empty before and after
+static PxLot* g_pxIn; static int g_pxInN, g_pxInCap;  // lot centres fed by the script half, consumed by the build
+
+static void PxReset() { PxFree(&g_px); free(g_pxIn); g_pxIn = NULL; g_pxInN = g_pxInCap = 0; }
+static int g_pxChecks, g_pxFails; static const char* g_pxFirstFail;
+static void PxBootChk(bool ok, const char* what) { g_pxChecks++; if (!ok) { g_pxFails++; if (!g_pxFirstFail) g_pxFirstFail = what; Log("atlas:pixels self-check FAIL %s", what); } }
 
 // ---- imposter pager ----
 static SRWLOCK g_d0Lock = SRWLOCK_INIT;
@@ -651,7 +666,39 @@ static int __cdecl IcTick() {
     if (now - g_lastSummary > 300000) { g_lastSummary = now; Summary("periodic"); }
     if (g_verbose && g_fogLive && g_ticks % 3600 == 0 && g_fog.have) FogReadback(g_fog.sky);
   } __except (Fault("fog", "tick", GetExceptionInformation())) { g_fogLive = false; g_fogFaulted = true; Log("atlas:fog FAULT fog writes off for the session"); }
-  return (g_fogLive ? 1 : 0) | (g_impLive ? 2 : 0) | (g_guardLive ? 4 : 0) | (g_cloudsLive ? 8 : 0);
+  return (g_fogLive ? 1 : 0) | (g_impLive ? 2 : 0) | (g_guardLive ? 4 : 0) | (g_cloudsLive ? 8 : 0) | (g_pxLive ? 16 : 0);
+}
+// PX-1: one lot centre (whole metres, as Lot) for the table the next PxBuild makes
+static int __cdecl IcPxLot(DWORD lo, DWORD hi, int x, int z) {
+  if (!g_pxLive) return 0;
+  if (g_pxInN == g_pxInCap) {
+    int cap = g_pxInCap ? g_pxInCap * 2 : 256;
+    PxLot* p = (PxLot*)realloc(g_pxIn, (size_t)cap * sizeof(PxLot));
+    if (!p) return 0;
+    g_pxIn = p; g_pxInCap = cap;
+  }
+  PxLot l = { lo | (u64)hi << 32, (float)x, (float)z };
+  g_pxIn[g_pxInN++] = l;
+  return g_pxInN;
+}
+// PX-1: the table from the fed centres and the world bounds now (WM+0xB4 min x, +0xB8 min z, +0xBC max x, +0xC0 max z);
+// 0 built, -1 bounds not usable, -2 out of memory, -3 no world
+static int __cdecl IcPxBuild() {
+  if (!g_pxLive) return -1;
+  int rc = -3;
+  float b[4] = { 0, 0, 0, 0 };
+  __try {
+    DWORD wm = Readable(kWorldMgrPP, 4) ? RD(kWorldMgrPP) : 0;
+    if (wm && Readable(wm + 0xB4, 16)) { memcpy(b, (const void*)(DWORD_PTR)(wm + 0xB4), sizeof b); rc = PxBuild(&g_px, b[0], b[1], b[2], b[3], g_pxIn, g_pxInN); }
+  } __except (Fault("pixels", "build", GetExceptionInformation())) { PxFree(&g_px); rc = -3; }
+  int fed = g_pxInN;
+  free(g_pxIn); g_pxIn = NULL; g_pxInN = g_pxInCap = 0;
+  if (rc) { Log("atlas:pixels table FAILED rc=%d lots=%d bounds %.0f,%.0f-%.0f,%.0f (-1 bounds not usable, -2 out of memory, -3 no world)", rc, fed, b[0], b[1], b[2], b[3]); return rc; }
+  int busy, most; long long bytes;
+  PxStats(&g_px, &busy, &most, &bytes);
+  Log("atlas:pixels table pixels=%dx%d bounds %.0f,%.0f-%.0f,%.0f lots=%d inside=%d outside=%d skipped=%d busy=%d most=%d kb=%lld",
+      g_px.w, g_px.h, b[0], b[1], b[2], b[3], g_px.lots, g_px.inside, g_px.outside, g_px.skipped, busy, most, (bytes + 1023) / 1024);
+  return 0;
 }
 static int __cdecl IcMaxClouds() { return g_maxClouds; }
 static int __cdecl IcBound(int what) {  // world bounds WM+0xB4 min x, +0xB8 min z, +0xBC max x, +0xC0 max z [verified 021 §8]
@@ -687,6 +734,7 @@ static void __cdecl IcWorldStart() {
     EnterCriticalSection(&g_cs); g_pagedN = 0; g_owedN = 0; LeaveCriticalSection(&g_cs);
     g_droppedClear = 1; g_cloudCount = 0;
     if (g_impLive) Commit(1);
+    PxReset();
   } __except (Fault("rings", "world-start", GetExceptionInformation())) {}
 }
 static int __cdecl IcRefused() { return (int)InterlockedExchange(&g_refusePending, -1); }  // source of a refusal since the last call, -1 none
@@ -706,6 +754,7 @@ static void __cdecl IcQuit() {
     if (g_impLive) Commit(5);
     g_droppedClear = 1;
     EnterCriticalSection(&g_cs); g_pagedN = 0; g_owedN = 0; LeaveCriticalSection(&g_cs);
+    PxReset();
   } __except (Fault("rings", "world-quit", GetExceptionInformation())) {}
   Summary("world-quit");
 }
@@ -746,10 +795,13 @@ static DWORD WINAPI Boot(LPVOID) {
   if (g_squareM < 64 || g_squareM > 4096) g_squareM = 512;
   if (g_d1Rings < 1 || g_d1Rings > 64) g_d1Rings = 4;
   g_fogStart = (float)((g_d1Rings - 1) * g_squareM); g_fogEnd = (float)(g_d1Rings * g_squareM);
+  g_pxTableOn = (int)GetPrivateProfileIntA("Pixels", "Table", 0, g_ini);
+  bool pxOn = g_pxTableOn == 1;
   char head[200];
   _snprintf(head, sizeof head, "atlas:rings start version %d Fog=%d ImposterPager=%d SaveGuard=%d EdgeClouds=%d MaxClouds=%d Verbose=%d SquareM=%d D1Rings=%d fog %.0f-%.0f m",
             RINGS_VERSION, g_fogOn, g_impOn, g_guardOn, g_cloudsOn, g_maxClouds, g_verbose, g_squareM, g_d1Rings, g_fogStart, g_fogEnd);
-  if (g_fogOn != 1 && g_impOn != 1 && g_guardOn != 1 && g_cloudsOn != 1) { Log("%s: off", head); return 0; }
+  Log("atlas:pixels start Table=%d", g_pxTableOn);
+  if (g_fogOn != 1 && g_impOn != 1 && g_guardOn != 1 && g_cloudsOn != 1 && !pxOn) { Log("%s: off", head); return 0; }
   const BYTE* img = (const BYTE*)GetModuleHandleA(NULL);
   const BYTE* nt = img + *(const LONG*)(img + 0x3C);
   DWORD stamp = *(const DWORD*)(nt + 8), size = *(const DWORD*)(nt + 0x50);
@@ -770,11 +822,17 @@ static DWORD WINAPI Boot(LPVOID) {
   g_fogLive = g_fogOk = fogShape;
   g_impHooked = g_impLive;
   g_cloudsLive = g_cloudsOn == 1;
-  Log("%s shape %d/%d self-check PASS: fog %s, pager %s, saveguard %s, clouds %s", head, g_shapeOk, g_shapeAll,
+  if (pxOn) {  // pure checks only (no game bytes): a FAIL keeps every Pixels switch off, the rest of rings is unaffected
+    PxSelfCheck(PxBootChk);
+    if (g_pxFails) { Log("atlas:pixels SKIP self-check failed (first: %s): pixels off", g_pxFirstFail); pxOn = false; }
+    else Log("atlas:pixels self-check PASS (%d checks)", g_pxChecks);
+    g_pxLive = pxOn;
+  }
+  Log("%s shape %d/%d self-check PASS: fog %s, pager %s, saveguard %s, clouds %s, pixels %s", head, g_shapeOk, g_shapeAll,
       g_fogLive ? "on" : g_fogOn == 1 ? "SKIP" : "off", g_impLive ? "on" : g_impOn == 1 ? "SKIP" : "off", g_guardLive ? "on" : g_guardOn == 1 ? "SKIP" : "off",
-      g_cloudsLive ? "on" : "off");
+      g_cloudsLive ? "on" : "off", g_pxLive ? "on" : pxOn ? "SKIP" : "off");
   if (g_fogLive) Log("atlas:fog apex=%s: we set EA's fog inputs only; what the bridge draws is Apex's (look job screenshots)", GetModuleHandleA("ApexRadiance.asi") ? "present" : "absent");
-  if (!g_fogLive && !g_impLive && !g_guardLive && !g_cloudsLive) return 0;
+  if (!g_fogLive && !g_impLive && !g_guardLive && !g_cloudsLive && !g_pxLive) return 0;
   static const AtlasIcall kIcs[] = {
     { "Atlas.RingsNative::Tick", (const void*)IcTick }, { "Atlas.RingsNative::SquareM", (const void*)IcSquareM },
     { "Atlas.RingsNative::Begin", (const void*)IcBegin }, { "Atlas.RingsNative::Viewer", (const void*)IcViewer },
@@ -786,7 +844,8 @@ static DWORD WINAPI Boot(LPVOID) {
     { "Atlas.RingsNative::Bound", (const void*)IcBound }, { "Atlas.RingsNative::WorldStart", (const void*)IcWorldStart },
     { "Atlas.RingsNative::Refused", (const void*)IcRefused }, { "Atlas.RingsNative::Clouds", (const void*)IcClouds },
     { "Atlas.RingsNative::IniSet", (const void*)IcIniSet }, { "Atlas.RingsNative::Gate", (const void*)IcGate },
-    { "Atlas.RingsNative::BlockSource", (const void*)IcBlockSource } };
+    { "Atlas.RingsNative::BlockSource", (const void*)IcBlockSource }, { "Atlas.RingsNative::PxLot", (const void*)IcPxLot },
+    { "Atlas.RingsNative::PxBuild", (const void*)IcPxBuild } };
   if (!AtlasIcallsAdd(kIcGroupRings, "rings", kIcs, (int)(sizeof kIcs / sizeof kIcs[0]))) { Log("atlas:rings FAULT step=icalls not registered (script half idle; hooks stay inert)"); return 0; }
   Log("atlas:rings icalls %d registered", (int)(sizeof kIcs / sizeof kIcs[0]));
   return 0;
