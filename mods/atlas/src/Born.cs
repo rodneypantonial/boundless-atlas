@@ -210,19 +210,22 @@ namespace Atlas
                 if (BackedOff(id, now)) continue;
                 Lot lot = PagedLots.Find(id);
                 string why;
+                bool camNear = false;
                 try
                 {
                     why = lot == null ? null : PagedLots.HouseholdRefusal(lot) ?? PagedLots.HurryReason(lot, far) ?? (lot.GetSimsCount() != 0 ? "a Sim is on the lot" : null)
-                        ?? (PagedLots.Dist(cam, lot) < far ? "camera near" : null);
+                        ?? ((camNear = PagedLots.Dist(cam, lot) < far) ? "camera near" : null);
                 }
                 catch (Exception e) { why = "check threw " + e.GetType().Name + " (unknown scope)"; }
                 if (why == null) continue;
+                if (camNear && !Rings.PxAsk(Rings.kWorkCamera)) continue;   // docs/066 PX-4: no camera page-in in the map view hold
                 if (predict) Predict.Reactive(id, why);
                 int ep = sQuitEpoch, rc; string line = PageIn(id, why, out rc);
                 if (ep == sQuitEpoch) Failed(id, why, rc, line, now); else Say(line);
                 return;                              // one page-in per second
             }
             if (!predict) return;
+            if (!Rings.PxAsk(Rings.kWorkSpeculative)) return;   // PX-4: the planner's queue waits; nothing is taken from it
             string pwhy;
             ulong next = Predict.Next(out pwhy);       // no reactive reason: the planner's head lot, budgeted (speculative)
             if (next == 0 || BackedOff(next, now)) return;

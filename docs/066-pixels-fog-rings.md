@@ -138,6 +138,9 @@ removes a stall source. PX-5 waits for docs/060's FM-6 bridge.
 - G-066-2: whether EA's fog end can move every 30 ticks without visible pumping. docs/029 writes it only when it
   differs; PX-3 needs a rate limit.
 - G-066-3: whether R1 Parked Sims cost enough memory to make the R1 width a budget question (unmeasured, docs/050 S6).
+- G-066-4 (PX-4 build): the hold lets a page-in through in map view when a household, selected or unknown-scope Sim
+  needs the lot (the household rule wins over "map view loads nothing"). Open: whether such a page-in in map view
+  ever stalls the pan, and whether it should wait for the map to close when the Sim is not about to arrive.
 
 ## 7. Build status (branch `feature/pixels-1202`, 2026-12-02; offline checks only, no game run)
 
@@ -191,3 +194,32 @@ run at boot as `atlas:pixels self-check`; a FAIL keeps every Pixels switch off a
 - **Untested in game:** the cost of the update (pixels x viewers: 4,096 x up to 64 at 4096 m, about 16,000 x 64 at
   8192 m; a distance transform if it shows in the tick), the ring log over 60 min of natural play (game job), and
   whether the houseboat shown points need their own rule.
+
+### 7.3 PX-4 map view hold and the "not seen" marker: built
+
+- **Switch** `[Pixels] MapHold=1` (Tick bit 64). The script half's rings task reads
+  `CameraController.IsMapViewModeEnabled()` every sim tick and reports each change at once (`RingsNative.PxView`), so
+  the hold does not wait for the 30-tick pager update. While it is on: `Born.Tick` starts no `camera near` page-in and
+  takes nothing from the docs/050 planner's queue (`Predict.Next` is not called), both through `Rings.PxAsk`; the
+  PX-3 fill waits (§7.4); the pager's commit adds no veto (it lifts as in map view today, so EA shows every imposter
+  as docs/029 does) and PX-2 keeps the last tiers. Page-ins for a household, selected or unknown-scope Sim
+  (`HouseholdRefusal`, `HurryReason`, a Sim on the lot) still run: the household rule wins over "map view loads
+  nothing" [design choice, §6 G-066-4]. A held ask takes nothing from a queue, so queued work runs in its order
+  when the map closes. The terrain, paint and height pagers keep serving EA's own reads (their prefetch already
+  stops: the pager update feeds no viewer point in map view [verified in code, rings.cpp `Begin`]).
+- **Switch** `[Pixels] MapClouds=1` (optional marker, Tick bit 128). In live mode with the reason `ok`, every pixel
+  within `R0` pixels of a viewer point is marked seen for the session (the table's own allocation, freed at world
+  start). In map view the script half places Island Paradise's cloud effect (EdgeClouds' effect name, needs that
+  pack) on the pixels that hold a lot and were never seen, nearest the camera target first (ring order), at most
+  `[Rings] MaxClouds`; placed again when the camera changes 512 m square; cleared when the map closes, at a save
+  and at world quit, as EdgeClouds. A marker only: nothing loads.
+- **Log:** `atlas:pixels hold on (map view) ... holds=N`, `atlas:pixels hold off after N ms: held camera= speculative=
+  fill= demote= (queued work resumes)`, `atlas:clouds not-seen placed n= of m square= cap=`; `holds=` in the rings
+  summary. Rings version 5, script build `rings-6`.
+- **Check:** `native\atlas\test-pixels\build.cmd`: 7 checks: ring enumeration (ring r = its 8 r pixels once), hold
+  off runs every kind, hold on runs only the Sim's work, a scheduler over a queue (fill, camera, Sim, speculative,
+  demotion) runs only the Sim's item during the hold and the other four in their order after it, seen square,
+  unseen pixels nearest first and capped; PASS (49 checks in all).
+- **Untested in game:** the map view flag as the player opens and closes the map (and in Edit Town or build mode,
+  where Born pages everything in anyway), the 2 min map pan job (no page-in lines, no route stall), whether the
+  cloud effect reads well at the map zoom, and the effect cost of placing up to 48 effects per camera square.

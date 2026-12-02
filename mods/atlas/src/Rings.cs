@@ -62,6 +62,12 @@ namespace Atlas
         // docs/066 PX-1 ([Pixels] Table=1, Tick bit 16): one lot centre per call in whole metres, then the build (0 = built)
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int PxLot(ulong lotId, int x, int z);
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int PxBuild();
+        // docs/066 PX-4: map view changed (1 open; Tick bit 64), may this kind of work start (1 camera, 2 speculative,
+        // 3 fill), and the "not seen" marker pixels near a point (Tick bit 128) with their centres (axis 0 x, 1 z)
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int PxView(int on);
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int PxAsk(int kind);
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int PxClouds(int x, int z, int max);
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int PxCloudAt(int i, int axis);
     }
 
     public class RingsTask : Task
@@ -82,6 +88,7 @@ namespace Atlas
             Rings.CloudsClear(null);
             try { RingsNative.WorldStart(); } catch (Exception e) { Rings.Fault("world-start", e); }
             if ((live & 4) != 0) Rings.RegisterGate();
+            Rings.MapViewReset();
             if ((live & 16) != 0) Rings.PixelsBuild();
             sInstance = new RingsTask();
             Simulator.AddObject(sInstance);
@@ -112,10 +119,11 @@ namespace Atlas
                 try { live = RingsNative.Tick(); }
                 catch (Exception e) { Rings.Fault("tick", e); }
                 Rings.EveryTick();
+                if ((live & 64) != 0) Rings.MapViewEdge();   // docs/066 PX-4: the hold follows the map view at once
                 if (++n % kPagerEvery == 0)
                 {
-                    if ((live & (2 | 32)) != 0) Rings.PagerUpdate(live);   // 32: docs/066 PX-2 rates pixels from the same viewer points
-                    Rings.CloudsUpdate((live & 8) != 0);
+                    if ((live & (2 | 32)) != 0) Rings.PagerUpdate(live);   // 32: docs/066 PX-2 / PX-4 read the same viewer points
+                    Rings.CloudsUpdate(live);
                 }
                 Simulator.Sleep(1);
             }
@@ -125,7 +133,7 @@ namespace Atlas
 
     public static class Rings
     {
-        public const string kBuild = "rings-5"; // read back by the queue
+        public const string kBuild = "rings-6"; // read back by the queue
         const int kOk = 0, kNotLive = 1, kMapView = 2, kNoHousehold = 3, kSave = 4, kTravel = 7;
         static int sFaults;
         static bool sPagerOff;
@@ -290,11 +298,38 @@ namespace Atlas
             catch (Exception e) { Fault("pixels-build", e); }
         }
 
+        // docs/066 PX-4: kinds of work the map view hold may hold (native kPxWork*)
+        internal const int kWorkCamera = 1, kWorkSpeculative = 2, kWorkFill = 3;
+        static bool sMapView;
+
+        internal static void MapViewReset() { sMapView = false; }
+
+        // [Pixels] MapHold: tells the native half each change of the map view
+        internal static void MapViewEdge()
+        {
+            if (!AtlasNative.Has(AtlasNative.kRings)) return; // never call a missing internal call (icall-guard-check)
+            try
+            {
+                bool on = CameraController.IsMapViewModeEnabled();
+                if (on == sMapView) return;
+                sMapView = on;
+                RingsNative.PxView(on ? 1 : 0);
+            }
+            catch (Exception e) { Fault("map-view", e); }
+        }
+
+        // false while the map view hold holds this kind of work; true when the hold is off or not built
+        internal static bool PxAsk(int kind)
+        {
+            if (!AtlasNative.Has(AtlasNative.kRings)) return true; // never call a missing internal call (icall-guard-check)
+            try { return RingsNative.PxAsk(kind) != 0; } catch (Exception) { return true; }
+        }
+
         // ---- EdgeClouds: Island Paradise's hidden-island cloud effect along the D1 / D0 border around the camera ----
         static readonly List<VisualEffect> sClouds = new List<VisualEffect>();
         static int sCloudX = int.MinValue, sCloudZ;
         static string sCloudName;
-        static bool sCloudNameRead;
+        static bool sCloudNameRead, sCloudMap;   // sCloudMap: the clouds out are the PX-4 "not seen" marker
 
         static string CloudName()
         {
@@ -318,13 +353,17 @@ namespace Atlas
             if (n > 0 && why != null) Say("atlas:clouds cleared n=" + n + " why=" + why);
         }
 
-        public static void CloudsUpdate(bool on)
+        // live bit 8: EdgeClouds in live mode; bit 128: the docs/066 PX-4 "not seen" marker in map view
+        public static void CloudsUpdate(int live)
         {
-            if (!on) { CloudsClear("switch-off"); return; }
+            bool edge = (live & 8) != 0, marker = (live & 128) != 0;
+            if (!edge && !marker) { CloudsClear("switch-off"); return; }
             try
             {
                 int why = LiftWhy(Household.ActiveHousehold);
-                if (why != kOk && why != kNoHousehold) { CloudsClear("lifted-" + why); return; }
+                bool map = marker && why == kMapView;
+                if (!map && !edge) { CloudsClear("map-closed"); return; }
+                if (!map && why != kOk && why != kNoHousehold) { CloudsClear("lifted-" + why); return; }
                 if (!sCloudNameRead)
                 {
                     sCloudNameRead = true; sCloudName = CloudName();
@@ -334,8 +373,25 @@ namespace Atlas
                 int sq = RingsNative.SquareM(), d1 = RingsNative.D1Rings(), max = RingsNative.MaxClouds();
                 Vector3 c = CameraController.GetTarget();
                 int sx = (int)Math.Floor(c.x / sq), sz = (int)Math.Floor(c.z / sq);
-                if (sx == sCloudX && sz == sCloudZ) return;
+                if (sx == sCloudX && sz == sCloudZ && map == sCloudMap) return;
                 CloudsClear(null);
+                if (map)
+                {
+                    int m = RingsNative.PxClouds((int)Math.Floor(c.x), (int)Math.Floor(c.z), max);
+                    for (int i = 0; i < m; i++)
+                    {
+                        float mx = RingsNative.PxCloudAt(i, 0), mz = RingsNative.PxCloudAt(i, 1);
+                        VisualEffect me = VisualEffect.Create(sCloudName);
+                        if (me == null) continue;
+                        me.SetPosAndOrient(new Vector3(mx, World.GetTerrainHeight(mx, mz), mz), Vector3.UnitX, Vector3.UnitY);
+                        me.Start();
+                        sClouds.Add(me);
+                    }
+                    sCloudX = sx; sCloudZ = sz; sCloudMap = true;
+                    RingsNative.Clouds(sClouds.Count);
+                    Say("atlas:clouds not-seen placed n=" + sClouds.Count + " of " + m + " square=" + sx + "," + sz + " cap=" + max);
+                    return;
+                }
                 // the border of the D1 box (squares sx - d1 .. sx + d1), MaxClouds points spaced evenly along it, inside the world
                 float x0 = (sx - d1) * sq, x1 = (sx + d1 + 1) * sq, z0 = (sz - d1) * sq, z1 = (sz + d1 + 1) * sq;
                 float w = x1 - x0, h = z1 - z0, step = 2 * (w + h) / max;
@@ -361,7 +417,7 @@ namespace Atlas
                     e.Start();
                     sClouds.Add(e);
                 }
-                sCloudX = sx; sCloudZ = sz;
+                sCloudX = sx; sCloudZ = sz; sCloudMap = false;
                 RingsNative.Clouds(sClouds.Count);
                 Say("atlas:clouds placed n=" + sClouds.Count + " square=" + sx + "," + sz + " cap=" + max);
             }

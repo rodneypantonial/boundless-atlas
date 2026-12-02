@@ -159,6 +159,63 @@ static inline int PxRingsUpdate(PxRings* r, const PxTable* t, const PxRingCfg* c
   return n;
 }
 
+// ---- rings of pixels around a centre (PX-4 marker order, PX-3 fill order) ----
+// ring r is the square of Chebyshev distance r: 1 pixel for r 0, else 8 r; i-th pixel: top row, bottom row, left
+// column, right column, each in ascending order
+static inline int PxRingLen(int r) { return r ? 8 * r : 1; }
+static inline void PxRingAt(int r, int i, int* dx, int* dz) {
+  if (!r) { *dx = *dz = 0; return; }
+  int side = 2 * r + 1;
+  if (i < side) { *dx = -r + i; *dz = -r; return; }
+  i -= side;
+  if (i < side) { *dx = -r + i; *dz = r; return; }
+  i -= side;
+  if (i < 2 * r - 1) { *dx = -r; *dz = -r + 1 + i; return; }
+  i -= 2 * r - 1; *dx = r; *dz = -r + 1 + i;
+}
+// the ring past which no grid pixel lies, seen from pixel (cx, cz)
+static inline int PxRingMax(const PxTable* t, int cx, int cz) {
+  int a = cx - t->x0, b = t->x0 + t->w - 1 - cx, c = cz - t->z0, d = t->z0 + t->h - 1 - cz, m = a;
+  if (b > m) m = b; if (c > m) m = c; if (d > m) m = d;
+  return m < 0 ? 0 : m;
+}
+
+// ---- PX-4 map view hold and the "not seen" marker ----
+// While the map view is open nothing new loads and nothing demotes (docs/066 §2.1): camera and speculative page-ins,
+// the fill (PX-3) and demotions wait. Work a household, selected or unknown-scope Sim needs always runs (household
+// rule). A held ask takes nothing from its queue, so queued work runs in its order after the hold.
+enum { kPxWorkSim, kPxWorkCamera, kPxWorkSpeculative, kPxWorkFill, kPxWorkDemote, kPxWorkKinds };
+struct PxHold { int on, holds, held[kPxWorkKinds]; };
+static inline void PxHoldSet(PxHold* h, int on) { if (on && !h->on) { h->holds++; memset(h->held, 0, sizeof h->held); } h->on = on ? 1 : 0; }
+// 1 = start it now, 0 = held (counted); an unknown kind is never held (the switch-off behaviour)
+static inline int PxHoldAsk(PxHold* h, int kind) {
+  if (!h->on || kind <= kPxWorkSim || kind >= kPxWorkKinds) return 1;
+  h->held[kind]++;
+  return 0;
+}
+
+// "seen" = within r pixels of a viewer pixel in live mode this session (loaded live, docs/066 §2.1)
+static inline void PxSeenMark(unsigned char* seen, const PxTable* t, const int* vx, const int* vz, int nv, int r) {
+  for (int i = 0; i < nv; i++)
+    for (int z = vz[i] - r; z <= vz[i] + r; z++) for (int x = vx[i] - r; x <= vx[i] + r; x++) {
+      int px = x - t->x0, pz = z - t->z0;
+      if (px >= 0 && pz >= 0 && px < t->w && pz < t->h) seen[pz * t->w + px] = 1;
+    }
+}
+// up to max pixels that hold a lot and were never seen, nearest the pixel (cx, cz) first (ring order); returns the count
+static inline int PxUnseen(const PxTable* t, const unsigned char* seen, int cx, int cz, int* out, int max) {
+  int n = 0, rmax = PxRingMax(t, cx, cz);
+  for (int r = 0; r <= rmax && n < max; r++)
+    for (int i = 0; i < PxRingLen(r) && n < max; i++) {
+      int dx, dz; PxRingAt(r, i, &dx, &dz);
+      int px = cx + dx - t->x0, pz = cz + dz - t->z0;
+      if (px < 0 || pz < 0 || px >= t->w || pz >= t->h) continue;
+      int p = pz * t->w + px;
+      if (!seen[p] && t->start[p + 1] > t->start[p]) out[n++] = p;
+    }
+  return n;
+}
+
 // ---- self-check on synthetic input (shared by test-pixels and the boot check in rings.cpp) ----
 typedef void (*PxChk)(bool ok, const char* what);
 static inline void PxSelfCheck(PxChk chk) {
@@ -204,5 +261,44 @@ static inline void PxSelfCheck(PxChk chk) {
   chk(r.tier[20 + 5] == 0 && r.tier[40 + 15] == 0, "PX-2 every viewer's own pixel (household, selected, unknown scope) is R0");
   chk(PxRingsUpdate(&r, &t, &rc, vx, vz, 2, 1) >= 0 && r.count[0] == 60, "PX-2 viewer list overflow: every pixel R0");
   PxRingsFree(&r);
+  // rings of pixels
+  bool ringOk = PxRingLen(0) == 1 && PxRingLen(3) == 24;
+  for (int rr = 0; rr <= 3; rr++) {
+    int seenRing[7][7] = { { 0 } };
+    for (int i = 0; i < PxRingLen(rr); i++) {
+      int dx, dz; PxRingAt(rr, i, &dx, &dz);
+      int e = abs(dx) > abs(dz) ? abs(dx) : abs(dz);
+      if (e != rr || seenRing[dz + 3][dx + 3]++) ringOk = false;
+    }
+  }
+  chk(ringOk && PxRingMax(&t, 0, 1) == 19 && PxRingMax(&t, 10, 1) == 10, "PX-4/3 ring r lists its 8 r pixels once, all at distance r");
+  // PX-4 hold: nothing but Sim-required work while on; a held ask takes nothing, so the queue resumes in order
+  PxHold hold; memset(&hold, 0, sizeof hold);
+  bool allOff = true;
+  for (int k = 0; k < kPxWorkKinds; k++) allOff = allOff && PxHoldAsk(&hold, k);
+  chk(allOff && hold.holds == 0, "PX-4 hold off: every kind runs");
+  PxHoldSet(&hold, 1);
+  chk(PxHoldAsk(&hold, kPxWorkSim) && !PxHoldAsk(&hold, kPxWorkCamera) && !PxHoldAsk(&hold, kPxWorkSpeculative) && !PxHoldAsk(&hold, kPxWorkFill) && !PxHoldAsk(&hold, kPxWorkDemote) && PxHoldAsk(&hold, 99),
+      "PX-4 hold on: no page-in, fill or demotion; household-scope work and an unknown kind run");
+  int queue[5] = { kPxWorkFill, kPxWorkCamera, kPxWorkSim, kPxWorkSpeculative, kPxWorkDemote }, qn = 5, ran[5], rn = 0;
+  for (int pass = 0; pass < 2; pass++) {  // a scheduler that takes the first runnable item each step
+    if (pass) PxHoldSet(&hold, 0);
+    for (bool took = true; took && qn;) {
+      took = false;
+      for (int i = 0; i < qn; i++) if (PxHoldAsk(&hold, queue[i])) { ran[rn++] = queue[i]; for (int j = i; j + 1 < qn; j++) queue[j] = queue[j + 1]; qn--; took = true; break; }
+    }
+    if (!pass) chk(rn == 1 && ran[0] == kPxWorkSim && qn == 4 && queue[0] == kPxWorkFill && queue[3] == kPxWorkDemote, "PX-4 during the hold only the Sim's work ran; the rest still queued in order");
+  }
+  chk(rn == 5 && ran[1] == kPxWorkFill && ran[2] == kPxWorkCamera && ran[3] == kPxWorkSpeculative && ran[4] == kPxWorkDemote && hold.holds == 1 && hold.held[kPxWorkFill] >= 1,
+      "PX-4 after the hold the queued work resumes in its order");
+  // PX-4 "not seen" marker on a 10 x 10 pixel world with lots in pixels 0, 5, 55, 99
+  PxLot ml[] = { { 1, 10, 10 }, { 2, 330, 10 }, { 3, 330, 330 }, { 4, 630, 630 } };
+  PxBuild(&t, 0, 0, 640, 640, ml, 4);
+  unsigned char seen[100] = { 0 };
+  int vxs[1] = { 0 }, vzs[1] = { 0 }, un[8];
+  PxSeenMark(seen, &t, vxs, vzs, 1, 2);
+  chk(seen[0] && seen[2 * 10 + 2] && !seen[3] && !seen[30], "PX-4 seen: the square of r pixels around a viewer");
+  int nu = PxUnseen(&t, seen, 5, 5, un, 8);
+  chk(nu == 3 && un[0] == 55 && (un[1] == 5 || un[1] == 99) && PxUnseen(&t, seen, 5, 5, un, 1) == 1, "PX-4 unseen pixels with lots, nearest the camera first, capped");
   PxFree(&t);
 }
