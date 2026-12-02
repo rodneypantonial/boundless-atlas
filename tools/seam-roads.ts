@@ -18,7 +18,8 @@ import { lotPoints, parseRoads, png16, type Lot, type Roads } from './world-stit
 
 // One decision per seam, in this order. Printed in the report so every connector can be traced to its rule.
 export const RULES = [
-  'S1 water seam: a side whose seam band (20-150 m in) is under 15% land gets no road and no corridor; the shared sea joins the worlds (boats, swimming)',
+  'L1 layout first: stitch with the layout that has the fewest land seams (world-stitch.ts layout --prefer-water), so worlds meet on their water sides as islands; land seams only where no all-water layout exists',
+  'S1 water seam: a side whose seam band (20-150 m in) is under 15% land gets no road and no corridor; the shared sea joins the worlds (Island Paradise boats and water taxi [community-reported; check in game])',
   'S2 road seam: both sides have a road end (a dead-end road or a junction with a free port) within 600 m (then 1000 m) of the seam: up to 2 road connectors',
   'S3 spacing: the second connector crosses the seam at least max(400 m, a quarter of the seam) from the first and uses other road ends',
   'S4 walk seam: no road connector fits (no ends on a side, or every pair refused): if the seam is already walkable in 2 places 400 m apart, nothing is made; otherwise up to 2 walk corridors',
@@ -28,6 +29,7 @@ export const RULES = [
   'C4 lots: never through a lot or within 15 m of one; terrain under a lot (and 3 m around it) is never changed',
   'C5 roads: never across another road, except within 40 m of the corridor ends',
   'C6 width: road corridor 10 m each side of the centre line (road and sidewalks), walk corridor 4 m',
+  'R1 re-lay: every source junction, then every chain; left out: bridge chains with a knot over water (the road op lays no bridge) and chains past the world edge',
 ];
 
 type V2 = [number, number];
@@ -289,7 +291,9 @@ export function plan(g: Grid, roads: Roads, lots: Lot[], sea: number) {
   for (const list of [0, 1] as const) roads.nodes[list].forEach(nd => { if (nd.links.length) ops.push({ op: 'junction', x: +nd.x.toFixed(2), z: +nd.z.toFixed(2), rot: +nd.a.toFixed(5), sidewalk: list ? '1' : '0', timeoutS: 60 }); });
   const path = (p: V2[]) => p.map(q => `${q[0].toFixed(2)},${q[1].toFixed(2)}`).join(';');
   const oriented = (ci: number, endLast: 'a' | 'b') => endLast === 'b' ? rc[ci].pts : [...rc[ci].pts].reverse();
-  const joined = new Set<number>(); let skipped = 0;
+  const joined = new Set<number>(); let skipped = 0, off = 0;
+  // a source piece past its world's edge (Obsidian Falls has two bridge pieces up to 525 m out) is not laid
+  const outside = (c: Chain) => c.pts.some(q => q[0] < 0 || q[1] < 0 || q[0] > g.n - 1 || q[1] > g.n - 1);
   for (const k of connectors) {
     const p: V2[] = [];
     if ('chain' in k.a.ref) { p.push(...oriented(k.a.ref.chain, k.a.ref.end)); joined.add(k.a.ref.chain); }
@@ -299,10 +303,11 @@ export function plan(g: Grid, roads: Roads, lots: Lot[], sea: number) {
   }
   all.forEach((c, i) => {
     if (i < rc.length && joined.has(i)) return;
+    if (outside(c)) { off++; return; }
     if (c.bridge && c.pts.some(q => hAt(g, q[0], q[1]) < sea + 0.5)) { skipped++; return; }
     if (c.pts.length >= 2) ops.push({ op: 'road', path: path(c.pts), seg: 32, timeoutS: 300, ...(c.list ? { sidewalk: '1' } : {}) });
   });
-  report.unshift(`network: ${rc.length} road chains, ${sc.length} sidewalk chains, ${roads.nodes[0].length} + ${roads.nodes[1].length} junctions; road ends near no junction or with a free port: ${ends.length}; bridge chains over water left out: ${skipped}`,
+  report.unshift(`network: ${rc.length} road chains, ${sc.length} sidewalk chains, ${roads.nodes[0].length} + ${roads.nodes[1].length} junctions; road ends near no junction or with a free port: ${ends.length}; bridge chains over water left out: ${skipped}; chains past the world's edge left out: ${off}`,
     `connectors: ${connectors.length}; CAW ops: ${ops.filter(o => o.op === 'junction').length} junction, ${ops.filter(o => o.op === 'road').length} road`, 'rules:');
   return { report, ops, connectors };
 }

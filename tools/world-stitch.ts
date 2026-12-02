@@ -17,7 +17,7 @@
 // Sea level per world: read from its sea record 0xB074ACE6 (docs/063); --sea a,b,c,d overrides.
 //
 // Usage: node tools/world-stitch.ts info <world>...
-//        node tools/world-stitch.ts layout [--sea a,b,c,d] <w1> <w2> <w3> <w4>
+//        node tools/world-stitch.ts layout [--sea a,b,c,d] [--prefer-water] <w1> <w2> <w3> <w4>
 //        node tools/world-stitch.ts stitch --out <dir> [--sea a,b,c,d] [--layout i,j,k,l] [--seam 96] [--max-height 300]
 //          [--slope 0.5] [--smooth 16] [--no-carry] <w1> <w2> <w3> <w4>
 //        node tools/world-stitch.ts split|repair|check ...   region files of a world set (docs/022 §3-§5): tools/world-regions.ts
@@ -160,17 +160,31 @@ function edge(w: World, shift: number, axis: 'x' | 'z', max: boolean): Float32Ar
   for (let i = 0; i < n; i++) e[i] = (axis === 'x' ? w.h[i * n + k] : w.h[k * n + i]) + shift;
   return e;
 }
-export type SeamStat = { seam: string; mean: number; p95: number; max: number };
-export function seamStats(worlds: World[], shifts: number[], layout: number[]): { score: number; seams: SeamStat[] } {
+// Share of land (above the world's sea + 0.5 m) in the band 20-150 m in from one edge. Under 15% on either side makes
+// the seam a water seam: the shared sea joins the two worlds and no road is needed (tools/seam-roads.ts rule S1).
+export function landShare(w: World, axis: 'x' | 'z', max: boolean): number {
+  if (!Number.isFinite(w.sea)) return 1;
+  const n = w.size + 1; let k = 0, t = 0;
+  for (let d = 20; d <= Math.min(150, w.size); d += 10) {
+    const c = max ? w.size - d : d;
+    for (let i = 0; i < n; i += 8) { t++; if ((axis === 'x' ? w.h[i * n + c] : w.h[c * n + i]) > w.sea + 0.5) k++; }
+  }
+  return k / t;
+}
+export type SeamStat = { seam: string; mean: number; p95: number; max: number; land: [number, number] };
+export function seamStats(worlds: World[], shifts: number[], layout: number[]): { score: number; landSeams: number; seams: SeamStat[] } {
   const seams = SEAMS.map(([a, b, axis]) => {
     const ea = edge(worlds[layout[a]], shifts[layout[a]], axis, true), eb = edge(worlds[layout[b]], shifts[layout[b]], axis, false);
     const d = Float32Array.from(ea, (v, i) => Math.abs(v - eb[i])).sort();
-    return { seam: `${worlds[layout[a]].name} ${axis}Max | ${worlds[layout[b]].name} ${axis}0`, mean: d.reduce((s, v) => s + v, 0) / d.length, p95: d[Math.floor(d.length * 0.95)], max: d[d.length - 1] };
+    const land: [number, number] = [landShare(worlds[layout[a]], axis, true), landShare(worlds[layout[b]], axis, false)];
+    return { seam: `${worlds[layout[a]].name} ${axis}Max | ${worlds[layout[b]].name} ${axis}0`, mean: d.reduce((s, v) => s + v, 0) / d.length, p95: d[Math.floor(d.length * 0.95)], max: d[d.length - 1], land };
   });
-  return { score: seams.reduce((s, v) => s + v.mean, 0) / seams.length, seams };
+  return { score: seams.reduce((s, v) => s + v.mean, 0) / seams.length, landSeams: seams.filter(s => Math.min(...s.land) >= 0.15).length, seams };
 }
-export function rankLayouts(worlds: World[], shifts: number[]) {
-  return permutations([0, 1, 2, 3]).map(layout => ({ layout, ...seamStats(worlds, shifts, layout) })).sort((a, b) => a.score - b.score);
+// preferWater: fewest land seams first (worlds meet on their water sides, islands joined by the sea), then mismatch
+export function rankLayouts(worlds: World[], shifts: number[], preferWater = false) {
+  return permutations([0, 1, 2, 3]).map(layout => ({ layout, ...seamStats(worlds, shifts, layout) }))
+    .sort((a, b) => (preferWater ? a.landSeams - b.landSeams : 0) || a.score - b.score);
 }
 
 // Vertical shift per world so every sea level lands on the highest one (no height goes below zero).
@@ -987,7 +1001,7 @@ async function main() {
   const { values: o, positionals: [cmd, ...files] } = parseArgs({ allowPositionals: true, options: {
     'self-check': { type: 'boolean' }, out: { type: 'string' }, sea: { type: 'string' }, layout: { type: 'string' },
     seam: { type: 'string', default: '96' }, 'max-height': { type: 'string', default: '300' },
-    slope: { type: 'string', default: '0.5' }, smooth: { type: 'string', default: '16' }, 'no-carry': { type: 'boolean' } } });
+    slope: { type: 'string', default: '0.5' }, smooth: { type: 'string', default: '16' }, 'no-carry': { type: 'boolean' }, 'prefer-water': { type: 'boolean' } } });
   if (o['self-check']) { selfCheck(); const wr = await import('./world-regions.ts'); wr.selfCheckNames(); wr.selfCheckSplit(); wr.selfCheckRepair(); wr.selfCheckCheck(); (await import('./world-objects.ts')).selfCheck(); (await import('./world-window.ts')).selfCheck(); return; }
   const nums = (s: string | undefined, what: string) => { const a = (s ?? '').split(',').map(Number); if (a.length !== 4 || a.some(v => !Number.isFinite(v))) throw new Error(`${what} needs four numbers`); return a; };
   if (cmd === 'info') return files.forEach(f => console.log(info(loadWorld(f))));
@@ -998,7 +1012,7 @@ async function main() {
   if (sea.some(v => !Number.isFinite(v))) throw new Error('a world has no sea record 0xB074ACE6: pass --sea');
   worlds.forEach((w, i) => { if (Math.abs(w.sea - sea[i]) > 0.5) console.warn(`${w.name}: --sea ${sea[i]} m, file ${w.sea.toFixed(2)} m: its coast moves ${(w.sea - sea[i]).toFixed(2)} m against the water`); });
   if (cmd === 'layout') {
-    for (const r of rankLayouts(worlds, seaShifts(sea)).slice(0, 3)) console.log(`${r.layout.join(',')} mean ${r.score.toFixed(2)} m: ${r.seams.map(s => `${s.seam} ${s.mean.toFixed(1)}`).join('; ')}`);
+    for (const r of rankLayouts(worlds, seaShifts(sea), o['prefer-water']).slice(0, 5)) console.log(`${r.layout.join(',')} mean ${r.score.toFixed(2)} m, land seams ${r.landSeams}: ${r.seams.map(s => `${s.seam} ${s.mean.toFixed(1)} m ${Math.min(...s.land) < 0.15 ? 'water' : 'land'} (${s.land.map(v => (100 * v).toFixed(0)).join('|')}%)`).join('; ')}`);
     return;
   }
   if (!o.out) throw new Error('stitch needs --out <dir>');
