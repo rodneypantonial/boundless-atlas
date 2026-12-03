@@ -166,6 +166,7 @@ static class AtlasCawHost
                 return world != null;
             case "lot": return PlaceLot(world, a, out detail);
             case "road": return Road(world, a, out detail);
+            case "junction": return JunctionAt(world, a, out detail);
             case "routing":
             {
                 // never above 4096 m: CAW's routing writers keep 14 bits of the portal chunk (16,384 chunks = 4096 m), so a
@@ -522,6 +523,22 @@ static class AtlasCawHost
     static object V2(Type t, float[] p) { object v = Activator.CreateInstance(t); t.GetField("x").SetValue(v, p[0]); t.GetField("y").SetValue(v, p[1]); return v; }
     static float[] XY(object v) { return new float[] { (float)v.GetType().GetField("x").GetValue(v), (float)v.GetType().GetField("y").GetValue(v) }; }
     static float[] Knot(object spline, int i) { return XY(Call(spline, "GetKnot", i)); }
+
+    // A junction on its own (tools/seam-roads.ts lays every junction of a road network first, then the roads snap to its
+    // ports): x, z in metres, rot radians, sidewalk 1 = footpath junction. Detail: the road counts after it.
+    static bool JunctionAt(object world, Dictionary<string, string> a, out string detail)
+    {
+        if (world == null) { detail = "no world"; return false; }
+        if (!(bool)Call(world, "TryEdit")) { detail = "world not editable (TryEdit false)"; return false; }
+        object terrain = Call(world, "GetTerrain");
+        Type v2 = sCaw.GetType("WorldBuilderCS.CmdCreateRoadSpline", true).GetConstructors()[0].GetParameters()[2].ParameterType;
+        Dictionary<string, string> b = new Dictionary<string, string>(a);
+        b["junctionRot"] = a.ContainsKey("rot") ? a["rot"] : "0";
+        float[] at = new float[] { Num(a, "x", 0f), Num(a, "z", 0f) };
+        bool ok = Junction(terrain, v2, at, at, b, a.ContainsKey("sidewalk") && a["sidewalk"] == "1");
+        detail = (ok ? "" : "refused by CAW ") + RoadCounts(world);
+        return ok;
+    }
 
     static bool Junction(object terrain, Type v2, float[] at, float[] from, Dictionary<string, string> a, bool sidewalk)
     {

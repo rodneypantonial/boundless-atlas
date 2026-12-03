@@ -203,6 +203,7 @@ namespace Atlas
             bool predict = Predict.On();                       // [Stream] Predict=1 (docs/050): reactive reasons in the planner's order
             if (predict && !Predict.Allowed()) predict = false;   // paused: the reactive rule only, no planning (F12)
             List<ulong> order = predict ? Predict.Plan(far) : null;
+            int fillLots = Rings.FillLots();                   // docs/066 PX-3: a map-to-live fill runs: the camera's lots go in its order
             int count = predict ? order.Count : Native.BornCount();
             for (int i = 0; i < count; i++)
             {
@@ -210,19 +211,33 @@ namespace Atlas
                 if (BackedOff(id, now)) continue;
                 Lot lot = PagedLots.Find(id);
                 string why;
+                bool camNear = false;
                 try
                 {
                     why = lot == null ? null : PagedLots.HouseholdRefusal(lot) ?? PagedLots.HurryReason(lot, far) ?? (lot.GetSimsCount() != 0 ? "a Sim is on the lot" : null)
-                        ?? (PagedLots.Dist(cam, lot) < far ? "camera near" : null);
+                        ?? ((camNear = PagedLots.Dist(cam, lot) < far) ? "camera near" : null);
                 }
                 catch (Exception e) { why = "check threw " + e.GetType().Name + " (unknown scope)"; }
                 if (why == null) continue;
+                if (camNear && (fillLots > 0 || !Rings.PxAsk(Rings.kWorkCamera))) continue;   // docs/066 PX-3 fill order; PX-4: no camera page-in in the map view hold
                 if (predict) Predict.Reactive(id, why);
                 int ep = sQuitEpoch, rc; string line = PageIn(id, why, out rc);
                 if (ep == sQuitEpoch) Failed(id, why, rc, line, now); else Say(line);
                 return;                              // one page-in per second
             }
+            for (int done = 0, skip = 0; done < fillLots && skip < 8;)   // PX-3: FillLots lots in fill order, backed-off lots skipped
+            {
+                ulong f = Rings.FillNext(skip);
+                if (f == 0) break;
+                if (BackedOff(f, now)) { skip++; continue; }
+                int fep = sQuitEpoch, frc; string fline = PageIn(f, "pixels fill", out frc);
+                if (fep != sQuitEpoch) { Say(fline); return; }
+                Failed(f, "pixels fill", frc, fline, now);
+                done++;
+                if (done == fillLots) return;
+            }
             if (!predict) return;
+            if (!Rings.PxAsk(Rings.kWorkSpeculative)) return;   // PX-4: the planner's queue waits; nothing is taken from it
             string pwhy;
             ulong next = Predict.Next(out pwhy);       // no reactive reason: the planner's head lot, budgeted (speculative)
             if (next == 0 || BackedOff(next, now)) return;

@@ -12,7 +12,7 @@ const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const dir = join(root, 'native', 'atlas');
 
 // the self-checks a feature runs at install time, and how many call sites each has outside its own export
-export const kRuntime: Record<string, number> = { SceneBoxSelfCheck: 1, SelfCheck: 5, LaSelfCheck: 1, BornSelfCheck: 1, SrSelfCheck: 1 };
+export const kRuntime: Record<string, number> = { SceneBoxSelfCheck: 1, SelfCheck: 5, LaSelfCheck: 1, BornSelfCheck: 1, SrSelfCheck: 1, PxSelfCheck: 1 };
 
 type Site = { file: string; line: number; fn: string; ok: boolean; why: string };
 
@@ -21,7 +21,7 @@ type Site = { file: string; line: number; fn: string; ok: boolean; why: string }
 export function scan(file: string, text: string): Site[] {
   const lines = text.replace(/\r\n/g, '\n').split('\n');
   const out: Site[] = [];
-  const call = /(?<![A-Za-z0-9_])(SceneBoxSelfCheck|SelfCheck|LaSelfCheck|BornSelfCheck|SrSelfCheck)\(/;
+  const call = /(?<![A-Za-z0-9_])(SceneBoxSelfCheck|SelfCheck|LaSelfCheck|BornSelfCheck|SrSelfCheck|PxSelfCheck)\(/;
   lines.forEach((l, i) => {
     const m = call.exec(l);
     if (!m) return;

@@ -1,5 +1,5 @@
-// Stitched-world route (docs/004). Step 1 (§3.2): join the heightmaps of four equal-size worlds into one 2 x 2
-// heightmap PNG for Create a World, and list the source lots at their new positions. Step 2 (§3.7): carry terrain
+// Stitched-world route (docs/004, docs/065 §6). Step 1 (§3.2): join the heightmaps of equal-size worlds on a grid (2 x 2 by default)
+// into one heightmap PNG for Create a World, and list the source lots at their new positions. Step 2 (§3.7): carry terrain
 // paint, roads, cell keys, bounds, lot ids and layer object lists across as merged resource bodies and tables.
 // Reads world packages or Sims3Packs from an ignored folder as data only; the outputs hold creator / EA content and
 // stay outside git. Routing is never merged: Create a World rebuilds it.
@@ -17,25 +17,33 @@
 // Sea level per world: read from its sea record 0xB074ACE6 (docs/063); --sea a,b,c,d overrides.
 //
 // Usage: node tools/world-stitch.ts info <world>...
-//        node tools/world-stitch.ts layout [--sea a,b,c,d] <w1> <w2> <w3> <w4>
-//        node tools/world-stitch.ts stitch --out <dir> [--sea a,b,c,d] [--layout i,j,k,l] [--seam 96] [--max-height 300]
-//          [--slope 0.5] [--smooth 16] [--no-carry] <w1> <w2> <w3> <w4>
+//        node tools/world-stitch.ts layout [--grid CxR] [--sea a,b,...] [--prefer-water] [--repeat 1] [--seed 1] [--top 5]
+//          [--write <layout.json>] [--ini <atlas.ini>] <world>...
+//        node tools/world-stitch.ts stitch --out <dir> [--grid CxR] [--sea a,b,...] [--layout i,j,-,k | --layout-file <layout.json>]
+//          [--seam 96] [--max-height 300] [--slope 0.5] [--smooth 16] [--no-carry] [--ini <atlas.ini>] <world>...
 //        node tools/world-stitch.ts split|repair|check ...   region files of a world set (docs/022 §3-§5): tools/world-regions.ts
 //        node tools/world-stitch.ts window cut|merge ...    seam window of a set (docs/047 CW-3): tools/world-window.ts
 //        node tools/world-stitch.ts --self-check        synthetic fixtures, no game data (also runs the region self-checks)
 // --slope caps the slope the seam blend adds (m per m; the band widens where the mismatch is large), --smooth is the
 // radius in metres of the mean taken along the seam line. stitch also runs step 2 unless --no-carry is given.
-// --layout lists the world index (0..3) for the quadrants (0,0), (1,0), (0,1), (1,1) as (column x, row z).
+// --layout lists one world index per slot of the grid, row by row ((0,0), (1,0), ... as (column x, row z)); - = a sea slot.
+// --grid defaults to 2x2 for four worlds, else the smallest square that holds them; a non-square grid is padded to a
+// square with sea slots (GridShape). layout searches the grid (tools/stitch-grid.ts: exhaustive for small sets, seeded
+// annealing above) and prints the top layouts with their score terms; --write keeps the best for stitch --layout-file.
+// Both check the stitched size against the bound the --ini switches allow (default native/atlas/atlas.ini); stitch
+// writes nothing past it. A world in two slots is refused (docs/065 Q-065-4); --repeat allows it in layout only.
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync, mkdirSync, renameSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync, mkdirSync, renameSync } from 'node:fs';
 import { join, basename } from 'node:path';
 import { parseArgs } from 'node:util';
 import { deflateSync, inflateSync, crc32 } from 'node:zlib';
 import { createHash } from 'node:crypto';
+import { formatLayout, gridModel, seaFill, searchLayouts, squareGrid } from './stitch-grid.ts';
 import { LAYER_TYPES, T_OBJLIST, T_REFS, LOT_LOCAL_TYPES, T_LOTROUTING, T_LOTPOINTS, shiftObjectList, synthObjectList, parseObjectList, translateLot, lotPosAt, type LotRes } from './world-objects.ts';
 
 const T_LAYER = 0x90624c1b, T_HEIGHT = 0x2ad195f2, T_LOT = 0xd063545b;
-const T_BOUNDS2 = 0x06ce4804, T_BLEND = 0x3d8632d0, T_MASK = 0x05da8af6, T_WTXT = 0x9063660d, T_ROAD = 0x9063660e;
+const T_BOUNDS2 = 0x06ce4804, T_BLEND = 0x3d8632d0, T_MASK = 0x05da8af6, T_WTXT = 0x9063660d;
+export const T_ROAD = 0x9063660e;
 const T_CELL = 0x033b2b66, T_CELL2 = 0xae39399f, T_LAYERHDR = 0x03d86ea4, T_LAYEROBJ = 0x04a4d951;
 // A lot's stored imposter: eight keys with instance = lot id (docs/021 §2, `Lot/ImpostorKeyList`): three models 0x01661233
 // (lot, ponds, holiday lights) and five images 0x00B2D882. Without them the game retries the imposter every frame.
@@ -150,27 +158,52 @@ export function loadWorld(file: string): World {
   return { name: basename(file).replace(/\.(sims3pack|world|package)$/i, ''), size, sea: seaRec ? seaLevelOf(seaRec) : NaN, h, lots, badLots, res };
 }
 
-const QUADS = [[0, 0], [1, 0], [0, 1], [1, 1]]; // (column x, row z) per layout slot
-// Inner seams as [slot A, slot B, axis]: A's max edge meets B's min edge on that axis.
-const SEAMS: [number, number, 'x' | 'z'][] = [[0, 1, 'x'], [2, 3, 'x'], [0, 2, 'z'], [1, 3, 'z']];
+// A grid of equal slots (docs/065 §6). A layout lists one world index per slot, row by row; -1 = an empty slot (sea
+// floor). The stitched world is always square: EA's routing encoder takes a chunk's z from c div h, so a non-square
+// world gets wrong references (tools/seam-band.ts, s3 docs/99 §1.2); a cols x rows grid is padded to the larger side.
+export type GridShape = { cols: number; rows: number };
+export const G2: GridShape = { cols: 2, rows: 2 };
+export const slotsOf = (g: GridShape): [number, number][] => Array.from({ length: g.cols * g.rows }, (_, i) => [i % g.cols, Math.floor(i / g.cols)]); // (column x, row z)
+// Inner seams as [slot A, slot B, axis]: A's max edge meets B's min edge on that axis; x seams row by row, then z seams.
+export const seamsOf = (g: GridShape): [number, number, 'x' | 'z'][] => [
+  ...slotsOf(g).flatMap(([c], i): [number, number, 'x'][] => (c + 1 < g.cols ? [[i, i + 1, 'x']] : [])),
+  ...slotsOf(g).flatMap(([, r], i): [number, number, 'z'][] => (r + 1 < g.rows ? [[i, i + g.cols, 'z']] : []))];
+const QUADS = slotsOf(G2), SEAMS = seamsOf(G2); // the 2 x 2 grid: [[0, 0], [1, 0], [0, 1], [1, 1]]; [[0, 1, x], [2, 3, x], [0, 2, z], [1, 3, z]]
 export const permutations = (n: number[]): number[][] => n.length <= 1 ? [n] : n.flatMap((v, i) => permutations([...n.slice(0, i), ...n.slice(i + 1)]).map(p => [v, ...p]));
 
-function edge(w: World, shift: number, axis: 'x' | 'z', max: boolean): Float32Array {
+export function edge(w: World, shift: number, axis: 'x' | 'z', max: boolean): Float32Array {
   const n = w.size + 1, e = new Float32Array(n), k = max ? w.size : 0;
   for (let i = 0; i < n; i++) e[i] = (axis === 'x' ? w.h[i * n + k] : w.h[k * n + i]) + shift;
   return e;
 }
-export type SeamStat = { seam: string; mean: number; p95: number; max: number };
-export function seamStats(worlds: World[], shifts: number[], layout: number[]): { score: number; seams: SeamStat[] } {
-  const seams = SEAMS.map(([a, b, axis]) => {
-    const ea = edge(worlds[layout[a]], shifts[layout[a]], axis, true), eb = edge(worlds[layout[b]], shifts[layout[b]], axis, false);
-    const d = Float32Array.from(ea, (v, i) => Math.abs(v - eb[i])).sort();
-    return { seam: `${worlds[layout[a]].name} ${axis}Max | ${worlds[layout[b]].name} ${axis}0`, mean: d.reduce((s, v) => s + v, 0) / d.length, p95: d[Math.floor(d.length * 0.95)], max: d[d.length - 1] };
-  });
-  return { score: seams.reduce((s, v) => s + v.mean, 0) / seams.length, seams };
+// Share of land (above the world's sea + 0.5 m) in the band 20-150 m in from one edge. Under 15% on either side makes
+// the seam a water seam: the shared sea joins the two worlds and no road is needed (tools/seam-roads.ts rule S1).
+export function landShare(w: World, axis: 'x' | 'z', max: boolean): number {
+  if (!Number.isFinite(w.sea)) return 1;
+  const n = w.size + 1; let k = 0, t = 0;
+  for (let d = 20; d <= Math.min(150, w.size); d += 10) {
+    const c = max ? w.size - d : d;
+    for (let i = 0; i < n; i += 8) { t++; if ((axis === 'x' ? w.h[i * n + c] : w.h[c * n + i]) > w.sea + 0.5) k++; }
+  }
+  return k / t;
 }
-export function rankLayouts(worlds: World[], shifts: number[]) {
-  return permutations([0, 1, 2, 3]).map(layout => ({ layout, ...seamStats(worlds, shifts, layout) })).sort((a, b) => a.score - b.score);
+export type SeamStat = { seam: string; mean: number; p95: number; max: number; land: [number, number] };
+// An empty slot (-1) is sea floor at `fill` m with no land; a seam between two empty slots is left out.
+export function seamStats(worlds: World[], shifts: number[], layout: number[], grid = G2, fill = 0): { score: number; landSeams: number; seams: SeamStat[] } {
+  const n = worlds[0].size + 1, side = (s: number, axis: 'x' | 'z', max: boolean) => layout[s] < 0 ? new Float32Array(n).fill(fill) : edge(worlds[layout[s]], shifts[layout[s]], axis, max);
+  const name = (s: number) => layout[s] < 0 ? '(sea)' : worlds[layout[s]].name, share = (s: number, axis: 'x' | 'z', max: boolean) => layout[s] < 0 ? 0 : landShare(worlds[layout[s]], axis, max);
+  const seams = seamsOf(grid).filter(([a, b]) => layout[a] >= 0 || layout[b] >= 0).map(([a, b, axis]) => {
+    const ea = side(a, axis, true), eb = side(b, axis, false);
+    const d = Float32Array.from(ea, (v, i) => Math.abs(v - eb[i])).sort();
+    const land: [number, number] = [share(a, axis, true), share(b, axis, false)];
+    return { seam: `${name(a)} ${axis}Max | ${name(b)} ${axis}0`, mean: d.reduce((s, v) => s + v, 0) / d.length, p95: d[Math.floor(d.length * 0.95)], max: d[d.length - 1], land };
+  });
+  return { score: seams.reduce((s, v) => s + v.mean, 0) / Math.max(1, seams.length), landSeams: seams.filter(s => Math.min(...s.land) >= 0.15).length, seams };
+}
+// preferWater: fewest land seams first (worlds meet on their water sides, islands joined by the sea), then mismatch
+export function rankLayouts(worlds: World[], shifts: number[], preferWater = false) {
+  return permutations([0, 1, 2, 3]).map(layout => ({ layout, ...seamStats(worlds, shifts, layout) }))
+    .sort((a, b) => (preferWater ? a.landSeams - b.landSeams : 0) || a.score - b.score);
 }
 
 // Vertical shift per world so every sea level lands on the highest one (no height goes below zero).
@@ -186,52 +219,56 @@ export const seaShifts = (sea: number[]) => sea.map(s => Math.max(...sea) - s);
 //   slope: the band of a line widens until the slope the blend adds stays under this (smoothstep peak = 1.5 x
 //     difference / band), up to half a quadrant
 export type SeamOpts = { sea?: number; smooth?: number; slope?: number };
-export function stitchHeights(worlds: World[], shifts: number[], layout: number[], band: number, opts: SeamOpts = {}): { h: Float32Array; n: number; steepest: number; reach: number } {
-  const S = worlds[0].size, q = S + 1, W = 2 * q, wide = new Float32Array(W * W);
+// A grid (square, see GridShape): every inner seam line is blended the same way, x lines first, then z lines; the bands
+// of two lines never meet (each side reaches at most half a slot). An empty slot (-1) is flat at `fill` m.
+export function stitchHeights(worlds: World[], shifts: number[], layout: number[], band: number, opts: SeamOpts = {}, grid = G2, fill = 0): { h: Float32Array; n: number; steepest: number; reach: number } {
+  if (grid.cols !== grid.rows || layout.length !== grid.cols * grid.rows) throw new Error(`stitchHeights: square grid and one slot each expected (${grid.cols} x ${grid.rows}, ${layout.length} slots)`);
+  const S = worlds[0].size, q = S + 1, G = grid.cols, W = G * q, wide = new Float32Array(W * W);
   const { sea = -Infinity, smooth = 0, slope = Infinity } = opts;
   band = Math.min(band, S);
-  QUADS.forEach(([c, r], slot) => {
-    const w = worlds[layout[slot]], sh = shifts[layout[slot]];
-    for (let z = 0; z < q; z++) for (let x = 0; x < q; x++) wide[(r * q + z) * W + c * q + x] = w.h[z * q + x] + sh;
+  slotsOf(grid).forEach(([c, r], slot) => {
+    const w = layout[slot] < 0 ? undefined : worlds[layout[slot]], sh = w ? shifts[layout[slot]] : 0;
+    for (let z = 0; z < q; z++) for (let x = 0; x < q; x++) wide[(r * q + z) * W + c * q + x] = w ? w.h[z * q + x] + sh : fill;
   });
   const fall = (t: number) => 1 - t * t * (3 - 2 * t); // 1 at the seam, 0 at the band edge
   let reach = band;
-  const blend = (at: (line: number, pos: number) => number) => {
-    const tgt = new Float64Array(W), sum = new Float64Array(W + 1);
+  const blend = (at: (line: number, pos: number) => number, k: number) => { // seam line between slot k - 1 and slot k
+    const tgt = new Float64Array(W), sum = new Float64Array(W + 1), e0 = k * q - 1;
     for (let line = 0; line < W; line++) {
-      const a = wide[at(line, q - 1)], b = wide[at(line, q)], lo = Math.min(a, b), t = Math.min(1, Math.max(0, (sea - lo) / 2));
+      const a = wide[at(line, e0)], b = wide[at(line, e0 + 1)], lo = Math.min(a, b), t = Math.min(1, Math.max(0, (sea - lo) / 2));
       tgt[line] = (a + b) / 2 * (1 - t) + lo * t; sum[line + 1] = sum[line] + tgt[line];
     }
     for (let line = 0; line < W; line++) {
       const i0 = Math.max(0, line - smooth), i1 = Math.min(W, line + smooth + 1), m = (sum[i1] - sum[i0]) / (i1 - i0);
-      for (const [edge, dir] of [[q - 1, -1], [q, 1]]) {
+      for (const [edge, dir] of [[e0, -1], [e0 + 1, 1]]) {
         const diff = m - wide[at(line, edge)], B = Math.min(S >> 1, Math.max(band, Math.ceil(1.5 * Math.abs(diff) / slope)));
         if (B > reach) reach = B;
         for (let d = 0; d < B; d++) wide[at(line, edge + dir * d)] += diff * fall(d / B);
       }
     }
   };
-  blend((z, x) => z * W + x); // x seam: the two middle columns, every row
-  blend((x, z) => z * W + x); // z seam: the two middle rows, every column
-  const n = 2 * S + 1, h = new Float32Array(n * n), src = (i: number) => (i <= S ? i : i + 1);
+  for (let k = 1; k < G; k++) blend((z, x) => z * W + x, k); // x seams: the two columns either side of each line, every row
+  for (let k = 1; k < G; k++) blend((x, z) => z * W + x, k); // z seams: the two rows either side of each line, every column
+  const n = G * S + 1, h = new Float32Array(n * n), src = (i: number) => { const c = i ? Math.ceil(i / S) - 1 : 0; return c * q + i - c * S; };
   // with smooth > 0 the two copies of an x-seam sample can differ a little after the z pass; the first copy is kept
   for (let z = 0; z < n; z++) for (let x = 0; x < n; x++) h[z * n + x] = wide[src(z) * W + src(x)];
   let steepest = 0; // largest height step between neighbours inside the bands, metres per metre
-  for (let z = 0; z < n; z++) for (let x = Math.max(1, S - reach); x <= Math.min(n - 1, S + reach); x++) steepest = Math.max(steepest, Math.abs(h[z * n + x] - h[z * n + x - 1]), Math.abs(h[x * n + z] - h[(x - 1) * n + z]));
+  for (let k = 1; k < G; k++) for (let z = 0; z < n; z++) for (let x = Math.max(1, k * S - reach); x <= Math.min(n - 1, k * S + reach); x++) steepest = Math.max(steepest, Math.abs(h[z * n + x] - h[z * n + x - 1]), Math.abs(h[x * n + z] - h[(x - 1) * n + z]));
   return { h, n, steepest, reach };
 }
 
 // Height step across each half of the two seam lines, measured d metres either side (the CAW harness `seam` step
 // measures the same way, docs/009 §5).
-export function seamSteps(h: Float32Array, n: number, d: number): { seam: string; max: number; at: number; mean: number }[] {
-  const S = (n - 1) / 2, out = [];
-  for (const axis of ['z', 'x'] as const) for (const half of [0, 1]) {
-    let max = 0, at = 0, sum = 0;
+// S: the slot size (every line k x S, 0 < k, each slot's stretch of it); default the 2 x 2 grid's.
+export function seamSteps(h: Float32Array, n: number, d: number, S = (n - 1) / 2): { seam: string; max: number; at: number; mean: number }[] {
+  const out = [], G = (n - 1) / S;
+  for (const axis of ['z', 'x'] as const) for (let k = 1; k < G; k++) for (let half = 0; half < G; half++) {
+    let max = 0, at = 0, sum = 0; const L = k * S;
     for (let i = half * S; i < half * S + S; i++) {
-      const v = Math.abs(axis === 'z' ? h[(S + d) * n + i] - h[(S - d) * n + i] : h[i * n + S + d] - h[i * n + S - d]);
+      const v = Math.abs(axis === 'z' ? h[(L + d) * n + i] - h[(L - d) * n + i] : h[i * n + L + d] - h[i * n + L - d]);
       sum += v; if (v > max) { max = v; at = i; }
     }
-    out.push({ seam: `${axis} = ${S}, ${axis === 'z' ? 'x' : 'z'} ${half * S}..${half * S + S}`, max, at, mean: sum / S });
+    out.push({ seam: `${axis} = ${L}, ${axis === 'z' ? 'x' : 'z'} ${half * S}..${half * S + S}`, max, at, mean: sum / S });
   }
   return out;
 }
@@ -264,11 +301,11 @@ export function lotFlat(w: World, l: Lot): number {
 // lift that does not match the sea step (docs/063 beach check: Isla Paradiso lifted 9 m, sea up 1.6 m -> beaches inland).
 // A world with no sea record (sea NaN) is skipped.
 export const COAST_NAME = /beach|sand|cay|shore|pier|dock|cove/i;
-export function coastGate(worlds: World[], layout: number[], stitchedSea: number, h: Float32Array, n: number, keep: Set<bigint>, margin = 0.5, tol = 1) {
+export function coastGate(worlds: World[], layout: number[], stitchedSea: number, h: Float32Array, n: number, keep: Set<bigint>, margin = 0.5, tol = 1, grid = G2) {
   const S = worlds[0].size, q = S + 1, checked: string[] = [], failed: string[] = [];
-  QUADS.forEach(([c, r], slot) => {
+  slotsOf(grid).forEach(([c, r], slot) => {
     const w = worlds[layout[slot]];
-    if (!Number.isFinite(w.sea)) return;
+    if (!w || !Number.isFinite(w.sea)) return;
     for (const l of w.lots) {
       if (l.id === undefined || !keep.has(l.id)) continue;
       const pts = lotPoints(l).map(([x, z]) => [Math.min(S, Math.max(0, Math.round(x))), Math.min(S, Math.max(0, Math.round(z)))]);
@@ -282,15 +319,31 @@ export function coastGate(worlds: World[], layout: number[], stitchedSea: number
   return { checked, failed };
 }
 
-export function stitch(worlds: World[], sea: number[], layout: number[] | undefined, band: number, maxHeight: number, opts: SeamOpts = {}) {
-  if (worlds.length !== 4 || sea.length !== 4) throw new Error('need four worlds and four sea levels');
+// Repeats are refused: a world in two slots would carry its lot, object and resource ids twice, and object ids inside
+// object lists cannot be re-keyed safely without knowing every reference to them (docs/065 Q-065-4).
+export function checkLayout(layout: number[], worlds: number, slots: number): void {
+  if (layout.length !== slots) throw new Error(`--layout needs ${slots} slots (one world index or - for sea per slot), got ${layout.length}`);
+  const at = new Map<number, number>();
+  layout.forEach((w, s) => {
+    if (w === -1) return;
+    if (!Number.isInteger(w) || w < 0 || w >= worlds) throw new Error(`--layout slot ${s}: ${w} is not a world index 0..${worlds - 1} or -`);
+    if (at.has(w)) throw new Error(`--layout: world ${w} in slots ${at.get(w)} and ${s}: the same world twice would repeat its lot, object and instance ids; re-keying them is not built (docs/065 Q-065-4)`);
+    at.set(w, s);
+  });
+  if (!at.size) throw new Error('--layout places no world');
+}
+// grid: cols x rows slots (default 2 x 2); a non-square grid is padded to a square with sea slots (GridShape).
+export function stitch(worlds: World[], sea: number[], layout: number[] | undefined, band: number, maxHeight: number, opts: SeamOpts = {}, grid = G2) {
+  if (sea.length !== worlds.length) throw new Error('one sea level per world');
   const S = worlds[0].size;
   if (worlds.some(w => w.size !== S)) throw new Error(`world sizes differ: ${worlds.map(w => w.size).join(', ')}`);
-  const shifts = seaShifts(sea), ranked = rankLayouts(worlds, shifts);
+  const g2 = grid.cols === 2 && grid.rows === 2 && worlds.length === 4, shifts = seaShifts(sea), fill = seaFill(worlds, shifts, Math.max(...sea));
+  const ranked = g2 ? rankLayouts(worlds, shifts) : searchLayouts(gridModel(worlds, shifts, grid, fill), { top: 5 }).top.map(c => ({ layout: c.layout, score: c.mismatch }));
   layout ??= ranked[0].layout;
-  if ([...layout].sort().join() !== '0,1,2,3') throw new Error('--layout needs each of 0,1,2,3 once');
-  const { h, n, steepest, reach } = stitchHeights(worlds, shifts, layout, band, { sea: Math.max(...sea), ...opts });
-  const side = 2 * S, px = new Uint16Array(side * side); let clamped = 0, top = 0; // the PNG drops the last row and column
+  checkLayout(layout, worlds.length, grid.cols * grid.rows);
+  const sq = squareGrid(grid, layout); layout = sq.layout;
+  const { h, n, steepest, reach } = stitchHeights(worlds, shifts, layout, band, { sea: Math.max(...sea), ...opts }, sq.grid, fill);
+  const side = sq.grid.cols * S, px = new Uint16Array(side * side); let clamped = 0, top = 0; // the PNG drops the last row and column
   for (let z = 0; z < side; z++) for (let x = 0; x < side; x++) {
     const v = h[z * n + x]; if (v > top) top = v; if (v > maxHeight) clamped++;
     px[z * side + x] = Math.round(Math.min(Math.max(v, 0), maxHeight) / maxHeight * 65535);
@@ -298,7 +351,8 @@ export function stitch(worlds: World[], sea: number[], layout: number[] | undefi
   // x / z are the lot's corner (lotPoints); a lot is dropped when the blend moved the terrain under it
   const rows = ['world,quadrant,name,x,y,z,rotation,size_x,size_z,status,id'];
   const counts = { keep: 0, seam: 0, high: 0 }, q = S + 1, keepIds = new Set<bigint>();
-  QUADS.forEach(([c, r], slot) => {
+  slotsOf(sq.grid).forEach(([c, r], slot) => {
+    if (layout![slot] < 0) return;
     const w = worlds[layout![slot]], sh = shifts[layout![slot]];
     for (const l of w.lots) {
       const moved = { ...l, x: l.x + c * S, z: l.z + r * S, y: l.y + sh };
@@ -312,25 +366,29 @@ export function stitch(worlds: World[], sea: number[], layout: number[] | undefi
       rows.push([w.name, `${c}-${r}`, l.name, moved.x.toFixed(2), moved.y.toFixed(2), moved.z.toFixed(2), l.rot.toFixed(4), l.sx, l.sz, status, l.id === undefined ? '' : hex(l.id, 16)].map(v => `"${String(v).replace(/"/g, '""')}"`).join(','));
     }
   });
-  const coast = coastGate(worlds, layout, Math.max(...sea), h, n, keepIds);
+  const coast = coastGate(worlds, layout, Math.max(...sea), h, n, keepIds, 0.5, 1, sq.grid);
   if (coast.failed.length) throw new Error(`coast gate: ${coast.failed.length} of ${coast.checked.length} coast lots moved more than 1 m against the water (sea levels: pass none, or --sea equal to the files):\n  ${coast.failed.join('\n  ')}`);
-  const stats = seamStats(worlds, shifts, layout);
+  const stats = seamStats(worlds, shifts, layout, sq.grid, fill);
+  const placed = layout.filter(w => w >= 0).length, unused = worlds.filter((_, i) => !layout!.includes(i)).map(w => w.name);
+  const what = g2 && placed === 4 ? `four ${S} m worlds` : `${grid.cols} x ${grid.rows} slots of ${S} m${sq.padded ? `, padded to ${sq.grid.cols} x ${sq.grid.rows}` : ''}: ${placed} worlds, ${layout.length - placed} sea slot${layout.length - placed === 1 ? "" : "s"} at ${fill.toFixed(2)} m`;
   const report = [
-    `size ${side} m (four ${S} m worlds), seam band ${band} m each side (widest used ${reach} m), max height ${maxHeight} m, sea level ${Math.max(...sea)} m`,
+    `size ${side} m (${what}), seam band ${band} m each side (widest used ${reach} m), max height ${maxHeight} m, sea level ${Math.max(...sea)} m`,
     `seam rules: sea floor kept under ${Math.max(...sea)} m, mean along the seam +-${opts.smooth ?? 0} m, added slope capped at ${opts.slope ?? Infinity} m per m`,
-    `layout (0,0) ${worlds[layout[0]].name} | (1,0) ${worlds[layout[1]].name} | (0,1) ${worlds[layout[2]].name} | (1,1) ${worlds[layout[3]].name}`,
+    `layout ${slotsOf(sq.grid).map(([c, r], s) => `(${c},${r}) ${layout![s] < 0 ? '(sea)' : worlds[layout![s]].name}`).join(' | ')}`,
+    ...(unused.length ? [`not placed: ${unused.join(', ')}`] : []),
     ...worlds.map((w, i) => `  ${w.name}: sea ${sea[i]} m, shift +${shifts[i].toFixed(2)} m, lots ${w.lots.length}${w.badLots ? ` (${w.badLots} records not read)` : ''}`),
     `seam mismatch before blending, mean ${stats.score.toFixed(2)} m:`,
     ...stats.seams.map(s => `  ${s.seam}: mean ${s.mean.toFixed(2)} p95 ${s.p95.toFixed(2)} max ${s.max.toFixed(2)} m`),
     `steepest step inside the bands after blending: ${steepest.toFixed(2)} m per m`,
     `height step 16 m either side of the seam lines after blending:`,
-    ...seamSteps(h, n, Math.min(16, S >> 2)).map(s => `  ${s.seam}: max ${s.max.toFixed(1)} m at ${s.at}, mean ${s.mean.toFixed(1)} m`),
+    ...seamSteps(h, n, Math.min(16, S >> 2), S).map(s => `  ${s.seam}: max ${s.max.toFixed(1)} m at ${s.at}, mean ${s.mean.toFixed(1)} m`),
     `highest point ${top.toFixed(1)} m; samples clamped at ${maxHeight} m: ${clamped} (${(100 * clamped / px.length).toFixed(2)}%)`,
     `coast gate: ${coast.checked.length} coast lots keep their height above the water within 1 m (source sea record vs stitched sea ${Math.max(...sea).toFixed(2)} m)`,
     `lots: keep ${counts.keep}, dropped because the blend moved their terrain ${counts.seam}, dropped above max height ${counts.high}`,
-    `layouts ranked (mean seam mismatch, m): ${ranked.slice(0, 5).map(r => `${r.layout.join('')}=${r.score.toFixed(2)}`).join(' ')} ... worst ${ranked[23].score.toFixed(2)}`,
+    g2 ? `layouts ranked (mean seam mismatch, m): ${ranked.slice(0, 5).map(r => `${r.layout.join('')}=${r.score.toFixed(2)}`).join(' ')} ... worst ${ranked[ranked.length - 1].score.toFixed(2)}`
+      : `layouts searched (mean seam mismatch, m; tools/world-stitch.ts layout for the full score): ${ranked.slice(0, 5).map(r => `${formatLayout(r.layout)}=${r.score.toFixed(2)}`).join(' ')}`,
   ];
-  return { png: png16(px, side, side), px, side, lotsCsv: rows.join('\n') + '\n', report, layout, counts, h, n, keep: keepIds };
+  return { png: png16(px, side, side), px, side, lotsCsv: rows.join('\n') + '\n', report, layout, grid: sq.grid, fill, counts, h, n, keep: keepIds };
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -420,16 +478,16 @@ export function growBlend(m: BlendMap, to: number, fill?: { layer: number; value
   return { w: to, h: to, layers };
 }
 // Tile index in the joined map: row-major with the joined row length (docs/005 §7 item 3).
-export const moveTile = (idx: number, T: number, c: number, r: number) => (Math.floor(idx / T) + r * T) * 2 * T + idx % T + c * T;
-// Joined map of four maps; layerMaps[i][l] = joined record of world i's record l; quads[i] = (column, row) of world i.
-export function mergeBlend(maps: BlendMap[], layerMaps: number[][], quads: number[][], records: number): BlendMap {
+export const moveTile = (idx: number, T: number, c: number, r: number, cols = 2) => (Math.floor(idx / T) + r * T) * cols * T + idx % T + c * T;
+// Joined map of a cols x cols grid; layerMaps[i][l] = joined record of world i's record l; quads[i] = (column, row) of world i.
+export function mergeBlend(maps: BlendMap[], layerMaps: number[][], quads: number[][], records: number, cols = 2): BlendMap {
   const S = maps[0].w, T = S / 16;
   if (maps.some(m => m.w !== S || m.h !== S) || S % 16) throw new Error('blend maps differ in size or are not a multiple of 16 m');
   // above 65,536 tiles (4096 m joined) writeBlend picks version 4 (docs/026 §3.1)
   if (records > 256) throw new Error(`${records} paint layers; the layer number is one byte`);
   const layers = Array.from({ length: records }, () => new Map<number, Tile>());
-  maps.forEach((m, i) => m.layers.forEach((layer, l) => { for (const [idx, t] of layer) layers[layerMaps[i][l]].set(moveTile(idx, T, quads[i][0], quads[i][1]), t); }));
-  return { w: 2 * S, h: 2 * S, layers };
+  maps.forEach((m, i) => m.layers.forEach((layer, l) => { for (const [idx, t] of layer) layers[layerMaps[i][l]].set(moveTile(idx, T, quads[i][0], quads[i][1], cols), t); }));
+  return { w: cols * S, h: cols * S, layers };
 }
 
 // Paint header (WTXT) 0x9063660D [verified: 4 worlds and 1 CAW save parse to the last byte]: u32 12, u16 0, u32 w, u32 h,
@@ -569,16 +627,16 @@ export const moveCellKey = (instance: bigint, dx: number, dz: number): bigint =>
 
 // Bounds 0x90624C1B (39 bytes): u16 version, f32 min x, f32 min z, u32 size x, u32 size z, 21 bytes not decoded.
 // Second size copy 0x06CE4804 (36 bytes): size x / z at +28 / +32, the rest not decoded. [verified sizes; docs/006 row 1]
-export function mergeBounds(bodies: Buffer[], second: (Buffer | undefined)[]): { bounds: Buffer; second?: Buffer; size: number } {
+export function mergeBounds(bodies: Buffer[], second: (Buffer | undefined)[], slots = 2): { bounds: Buffer; second?: Buffer; size: number } {
   const size = bodies[0].readUInt32LE(10);
   for (const b of bodies) {
     if (b.length < 18 || b.readUInt16LE(0) !== bodies[0].readUInt16LE(0) || b.readUInt32LE(10) !== size || b.readUInt32LE(14) !== size) throw new Error('bounds resources differ in version or size');
     if (b.readFloatLE(2) !== 0 || b.readFloatLE(6) !== 0) throw new Error(`world origin is ${b.readFloatLE(2)}, ${b.readFloatLE(6)}, not 0, 0 (docs/006 row 2)`);
   }
   for (const s of second) if (s && (s.length < 36 || s.readUInt32LE(28) !== size || s.readUInt32LE(32) !== size)) throw new Error('0x06CE4804 does not carry the size of 0x90624C1B');
-  const bounds = Buffer.from(bodies[0]); bounds.writeUInt32LE(2 * size, 10); bounds.writeUInt32LE(2 * size, 14);
-  const s0 = second[0] && Buffer.from(second[0]); s0?.writeUInt32LE(2 * size, 28); s0?.writeUInt32LE(2 * size, 32);
-  return { bounds, second: s0, size: 2 * size };
+  const bounds = Buffer.from(bodies[0]); bounds.writeUInt32LE(slots * size, 10); bounds.writeUInt32LE(slots * size, 14);
+  const s0 = second[0] && Buffer.from(second[0]); s0?.writeUInt32LE(slots * size, 28); s0?.writeUInt32LE(slots * size, 32);
+  return { bounds, second: s0, size: slots * size };
 }
 
 // World layers [verified on 4 worlds]: 0x03D86EA4 = u16 4, string name, u32 n, n x (u64 lot id, u32); 0x04A4D951 under
@@ -597,10 +655,14 @@ export function parseLayerObjects(b: Buffer): { id: bigint; name: string }[] {
 }
 
 const csv = (rows: (string | number)[][]) => rows.map(r => r.map(v => `"${String(v).replace(/"/g, '""')}"`).join(',')).join('\n') + '\n';
-// Step 2 on four loaded worlds in a given layout. Each item is tried on its own; a failure is reported as blocked.
-export function carry(worlds: World[], layout: number[], shifts: number[] = [0, 0, 0, 0], keep?: Set<bigint>): { files: Record<string, Buffer | string>; report: string[] } {
-  const S = worlds[0].size, files: Record<string, Buffer | string> = {}, report: string[] = [];
-  const order = layout.map((wi, slot) => ({ w: worlds[wi], c: QUADS[slot][0], r: QUADS[slot][1] })); // worlds in slot order
+// Step 2 on the loaded worlds in a given layout of a square grid (stitch() returns both; -1 = a sea slot, nothing carried).
+// Each item is tried on its own; a failure is reported as blocked. grid.json: the slots and each slot's road piece
+// ranges in the merged road resource, for tools/seam-roads.ts.
+export function carry(worlds: World[], layout: number[], shifts: number[] = worlds.map(() => 0), keep?: Set<bigint>, grid = G2): { files: Record<string, Buffer | string>; report: string[] } {
+  const S = worlds[0].size, files: Record<string, Buffer | string> = {}, report: string[] = [], slots = slotsOf(grid);
+  checkLayout(layout, worlds.length, slots.length);
+  const order = layout.flatMap((wi, slot) => (wi < 0 ? [] : [{ w: worlds[wi], c: slots[slot][0], r: slots[slot][1], slot }])); // worlds in slot order
+  const pieceRanges: number[][][] = [];
   const one = (w: World, type: number) => { const r = w.res.filter(x => x.type === type); if (r.length !== 1) throw new Error(`${w.name}: ${r.length} resources of type ${hex(type)}`); return r[0].body; };
   const step = (name: string, f: () => void) => { try { f(); } catch (e) { report.push(`${name}: BLOCKED: ${(e as Error).message}`); } };
 
@@ -609,13 +671,13 @@ export function carry(worlds: World[], layout: number[], shifts: number[] = [0, 
     order.forEach((o, i) => { if (maps[i].layers.length !== wt[i].layers.length || maps[i].w !== S) throw new Error(`${o.w.name}: paint map and header disagree`); });
     const exact = order.every((o, i) => writeBlend(maps[i], T_BLEND).equals(one(o.w, T_BLEND)));
     const { merged, maps: lm } = mergeLayers(wt.map(w => w.layers.map(l => l.key)));
-    const quads = order.map(o => [o.c, o.r]), joined = mergeBlend(maps, lm, quads, merged.length);
+    const quads = order.map(o => [o.c, o.r]), joined = mergeBlend(maps, lm, quads, merged.length, grid.cols);
     files['res/3D8632D0.bin'] = writeBlend(joined, T_BLEND);
     const rows: (string | number)[][] = [['layer', 'texture_key', 'world', 'source_layer', 'source_name', 'tiles']];
     order.forEach((o, i) => wt[i].layers.forEach((l, k) => rows.push([lm[i][k], l.key, o.w.name, k, wt[i].names[k] ?? l.name, maps[i].layers[k].size])));
     files['paint-layers.csv'] = csv([rows[0], ...rows.slice(1).sort((a, b) => +a[0] - +b[0])]);
     const masks = order.map(o => parseBlend(one(o.w, T_MASK), T_MASK));
-    files['res/05DA8AF6.bin'] = writeBlend(mergeBlend(masks, masks.map(() => [0]), quads, 1), T_MASK);
+    files['res/05DA8AF6.bin'] = writeBlend(mergeBlend(masks, masks.map(() => [0]), quads, 1, grid.cols), T_MASK);
     const opaque = wt.map(w => w.cells.filter(c => c.extra).length);
     report.push(`1 paint: ${wt.map(w => w.layers.length).join(' + ')} layers -> ${merged.length} (limit 256); ${joined.layers.reduce((s, l) => s + l.size, 0)} tiles in ${joined.w / 16} x ${joined.h / 16} (index limit 65,536); source maps write back byte for byte: ${exact ? 'yes' : 'NO'}`,
       `  max height in the paint headers: ${wt.map(w => w.maxHeight).join(', ')} m; mask 0x05DA8AF6 joined (${masks.map(m => m.layers[0].size).join(' + ')} tiles)`,
@@ -630,6 +692,8 @@ export function carry(worlds: World[], layout: number[], shifts: number[] = [0, 
     const src = order.map(o => parseRoads(one(o.w, T_ROAD)));
     const exact = order.every((o, i) => writeRoads(src[i]).equals(one(o.w, T_ROAD)));
     const m = mergeRoads(src.map((roads, i) => ({ roads, dx: order[i].c * S, dz: order[i].r * S })));
+    const at = [0, 0]; // pieces of each part follow the earlier parts' pieces in lists 0 and 1 (mergeRoads)
+    src.forEach(r => pieceRanges.push([0, 1].map(k => [at[k], at[k] += r.pieces[k].length])));
     files['res/9063660E.bin'] = writeRoads(m);
     parseRoads(files['res/9063660E.bin'] as Buffer);
     report.push(`3 roads: junctions ${m.nodes[0].length} road + ${m.nodes[1].length} sidewalk, pieces ${m.pieces[0].length} road + ${m.pieces[1].length} sidewalk, bridge references ${m.refs.length}, road types ${m.types.length}; every count under 65,536; source resources write back byte for byte: ${exact ? 'yes' : 'NO'}`);
@@ -653,9 +717,9 @@ export function carry(worlds: World[], layout: number[], shifts: number[] = [0, 
     report.push(`4 terrain cells: ${rows.length - 1} keys moved (${cells} cells), none twice; 0x033B2B66 repeats its key at body +20 in ${bodyOk} of ${cells}; bodies are not carried (Create a World rebuilds them)`);
   });
   step('5 bounds', () => {
-    const m = mergeBounds(order.map(o => one(o.w, T_LAYER)), order.map(o => o.w.res.find(x => x.type === T_BOUNDS2)?.body));
+    const m = mergeBounds(order.map(o => one(o.w, T_LAYER)), order.map(o => o.w.res.find(x => x.type === T_BOUNDS2)?.body), grid.cols);
     files['res/90624C1B.bin'] = m.bounds; if (m.second) files['res/06CE4804.bin'] = m.second;
-    report.push(`5 bounds: origin 0, 0 in all four; joined size ${m.size} m written to 0x90624C1B${m.second ? ' and 0x06CE4804' : ' (no 0x06CE4804 in the first world)'}; the fields that are not decoded are copied from ${order[0].w.name}`);
+    report.push(`5 bounds: origin 0, 0 in all ${order.length === 4 ? 'four' : order.length}; joined size ${m.size} m written to 0x90624C1B${m.second ? ' and 0x06CE4804' : ' (no 0x06CE4804 in the first world)'}; the fields that are not decoded are copied from ${order[0].w.name}`);
   });
   // Each layer moves whole (header, id list, object list, key table under the layer instance): its placed roots shift by
   // the quadrant and the sea shift, children follow (tools/world-objects.ts). A layer instance met twice is re-keyed in the
@@ -717,6 +781,8 @@ export function carry(worlds: World[], layout: number[], shifts: number[] = [0, 
     report.push(`8 lots whole: ${lots} lots, ${resN} resources moved (quadrant offset + sea lift), ${objs} placed roots moved, ${routing} lot routing dropped, lots not carried (blend dropped them or no lot record): ${skipped}, blank lot names set: ${named}`);
   });
   report.push('routing: not merged; Create a World rebuilds it');
+  files['grid.json'] = JSON.stringify({ cols: grid.cols, rows: grid.rows, slotM: S, sideM: grid.cols * S,
+    slots: slots.map(([c, r], s) => { const k = order.findIndex(o => o.slot === s); return { c, r, world: k < 0 ? null : order[k].w.name, pieces: k < 0 ? null : pieceRanges[k] ?? null }; }) }, null, 1) + '\n';
   return { files, report };
 }
 
@@ -793,7 +859,7 @@ function selfCheck() {
   assert.ok(rows.includes('"w","1-1","near","30.00","30.00","30.00","0.0000","2","2","drop-high",""'), rows.join('|'));
   assert.ok(rows.includes('"w","0-0","L0","2.00","0.00","2.00","0.0000","2","2","keep",""'));
   assert.throws(() => stitch([...flat.slice(0, 3), synth(8, () => 0)], [0, 0, 0, 0], undefined, 4, 25), /sizes differ/);
-  assert.throws(() => stitch(flat, [0, 0, 0, 0], [0, 0, 1, 2], 4, 25), /each of 0,1,2,3/);
+  assert.throws(() => stitch(flat, [0, 0, 0, 0], [0, 0, 1, 2], 4, 25), /world 0 in slots 0 and 1: the same world twice/);
   // coast gate: a shoreline lot (terrain 1..4 m under it, its sea at 2 m) keeps -1 m above the water when the lift
   // matches the sea step (sea levels from the files), and fails the stitch when a wrong --sea lifts it by 2 m more
   const shore = { ...synth(16, x => x), sea: 2 }; shore.lots = [{ name: 'Beach', x: 1, y: 1, z: 1, rot: 0, sx: 3, sz: 3, id: 7n }];
@@ -987,24 +1053,46 @@ async function main() {
   const { values: o, positionals: [cmd, ...files] } = parseArgs({ allowPositionals: true, options: {
     'self-check': { type: 'boolean' }, out: { type: 'string' }, sea: { type: 'string' }, layout: { type: 'string' },
     seam: { type: 'string', default: '96' }, 'max-height': { type: 'string', default: '300' },
-    slope: { type: 'string', default: '0.5' }, smooth: { type: 'string', default: '16' }, 'no-carry': { type: 'boolean' } } });
+    slope: { type: 'string', default: '0.5' }, smooth: { type: 'string', default: '16' }, 'no-carry': { type: 'boolean' }, 'prefer-water': { type: 'boolean' },
+    grid: { type: 'string' }, 'layout-file': { type: 'string' }, write: { type: 'string' }, repeat: { type: 'string', default: '1' }, seed: { type: 'string', default: '1' },
+    top: { type: 'string', default: '5' }, ini: { type: 'string', default: join(import.meta.dirname, '..', 'native', 'atlas', 'atlas.ini') } } });
   if (o['self-check']) { selfCheck(); const wr = await import('./world-regions.ts'); wr.selfCheckNames(); wr.selfCheckSplit(); wr.selfCheckRepair(); wr.selfCheckCheck(); (await import('./world-objects.ts')).selfCheck(); (await import('./world-window.ts')).selfCheck(); return; }
-  const nums = (s: string | undefined, what: string) => { const a = (s ?? '').split(',').map(Number); if (a.length !== 4 || a.some(v => !Number.isFinite(v))) throw new Error(`${what} needs four numbers`); return a; };
+  const nums = (s: string | undefined, what: string) => { const a = (s ?? '').split(',').map(Number); if (a.length !== files.length || a.some(v => !Number.isFinite(v))) throw new Error(`${what} needs one number per world (${files.length})`); return a; };
   if (cmd === 'info') return files.forEach(f => console.log(info(loadWorld(f))));
   if (cmd !== 'layout' && cmd !== 'stitch') throw new Error('usage: info | layout | stitch | --self-check (see the file header)');
-  if (files.length !== 4) throw new Error('need four world files');
+  if (!files.length) throw new Error('need world files');
   // Sea levels from the files; --sea only overrides. Estimates 20/23/29/9.5 put Isla Paradiso's coast 7.4 m above the water.
   const worlds = files.map(loadWorld), sea = o.sea ? nums(o.sea, '--sea') : worlds.map(w => w.sea);
   if (sea.some(v => !Number.isFinite(v))) throw new Error('a world has no sea record 0xB074ACE6: pass --sea');
   worlds.forEach((w, i) => { if (Math.abs(w.sea - sea[i]) > 0.5) console.warn(`${w.name}: --sea ${sea[i]} m, file ${w.sea.toFixed(2)} m: its coast moves ${(w.sea - sea[i]).toFixed(2)} m against the water`); });
+  const sg = await import('./stitch-grid.ts'), S = worlds[0].size;
+  if (worlds.some(w => w.size !== S)) throw new Error(`world sizes differ: ${worlds.map(w => `${w.name} ${w.size} m`).join(', ')}; a grid needs equal slots`);
+  const file = o['layout-file'] ? JSON.parse(readFileSync(o['layout-file'], 'utf8')) as { grid: string; layout: string; worlds: string[] } : undefined;
+  if (file && file.worlds.join('|') !== worlds.map(w => w.name).join('|')) throw new Error(`--layout-file lists the worlds ${file.worlds.join(', ')}; pass them in that order`);
+  const g = o.grid ?? file?.grid, side = Math.ceil(Math.sqrt(worlds.length));
+  const grid = g ? sg.parseGrid(g) : worlds.length === 4 ? G2 : { cols: side, rows: side };
+  const bound = sg.engineBound(existsSync(o.ini!) ? readFileSync(o.ini!, 'utf8') : ''), sideM = Math.max(grid.cols, grid.rows) * S;
+  const fits = sg.boundLine(sideM, grid, S, bound);
   if (cmd === 'layout') {
-    for (const r of rankLayouts(worlds, seaShifts(sea)).slice(0, 3)) console.log(`${r.layout.join(',')} mean ${r.score.toFixed(2)} m: ${r.seams.map(s => `${s.seam} ${s.mean.toFixed(1)}`).join('; ')}`);
+    const shifts = seaShifts(sea), m = sg.gridModel(worlds, shifts, grid, sg.seaFill(worlds, shifts, Math.max(...sea)));
+    const weights = { land: o['prefer-water'] ? 1000 : 0, edge: 1 }, res = sg.searchLayouts(m, { top: +o.top!, seed: +o.seed!, repeat: +o.repeat!, weights });
+    console.log(`grid ${grid.cols} x ${grid.rows}${grid.cols !== grid.rows ? ` (padded to a square of ${Math.max(grid.cols, grid.rows)} with sea slots)` : ''}, slots of ${S} m: ${fits.line}`);
+    console.log(`search: ${res.mode}, ${res.evaluated} candidates scored in ${res.ms} ms; weights land ${weights.land}, edge ${weights.edge}; rotation and mirror not searched (the stitcher cannot rotate a world, docs/065 GS-3)`);
+    res.top.forEach((c, i) => console.log(`${i + 1}. ${sg.describe(m, c)}`));
+    if (+o.repeat! > 1 && res.top.some(c => new Set(c.layout.filter(v => v >= 0)).size < c.layout.filter(v => v >= 0).length)) console.log('repeats are for planning only: stitch refuses a world in two slots (docs/065 Q-065-4)');
+    if (o.write) {
+      writeFileSync(o.write, JSON.stringify({ grid: `${grid.cols}x${grid.rows}`, layout: sg.formatLayout(res.top[0].layout), worlds: worlds.map(w => w.name), seed: +o.seed!, weights,
+        score: sg.describe(m, res.top[0]), bound: fits.line }, null, 1) + '\n');
+      console.log(`wrote ${o.write} (stitch --layout-file ${o.write} with the same worlds in the same order)`);
+    }
     return;
   }
   if (!o.out) throw new Error('stitch needs --out <dir>');
+  if (!fits.ok) throw new Error(`${fits.line}\nnothing written (--ini ${o.ini} sets the bound)`);
   const slope = +o.slope!, smooth = +o.smooth!;
   if (!(slope > 0) || !(smooth >= 0) || !Number.isInteger(smooth)) throw new Error('--slope needs a number above 0, --smooth a whole number of metres');
-  const r = stitch(worlds, sea, o.layout ? nums(o.layout, '--layout') : undefined, +o.seam!, +o['max-height']!, { slope, smooth });
+  const layout = o.layout ? sg.parseLayout(o.layout) : file ? sg.parseLayout(file.layout) : undefined;
+  const r = stitch(worlds, sea, layout, +o.seam!, +o['max-height']!, { slope, smooth }, grid);
   mkdirSync(join(o.out, 'res'), { recursive: true });
   // other tools read these files while we run: write beside, then rename
   const put = (name: string, data: Buffer | string) => { const f = join(o.out!, name); writeFileSync(f + '.tmp', data); renameSync(f + '.tmp', f); };
@@ -1013,7 +1101,7 @@ async function main() {
   put('report.txt', r.report.join('\n') + '\n');
   console.log(r.report.join('\n'));
   if (o['no-carry']) return;
-  const c = carry(worlds, r.layout, seaShifts(sea), r.keep);
+  const c = carry(worlds, r.layout, seaShifts(sea), r.keep, r.grid);
   for (const [name, data] of Object.entries(c.files)) put(name, data);
   put('carry-report.txt', c.report.join('\n') + '\n');
   console.log(c.report.join('\n'));

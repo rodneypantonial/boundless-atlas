@@ -1,6 +1,6 @@
 # 065. A general world stitcher with routing between worlds (2026-11-28)
 
-Design only: no build, no game run, no CAW run. Rodney's goal (2026-11-28): "a stitcher that can generally work for
+Design 2026-11-28; grid stitcher built offline 2026-12-02 (§6), no game run, no CAW run. Rodney's goal (2026-11-28): "a stitcher that can generally work for
 any world and also add routing between worlds". Read: `tools/world-stitch.ts`, `world-lots-inject.ts`,
 `world-pack.ts`, `world-build.ts` on `release/atlas-4096-rc1` (`0a48877`), docs/063, docs/004, docs/032, docs/064.
 Tags: [verified] = read in our code or a cited run; [inferred] = reasoned; [design] = proposal, not built.
@@ -16,6 +16,11 @@ Tags: [verified] = read in our code or a cited run; [inferred] = reasoned; [desi
   on foot, with water between the quadrants the first suspect (§1.2).
 - **Packages** (§4): GS-1..GS-9, **27-44 h** plus 4-6 CAW jobs and 3-4 game jobs; generic layout and auto-detect
   first, then seam terrain and roads, then validation; Setra is the first test case.
+
+- **Built 2026-12-02 (§6):** any cols x rows grid (non-square padded to a square with sea slots), sea slots, any
+  number of equal-size worlds, a seeded layout search with named score terms, the size bound from `atlas.ini`, and
+  an invariant test loop. The 2 x 2 output is byte for byte the old one. Repeats, unequal sizes and rotation are
+  refused or not built.
 
 ## 1. Current state
 
@@ -203,6 +208,7 @@ waypoint decode (docs/004 §3.1 "positions inside not", G-517) [verified gap].
 ## 5. Claims and open questions
 
 - V-065-1: the stitcher accepts exactly four equal-size worlds in a 2 x 2 grid (`world-stitch.ts` 286-288).
+  Superseded 2026-12-02 by §6 (any grid of equal-size worlds).
 - V-065-2: merged road and sidewalk networks stay unconnected across seams (`mergeRoads`, line 539).
 - V-065-3: the build script hardcodes the four WN2 sources, layout `3,2,0,1`, seam 96, max height 300, 459 / 44.
 - I-065-1: Setra is cut off by sea between the quadrants after the shared-sea lift (docs/063).
@@ -210,3 +216,165 @@ waypoint decode (docs/004 §3.1 "positions inside not", G-517) [verified gap].
 - Q-065-1: lot type values for base camp, tomb and travel-only lots in `0xD063545B`.
 - Q-065-2: default policy for destination lots (Rodney).
 - Q-065-3: does CAW's routing rebuild already connect walkable terrain across a seam band without a road (G-517)?
+- V-065-4: on `build/carry` and `build/carry-w` the grid stitcher writes the old 2 x 2 output byte for byte
+  (`stitch-grid-test.ts --regress`, §6.4).
+- Q-065-4: re-keying a repeated world: new lot, object and instance ids, and every reference to an object id inside
+  object lists. Until that is known, a world in two slots is refused.
+- Q-065-5: unequal world sizes: a grid of unequal slots, or a smaller world inside a slot padded with sea. Refused
+  today.
+
+## 6. Build status: grid stitcher (2026-12-02)
+
+Built offline on branch `feature/stitch-grid-1202` (off `feature/pixels-1202`). No CAW run, no game run, no download.
+Code: `tools/world-stitch.ts` (grid, layout, carry), `tools/stitch-grid.ts` (new: grid helpers, size bound, layout
+search), `tools/seam-roads.ts` (`grid.json`, per-world R1, sea-slot seams), `tools/stitch-grid-test.ts` (new:
+invariant loop). This covers part of GS-1 (N worlds on a grid, layout file, output size rule); free placement,
+unequal sizes and `world-build.ts` reading a layout are not built.
+
+### 6.1 What changed
+
+- **Grid.** `--grid CxR` takes any cols x rows. `--layout` lists one world index per slot, row by row; `-` is a sea
+  slot. Any number of worlds works, fewer or more than the slots: the search leaves worlds out when there are more
+  worlds than slots, and the report lists them as "not placed". Default grid: 2 x 2 for four worlds, else the smallest
+  square that holds them. Seams, seam blend, steepest step, coast gate, census, paint, roads, cell keys, bounds and
+  lots loop over the grid's slots [verified, code and §6.4].
+- **Square output.** A non-square grid is padded to a square of its larger side with sea slots. EA's routing encoder
+  takes a chunk's z from c div h, so a non-square world gets wrong references (`tools/seam-band.ts`, s3 docs/99 §1.2)
+  [verified earlier, cited]. A 3 x 2 grid of 2048 m slots stitches 6144 x 6144 m.
+- **Sea slots** are flat at the deepest sea floor of the set after the sea lift, and at least 10 m under the stitched
+  sea: deeper than the 2 m a seam-roads causeway may fill [design].
+- **Sizes are read at use.** The slot size is the worlds' own size. Unequal sizes are refused ("world sizes differ",
+  Q-065-5).
+- **Repeats are refused.** The same world in two slots would repeat its lot, object and instance ids, and object ids
+  inside object lists cannot be re-keyed safely without knowing every reference to them (Q-065-4). `stitch` and
+  `carry` refuse; `layout --repeat N` allows repeats for planning only and prints that stitch refuses them.
+- **Rotation and mirror** are not built (GS-3) and so not searched.
+- **Engine bound** from the ini the stitcher is given (`--ini`, default `native/atlas/atlas.ini`):
+  - vanilla 4096 m: 14-bit routing chunk field (128 x 128 chunks of 32 m) and 16-bit paint tile index (256 x 256
+    tiles of 16 m) (docs/008, docs/010);
+  - 8192 m with `[World8192] Routing=1`, `PaintIndex=1` and an 8192 m physics root (`PhysicsRoot=1`, or
+    `[WorldSize] PhysicsRootM` of 8192 or more): built, never run in the game (docs/026);
+  - nothing loads past 8192 m.
+
+  The shipped ini has every switch 0, so the default bound is 4096 m. `layout` prints the bound line and what a set
+  needs to fit; `stitch` writes nothing past the bound.
+- **CAW job chain.**
+  1. `layout --write <file>` writes `{grid, layout, worlds, seed, weights, score, bound}`.
+  2. `stitch --layout-file <file>` reads it; the worlds must be passed in the same order.
+  3. carry writes `grid.json`: cols, rows, slot and side size, and each slot's world and road / sidewalk piece ranges.
+  4. `seam-roads plan` reads `grid.json`: it plans every inner seam, R1 leaves out a piece past its own world's edge,
+     a seam with a sea slot gets nothing, it reads `stitched-<side>.png`, and the template's info step expects the
+     stitched side. A carry without `grid.json` is a 2 x 2 grid, as before. It writes the CAW job.
+
+  `world-build.ts` still names the WN2 sources and layout (rest of GS-1).
+- **seam-roads distances.** These values were set for 2048 m worlds: end search 600 / 1000 m, along-seam slack
+  200 m, land band and walk corridor 150 m. On smaller slots they are capped at the slot (the slack at a quarter
+  slot). At 2048 m nothing changes [verified: on `build/carry` and `build/carry-w` the carved PNG and the CAW ops are
+  the same as before]. The capped values are [inferred], and only synthetic worlds use them.
+
+### 6.2 Grid support (2048 m source worlds unless named)
+
+| Grid | Side | Status |
+|---|---|---|
+| 2 x 2 | 4096 m | works. Byte for byte the old output on `build/carry` and `build/carry-w`: PNG, `lots.csv` (491 rows, 489 kept), report, 33,749 carry files. Three worlds and a sea slot: stitch, carry and seam-roads ran |
+| 4 x 4 | 8192 m | computed and searched. Exceeds the vanilla bound, so stitch refuses. Inside the bound with the World8192 switches (never run in the game). Needs 16 distinct 2048 m worlds (6 here) |
+| 6 x 6 | 12,288 m | computed and searched. Exceeds 8192 m, so nothing loads. Needs worlds of 512 m or less (vanilla) or 1024 m or less (World8192) |
+| 8 x 8 | 16,384 m | as 6 x 6: 512 m worlds (vanilla, 4096 m) or 1024 m worlds (World8192, 8192 m) |
+| N x M | max(N, M) x 2048 m | works, padded to a square with sea slots. 1 x 2 or 2 x 1 fits (4096 m). 3 x 2 (6144 m) fits only with World8192: stitch and carry ran on the six local worlds with a World8192 ini. Paint (version 4 wide index, 384 x 384 tiles), roads, cells and bounds carried. Lots BLOCKED by `world-objects.ts` ("a child record holds tree instances") in New Orleans or Simburbia [inferred which]: an object-list limit, not a grid one |
+| any, synthetic 64-256 m worlds | up to 8 x 8 | the invariant loop passes (§6.4) |
+
+### 6.3 Layout search
+
+`node tools/world-stitch.ts layout [--grid CxR] [--prefer-water] [--repeat N] [--seed S] [--top K] [--write <file>] <world>...`
+
+- **Bag.** Each world `repeat` times, padded with sea slots to the slot count.
+- **Exhaustive** when the bag holds 8 items or fewer (8! = 40,320).
+- **Annealing** otherwise, seeded (mulberry32): 12 restarts x 400 x bag-length moves. A move swaps a slot with any bag
+  item, so worlds can drop out. The start temperature is the mean |delta| of 32 random moves; it cools to 1/1000.
+- **Deterministic per seed:** the same seed gives the same top K [verified, §6.4].
+- **Score terms,** printed per layout:
+  - mismatch: mean |edge height difference| over the seams that touch a world, in metres;
+  - land seams: x 1000 with `--prefer-water`, else 0;
+  - water seams;
+  - edge pieces on a neighbour: x 1 per piece;
+  - total.
+
+  The stitch report ranks by mismatch alone.
+- **Run times** (CPUs 0-1):
+
+  | Case | Search | Candidates |
+  |---|---|---|
+  | 2 x 2, exhaustive | 1 ms | 24 |
+  | 4 x 4, six worlds | 45 ms | |
+  | 8 x 8, six worlds | 83 ms | 54,664 |
+  | 8 x 8, `--repeat 11` (66 items, every slot filled) | 557 ms (1.5 s wall with loading) | 264,510 |
+
+  The synthetic 8 x 8 pipeline case (65 worlds, search, stitch twice, plan) takes about 5 s.
+
+On the six local worlds no two worlds have land on facing edges: every top layout has 0 land seams.
+
+### 6.4 Test loop
+
+Commands:
+
+- `node tools/stitch-grid-test.ts --count N --seed S`: synthetic cases;
+- `--mutants`: every mutation must make an invariant fail;
+- `--regress <carry dir> [--worlds <dir>]`: the 2 x 2 output again from the worlds named in the carry's report,
+  compared file by file.
+
+**Synthetic cases.**
+
+- Worlds: island, land and coast worlds of 64-256 m, sea 2-20 m. Lots have unique random 64-bit ids. Roads are
+  dead-end roads, plus pieces past an edge.
+- Grids: 1x1, 1x2, 1x3, 1x5, 3x1, 2x2, 2x3, 3x2, 3x3, 4x4, 2x5, 5x3, 6x6, 8x8 and 4x7.
+- World count: from one less than the slot count to two more.
+- Pipeline: search twice, stitch twice, road merge with slot offsets, seam-roads plan.
+
+**Invariants:**
+
+- slots never overlap and cover the square;
+- every lot is inside the bounds and in exactly one slot, its own world's;
+- seam pairs are symmetric and complete, and seam-roads plans the same seams;
+- at most two road connectors and two walk corridors per seam;
+- no road or corridor on a water seam, and no connector crossing one over water;
+- lot ids are unique, and a repeated world is refused;
+- search, heightmap and census are deterministic;
+- the census lists every placed world's lots once;
+- the size bound.
+
+The synthetic loop does not run carry, because synthetic worlds have no resources. Carry is covered by the regression
+and the real runs in §6.2.
+
+**Results** (2026-12-02):
+
+- `--count 200 --seed 1`: PASS 2387 of 2387 checks in 200 cases (115 s);
+- `--mutants`: 8 of 8 caught;
+- `--regress ../build/carry` and `--regress ../build/carry-w`: 6 of 6 each.
+
+**Found by the loop and fixed:**
+
+- Seams next to a sea slot got road connectors through the 1 m deep fill. Sea slots now sit at least 10 m under the
+  sea, and seam-roads skips a seam with a sea slot.
+- seam-roads search distances were larger than small slots.
+
+### 6.5 Real worlds a bigger set needs
+
+Local worlds: six of 2048 m (Aspen Islands, Niua Simoa, New Orleans, Obsidian Falls, Simburbia, Triada) and Hammond
+Island at 512 m.
+
+- **4 x 4:** 10 more distinct 2048 m worlds and the World8192 path; or 16 worlds of 1024 m (none here) for the vanilla
+  4096 m.
+- **6 x 6:** 36 worlds of 1024 m or less (World8192, 6144 m), or of 512 m or less (vanilla).
+- **8 x 8:** 64 worlds of 1024 m (World8192) or of 512 m (vanilla). Hammond Island is the only 512 m world here.
+
+Unequal sizes are refused today (Q-065-5), so a mix of sizes does not help yet.
+
+### 6.6 Limits
+
+- Q-065-4 (repeats) and Q-065-5 (unequal sizes) block repeated or mixed-size sets.
+- GS-3 is not built: no rotation or mirror.
+- The 4 x 4 of 2048 m and every set over 4096 m rely on the World8192 switches, which have never run in the game.
+- How CAW treats a large flat sea slot is not run.
+- seam-roads distances on slots under 2048 m are [inferred].
+- The region self-checks in `world-stitch.ts --self-check` fail on this machine: the sibling `sims-3-modernization`
+  checkout is missing (`tools/world-gen.ts`). This predates this build; the stitch self-check passes.
