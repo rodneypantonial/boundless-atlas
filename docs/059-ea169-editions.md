@@ -70,7 +70,7 @@ A gate that passes logs `atlas: <feature> on EA 1.69: sites a/b, shapes c/d matc
 `atlas: <feature> stands down on EA 1.69: <site|shape> 0x... <reason>`, and the feature stands down.
 
 `rundll32 atlas.asi,AtlasSelfCheckEa169 [path]` runs every gate against the decrypted image
-`game-copy/ea/TS3-1.69.47.exe` [verified]. Result: **24/24 gates pass, inferred sites covered 9/9**.
+`game-copy/ea/TS3-1.69.47.exe` [verified]. Result: **24/24 gates pass, inferred sites covered 9/9** (2026-12-03: 0/0, the 9 rows are verified now, docs/034 §8).
 
 | Gate | Feature line | Sites | Shapes |
 |---|---|---|---|

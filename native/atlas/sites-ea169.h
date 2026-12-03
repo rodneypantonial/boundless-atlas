@@ -1,4 +1,4 @@
-// Generated 2026-11-27 from native/atlas/sites-ea169.json by tools/ea169-sites.ts (docs/034 §6, docs/059): Atlas TS3W.exe
+// Generated 2026-11-27; 2026-12-03 docs/034 §8: the 9 inferred rows verified (whole-function masked compare) from native/atlas/sites-ea169.json by tools/ea169-sites.ts (docs/034 §6, docs/059): Atlas TS3W.exe
 // sites, Steam 1.67 -> EA app 1.69.47. Addresses only, no EA bytes. how: 0 unmatched (feature must stand down),
 // 1 verified (unique masked byte match + caller / call-target / vtable check agree), 2 verified by xref only (bytes not
 // unique; unique callers or vtable slots name it), 4 inferred (unique byte match, no xref check, or one caller only).
@@ -54,7 +54,7 @@ static const AtlasSitePair kAtlasEa169[] = {
     {0x0065C47C, 0x0065D53C, 1, 0x0004},  // w8192: R4
     {0x0065C786, 0x0065D846, 1, 0x0004},  // w8192: R5
     {0x0065CA9B, 0x0065DB5B, 1, 0x0004},  // w8192: R6
-    {0x006643FA, 0x0066548A, 4, 0x0002},  // rebase: UH-2 footprint hash key u64 +0
+    {0x006643FA, 0x0066548A, 1, 0x0002},  // rebase: UH-2 footprint hash key u64 +0
     {0x0066465E, 0x006656EE, 1, 0x0002},  // rebase: UH-1 tree vtable 0xFED994
     {0x0066CE10, 0x0066E270, 1, 0x0002},  // rebase: kSomPP
     {0x0066CE40, 0x0066E2A0, 1, 0x0002},  // rebase: colour index, u32 per chunk
@@ -84,7 +84,7 @@ static const AtlasSitePair kAtlasEa169[] = {
     {0x006823FF, 0x0068384F, 1, 0x0002},  // rebase: realm add stores the index +0x38
     {0x00682780, 0x00683BC0, 1, 0x0002},  // rebase: SetUserData 0x682780 writes +0x40 / +0x44
     {0x00682909, 0x00683D59, 1, 0x0002},  // rebase: shape base ctor zeroes +0x40 / +0x44
-    {0x00682986, 0x00683DB6, 4, 0x0002},  // rebase: shape copy ctor copies +0x40 / +0x44
+    {0x00682986, 0x00683DB6, 1, 0x0002},  // rebase: shape copy ctor copies +0x40 / +0x44
     {0x00686A90, 0x006880A0, 1, 0x0042},  // physics+rebase: physics world global
     {0x00686ED0, 0x006884D0, 2, 0x0002},  // rebase: physics add
     {0x00686EDA, 0x006884DA, 1, 0x0002},  // rebase: physics add compares the current thread
@@ -140,7 +140,7 @@ static const AtlasSitePair kAtlasEa169[] = {
     {0x007D994E, 0x007D98CE, 1, 0x0002},  // rebase: dispatch: job fn 0x7D9840
     {0x007D99D0, 0x007D9950, 1, 0x0002},  // rebase: main thread id
     {0x007D99F0, 0x007D9970, 1, 0x0042},  // physics+rebase: sim thread id
-    {0x00807AA0, 0x00806D50, 4, 0x0002},  // rebase: rebase-uh.inl:886
+    {0x00807AA0, 0x00806D50, 1, 0x0002},  // rebase: rebase-uh.inl:886
     {0x0080E130, 0x0080D3E0, 1, 0x0002},  // rebase: footprint vt+0x6C 0x80E130 (lot count down)
     {0x0080EED0, 0x0080E1E0, 1, 0x0002},  // rebase: rebase-uh.inl:884
     {0x0080EEE3, 0x0080E1F3, 1, 0x0002},  // rebase: UH-8 footprint base vtable 0x1020AE8 in the base ctor
@@ -167,13 +167,13 @@ static const AtlasSitePair kAtlasEa169[] = {
     {0x0083CEF3, 0x0083BB63, 1, 0x0002},  // rebase: locomotion agent list head +0x40
     {0x0083CF2C, 0x0083BB9C, 1, 0x0002},  // rebase: locomotion agent link +0x40
     {0x00854BB8, 0x00853858, 1, 0x0002},  // rebase: stairs body vtable 0x1027390
-    {0x00857236, 0x00855EF6, 4, 0x0002},  // rebase: rail body vtable 0x1027690
+    {0x00857236, 0x00855EF6, 1, 0x0002},  // rebase: rail body vtable 0x1027690
     {0x0085761C, 0x008562DC, 1, 0x0002},  // rebase: rail body point +0x100
     {0x008CEAAF, 0x008CF70F, 1, 0x0002},  // rebase: Distribute stop message id +0x124
     {0x008CEABC, 0x008CF71C, 1, 0x0002},  // rebase: Distribute stop: call 0x44C470, test eax
     {0x008FD2F8, 0x008FDDF8, 1, 0x0002},  // rebase: UH-6 Particles interface vtable at +8
     {0x008FE234, 0x008FED34, 1, 0x0002},  // rebase: UH-6 Particles live list sentinel +0x1C
-    {0x00907AD9, 0x00908569, 4, 0x0002},  // rebase: UH-6 Ribbon interface vtable at +4
+    {0x00907AD9, 0x00908569, 1, 0x0002},  // rebase: UH-6 Ribbon interface vtable at +4
     {0x009086B1, 0x009092E1, 1, 0x0002},  // rebase: UH-6 Ribbon points +0x13C
     {0x00911800, 0x009120E0, 1, 0x0004},  // w8192: kCawReadRva
     {0x009173CF, 0x00917BFF, 1, 0x0002},  // rebase: UH-6 world hash buckets mgr+0x368
@@ -203,7 +203,7 @@ static const AtlasSitePair kAtlasEa169[] = {
     {0x0096B489, 0x0096BA19, 1, 0x0002},  // rebase: camera main +0x94
     {0x0096B4A2, 0x0096BA32, 1, 0x0002},  // rebase: camera +0x98
     {0x0096B551, 0x0096BAE1, 1, 0x0002},  // rebase: camera edit +0xB0
-    {0x00971629, 0x00971C69, 4, 0x0002},  // rebase: camera target +0x770
+    {0x00971629, 0x00971C69, 1, 0x0002},  // rebase: camera target +0x770
     {0x00973B62, 0x009741E2, 1, 0x0002},  // rebase: camera controller vtable
     {0x00AA8300, 0x00AA6DC0, 1, 0x0008},  // stream-height: kGetter
     {0x00AA83BC, 0x00AA6E7C, 1, 0x0008},  // stream-height: heightpager.cpp:71
@@ -221,8 +221,8 @@ static const AtlasSitePair kAtlasEa169[] = {
     {0x00AB8CF0, 0x00AB7960, 1, 0x0002},  // rebase: aLotMoved
     {0x00AB8D02, 0x00AB7972, 1, 0x0002},  // rebase: lot matrix +0x1B0
     {0x00ABCDEF, 0x00ABBBBF, 1, 0x0020},  // born: born.inl:543
-    {0x00ABD3DA, 0x00ABC1AA, 4, 0x0002},  // rebase: remote call result byte +8
-    {0x00ABE43C, 0x00ABD37C, 4, 0x0002},  // rebase: lot corners +0x134
+    {0x00ABD3DA, 0x00ABC1AA, 1, 0x0002},  // rebase: remote call result byte +8
+    {0x00ABE43C, 0x00ABD37C, 1, 0x0002},  // rebase: lot corners +0x134
     {0x00AC1130, 0x00AC07B0, 1, 0x0001},  // p1: aLotToScene
     {0x00AC3680, 0x00AC2DD0, 1, 0x0200},  // rings: aMarkDirty
     {0x00AC368A, 0x00AC2DDA, 1, 0x0200},  // rings: stub asm immediate (push)
@@ -231,7 +231,7 @@ static const AtlasSitePair kAtlasEa169[] = {
     {0x00AD9F86, 0x00AD9626, 1, 0x0200},  // rings: stub asm immediate (push)
     {0x00AEB35A, 0x00AE9D8A, 1, 0x0200},  // rings: show call 0xAEB35A
     {0x00AEB35F, 0x00AE9D8F, 1, 0x0200},  // rings: stub asm immediate (cmp)
-    {0x00B605E0, 0x00B5ED40, 4, 0x0002},  // rebase: pond ctor entry
+    {0x00B605E0, 0x00B5ED40, 1, 0x0002},  // rebase: pond ctor entry
     {0x00B60A11, 0x00B5F171, 1, 0x0800},  // rebase-sea: rebase-sea-check.inl:70
     {0x00B60B33, 0x00B5F293, 1, 0x0800},  // rebase-sea: rebase-sea-check.inl:70
     {0x00B61E50, 0x00B605B0, 1, 0x0802},  // rebase-sea+rebase: rebase-sea-check.inl:49

@@ -1,4 +1,4 @@
-# 034. EA app 1.69 site map for every Atlas native site (2026-11-26, redone 2026-11-27 on the decrypted EA image)
+# 034. EA app 1.69 site map for every Atlas native site (2026-11-26, redone 2026-11-27 on the decrypted EA image, last 9 rows verified 2026-12-03)
 
 Static, tables only. **No game run, no build, no code wired.** Atlas runs on Steam 1.67 only today: every feature SKIPs
 on any other link stamp (`kHostStamp 0x52DEC247` / `kHostSize 0xE5A000`, checked per file in world8192, pagedlots,
@@ -22,9 +22,9 @@ the end of ts3native's PortalFlagRefs window).
 
 | Status | how | Rows |
 |---|---|---|
-| verified: unique masked byte match + caller / call-target / containing-function / vtable check agree | 1 | 399 |
+| verified: unique masked byte match + caller / call-target / containing-function / vtable check agree | 1 | 408 (399 + the 9 of §8) |
 | verified by xref only: bytes not unique (folded copies, tiny stubs, vtable slots) but unique callers, vtable slot patterns or the sole code reference name the address | 2 | 29 |
-| inferred: unique byte match without an xref check, or one caller only | 4 | 9 |
+| inferred: unique byte match without an xref check, or one caller only | 4 | 0 (9 until 2026-12-03, §8) |
 | unmatched | 0 | 0 |
 
 Independent check: 52 rows are also in sims-3-modernization `native/ts3native/ts3addr-ea169.h` (its own `port-run.ts`
@@ -145,14 +145,13 @@ and every Steam constant in the sources has a row); step 4 about 1-2 h; then one
 ## 4. Claims
 
 - V-034-1 [verified]: the sims-3-modernization EA image is the decrypted 1.69.47 code (stamp, size, entropy, two anchors).
-- V-034-2 [verified]: 428 of 437 Atlas sites map to EA 1.69.47 with a unique byte match plus an agreeing xref, or with
+- V-034-2 [verified]: 428 of 437 Atlas sites (437 of 437 with §8) map to EA 1.69.47 with a unique byte match plus an agreeing xref, or with
   two or more independent xrefs; 52 of them also agree with ts3native's independent map.
-- I-034-1 [inferred]: the 9 `how 4` rows (§2) are right; each has a Steam shape check, so a wrong one only SKIPs rebase.
+- V-034-3 [verified, 2026-12-03, §8] (was I-034-1): the 9 `how 4` rows (§2) are right.
 - I-034-2 [inferred]: the per-edition shape rule of §3.4 catches every operand difference (only 49 shapes compared).
 
 ## 5. Open questions
 
-- The 9 inferred rows: a caller or vtable check by hand (Ghidra on the EA image), or the first EA shape-check log.
 - CAW next to an EA app install: same CAW build? (assumed; CAW B7 RVAs are in CAW's own `Sims3Common.dll` and need no
   edition table.)
 - `ATLAS_EA169_SIZE 0xEB7000` builds: same code as `0xEB5000` (ts3native accepts both) [inferred].
@@ -209,7 +208,7 @@ how}` sorted by Steam address, 0 = unmatched). "ts3native agrees" = same pair in
 | w8192 | R4 | `0x65C47C` | `0x65D53C` | verified (1) | exact unique, win 24; function 0x0065BC20 callers 2 agree |
 | w8192 | R5 | `0x65C786` | `0x65D846` | verified (1) | exact unique, win 24; calls in window 1/1 agree |
 | w8192 | R6 | `0x65CA9B` | `0x65DB5B` | verified (1) | exact unique, win 24; calls in window 1/1 agree |
-| rebase | UH-2 footprint hash key u64 +0 | `0x6643FA` | `0x66548A` | inferred (4) | exact unique, win 48; function 0x00664330 callers 0 agree, 6 disagree |
+| rebase | UH-2 footprint hash key u64 +0 | `0x6643FA` | `0x66548A` | verified (1) | whole function identical with operands masked, sigmap unique (§8) |
 | rebase | UH-1 tree vtable 0xFED994 | `0x66465E` | `0x6656EE` | verified (1) | exact unique, win 24; function 0x00664650 callers 1 agree |
 | rebase | kSomPP | `0x66CE10` | `0x66E270` | verified (1) | exact unique, win 24; calls in window 2/3 agree; callers 2/2 agree |
 | rebase | colour index, u32 per chunk | `0x66CE40` | `0x66E2A0` | verified (1) | exact unique, win 24; calls in window 0/1 agree; function 0x0066CE10 callers 2 agree |
@@ -239,7 +238,7 @@ how}` sorted by Steam address, 0 = unmatched). "ts3native agrees" = same pair in
 | rebase | realm add stores the index +0x38 | `0x6823FF` | `0x68384F` | verified (1) | exact unique, win 24; calls in window 1/2 agree |
 | rebase | SetUserData 0x682780 writes +0x40 / +0x44 | `0x682780` | `0x683BC0` | verified (1) | exact unique, win 24; held in vtable slot 0xFEFA48 -> 0x103AF8C (5/6 neighbour slots agree) |
 | rebase | shape base ctor zeroes +0x40 / +0x44 | `0x682909` | `0x683D59` | verified (1) | exact unique, win 24; function 0x00682890 callers 6 agree |
-| rebase | shape copy ctor copies +0x40 / +0x44 | `0x682986` | `0x683DB6` | inferred (4) | exact unique, win 24; function 0x00682930 callers 0 agree |
+| rebase | shape copy ctor copies +0x40 / +0x44 | `0x682986` | `0x683DB6` | verified (1) | whole function identical with operands masked, sigmap unique (§8) |
 | physics+rebase | physics world global | `0x686A90` | `0x6880A0` | verified (1) | masked unique, win 24; calls in window 2/3 agree; callers 6/6 agree; ts3native agrees |
 | rebase | physics add | `0x686ED0` | `0x6884D0` | verified (2) | near by bytes; via 6 unique caller(s) whose call target is here, bytes equal |
 | rebase | physics add compares the current thread | `0x686EDA` | `0x6884DA` | verified (1) | exact unique, win 24; calls in window 3/4 agree |
@@ -294,7 +293,7 @@ how}` sorted by Steam address, 0 = unmatched). "ts3native agrees" = same pair in
 | rebase | dispatch: job fn 0x7D9840 | `0x7D994E` | `0x7D98CE` | verified (1) | masked unique, win 24; calls in window 4/5 agree |
 | rebase | main thread id | `0x7D99D0` | `0x7D9950` | verified (1) | exact unique, win 24; calls in window 1/1 agree; callers 6/6 agree |
 | physics+rebase | sim thread id | `0x7D99F0` | `0x7D9970` | verified (1) | masked unique, win 96; callers 6/6 agree |
-| rebase | rebase-uh.inl:886 | `0x807AA0` | `0x806D50` | inferred (4) | ambiguous by bytes; via 1 unique caller(s) whose call target is here, bytes equal |
+| rebase | rebase-uh.inl:886 | `0x807AA0` | `0x806D50` | verified (1) | whole function identical with operands masked, sigmap unique (§8) |
 | rebase | footprint vt+0x6C 0x80E130 (lot count down) | `0x80E130` | `0x80D3E0` | verified (1) | exact unique, win 24; EA vtable slot 0x1036BC4 holds it |
 | rebase | rebase-uh.inl:884 | `0x80EED0` | `0x80E1E0` | verified (1) | masked unique, win 24; calls in window 2/2 agree; callers 5/5 agree |
 | rebase | UH-8 footprint base vtable 0x1020AE8 in the base ctor | `0x80EEE3` | `0x80E1F3` | verified (1) | masked unique, win 24; calls in window 2/2 agree |
@@ -321,13 +320,13 @@ how}` sorted by Steam address, 0 = unmatched). "ts3native agrees" = same pair in
 | rebase | locomotion agent list head +0x40 | `0x83CEF3` | `0x83BB63` | verified (1) | exact unique, win 24; function 0x0083CED0 callers 1 agree |
 | rebase | locomotion agent link +0x40 | `0x83CF2C` | `0x83BB9C` | verified (1) | exact unique, win 24; calls in window 1/2 agree |
 | rebase | stairs body vtable 0x1027390 | `0x854BB8` | `0x853858` | verified (1) | masked unique, win 48; calls in window 2/3 agree |
-| rebase | rail body vtable 0x1027690 | `0x857236` | `0x855EF6` | inferred (4) | near: 4 candidates, neighbour delta picks one |
+| rebase | rail body vtable 0x1027690 | `0x857236` | `0x855EF6` | verified (1) | whole function identical with operands masked, sigmap unique (§8) |
 | rebase | rail body point +0x100 | `0x85761C` | `0x8562DC` | verified (1) | exact unique, win 24; calls in window 1/1 agree |
 | rebase | Distribute stop message id +0x124 | `0x8CEAAF` | `0x8CF70F` | verified (1) | masked unique, win 24; calls in window 1/1 agree |
 | rebase | Distribute stop: call 0x44C470, test eax | `0x8CEABC` | `0x8CF71C` | verified (1) | masked unique, win 24; calls in window 1/1 agree |
 | rebase | UH-6 Particles interface vtable at +8 | `0x8FD2F8` | `0x8FDDF8` | verified (1) | masked unique, win 48; function 0x008FD2C0 callers 1 agree |
 | rebase | UH-6 Particles live list sentinel +0x1C | `0x8FE234` | `0x8FED34` | verified (1) | exact unique, win 24; calls in window 1/1 agree |
-| rebase | UH-6 Ribbon interface vtable at +4 | `0x907AD9` | `0x908569` | inferred (4) | masked unique, win 48; function 0x00907AA0 callers 0 agree |
+| rebase | UH-6 Ribbon interface vtable at +4 | `0x907AD9` | `0x908569` | verified (1) | whole function identical with operands masked, sigmap unique (§8) |
 | rebase | UH-6 Ribbon points +0x13C | `0x9086B1` | `0x9092E1` | verified (1) | exact unique, win 24; calls in window 1/1 agree |
 | w8192 | kCawReadRva | `0x911800` | `0x9120E0` | verified (1) | exact unique, win 24; function 0x00911760 callers 1 agree |
 | rebase | UH-6 world hash buckets mgr+0x368 | `0x9173CF` | `0x917BFF` | verified (1) | masked unique, win 48; calls in window 1/1 agree |
@@ -356,7 +355,7 @@ how}` sorted by Steam address, 0 = unmatched). "ts3native agrees" = same pair in
 | rebase | camera main +0x94 | `0x96B489` | `0x96BA19` | verified (1) | exact unique, win 24; calls in window 1/1 agree |
 | rebase | camera +0x98 | `0x96B4A2` | `0x96BA32` | verified (1) | exact unique, win 24; function 0x0096B440 callers 1 agree |
 | rebase | camera edit +0xB0 | `0x96B551` | `0x96BAE1` | verified (1) | exact unique, win 24; function 0x0096B440 callers 1 agree |
-| rebase | camera target +0x770 | `0x971629` | `0x971C69` | inferred (4) | exact unique, win 24; function 0x00971620 callers 0 agree |
+| rebase | camera target +0x770 | `0x971629` | `0x971C69` | verified (1) | whole function identical with operands masked, sigmap unique (§8) |
 | rebase | camera controller vtable | `0x973B62` | `0x9741E2` | verified (1) | masked unique, win 24; calls in window 5/5 agree |
 | stream-height | kGetter | `0xAA8300` | `0xAA6DC0` | verified (1) | exact unique, win 24; calls in window 2/2 agree; callers 1/1 agree |
 | stream-height | heightpager.cpp:71 | `0xAA83BC` | `0xAA6E7C` | verified (1) | masked unique, win 24; calls in window 4/4 agree |
@@ -374,8 +373,8 @@ how}` sorted by Steam address, 0 = unmatched). "ts3native agrees" = same pair in
 | rebase | aLotMoved | `0xAB8CF0` | `0xAB7960` | verified (1) | exact unique, win 24; calls in window 1/1 agree; callers 2/2 agree |
 | rebase | lot matrix +0x1B0 | `0xAB8D02` | `0xAB7972` | verified (1) | exact unique, win 24; calls in window 2/2 agree |
 | born | born.inl:543 | `0xABCDEF` | `0xABBBBF` | verified (1) | exact unique, win 24; function 0x00ABCB80 callers 6 agree |
-| rebase | remote call result byte +8 | `0xABD3DA` | `0xABC1AA` | inferred (4) | exact unique, win 24; function 0x00ABD3C0 callers 0 agree |
-| rebase | lot corners +0x134 | `0xABE43C` | `0xABD37C` | inferred (4) | exact unique, win 24; function 0x00ABE280 callers 0 agree |
+| rebase | remote call result byte +8 | `0xABD3DA` | `0xABC1AA` | verified (1) | whole function identical with operands masked, sigmap unique (§8) |
+| rebase | lot corners +0x134 | `0xABE43C` | `0xABD37C` | verified (1) | whole function identical with operands masked, sigmap unique (§8) |
 | p1 | aLotToScene | `0xAC1130` | `0xAC07B0` | verified (1) | exact unique, win 24; calls in window 2/2 agree; callers 1/1 agree; ts3native agrees |
 | rings | aMarkDirty | `0xAC3680` | `0xAC2DD0` | verified (1) | exact unique, win 24; calls in window 4/4 agree; callers 1/1 agree |
 | rings | stub asm immediate (push) | `0xAC368A` | `0xAC2DDA` | verified (1) | exact unique, win 24; calls in window 3/3 agree |
@@ -384,7 +383,7 @@ how}` sorted by Steam address, 0 = unmatched). "ts3native agrees" = same pair in
 | rings | stub asm immediate (push) | `0xAD9F86` | `0xAD9626` | verified (1) | masked unique, win 24; calls in window 5/5 agree |
 | rings | show call 0xAEB35A | `0xAEB35A` | `0xAE9D8A` | verified (1) | masked unique, win 24; calls in window 10/10 agree |
 | rings | stub asm immediate (cmp) | `0xAEB35F` | `0xAE9D8F` | verified (1) | masked unique, win 24; calls in window 10/10 agree |
-| rebase | pond ctor entry | `0xB605E0` | `0xB5ED40` | inferred (4) | near by bytes; via 1 unique caller(s) whose call target is here, bytes equal |
+| rebase | pond ctor entry | `0xB605E0` | `0xB5ED40` | verified (1) | whole function identical with operands masked, sigmap unique (§8) |
 | rebase-sea | rebase-sea-check.inl:70 | `0xB60A11` | `0xB5F171` | verified (1) | exact unique, win 24; function 0x00B60970 callers 6 agree |
 | rebase-sea | rebase-sea-check.inl:70 | `0xB60B33` | `0xB5F293` | verified (1) | masked unique, win 24; calls in window 1/1 agree |
 | rebase-sea+rebase | rebase-sea-check.inl:49 | `0xB61E50` | `0xB605B0` | verified (1) | exact unique, win 24; calls in window 3/3 agree; callers 4/4 agree |
@@ -603,3 +602,39 @@ how}` sorted by Steam address, 0 = unmatched). "ts3native agrees" = same pair in
 | rebase | kCamSvcPP | `0x11E9400` | `0x12434A0` | verified (1) | data ref from 3 matched code window(s) |
 | houseboat+longroute+oop+p1+rebase+rings+w8192 | kHbWmPtr | `0x11ECBC4` | `0x1246C54` | verified (1) | data ref from 3 matched code window(s); ts3native agrees |
 | core+p1 | kLogHostStamp | `0x11EE514` | `0x12485A4` | verified (1) | data ref from 3 matched code window(s); ts3native agrees |
+
+## 8. The last 9 rows (2026-12-03, EA laptop, branch `ea169-sites-1203` = main 7cda5b3 + the port)
+
+Static, no game run. The port merged onto current main: `node tools/ea169-port-check.ts --base main` PASS (44 files, 0 lost,
+0 new address literals), so the 437 sites plus 8 operand rows plus the layer vtable (446) still cover every Atlas game address.
+
+Each of the 9 `how 4` rows was proven by the method of sims-3-modernization docs/678 §10 [verified]:
+
+1. `tools/sigmap.ts gen` (sims-3-modernization) on the Steam exe with the 9 sites: 9 unique signatures; `sigmap.ts match`
+   against the EA memory image `probe-out/ts3-ea169.bin`: 9 unique, each at the EA address of the table.
+2. The containing function (bounded by the `CC` padding before and after it) disassembled with dumpbin in both images; every
+   6-8 digit hex operand outside the function masked, in-function branch targets compared as offsets: identical in all 9, the
+   site at the same offset, same length and instruction count.
+3. Direct `E8` / `E9` callers of the function start counted in both `.text` sections: equal counts.
+
+| Steam site | EA site | Function Steam -> EA | Bytes / instructions | Site offset | Callers |
+|---|---|---|---|---|---|
+| `0x6643FA` UH-2 key | `0x66548A` | `0x664370` -> `0x665400` | 261 / 106 | +0x8A | 2 / 2 |
+| `0x682986` shape copy ctor | `0x683DB6` | `0x682950` -> `0x683D80` | 89 / 30 | +0x36 | 6 / 6 |
+| `0x807AA0` footprint dtor | `0x806D50` | `0x807AA0` -> `0x806D50` | 82 / 28 | +0 | 4 / 4 |
+| `0x857236` rail body vtable store | `0x855EF6` | `0x857220` -> `0x855EE0` | 66 / 18 | +0x16 | 1 / 1 |
+| `0x907AD9` UH-6 Ribbon vtable | `0x908569` | `0x907AA0` -> `0x908530` | 479 / 80 | +0x39 | 1 / 1 |
+| `0x971629` camera target | `0x971C69` | `0x971620` -> `0x971C60` | 25 / 9 | +0x9 | 0 / 0 (called through a pointer) |
+| `0xABD3DA` remote call result | `0xABC1AA` | `0xABD3C0` -> `0xABC190` | 59 / 26 | +0x1A | 0 / 0 (called through a pointer) |
+| `0xABE43C` lot corners | `0xABD37C` | `0xABE150` -> `0xABD090` | 1170 / 293 | +0x2EC | 2 / 2 |
+| `0xB605E0` pond ctor | `0xB5ED40` | `0xB605E0` -> `0xB5ED40` | 232 / 48 | +0 | 1 / 1 |
+
+The first pass named other containing functions for `0x6643FA` (`0x664330`, whose callers disagreed), `0x682986`
+(`0x682930`) and `0xABE43C` (`0xABE280`); the padding bounds above are the real starts (the callers of those starts agree).
+
+The table now has no `how 4` row; `AtlasSelfCheckSites` tests the inferred-site gate rule with a stand-in row. Build of
+`ea169-sites-1203` with the portable MSVC (`/W4 /WX` clean, page core `0x8185382E`): every rundll32 self-check keeps its
+count (P1 32, w8192 218, config probe 17, houseboat 15, oop D2 11, D6 7, physics 14, ready 14 = main's 12 + its 2 new
+`Registered(100+g)` checks, rings 41, scene box 13, sites 30, rebase 707 twice), and `AtlasSelfCheckEa169` on the decrypted
+image: `24/24 gates pass, inferred sites covered 0/0`, runtime self-checks on EA 8/8, PASS (35 checks). No EA bytes are in
+this repo: the compare ran from scratch scripts, only addresses and counts are written here.

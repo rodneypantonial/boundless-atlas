@@ -57,7 +57,10 @@ DWORD AtlasImageSize() {
   DWORD st, sz; HostHeader(&st, &sz); return sz;
 }
 
+// self-check only: a row stand-in with how 4, since the table has no inferred row since 2026-12-03 (docs/034 §8)
+static AtlasSitePair g_testRow;
 static const AtlasSitePair* Row(DWORD steam) {
+  if (g_testRow.steam && g_testRow.steam == steam) return &g_testRow;
   int lo = 0, hi = kAtlasEa169Count - 1;
   while (lo <= hi) {
     const int mid = (lo + hi) / 2;
@@ -265,13 +268,15 @@ extern "C" void CALLBACK AtlasSelfCheckSites(HWND, HINSTANCE, LPSTR, int) {
     Chk(!AtlasGateEnd(&g) && strstr(g.first, "0x0076B37F") && strstr(g.first, "differs"), "gate: one differing shape stands the feature down and names it");
     AtlasGateBegin(&g, "test", 0); AtlasGateSite(&g, 0x00401234, "nowhere");
     Chk(!AtlasGateEnd(&g) && strstr(g.first, "no EA 1.69 address"), "gate: a site without an EA row stands down");
-    const DWORD inf = 0x00ABD3DA;  // how 4: remote call result byte
+    const DWORD inf = 0x00ABD3DA;  // remote call result byte, made how 4 here (verified in the table)
+    g_testRow = *Row(inf); g_testRow.how = 4;
     Chk(Row(inf) && Row(inf)->how == 4, "test row is inferred");
     AtlasGateBegin(&g, "test", 0); AtlasGateSite(&g, inf, "inferred");
     Chk(!AtlasGateEnd(&g) && strstr(g.first, "inferred"), "gate: an inferred site without a passing shape stands down");
     const BYTE iw[4] = { 0xC6, 0x46, 0x08, 0x01 }; memcpy(img + (EaOf(inf) - kImgBase), iw, 4);
     AtlasGateBegin(&g, "test", 0); AtlasGateShape(&g, inf, 0, iw, 4, "result byte"); AtlasGateSite(&g, inf, "inferred");
     Chk(AtlasGateEnd(&g), "gate: an inferred site inside a passing shape passes");
+    g_testRow = AtlasSitePair();
     AtlasGateBegin(&g, "test", kAtlasTagRebase);
     Chk(AtlasGateEnd(&g) && g.sites == g.sitesOk && g.sites > 200, "gate: every rebase-tagged site resolves on EA");
     g_offImg = NULL; g_offSize = 0; g_nCov = 0;
