@@ -852,7 +852,10 @@ static int __cdecl IcLot(DWORD lo, DWORD hi, int x, int z, int exempt) {
 static int __cdecl IcCommit(int why) {
   if (why < 0 || why >= (int)(sizeof kLiftWhy / sizeof kLiftWhy[0])) why = 1;
   if (why == 0 && g_pxLive && !PxHoldAsk(&g_hold, kPxWorkDemote)) why = 2;  // PX-4: in the hold the pager lifts as in map view, no new veto
-  if (g_pxLive) __try { PxCommit(why); } __except (Fault("pixels", "commit", GetExceptionInformation())) { g_pxLive = false; Log("atlas:pixels FAULT pixels off for the session"); }
+  if (g_pxLive) __try { PxCommit(why); } __except (Fault("pixels", "commit", GetExceptionInformation())) {
+    g_pxLive = false; g_fill.on = 0; g_wantS = g_fogStart; g_wantE = g_fogEnd;  // a fault mid-fill must not leave the fog at the fill's near pair for the session
+    Log("atlas:pixels FAULT pixels off for the session (fog back at the docs/029 pair)");
+  }
   if (!g_impLive) return 0;
   __try { Commit(why); } __except (Fault("imp", "commit", GetExceptionInformation())) { g_impLive = false; g_impFaulted = true; Log("atlas:imp FAULT pager off for the session"); }
   return (int)g_d0.n;
