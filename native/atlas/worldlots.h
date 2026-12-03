@@ -9,8 +9,11 @@
 #include <windows.h>
 #include <string.h>
 #include "atlas_mem.h"
+#include "atlas_sites.h"
 
-static const DWORD kAtlasLotVtable = 0x01065268, kAtlasLayerVtable = 0x010641B0;
+// per edition (sites-ea169.h); inside a self-check scope these read the Steam values its fakes carry
+#define kAtlasLotVtable ATLAS_A(0x01065268)
+#define kAtlasLayerVtable ATLAS_A(0x010641B0)
 static const int kAtlasMaxLots = 4096;
 
 #define AWL_RD(a) (*(volatile DWORD*)(DWORD_PTR)(a))

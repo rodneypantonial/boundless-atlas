@@ -18,12 +18,13 @@
 #include <math.h>
 #include "atlas_mem.h"
 #include "atlas_icall.h"
+#include "atlas_sites.h"
 
 #define HB_VERSION 2
 
-static const DWORD kHbHostStamp = 0x52DEC247, kHbHostSize = 0x00E5A000;  // TS3W.exe Steam 1.67 (as freeze.cpp)
-static const DWORD kHbWmPtr = 0x011ECBC4;                                  // WorldManager pointer (docs/022 §8.2)
-static const DWORD kHbRootAddr = 0x00FEFBCC, kHbRootReader = 0x00682337;   // physics root, its one reader (atlas.cpp)
+#define kHbWmPtr ATLAS_A(0x011ECBC4)                                  // WorldManager pointer (docs/022 §8.2)
+#define kHbRootAddr ATLAS_A(0x00FEFBCC)
+#define kHbRootReader ATLAS_A(0x00682337)   // physics root, its one reader (atlas.cpp)
 static const WORD kHbStripOff[4] = { 0xB4, 0xBC, 0xC0, 0xC4 };
 
 static wchar_t g_hbDir[MAX_PATH];
@@ -160,6 +161,13 @@ static float HbStripAt(int i, DWORD wmPtr, DWORD reader, DWORD root) {
 }
 static float __cdecl IcHbStrip(int i) { return HbStripAt(i, kHbWmPtr, kHbRootReader, kHbRootAddr); }
 
+// Gate (atlas_sites.h): the strip read follows the physics root reader to its constant (the operand maps on EA).
+extern "C" bool AtlasGateHouseboat() {
+  AtlasGate g; AtlasGateBegin(&g, "houseboat", kAtlasTagHouseboat);
+  static const BYTE kReaderOp[4] = { 0xCC, 0xFB, 0xFE, 0x00 };  // 0x00FEFBCC
+  AtlasGateShape(&g, 0x00682337, 2, kReaderOp, 4, "physics root reader operand");
+  return AtlasGateEnd(&g);
+}
 static DWORD WINAPI HbBoot(LPVOID) {
   wchar_t ini[MAX_PATH]; _snwprintf(ini, MAX_PATH, L"%satlas.ini", g_hbDir); ini[MAX_PATH - 1] = 0;
   g_hbShown = (int)GetPrivateProfileIntW(L"Houseboat", L"ShownPos", 1, ini);
@@ -170,7 +178,8 @@ static DWORD WINAPI HbBoot(LPVOID) {
   const BYTE* img = (const BYTE*)GetModuleHandleA(NULL);
   const BYTE* nt = img + *(const LONG*)(img + 0x3C);
   DWORD stamp = *(const DWORD*)(nt + 8), size = *(const DWORD*)(nt + 0x50);
-  if (stamp != kHbHostStamp || size != kHbHostSize) { HbLog("atlas:houseboat SKIP not-steam-1.67 (link stamp 0x%08X, image size 0x%08X); script guards keep their defaults", stamp, size); return 0; }
+  if (AtlasEdition() == kAtlasEdEa169 && !AtlasGateHouseboat()) { HbLog("atlas:houseboat SKIP stood down on EA 1.69; script guards keep their defaults"); return 0; }
+  if (!AtlasEdition()) { HbLog("atlas:houseboat SKIP not-steam-1.67 (link stamp 0x%08X, image size 0x%08X); script guards keep their defaults", stamp, size); return 0; }
   static const AtlasIcall kIcs[] = { { "Atlas.HouseboatNative::Switch", (const void*)IcHbSwitch }, { "Atlas.HouseboatNative::Log", (const void*)IcHbLog },
                                      { "Atlas.HouseboatNative::Strip", (const void*)IcHbStrip },
                                      { "Atlas.HouseboatNative::TripLen", (const void*)IcHbTripLen }, { "Atlas.HouseboatNative::TripChar", (const void*)IcHbTripChar },

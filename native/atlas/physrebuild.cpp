@@ -22,6 +22,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include "atlas_mem.h"
+#include "atlas_sites.h"
 #include <stdio.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -39,10 +40,16 @@ static void Log(const char* fmt, ...) {
 #define PD(a) (*(volatile DWORD*)(DWORD_PTR)(a))
 #define PF(a) (*(volatile float*)(DWORD_PTR)(a))
 
-static const DWORD kPhysWorldPP = 0x011CF490, kSimIdP = 0x011D8A8C, kClock = 0x011CDD48, kTreeVt = 0x00FEFB8C;
-static const DWORD aReset = 0x00681A70, aInsert = 0x006818F0, aDispatch = 0x007D98C0, aAddRef = 0x005044C0,
-                   aRelease = 0x00692720, aQuery = 0x007D9810;
-static const DWORD kHostStamp = 0x52DEC247, kHostSize = 0x00E5A000;
+#define kPhysWorldPP ATLAS_A(0x011CF490)
+#define kSimIdP ATLAS_A(0x011D8A8C)
+#define kClock ATLAS_A(0x011CDD48)
+#define kTreeVt ATLAS_A(0x00FEFB8C)
+#define aReset ATLAS_A(0x00681A70)
+#define aInsert ATLAS_A(0x006818F0)
+#define aDispatch ATLAS_A(0x007D98C0)
+#define aAddRef ATLAS_A(0x005044C0)
+#define aRelease ATLAS_A(0x00692720)
+#define aQuery ATLAS_A(0x007D9810)
 
 // every byte read with capstone on the Steam 1.67 copy (2026-11-26); a differing byte = refused
 static const struct { DWORD a; BYTE n; BYTE b[10]; const char* what; } kSites[] = {
@@ -70,6 +77,13 @@ static const struct { DWORD a; BYTE n; BYTE b[10]; const char* what; } kSites[] 
 };
 
 static bool Readable(DWORD addr, SIZE_T n) { return AtlasReadable((DWORD_PTR)addr, n); }  // atlas_mem.h: every region the range spans
+
+// EA 1.69 gate (atlas_sites.h): every site of kSites plus the physics-tagged sites
+extern "C" bool AtlasGatePhysRebuild() {
+  AtlasGate g; AtlasGateBegin(&g, "physics rebuild", kAtlasTagPhysics);
+  for (const auto& s : kSites) AtlasGateShape(&g, s.a, 0, s.b, s.n, s.what);
+  return AtlasGateEnd(&g);
+}
 
 // ---- the core: pure memory work through two calls, so the self-check can run it on fake memory ----
 
@@ -176,11 +190,10 @@ static const char* WorkersBusy() {
 
 // From atlas.cpp PhysicsRoot (sim thread, registry released at the gate). True: the tree now has the new root.
 bool AtlasPhysicsRebuild(float root, float from) {
-  const BYTE* img = (const BYTE*)GetModuleHandleA(NULL);
-  const BYTE* nt = img + *(const LONG*)(img + 0x3C);
-  if (*(const DWORD*)(nt + 8) != kHostStamp || *(const DWORD*)(nt + 0x50) != kHostSize) { Log("REFUSED not TS3W.exe Steam 1.67"); return false; }
+  if (!AtlasEdition()) { Log("REFUSED not TS3W.exe Steam 1.67"); return false; }
+  if (AtlasEdition() == kAtlasEdEa169 && !AtlasGatePhysRebuild()) { Log("REFUSED stood down on EA 1.69"); return false; }
   for (const auto& s : kSites)
-    if (!Readable(s.a, s.n) || memcmp((const void*)(DWORD_PTR)s.a, s.b, s.n)) { Log("REFUSED site 0x%08lX (%s) differs: another mod's detour or another game build", s.a, s.what); return false; }
+    if (!Readable(ATLAS_A(s.a), s.n) || AtlasShapeCmp(s.a, 0, s.b, s.n)) { Log("REFUSED site 0x%08lX (%s) differs: another mod's detour or another game build", s.a, s.what); return false; }
   if (GetCurrentThreadId() != PD(kSimIdP)) { Log("REFUSED not on the sim thread (thread %lu, sim %lu)", GetCurrentThreadId(), PD(kSimIdP)); return false; }
   const DWORD pw = PD(kPhysWorldPP), realm = pw && Readable(pw + 8, 4) ? PD(pw + 8) : 0, tree = realm && Readable(realm + 4, 4) ? PD(realm + 4) : 0;
   if (const char* why = PtShape(realm, tree, from)) { Log("REFUSED %s (physics world 0x%08lX, realm 0x%08lX, tree 0x%08lX)", why, pw, realm, tree); return false; }

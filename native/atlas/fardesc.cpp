@@ -53,7 +53,9 @@
 #define FD_VERSION 2  // 2: the store in the Atlas host (protocol 5), file store as the fallback
 extern const int g_verFd = FD_VERSION;  // atlas.cpp start line
 
-static const DWORD kFdHostStamp = 0x52DEC247, kFdHostSize = 0x00E5A000;  // TS3W.exe Steam 1.67
+// TS3W.exe Steam 1.67 and EA 1.69.47 TS3.exe (no own site: as atlas_sites.h AtlasEdition, inline because the store
+// self-tests compile this file alone)
+static const DWORD kFdHostStamp = 0x52DEC247, kFdHostSize = 0x00E5A000, kFdEaStamp = 0x6707155C, kFdEaSize = 0x00EB5000, kFdEaSize2 = 0x00EB7000;
 static const int kFdMaxRecord = 8 << 20;                                  // FarDescCore.kMaxRecordBytes
 static const int kFdMaxScan = 65536;
 
@@ -810,7 +812,7 @@ static DWORD WINAPI FdBoot(LPVOID) {
   const BYTE* img = (const BYTE*)GetModuleHandleA(NULL);
   const BYTE* nt = img + *(const LONG*)(img + 0x3C);
   DWORD stamp = *(const DWORD*)(nt + 8), size = *(const DWORD*)(nt + 0x50);
-  if (stamp != kFdHostStamp || size != kFdHostSize) { FdLog("atlas:fd SKIP not-steam-1.67 (link stamp 0x%08X, image size 0x%08X)", stamp, size); return 0; }
+  if (!(stamp == kFdHostStamp && size == kFdHostSize) && !(stamp == kFdEaStamp && (size == kFdEaSize || size == kFdEaSize2))) { FdLog("atlas:fd SKIP not-steam-1.67 (link stamp 0x%08X, image size 0x%08X)", stamp, size); return 0; }
   static const AtlasIcall kIcs[] = {
     { "Atlas.FarDescNative::Switch", (const void*)IcFdSwitch }, { "Atlas.FarDescNative::Log", (const void*)IcFdLog },
     { "Atlas.FarDescNative::Put", (const void*)IcFdPut }, { "Atlas.FarDescNative::GetLen", (const void*)IcFdGetLen },

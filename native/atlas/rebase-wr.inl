@@ -51,7 +51,8 @@
 
 static int g_wrOn, g_wrSites;
 static DWORD g_wrPondCallee = 0x00B63340, g_wrInitCallee = 0x00C622D0, g_wrEventCallee = 0x0078F2B0;
-static const DWORD aWrGuid = 0x00742D00, kWrPondVt = 0x0106DDF0;
+#define aWrGuid ATLAS_A(0x00742D00)
+#define kWrPondVt ATLAS_A(0x0106DDF0)
 static LONG g_wrLoads, g_wrRestored, g_wrPlain, g_wrRefused, g_wrFailed, g_wrPondsShifted, g_wrPondsDropped, g_wrRoadsHeld, g_wrRoadsBack, g_wrScans, g_wrScanBad;
 static const int kWrHeldCap = 256;
 struct WrHeld { char kind; BYTE a; DWORD p, idx; WORD list; int x, z; };   // kind 'r' road (p = element, list = RN offset, a = road kind), 'p' pond (p = 0, idx = its world-file index)
@@ -520,11 +521,11 @@ static DWORD __fastcall WrInitThunk(DWORD self, DWORD, DWORD a, DWORD b) {
 static int EaWrSurface(DWORD pd) {
   const DWORD G = pd + 0x480;
   if (!RD(G + 0xA0)) return 0;   // the node grid is not set up (0xB614F0 needs it)
-  ((void(__fastcall*)(DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD))(DWORD_PTR)0x00B61E50)(G, 0, pd + 0x230, 1, 1, 0, 0);
-  ((void(__fastcall*)(DWORD, DWORD))(DWORD_PTR)0x006FAC70)(pd, 0);
+  ((void(__fastcall*)(DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD))(DWORD_PTR)ATLAS_A(0x00B61E50))(G, 0, pd + 0x230, 1, 1, 0, 0);
+  ((void(__fastcall*)(DWORD, DWORD))(DWORD_PTR)ATLAS_A(0x006FAC70))(pd, 0);
   return RD(G) != 0;   // vertex count
 }
-static void EaWrGridDirty(DWORD wm, const int* rect) { ((void(__fastcall*)(DWORD, DWORD, const int*))(DWORD_PTR)0x00C61FE0)(wm, 0, rect); }
+static void EaWrGridDirty(DWORD wm, const int* rect) { ((void(__fastcall*)(DWORD, DWORD, const int*))(DWORD_PTR)ATLAS_A(0x00C61FE0))(wm, 0, rect); }
 static int WrPondSurface(DWORD pd) {
   int ok = 0; __try { ok = g_wrSurface(pd); } __except (EXCEPTION_EXECUTE_HANDLER) { ok = 0; }
   if (ok) g_wrSurfaces++; else g_wrSurfaceBad++;
@@ -536,7 +537,7 @@ static int EaWrGridBuild(DWORD rw) {
   if (!rw) return 0;
   if (g_lockEnter && g_lockEnter(rw + 0x918) <= 0) return 0;
   __try { *(volatile BYTE*)(DWORD_PTR)(rw + 0x983) = 1;
-          ((void(__fastcall*)(DWORD, DWORD))(DWORD_PTR)0x0082A030)(rw, 0);
+          ((void(__fastcall*)(DWORD, DWORD))(DWORD_PTR)ATLAS_A(0x0082A030))(rw, 0);
           *(volatile BYTE*)(DWORD_PTR)(rw + 0x983) = 0; }
   __finally { if (g_lockLeave) g_lockLeave(rw + 0x918); }
   return 1;
@@ -699,26 +700,37 @@ static const char* WrBootNeeds(bool early, int paint) {
   return !early ? "after the first world load" : !g_r7On ? "CellKeys=1 with every R-7 site" : !g_terrainSlide ? "TerrainSlide=1" : !g_stripBuild ? "StripBuild=1"
        : !g_inferred ? "InferredSlots=1 (held roads and road stickers)" : paint == 1 ? "PaintPager=0 (r8-paint-paged: R-8 refuses a paged paint map)" : NULL;
 }
+extern "C" bool AtlasGateRebaseWr() {
+  AtlasGate g; AtlasGateBegin(&g, "rebase window restore", 0);
+  for (const auto& s : kWrSite) AtlasGateShape(&g, s.a, 0, s.b, s.n, s.what);
+  return AtlasGateEnd(&g);
+}
 static void WrBoot(const wchar_t* ini) {
   g_wrOn = (int)GetPrivateProfileIntW(L"Rebase", L"WindowRestore", 0, ini) == 1;
+  if (AtlasEdition() == kAtlasEdEa169) {   // the callees the thunks call on (Steam: the static values)
+    g_wrPondCallee = ATLAS_A(0x00B63340); g_wrInitCallee = ATLAS_A(0x00C622D0); g_wrEventCallee = ATLAS_A(0x0078F2B0);
+    if (g_wrOn && !AtlasGateRebaseWr()) g_wrOn = 0;   // its own stand-down line; the off line below follows
+  }
   g_wrRef = EaWrRef; g_wrUnref = EaWrUnref; g_wrSurface = EaWrSurface; g_wrGridDirty = EaWrGridDirty; g_wrGridBuild = EaWrGridBuild;
   if (!g_wrOn) { Log("window restore: WindowRestore=0 (a load of a slid save is marked damaged by WindowCheck)"); return; }
   int ok = 0; const char* first = NULL;
-  for (int i = 0; i < kWrSiteN; i++) { const bool m = Readable(kWrSite[i].a, kWrSite[i].n) && !memcmp((const void*)(DWORD_PTR)kWrSite[i].a, kWrSite[i].b, kWrSite[i].n); ok += m; if (!m && !first) first = kWrSite[i].what; }
+  for (int i = 0; i < kWrSiteN; i++) { const bool m = Readable(ATLAS_A(kWrSite[i].a), kWrSite[i].n) && !AtlasShapeCmp(kWrSite[i].a, 0, kWrSite[i].b, kWrSite[i].n); ok += m; if (!m && !first) first = kWrSite[i].what; }
+  BYTE orig[3][5]; DWORD at[3];   // H1 / H1b / H2 as they are (EA: its own operands), what a rollback writes back
+  for (int i = 0; i < 3; i++) { at[i] = ATLAS_A(kWrSite[i].a); if (!AtlasShapeLive(kWrSite[i].a, 0, kWrSite[i].b, 5, orig[i])) memcpy(orig[i], kWrSite[i].b, 5); }
   const bool early = g_loadHookOn && g_loadResets == 0;
   const char* why = ok != kWrSiteN ? first : WrBootNeeds(early, (int)GetPrivateProfileIntW(L"Terrain", L"PaintPager", 0, ini));
   if (!why) {
     BYTE b[3][5];
-    WrPatchBytes(b[0], kWrSite[0].b, kWrSite[0].a, (DWORD)(DWORD_PTR)WrInitThunk);
-    WrPatchBytes(b[1], kWrSite[1].b, kWrSite[1].a, (DWORD)(DWORD_PTR)WrPondThunk);
-    WrPatchBytes(b[2], kWrSite[2].b, kWrSite[2].a, (DWORD)(DWORD_PTR)WrEventThunk);
+    WrPatchBytes(b[0], orig[0], at[0], (DWORD)(DWORD_PTR)WrInitThunk);
+    WrPatchBytes(b[1], orig[1], at[1], (DWORD)(DWORD_PTR)WrPondThunk);
+    WrPatchBytes(b[2], orig[2], at[2], (DWORD)(DWORD_PTR)WrEventThunk);
     int w = 0;
-    for (int i = 0; i < 3; i++) w += WrWrite(kWrSite[i].a, b[i]);
-    if (w != 3) for (int i = 0; i < 3; i++) WrWrite(kWrSite[i].a, kWrSite[i].b);
+    for (int i = 0; i < 3; i++) w += WrWrite(at[i], b[i]);
+    if (w != 3) for (int i = 0; i < 3; i++) WrWrite(at[i], orig[i]);
     // the RN teardown hook first: EntryHook writes nothing when it fails
     const int th = EntryHook(kWrSite[kWrRnClear].a, kWrSite[kWrRnClear].b, 5, (void(__cdecl*)())WrRnClearPre, NULL);
     if (th != 1) why = "the RN teardown hook 0xB7E960";
-    else if (w != 3) { for (int i = 0; i < 3; i++) WrWrite(kWrSite[i].a, kWrSite[i].b); why = "protection"; }
+    else if (w != 3) { for (int i = 0; i < 3; i++) WrWrite(at[i], orig[i]); why = "protection"; }
     else g_wrSites = 3;
   }
   if (why) { g_wrOn = 0; Log("window restore off: sites %d/%d, needs %s", ok, kWrSiteN, why); return; }
@@ -739,9 +751,9 @@ static void WrBoot(const wchar_t* ini) {
 //     routing water grid rebuilt once after the loop (WrWaterRebuild, G-626).
 // The gate plans (exact step, room in the lists); a failed step rolls the re-entry back first (WrReenterUndo).
 static DWORD EaWrPondNew(DWORD wm, DWORD idx) {
-  const DWORD mem = ((DWORD(__cdecl*)(DWORD, DWORD, DWORD, DWORD, DWORD, DWORD))(DWORD_PTR)0x004E3F90)(0x550, 0x01079974, 0, 0, 0, 0);
+  const DWORD mem = ((DWORD(__cdecl*)(DWORD, DWORD, DWORD, DWORD, DWORD, DWORD))(DWORD_PTR)ATLAS_A(0x004E3F90))(0x550, ATLAS_A(0x01079974), 0, 0, 0, 0);
   if (!mem) return 0;
-  const DWORD pd = ((DWORD(__fastcall*)(DWORD, DWORD, DWORD))(DWORD_PTR)0x00B605E0)(mem, 0, wm);
+  const DWORD pd = ((DWORD(__fastcall*)(DWORD, DWORD, DWORD))(DWORD_PTR)ATLAS_A(0x00B605E0))(mem, 0, wm);
   const BYTE ok = (BYTE)((DWORD(__fastcall*)(DWORD, DWORD, DWORD, DWORD, DWORD))(DWORD_PTR)g_wrPondCallee)(pd, 0, idx, RD(wm + 0x80), *(volatile BYTE*)(DWORD_PTR)(wm + 0x43) == 0);
   if (!ok) { g_wrRef(pd); g_wrUnref(pd); return 0; }   // EA's count 0 -> 1 -> 0 destroys it
   return pd;

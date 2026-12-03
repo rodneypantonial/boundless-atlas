@@ -43,6 +43,7 @@
 #include <string.h>
 #include "atlas_mem.h"
 #include "atlas_icall.h"
+#include "atlas_sites.h"
 
 // 0.<minor>.<patch>, no feature tag (docs/031 §5.2): main bumps <patch> once per merged branch. Each feature keeps
 // its own integer, all printed on the start line; queues read back the feature integer plus "atlas 0\.3\.\d+".
@@ -52,12 +53,15 @@ extern const int g_verP1, g_verLoadA, g_verW8192, g_verRings, g_verFz, g_verRb, 
                                                                     // seedsims.cpp, fardesc.cpp
 
 void World8192Install(const char* ini, DWORD stamp);  // world8192.cpp
+void AtlasEditionLine();  // sites.cpp: "atlas: edition <Steam 1.67|EA 1.69>, sites n/m matched"
 
-static const DWORD kRootAddr = 0x00FEFBCC, kRootReader = 0x00682337; // reader: 2 opcode bytes, then the address
+#define kRootAddr ATLAS_A(0x00FEFBCC)
+#define kRootReader ATLAS_A(0x00682337)  // reader: 2 opcode bytes, then the address
 // The physics world (verified 2026-11-26, capstone on Steam 1.67): set at 0x687397 when it is made, cleared at 0x686D94,
 // read by the getter 0x686A90. Non-null = the physics tree is built: its root size can no longer change.
-static const DWORD kPhysicsWorld = 0x011CF490;
-static const DWORD kSceneMgrPtr = 0x011D1860, kSceneMgrSetter = 0x006E8340; // setter: 4 bytes, opcode A1, then the address
+#define kPhysicsWorld ATLAS_A(0x011CF490)
+#define kSceneMgrPtr ATLAS_A(0x011D1860)
+#define kSceneMgrSetter ATLAS_A(0x006E8340)  // setter: 4 bytes, opcode A1, then the address
 static FILE* g_log;
 static char g_logPath[MAX_PATH];
 
@@ -78,6 +82,7 @@ void AtlasLogV(const char* fmt, va_list a) {
   CloseHandle(f);
 }
 static void Log(const char* fmt, ...) { va_list a; va_start(a, fmt); AtlasLogV(fmt, a); va_end(a); }
+const char* AtlasLogPath() { return g_logPath; }  // sites.cpp: the EA offline check reads back the runtime self-checks' lines
 
 static bool Readable(DWORD addr, SIZE_T n) { return AtlasReadable((DWORD_PTR)addr, n); }  // atlas_mem.h: every region the range spans
 
@@ -87,7 +92,9 @@ static volatile LONG g_regOnSim;          // 1: released by the region store on 
 bool AtlasPhysicsRebuild(float root, float from);  // physrebuild.cpp (docs/039 §8.5)
 
 // True: the root size was written.
+extern "C" bool AtlasGatePhysicsRoot();
 static bool PhysicsRoot(const char* ini) {
+  if (AtlasEdition() == kAtlasEdEa169 && !AtlasGatePhysicsRoot()) return false;
   int want = (int)GetPrivateProfileIntA("WorldSize", "PhysicsRootM", 0, ini);
   const char* by = "";
   if (!want && GetPrivateProfileIntA("World8192", "PhysicsRoot", 0, ini)) { want = 8192; by = ", [World8192] PhysicsRoot=1"; }
@@ -142,10 +149,13 @@ static DWORD WINAPI SceneQuadTree(LPVOID) {
 
 // ---- B5 box: EA's default scene quadtree box (docs/052 §2) ----
 
-static const DWORD kBoxMovss = 0x00EC9D23, kBoxDepth = 0x00EC9D49;
+#define kBoxMovss ATLAS_A(0x00EC9D23)
+#define kBoxDepth ATLAS_A(0x00EC9D49)
 static const BYTE kBoxMovssWant[8] = { 0xF3, 0x0F, 0x10, 0x05, 0xA8, 0x95, 0x07, 0x01 };  // movss xmm0, [0x10795A8]
 static const BYTE kBoxDepthWant[5] = { 0xBF, 0x06, 0x00, 0x00, 0x00 };                    // mov edi, 6
 static float g_sceneBoxM;  // what the patched movss reads
+static BYTE g_boxWantEa[8];                       // EA 1.69: the live movss after its shape matched (operand = EA's 2048.0)
+static const BYTE* g_boxWant = kBoxMovssWant;     // the movss the patch expects and restores
 
 static bool PutBytes(BYTE* at, const BYTE* b, int n) {
   DWORD old = 0;
@@ -163,19 +173,20 @@ static int SceneBoxPatch(BYTE* movss, BYTE* depthAt, float* cell, int m, int dep
   if (!depth) depth = BoxDepthFor(m);
   if (depth < 1 || depth > 10) { *why = "SceneQuadTreeDepth must be 1 to 10"; return -1; }
   if (made) { *why = "scene manager already made: app init ran before this install (held by [PagedLots] Oop=1?)"; return -1; }
-  if (!Readable((DWORD)(DWORD_PTR)movss, 8) || !Readable((DWORD)(DWORD_PTR)depthAt, 5) || memcmp(movss, kBoxMovssWant, 8) || memcmp(depthAt, kBoxDepthWant, 5)) {
+  if (!Readable((DWORD)(DWORD_PTR)movss, 8) || !Readable((DWORD)(DWORD_PTR)depthAt, 5) || memcmp(movss, g_boxWant, 8) || memcmp(depthAt, kBoxDepthWant, 5)) {
     *why = "not the expected bytes (other game version, or patched already)"; return -1;
   }
   *cell = (float)m;
   BYTE a[8], d[5]; const DWORD p = (DWORD)(DWORD_PTR)cell;
-  memcpy(a, kBoxMovssWant, 4); memcpy(a + 4, &p, 4);
+  memcpy(a, g_boxWant, 4); memcpy(a + 4, &p, 4);
   d[0] = 0xBF; memcpy(d + 1, &depth, 4);
   if (!PutBytes(depthAt, d, 5)) { PutBytes(depthAt, kBoxDepthWant, 5); *why = "depth write failed (rolled back)"; return -1; }
-  if (!PutBytes(movss, a, 8)) { PutBytes(movss, kBoxMovssWant, 8); PutBytes(depthAt, kBoxDepthWant, 5); *why = "box write failed (rolled back)"; return -1; }
+  if (!PutBytes(movss, a, 8)) { PutBytes(movss, g_boxWant, 8); PutBytes(depthAt, kBoxDepthWant, 5); *why = "box write failed (rolled back)"; return -1; }
   return 0;
 }
 static const char* g_boxFirstFail;  // named on the stand-down line
 static bool SceneBoxSelfCheck() {
+  AtlasSyntheticScope synth_;  // fakes are Steam-shaped: Steam rules on this thread for the check (atlas_sites.h)
   int checks = 0, fails = 0; g_boxFirstFail = NULL;
   auto ck = [&](bool ok, const char* what) { checks++; if (!ok) { fails++; if (!g_boxFirstFail) g_boxFirstFail = what; Log("scene box self-check: FAIL %s", what); } };
   BYTE mv[8], dp[5]; float cell = 0; const char* why = NULL;
@@ -200,10 +211,33 @@ static bool SceneBoxSelfCheck() {
 #pragma comment(linker, "/EXPORT:AtlasSelfCheckSceneBox=_AtlasSelfCheckSceneBox@16")
 extern "C" void CALLBACK AtlasSelfCheckSceneBox(HWND, HINSTANCE, LPSTR, int) { SceneBoxSelfCheck(); }
 
+// Gates (atlas_sites.h): on EA 1.69 each install below asks its gate first; AtlasSelfCheckEa169 runs them on the image.
+extern "C" bool AtlasGateSceneBox() {
+  AtlasGate g; AtlasGateBegin(&g, "scene box", 0);
+  AtlasGateShape(&g, 0x00EC9D23, 0, kBoxMovssWant, 8, "default box movss");
+  AtlasGateShape(&g, 0x00EC9D49, 0, kBoxDepthWant, 5, "default depth mov edi, 6");
+  static const BYTE kSetter[4] = { 0x60, 0x18, 0x1D, 0x01 };  // the setter's store operand: the scene manager global 0x11D1860
+  AtlasGateShape(&g, 0x006E8340, 5, kSetter, 4, "scene manager setter");
+  AtlasGateSite(&g, 0x011D1860, "scene manager global");
+  return AtlasGateEnd(&g);
+}
+extern "C" bool AtlasGatePhysicsRoot() {
+  AtlasGate g; AtlasGateBegin(&g, "physics root", 0);
+  static const BYTE kReaderOp[4] = { 0xCC, 0xFB, 0xFE, 0x00 };  // the reader's operand: the root constant 0xFEFBCC
+  AtlasGateShape(&g, 0x00682337, 2, kReaderOp, 4, "root size reader");
+  AtlasGateSite(&g, 0x00FEFBCC, "root size constant");
+  AtlasGateSite(&g, 0x011CF490, "physics world global");
+  return AtlasGateEnd(&g);
+}
 static bool InstallSceneBox() {
   const int m = (int)GetPrivateProfileIntA("WorldSize", "SceneQuadTreeM", 0, g_ini), depth = (int)GetPrivateProfileIntA("WorldSize", "SceneQuadTreeDepth", 0, g_ini);
   if (!m && !depth) { Log("scene box: off (SceneQuadTreeM=0)"); return false; }
   if (!SceneBoxSelfCheck()) { Log("scene box: SKIP self-check failed (first: %s)", g_boxFirstFail); return false; }
+  if (AtlasEdition() == kAtlasEdEa169) {  // after the self-check: it feeds buffers with the Steam bytes
+    if (!AtlasGateSceneBox()) return false;
+    if (!AtlasShapeLive(0x00EC9D23, 0, kBoxMovssWant, 8, g_boxWantEa)) { Log("scene box: SKIP movss shape differs on EA 1.69"); return false; }
+    g_boxWant = g_boxWantEa;
+  }
   DWORD ref = 0, mgr = 0;
   if (!Rd(kSceneMgrSetter + 5, &ref) || ref != kSceneMgrPtr || !Rd(kSceneMgrPtr, &mgr)) { Log("scene box: SKIP not the expected game image"); return false; }
   const char* why = NULL;
@@ -225,7 +259,8 @@ static bool InstallSceneBox() {
 // command line (0x58CD70 "Config" [inferred]); it keeps no record of which file a value came from, so the source line
 // re-reads those files and names the ones whose value matches what the registry returned.
 typedef bool (__fastcall* CfgGetFn)(void* self, void* edx, const wchar_t* sec, const wchar_t* key, const wchar_t** out);
-static const DWORD kCfgReg = 0x011CDD00, kCfgGet = 0x0058C380;
+#define kCfgReg ATLAS_A(0x011CDD00)
+#define kCfgGet ATLAS_A(0x0058C380)
 static const BYTE kCfgGetWant[8] = { 0x83, 0xEC, 0x2C, 0x8B, 0x44, 0x24, 0x30, 0x53 };
 // 0 = EA's getter, 1 = a jmp hook at its entry (called through: that is what the game sees), -1 image, -2 registry
 // global unreadable, -3 registry null. why gets the SKIP text. Bytes as parameters so the self-check feeds buffers.
@@ -308,7 +343,14 @@ static void CfgFiles(const wchar_t* exeBin, const wchar_t* local, wchar_t (*f)[M
   _snwprintf(f[2], MAX_PATH, L"%lsSims3.ini", base); _snwprintf(f[3], MAX_PATH, L"%ls%ls", loc, loc[0] ? L"Sims3.local.ini" : L"");
   for (int i = 0; i < 4; i++) f[i][MAX_PATH - 1] = 0;
 }
+extern "C" bool AtlasGateConfigProbe() {
+  AtlasGate g; AtlasGateBegin(&g, "config probe", 0);
+  AtlasGateShape(&g, 0x0058C380, 0, kCfgGetWant, 8, "config getter entry");
+  AtlasGateSite(&g, 0x011CDD00, "config registry global");
+  return AtlasGateEnd(&g);
+}
 static void ConfigProbe() {
+  if (AtlasEdition() == kAtlasEdEa169 && !AtlasGateConfigProbe()) return;
   DWORD reg = 0; char why[200]; BYTE code[8] = { 0 };
   const bool codeRead = Readable(kCfgGet, 8);
   if (codeRead) memcpy(code, (const void*)(DWORD_PTR)kCfgGet, 8);
@@ -383,7 +425,8 @@ extern "C" void CALLBACK AtlasSelfCheckConfigProbe(HWND, HINSTANCE, LPSTR, int) 
 // Steam 1.67, whatever the switches say, so always-on script code (the save bracket) reaches atlas.log with every
 // feature off. Rate limit: the first kLogFirst lines per code (first two words), then one notice and a count at each
 // power of two. Registered through AtlasIcallsAdd (below), like every other group.
-static const DWORD kLogHostStamp = 0x52DEC247, kLogHostSize = 0x00E5A000, kLogScriptHostPP = 0x011EE514, kLogAddIcall = 0x00E82550;
+#define kLogScriptHostPP ATLAS_A(0x011EE514)
+#define kLogAddIcall ATLAS_A(0x00E82550)
 static const LONG kLogFirst = 20;
 static struct { char key[48]; LONG n; } g_logKinds[32];
 static CRITICAL_SECTION g_logCs;
@@ -443,7 +486,19 @@ static const char* const kIcProbeNames[8] = { "Atlas.AtlasNative::Registered", "
   "Atlas.AtlasNative::Registered3", "Atlas.AtlasNative::Registered4", "Atlas.AtlasNative::Registered5", "Atlas.AtlasNative::Registered6",
   "Atlas.AtlasNative::Registered7" };
 
+// The registration path every group uses: on EA 1.69 its two sites are gated once; a stand-down refuses every group.
+extern "C" bool AtlasGateIcalls() {
+  AtlasGate g; AtlasGateBegin(&g, "internal calls", 0);
+  AtlasGateSite(&g, 0x011EE514, "script host global");
+  AtlasGateSite(&g, 0x00E82550, "mono_add_internal_call");
+  return AtlasGateEnd(&g);
+}
+static volatile LONG g_icGate;  // EA: 0 not asked, 1 passed, 2 stood down
 bool AtlasIcallsAdd(int group, const char* who, const AtlasIcall* ics, int n) {
+  if (AtlasEdition() == kAtlasEdEa169) {
+    if (!g_icGate) { AcquireSRWLockExclusive(&g_icLock); if (!g_icGate) g_icGate = AtlasGateIcalls() ? 1 : 2; ReleaseSRWLockExclusive(&g_icLock); }
+    if (g_icGate != 1) { Log("atlas:icalls %s SKIP internal calls stood down on EA 1.69: %d internal calls not registered", who, n); return false; }
+  }
   typedef void(__cdecl* AddIcall)(const char*, const void*);
   const AddIcall add = (AddIcall)(DWORD_PTR)kLogAddIcall;
   const DWORD t0 = GetTickCount();
@@ -464,9 +519,7 @@ bool AtlasIcallsAdd(int group, const char* who, const AtlasIcall* ics, int n) {
 }
 
 static DWORD WINAPI AtlasNativeBoot(LPVOID) {
-  const BYTE* img = (const BYTE*)GetModuleHandleA(NULL);
-  const BYTE* nt = img + *(const LONG*)(img + 0x3C);
-  if (*(const DWORD*)(nt + 8) != kLogHostStamp || *(const DWORD*)(nt + 0x50) != kLogHostSize) { Log("atlas:log SKIP not-steam-1.67, Atlas.AtlasNative::Log not registered"); return 0; }
+  if (!AtlasEdition()) { Log("atlas:log SKIP not-steam-1.67, Atlas.AtlasNative::Log not registered"); return 0; }
   static const AtlasIcall kIcs[] = { { "Atlas.AtlasNative::Log", (const void*)IcAtlasLog } };
   if (!AtlasIcallsAdd(kIcGroupLog, "log", kIcs, 1)) return 0;
   Log("atlas:log native on, 1 internal call registered (Atlas.AtlasNative::Log)");
@@ -617,6 +670,7 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD why, LPVOID) {
       g_verP1, g_verLoadA, g_verW8192, g_verRings, g_verFz, g_verRb, g_verOop, g_verSeed, g_verBorn, g_verTp, g_verPp, g_verHp, g_verFd, g_verLr, name ? name + 1 : exe, stamp);
   strcpy(path + n - 3, "ini");
   strcpy(g_ini, path); g_stamp = stamp;
+  AtlasEditionLine();
   Log("physics world [0x%08lX] = 0x%08lX at DllMain", kPhysicsWorld, PhysicsWorld());
   AtlasPatchRegister("physics-root", InstallPhysicsRoot);
   AtlasPatchRegister("scene-box", InstallSceneBox);

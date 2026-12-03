@@ -54,7 +54,8 @@ static const R9Fn kR9Fn[] = {
   { 0x4AFDA0, 12, { 0x8B, 0x01, 0x8B, 0x40, 0x40, 0x8D, 0x54, 0x24, 0x04, 0x52, 0x8B, 0x54 }, "FindDatabase" },
   { 0xC84AE0, 10, { 0x8B, 0x06, 0x8B, 0x48, 0x5C, 0x3B, 0x48, 0x60, 0x74, 0x0D }, "frame update restream test" } };
 static const int kR9FnN = (int)(sizeof kR9Fn / sizeof kR9Fn[0]);
-static const DWORD kResManP = 0x11C78D8, kResManVt = 0x00FB2DA0;
+#define kResManP ATLAS_A(0x11C78D8)
+#define kResManVt ATLAS_A(0x00FB2DA0)
 static const DWORD kTCell = 0x033B2B66, kTGeo = 0xAE39399F, kTGeo2 = 0xE1BC019F;
 // thiscall through __fastcall (rebase.cpp's T1 / T2 come later in the file)
 #define R9T1(f, s, a)    ((DWORD(__fastcall*)(P, P, DWORD))(DWORD_PTR)(f))((P)(DWORD_PTR)(s), 0, (DWORD)(a))
@@ -97,19 +98,19 @@ static int EaR9DescBuild(DWORD td, int x, int z, DWORD res) {
   if (!kd) return 0;
   __declspec(align(16)) float pos[4] = { 0.0f, (float)RD(td + 0x34) * 0.5f, 0.0f, 0.0f };   // fild + 2^32 fix = u32
   typedef DWORD(__fastcall* B)(P, P, int, int, DWORD, DWORD, DWORD);
-  ((B)(DWORD_PTR)0xC2A840)((P)(DWORD_PTR)td, 0, x, z, kd, 0, (DWORD)(DWORD_PTR)pos);
+  ((B)(DWORD_PTR)ATLAS_A(0xC2A840))((P)(DWORD_PTR)td, 0, x, z, kd, 0, (DWORD)(DWORD_PTR)pos);
   return 1;
 }
-static void EaR9Dtor(DWORD c) { ((DWORD(__fastcall*)(P, P))(DWORD_PTR)0xC85F10)((P)(DWORD_PTR)c, 0); }
-static void EaR9Ctor(DWORD c) { ((DWORD(__fastcall*)(P, P))(DWORD_PTR)0xC86170)((P)(DWORD_PTR)c, 0); }
-static void EaR9Stream(DWORD owner, DWORD c) { BYTE f = 0; R9T2(0xC83D00, owner, c, (DWORD)(DWORD_PTR)&f); }
+static void EaR9Dtor(DWORD c) { ((DWORD(__fastcall*)(P, P))(DWORD_PTR)ATLAS_A(0xC85F10))((P)(DWORD_PTR)c, 0); }
+static void EaR9Ctor(DWORD c) { ((DWORD(__fastcall*)(P, P))(DWORD_PTR)ATLAS_A(0xC86170))((P)(DWORD_PTR)c, 0); }
+static void EaR9Stream(DWORD owner, DWORD c) { BYTE f = 0; R9T2(ATLAS_A(0xC83D00), owner, c, (DWORD)(DWORD_PTR)&f); }
 static void EaR9Clone(DWORD td, int cx, int cz, DWORD* out) {
   typedef DWORD(__fastcall* C)(P, P, int, int, DWORD);
-  ((C)(DWORD_PTR)0xC2A040)((P)(DWORD_PTR)td, 0, cx, cz, (DWORD)(DWORD_PTR)out);
+  ((C)(DWORD_PTR)ATLAS_A(0xC2A040))((P)(DWORD_PTR)td, 0, cx, cz, (DWORD)(DWORD_PTR)out);
 }
-static void EaR9ShapeAdd(DWORD s) { DWORD pw = RD(0x11CF490); if (pw) R9T2(0x686ED0, pw, s, 0); }
-static void EaR9ShapeRemove(DWORD s) { DWORD pw = RD(0x11CF490); if (pw) R9T1(0x686F50, pw, s); }
-static void EaR9ModelRemove(DWORD m) { DWORD r = RD(0x11D1860); if (r) R9T1(0x6E84C0, r, m); }
+static void EaR9ShapeAdd(DWORD s) { DWORD pw = RD(ATLAS_A(0x11CF490)); if (pw) R9T2(ATLAS_A(0x686ED0), pw, s, 0); }
+static void EaR9ShapeRemove(DWORD s) { DWORD pw = RD(ATLAS_A(0x11CF490)); if (pw) R9T1(ATLAS_A(0x686F50), pw, s); }
+static void EaR9ModelRemove(DWORD m) { DWORD r = RD(ATLAS_A(0x11D1860)); if (r) R9T1(ATLAS_A(0x6E84C0), r, m); }
 
 // ---- the strip pack: re-keyed region cell resources registered with EA's resource manager ----
 // [Rebase] StripPack = <root>\ts3native\atlas\sets\<Set>\<Set>.strip.package (tools/strip-pack.ts). Opened read-only as
@@ -123,12 +124,12 @@ static wchar_t g_r9Pack[MAX_PATH];
 static DWORD g_r9Db;
 static LONG g_r9DbAdds, g_r9DbDrops, g_r9DbFails;
 static const int kR9Prio = -2000;
-static const DWORD kR9PkgVt = 0x00FB2600;
+#define kR9PkgVt ATLAS_A(0x00FB2600)
 #define R9V(o, off) RD(RD(o) + (off))
 static DWORD R9PkgOpen(const wchar_t* path) {   // read-only, as pagedlots.cpp OpenPackage(path, false)
-  DWORD mem = ((DWORD(__cdecl*)(DWORD))(DWORD_PTR)0x004E4170)(0x398);
+  DWORD mem = ((DWORD(__cdecl*)(DWORD))(DWORD_PTR)ATLAS_A(0x004E4170))(0x398);
   if (!mem) return 0;
-  DWORD pkg = R9T2(0x004A8F70, mem, 0, 0);
+  DWORD pkg = R9T2(ATLAS_A(0x004A8F70), mem, 0, 0);
   if (!pkg || RD(pkg) != kR9PkgVt) return 0;
   ((DWORD(__fastcall*)(P, P))(DWORD_PTR)R9V(pkg + 4, 0))((P)(DWORD_PTR)(pkg + 4), 0);   // AddRef
   bool ok = (R9T1(R9V(pkg, 0x2C), pkg, (DWORD)(DWORD_PTR)path) & 0xFF) != 0;
@@ -361,11 +362,18 @@ static int R9Undo() {
 static void R9Counters(const char* when) {
   if (g_stripBuild) Log("R-9 counters at %s: gates %ld, ready %ld, refused %ld, built %ld, undone %ld", when, g_r9Gates, g_r9Ready, g_r9Refused, g_r9Built, g_r9Undone);
 }
+extern "C" bool AtlasGateRebaseStrip() {
+  AtlasGate g; AtlasGateBegin(&g, "rebase R-9 strip", 0);
+  for (const auto& s : kR9Fn) AtlasGateShape(&g, s.a, 0, s.b, s.n, s.what);
+  return AtlasGateEnd(&g);
+}
 static void R9Start() {
   g_r9Dtor = EaR9Dtor; g_r9Ctor = EaR9Ctor; g_r9Stream = EaR9Stream; g_r9Clone = EaR9Clone; g_r9ShapeAdd = EaR9ShapeAdd; g_r9ShapeRemove = EaR9ShapeRemove;
   g_r9ModelRemove = EaR9ModelRemove; g_r9DescBuild = EaR9DescBuild; g_r9Has = EaR9Has; g_r9GetRes = EaR9GetRes; g_r9Release = EaR9Release; g_r9Shell = EaR9Shell;
   int ok = 0; const char* first = NULL;
-  for (int i = 0; i < kR9FnN; i++) { if (Readable(kR9Fn[i].a, kR9Fn[i].n) && !memcmp((const void*)(DWORD_PTR)kR9Fn[i].a, kR9Fn[i].b, kR9Fn[i].n)) ok++; else if (!first) first = kR9Fn[i].what; }
+  const bool gate = AtlasEdition() != kAtlasEdEa169 || AtlasGateRebaseStrip();   // EA: R-9 stands down whole on a differing builder
+  for (int i = 0; gate && i < kR9FnN; i++) { if (Readable(ATLAS_A(kR9Fn[i].a), kR9Fn[i].n) && !AtlasShapeCmp(kR9Fn[i].a, 0, kR9Fn[i].b, kR9Fn[i].n)) ok++; else if (!first) first = kR9Fn[i].what; }
+  if (!gate) { first = "stood down on EA 1.69"; g_stripBuild = 0; }
   g_r9ShapeOk = ok == kR9FnN;
   if (g_stripBuild && !g_terrainSlide) { Log("R-9 off: StripBuild=1 needs TerrainSlide=1"); g_stripBuild = 0; }
   Log("R-9: StripBuild=%d, EA builders %d/%d match%s%s; strip pack %ls; StripProve=%d (%s)", g_stripBuild, ok, kR9FnN,

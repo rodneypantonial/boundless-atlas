@@ -79,9 +79,9 @@ static const GsSite kGsSites[] = {
 };
 
 // ---- StripReaders / StripPhysDirect (G-627) ----
-static DWORD GsRealmNow() { const DWORD pw = Readable(0x011CF490, 4) ? RD(0x011CF490) : 0; return pw && Readable(pw + 8, 4) ? RD(pw + 8) : 0; }
-static void EaGsRealmAdd(DWORD realm, DWORD s) { R9T2(0x006823E0, realm, s, 0); }
-static void EaGsRealmRemove(DWORD realm, DWORD s) { R9T1(0x00682080, realm, s); }
+static DWORD GsRealmNow() { const DWORD pw = Readable(ATLAS_A(0x011CF490), 4) ? RD(ATLAS_A(0x011CF490)) : 0; return pw && Readable(pw + 8, 4) ? RD(pw + 8) : 0; }
+static void EaGsRealmAdd(DWORD realm, DWORD s) { R9T2(ATLAS_A(0x006823E0), realm, s, 0); }
+static void EaGsRealmRemove(DWORD realm, DWORD s) { R9T1(ATLAS_A(0x00682080), realm, s); }
 static DWORD (*g_gsRealm)() = GsRealmNow;
 static void (*g_gsRealmAdd)(DWORD, DWORD) = EaGsRealmAdd;
 static void (*g_gsRealmRemove)(DWORD, DWORD) = EaGsRealmRemove;
@@ -129,6 +129,8 @@ static int GsR9Check() {
 // ---- FxRestartQuiet (G-610) ----
 static DWORD g_gsQuietSite = 0x008CEABC;
 static const BYTE kGsQuietOld[5] = { 0xE8, 0xAF, 0xD9, 0xB7, 0xFF }, kGsQuietNew[5] = { 0x33, 0xC0, 0x90, 0x90, 0x90 };   // call 0x44C470 / xor eax, eax
+static BYTE g_gsQuietOldEa[5];                        // EA 1.69: the live call (its own rel32), what a restore writes back
+static const BYTE* g_gsQuietOldB = kGsQuietOld;
 static bool GsPatch5(DWORD at, const BYTE* want, const BYTE* now) {
   if (memcmp((const void*)(DWORD_PTR)at, want, 5)) return false;
   DWORD old;
@@ -141,7 +143,7 @@ static bool GsPatch5(DWORD at, const BYTE* want, const BYTE* now) {
 // 1 = quiet from now (true when patched), 0 = restore; main thread only (0x8CEA90 runs in the effects update there)
 static bool GsFxQuiet(int on) {
   if (!g_gsQuiet || !g_uhIsMain()) return false;
-  const bool ok = on ? GsPatch5(g_gsQuietSite, kGsQuietOld, kGsQuietNew) : GsPatch5(g_gsQuietSite, kGsQuietNew, kGsQuietOld);
+  const bool ok = on ? GsPatch5(g_gsQuietSite, g_gsQuietOldB, kGsQuietNew) : GsPatch5(g_gsQuietSite, kGsQuietNew, g_gsQuietOldB);
   if (on && ok) g_gsQuietN++;
   if (!ok) Log("WARN G-610: Distribute stop message site 0x%08lX not as expected (%s); left as it is", g_gsQuietSite, on ? "quiet" : "restore");
   return ok;
@@ -198,7 +200,10 @@ static void __cdecl GsOnPathCtor() { GsPathMade(((DWORD*)_AddressOfReturnAddress
 static void __cdecl GsOnPathDtor() { GsPathGone(((DWORD*)_AddressOfReturnAddress())[1 + 1 + 6]); }
 // EntryHook (rebase-p3.inl) for prologues whose whole instructions span up to 12 bytes: the 5-byte jmp goes in with
 // one 8-byte compare-exchange, bytes 5..7 stay; the stub runs the moved instructions and jumps back to at + move
-static int GsHook(DWORD at, const BYTE* want, int nWant, int move, void (__cdecl* pre)()) {
+// `steamAt`: a Steam 1.67 address (or a fake); on EA 1.69 the mapped address and the live bytes that matched (as EntryHook)
+static int GsHook(DWORD steamAt, const BYTE* want, int nWant, int move, void (__cdecl* pre)()) {
+  const DWORD at = ATLAS_A(steamAt); BYTE live[12];
+  if (AtlasEdition() == kAtlasEdEa169) { if (!at || nWant > 12 || !AtlasShapeLive(steamAt, 0, want, (size_t)nWant, live)) return 0; want = live; }
   if ((at & 7) || move < 5 || move > 12 || nWant < 8 || nWant < move || memcmp((const void*)(DWORD_PTR)at, want, (size_t)nWant)) return 0;
   BYTE* s = (BYTE*)VirtualAlloc(NULL, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
   if (!s) return -1;
@@ -325,14 +330,23 @@ static void GsCounters(const char* when) {
     Log("Gap sweep counters at %s: R-9 refused %ld, direct physics ops %ld, check misses %ld; quiet restarts %ld; held routes planned %ld (registry %d), held paths refused %ld (registry %d); loose caches moved %ld",
         when, g_gsR9Refused, g_gsR9Direct, g_gsR9Bad, g_gsQuietN, g_gsHeldN, g_gsRoutes.n, g_gsHeldPathRefused, g_gsPaths.n, g_gsLooseMoved);
 }
+extern "C" bool AtlasGateRebaseGaps() {
+  AtlasGate g; AtlasGateBegin(&g, "rebase gap sweep", 0);
+  for (const GsSite& s : kGsSites) AtlasGateShape(&g, s.a, 0, s.b, s.n, s.what);
+  return AtlasGateEnd(&g);
+}
 static void GsBoot(const wchar_t* ini, bool (*readable)(DWORD, SIZE_T)) {
   static const wchar_t* const kKeys[GS_N] = { L"StripReaders", L"StripPhysDirect", L"FxRestartQuiet", L"HeldRoutes", L"HeldPaths", L"PathTypes", L"LooseCheck" };
   int* const sw[GS_N] = { &g_gsReaders, &g_gsPhysDirect, &g_gsQuiet, &g_gsHeldRoutes, &g_gsHeldPaths, &g_gsPathTypes, &g_gsLoose };
   int ok[GS_N] = {}, all[GS_N] = {}; const char* first[GS_N] = {};
   for (int k = 0; k < GS_N; k++) *sw[k] = (int)GetPrivateProfileIntW(L"Rebase", kKeys[k], 0, ini) == 1;
+  if (AtlasEdition() == kAtlasEdEa169) {   // the gap sweep stands down whole on EA when one of its sites differs
+    if (!AtlasGateRebaseGaps()) for (int k = 0; k < GS_N; k++) *sw[k] = 0;
+    else if (AtlasShapeLive(0x008CEABC, 0, kGsQuietOld, 5, g_gsQuietOldEa)) { g_gsQuietOldB = g_gsQuietOldEa; g_gsQuietSite = ATLAS_A(0x008CEABC); }
+  }
   for (const GsSite& s : kGsSites) {
     all[s.part]++;
-    if (readable(s.a, s.n) && !memcmp((const void*)(DWORD_PTR)s.a, s.b, s.n)) ok[s.part]++; else if (!first[s.part]) first[s.part] = s.what;
+    if (readable(ATLAS_A(s.a), s.n) && !AtlasShapeCmp(s.a, 0, s.b, s.n)) ok[s.part]++; else if (!first[s.part]) first[s.part] = s.what;
   }
   for (int k = 0; k < GS_N; k++) if (*sw[k] && ok[k] != all[k]) { Log("Gap sweep: %ls off, sites %d/%d, first mismatch: %s", kKeys[k], ok[k], all[k], first[k]); *sw[k] = 0; }
   const bool early = g_loadHookOn && g_loadResets == 0;

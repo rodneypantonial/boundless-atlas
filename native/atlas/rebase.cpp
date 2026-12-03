@@ -98,6 +98,7 @@
 #include "atlas_mem.h"
 #include "atlas_icall.h"
 #include "worldlots.h"  // the lots of EA's world tree (one walk for every file)
+#include "atlas_sites.h"
 #include <malloc.h>
 
 #define RB_VERSION 13   // 13: sea and pond in the window (G-656 pond range gate, G-680 SeaWindow, G-681 SeaRange, G-682 SeaLocal) and the lot footprint (G-661 LotCornerAny, G-662 LotCells); 12: window restore (10) and the gap sweep (G-610 / G-612 / G-613 / G-627) on the review fixes (11): one window identity path (WindowSave / WindowCheck); 11: review fixes (sidecar v2 key / ticks / witness, -9 born page-in, r9-grid-not-square); 10: window restore at load (rebase-wr.inl, [Rebase] WindowRestore)
@@ -431,7 +432,7 @@ static int EnumModels(DWORD som, Item* out, int cap, int* attached) {
       if (++guard > 1000000) return -2;
       DWORD m = node - 8;
       if (RD(m + 0x100)) { (*attached)++; continue; }
-      if (g_uhScene && RD(m) == 0x00FF99D8) { (*attached)++; continue; }   // UH-5: a SceneModelArray follows its instances (writer ignores the matrix)
+      if (g_uhScene && RD(m) == ATLAS_A(0x00FF99D8)) { (*attached)++; continue; }   // UH-5: a SceneModelArray follows its instances (writer ignores the matrix)
       if (out) { if (n >= cap) return -3; out[n].p = m; out[n].a = 0; out[n].id = RD(m + 0x10) | (u64)RD(m + 0x14) << 32; out[n].holder = H_MODEL; out[n].ox = RD(m + 0xB0); out[n].oz = RD(m + 0xB8); }
       n++;
     }
@@ -517,7 +518,8 @@ static int EnumPonds(DWORD wm, Item* out, int cap) {
 // [agent+0x10] (0x83CEF3..0x83CF40); body = [agent+0x30] (0x839D75); rail body vtable 0x1027690, stairs (the 0x160
 // motion object) 0x1027390 [verified]. Other bodies (paddle boat, simple body) also write +0xD0..+0xF4 (0x855942,
 // 0x8566D8) and are not mapped: counted in *other.
-static const DWORD kVtRail = 0x01027690, kVtStairs = 0x01027390;
+#define kVtRail ATLAS_A(0x01027690)
+#define kVtStairs ATLAS_A(0x01027390)
 static int EnumBodies(DWORD lm, Item* out, int cap, int* other) {
   *other = 0;
   if (!lm) return 0;
@@ -1105,6 +1107,7 @@ static int FakeLockFail(DWORD) { return -2; }
 static void ResetRun() { memset(&g_r, 0, sizeof g_r); g_r.lastAtomic = -1; g_nSnap = 0; g_mis = 0; }
 
 static bool SelfCheck() {
+  AtlasSyntheticScope synth_;  // fakes are Steam-shaped: Steam rules on this thread for the check (atlas_sites.h)
   g_checks = g_fails = 0; g_firstFail = NULL;
   double (*now0)() = g_now; void (*ri)(DWORD, DWORD) = g_reinsert; void (*lm)(DWORD, const float*) = g_lotMoved;
   int (*le)(DWORD) = g_lockEnter; void (*ll)(DWORD) = g_lockLeave; void (*bl)() = g_beforeL; void (*al)() = g_afterL;
@@ -1427,7 +1430,7 @@ static void SelfCheckP2(Item* objItems, int nObj, Item* shItems, int nSh, Item* 
     DWORD b = (10 + t) % 7; *(DWORD*)(nd + 0x14) = bk[b]; bk[b] = A(nd);
   }
   BYTE* agents = Z(4 * 0x48); BYTE* bodies = Z(4 * 0x160);
-  static const DWORD kVt[4] = { kVtRail, kVtStairs, kVtRail, 0x01027000 };
+  const DWORD kVt[4] = { kVtRail, kVtStairs, kVtRail, 0x01027000 };
   for (int i = 0; i < 4; i++) {
     BYTE* ag = agents + i * 0x48; BYTE* bd = bodies + i * 0x160;
     *(DWORD*)(ag + 0x10) = i == 2 ? 0 : 1; *(DWORD*)(ag + 0x30) = A(bd); *(DWORD*)bd = kVt[i];
@@ -1558,15 +1561,39 @@ static void SelfCheckP2(Item* objItems, int nObj, Item* shItems, int nSh, Item* 
 
 // ---- game addresses (TS3W.exe Steam 1.67) ----
 
-static const DWORD kHostStamp = 0x52DEC247, kHostSize = 0x00E5A000;
-static const DWORD kObjSvcPP = 0x011DC350, kTransformBitP = 0x011E9158, kPhysWorldPP = 0x011CF490, kWorldMgrPP = 0x011ECBC4;
-static const DWORD kCamSvcPP = 0x011E9400, kRoutingWorldPP = 0x011D9128, kClock = 0x011CDD48, kSimIdP = 0x011D8A8C, kMainIdP = 0x011D8A88;
-static const DWORD kLotVt = 0x01065268, kCamVt = 0x01045CF8, kChunkM = 0x01020C78, kRtLockCounter = 0x01021CF0;
-static const DWORD aDispatch = 0x007D98C0, aAddRef = 0x005044C0, aRelease = 0x00692720, aQuery = 0x007D9810;
-static const DWORD aPauseSet = 0x00594300, aPauseClear = 0x00594330, aReinsert = 0x00681E40, aLotMoved = 0x00AB8CF0;
-static const DWORD aLockEnter = 0x004E16F0, aLockLeave = 0x004E17B0;
-static const DWORD aClosedInit = 0x006735C0, aFpFreeNodes = 0x00657650, aEaFree = 0x004E3F70, aFpEmpty = 0x0114C900, aFpLoad = 0x0107A538, aFpGrow = 0x00F98A58;
-static const DWORD kSomPP = 0x011D1CF8, kLocoPP = 0x011D9140, aFlood = 0x0066CE10;
+// Steam 1.67 addresses; ATLAS_A maps them on EA 1.69 (atlas_sites.h)
+#define kObjSvcPP ATLAS_A(0x011DC350)
+#define kTransformBitP ATLAS_A(0x011E9158)
+#define kPhysWorldPP ATLAS_A(0x011CF490)
+#define kWorldMgrPP ATLAS_A(0x011ECBC4)
+#define kCamSvcPP ATLAS_A(0x011E9400)
+#define kRoutingWorldPP ATLAS_A(0x011D9128)
+#define kClock ATLAS_A(0x011CDD48)
+#define kSimIdP ATLAS_A(0x011D8A8C)
+#define kMainIdP ATLAS_A(0x011D8A88)
+#define kLotVt ATLAS_A(0x01065268)
+#define kCamVt ATLAS_A(0x01045CF8)
+#define kChunkM ATLAS_A(0x01020C78)
+#define kRtLockCounter ATLAS_A(0x01021CF0)
+#define aDispatch ATLAS_A(0x007D98C0)
+#define aAddRef ATLAS_A(0x005044C0)
+#define aRelease ATLAS_A(0x00692720)
+#define aQuery ATLAS_A(0x007D9810)
+#define aPauseSet ATLAS_A(0x00594300)
+#define aPauseClear ATLAS_A(0x00594330)
+#define aReinsert ATLAS_A(0x00681E40)
+#define aLotMoved ATLAS_A(0x00AB8CF0)
+#define aLockEnter ATLAS_A(0x004E16F0)
+#define aLockLeave ATLAS_A(0x004E17B0)
+#define aClosedInit ATLAS_A(0x006735C0)
+#define aFpFreeNodes ATLAS_A(0x00657650)
+#define aEaFree ATLAS_A(0x004E3F70)
+#define aFpEmpty ATLAS_A(0x0114C900)
+#define aFpLoad ATLAS_A(0x0107A538)
+#define aFpGrow ATLAS_A(0x00F98A58)
+#define kSomPP ATLAS_A(0x011D1CF8)
+#define kLocoPP ATLAS_A(0x011D9140)
+#define aFlood ATLAS_A(0x0066CE10)
 
 // every code byte below was read with capstone on the Steam 1.67 copy (2026-11-26); a differing byte = SKIP
 static const struct { DWORD a; BYTE n; BYTE b[14]; const char* what; } kShape[] = {
@@ -1668,7 +1695,7 @@ static const struct { DWORD a; BYTE n; BYTE b[14]; const char* what; } kShape[] 
 };
 // P3 sites checked on their own: a mismatch turns that piece off, not the rebase
 static const BYTE kLoadEntry[8] = { 0x81, 0xEC, 0x10, 0x05, 0x00, 0x00, 0x53, 0x55 };   // WorldManager_LoadWorld 0xC6CF80: sub esp,0x510; push ebx; push ebp (thiscall, ret 8)
-static const DWORD aLoadWorld = 0x00C6CF80;
+static const DWORD aLoadWorld = 0x00C6CF80;   // Steam: EntryHook maps it
 static const struct { DWORD a; BYTE n; BYTE b[14]; const char* what; } kShapeGrid[] = {
   // the two shoreline rows were 0x66F8E4 / 0x66F8F0 with bytes from 2 / 3 bytes earlier, so G never matched (fixed 1127,
   // tools/shape-rows-check.ts); the loop row now starts at the loop head 0x66F8F0 without the 3-byte alignment nop before it
@@ -1690,15 +1717,58 @@ static bool IsTs3n(DWORD a) {
   return _wcsnicmp(b, L"ts3native", 9) == 0;
 }
 static char g_detoured[160];  // entries seen behind a ts3native detour, for the startup line
+// SiteOk for a Steam shape on this edition: Steam as before; EA compares through AtlasShapeCmp (operands mapped), the
+// ts3native detour form included
+static int SiteOkEd(DWORD a, const BYTE* want, int n) {
+  if (AtlasEdition() != kAtlasEdEa169) return Readable(a, n) ? SiteOk((const BYTE*)(DWORD_PTR)a, a, want, n, IsTs3n) : 0;
+  const DWORD e = ATLAS_A(a);
+  if (!e || !Readable(e, n)) return 0;
+  if (!AtlasShapeCmp(a, 0, want, n)) return 1;
+  const BYTE* live = (const BYTE*)(DWORD_PTR)e;
+  if (n < 5 || live[0] != 0xE9 || AtlasShapeCmp(a, 5, want + 5, n - 5)) return 0;
+  return IsTs3n(e + 5 + *(const LONG*)(live + 1)) ? 2 : 0;
+}
 static int ShapeCheck(const char** first) {
   int ok = 0; *first = NULL; g_detoured[0] = 0;
   for (int i = 0; i < kShapeN; i++) {
-    int k = Readable(kShape[i].a, kShape[i].n) ? SiteOk((const BYTE*)(DWORD_PTR)kShape[i].a, kShape[i].a, kShape[i].b, kShape[i].n, IsTs3n) : 0;
-    if (k == 2) { size_t l = strlen(g_detoured); _snprintf(g_detoured + l, sizeof g_detoured - l, " 0x%06X", kShape[i].a); g_detoured[sizeof g_detoured - 1] = 0; }
+    int k = SiteOkEd(kShape[i].a, kShape[i].b, kShape[i].n);
+    if (k == 2) { size_t l = strlen(g_detoured); _snprintf(g_detoured + l, sizeof g_detoured - l, " 0x%06X", ATLAS_A(kShape[i].a)); g_detoured[sizeof g_detoured - 1] = 0; }
     if (k) ok++; else if (!*first) *first = kShape[i].what;
   }
   if (Readable(kChunkM, 4) && RF(kChunkM) == 32.0f) ok++; else if (!*first) *first = "chunk size 32.0 at 0x1020C78";
   return ok;
+}
+
+// ---- EA 1.69 gates (atlas_sites.h): every shape a part checks, through AtlasGate* only (AtlasSelfCheckEa169 runs them
+// on the decrypted image). An entry ts3native detours (E9 into ts3native, the rest unchanged) passes as in ShapeCheck;
+// the offline image is never detoured, so the live read below only runs in the game.
+static void RbGateEntry(AtlasGate* g, DWORD a, const BYTE* b, int n, const char* what) {
+  const DWORD e = ATLAS_A(a);
+  if (n >= 5 && b[0] != 0xE9 && e && Readable(e, 5) && *(const BYTE*)(DWORD_PTR)e == 0xE9 && !AtlasShapeCmp(a, 5, b + 5, n - 5)
+      && IsTs3n(e + 5 + *(const LONG*)(DWORD_PTR)(e + 1))) { AtlasGateShape(g, a, 5, b + 5, (size_t)n - 5, what); return; }
+  AtlasGateShape(g, a, 0, b, (size_t)n, what);
+}
+extern "C" bool AtlasGateRebase() {
+  AtlasGate g; AtlasGateBegin(&g, "rebase", kAtlasTagRebase);
+  for (int i = 0; i < kShapeN; i++) RbGateEntry(&g, kShape[i].a, kShape[i].b, kShape[i].n, kShape[i].what);
+  static const BYTE k32[4] = { 0x00, 0x00, 0x00, 0x42 };   // 32.0f
+  AtlasGateShape(&g, 0x01020C78, 0, k32, 4, "chunk size 32.0 at 0x1020C78");
+  return AtlasGateEnd(&g);
+}
+// P3 pieces: G map keys, the load hook, R-7 / R-8 key sites
+extern "C" bool AtlasGateRebaseP3() {
+  AtlasGate g; AtlasGateBegin(&g, "rebase P3", 0);
+  // kShapeGrid is not in the gate: it keeps its own per-piece count (GridKeys off on a mismatch), as on Steam
+  AtlasGateShape(&g, aLoadWorld, 0, kLoadEntry, 8, "WorldManager_LoadWorld entry");
+  for (const auto& s : kR7) AtlasGateShape(&g, s.a, 0, s.b, s.n, s.what);
+  return AtlasGateEnd(&g);
+}
+
+// G map rows (GridKeys), offline only: the EA check counts them like "G map sites n/5"; at run time the per-piece count decides
+extern "C" bool AtlasGateRebaseGrid() {
+  AtlasGate g; AtlasGateBegin(&g, "rebase G map", 0);
+  for (const auto& s : kShapeGrid) AtlasGateShape(&g, s.a, 0, s.b, s.n, s.what);
+  return AtlasGateEnd(&g);
 }
 
 // thiscall through __fastcall (ecx = self, edx unused, callee pops)
@@ -1731,7 +1801,7 @@ static DWORD_PTR g_img, g_self; static DWORD g_selfSize;
 static bool OurFault(const EXCEPTION_POINTERS* x) {
   DWORD code = x->ExceptionRecord->ExceptionCode; DWORD_PTR at = (DWORD_PTR)x->ExceptionRecord->ExceptionAddress;
   bool hw = code == EXCEPTION_ACCESS_VIOLATION || code == EXCEPTION_ILLEGAL_INSTRUCTION || code == EXCEPTION_INT_DIVIDE_BY_ZERO || code == EXCEPTION_PRIV_INSTRUCTION;
-  return hw && ((at >= g_img && at < g_img + kHostSize) || (at >= g_self && at < g_self + g_selfSize));
+  return hw && ((at >= g_img && at < g_img + AtlasImageSize()) || (at >= g_self && at < g_self + g_selfSize));
 }
 static volatile LONG g_damaged;   // sticky: a fault, or a rollback that failed; every later command is refused, saves blocked
 // The save guard's shared block list (rings.cpp, docs/029), the native backstop. The managed SaveBracket gate "rebase"
@@ -2410,7 +2480,8 @@ static DWORD WINAPI Boot(LPVOID) {
   const BYTE* nt = img + *(const LONG*)(img + 0x3C);
   g_img = (DWORD_PTR)img;
   DWORD stamp = *(const DWORD*)(nt + 8), size = *(const DWORD*)(nt + 0x50);
-  if (stamp != kHostStamp || size != kHostSize) { Log("SKIP not TS3W.exe Steam 1.67 (link stamp 0x%08X, image size 0x%08X); EA 1.69 is not mapped", stamp, size); return 0; }
+  if (!AtlasEdition()) { Log("SKIP not TS3W.exe Steam 1.67 (link stamp 0x%08X, image size 0x%08X); EA 1.69 is not mapped", stamp, size); return 0; }
+  if (AtlasEdition() == kAtlasEdEa169 && !AtlasGateRebase()) return 0;   // its own line: "atlas: rebase stands down on EA 1.69: ..."
   const char* first; int ok = ShapeCheck(&first);
   if (ok != kShapeN + 1) { Log("SKIP shape %d/%d, first mismatch: %s (detoured by ts3native:%s)", ok, kShapeN + 1, first, g_detoured[0] ? g_detoured : " none"); return 0; }
   if (!SelfCheck()) { Log("SKIP self-check failed (first: %s)", g_firstFail); return 0; }
@@ -2424,12 +2495,14 @@ static DWORD WINAPI Boot(LPVOID) {
   g_shapeOk = 1;
   {
     int gOk = 0;
-    for (int i = 0; i < (int)(sizeof kShapeGrid / sizeof kShapeGrid[0]); i++) gOk += Readable(kShapeGrid[i].a, kShapeGrid[i].n) && !memcmp((const void*)(DWORD_PTR)kShapeGrid[i].a, kShapeGrid[i].b, kShapeGrid[i].n);
+    const bool p3 = AtlasEdition() != kAtlasEdEa169 || AtlasGateRebaseP3();   // EA: grid keys, load hook and R-7 stand down together
+    if (!p3) g_cellKeys = 0;
+    for (int i = 0; p3 && i < (int)(sizeof kShapeGrid / sizeof kShapeGrid[0]); i++) gOk += Readable(ATLAS_A(kShapeGrid[i].a), kShapeGrid[i].n) && !AtlasShapeCmp(kShapeGrid[i].a, 0, kShapeGrid[i].b, kShapeGrid[i].n);
     g_gridShape = gOk == (int)(sizeof kShapeGrid / sizeof kShapeGrid[0]);
-    BYTE* stub = NULL; int lh = Readable(aLoadWorld, 8) ? EntryHook(aLoadWorld, kLoadEntry, 6, OnLoadWorld, &stub) : 0;
+    BYTE* stub = NULL; int lh = p3 && Readable(ATLAS_A(aLoadWorld), 8) ? EntryHook(aLoadWorld, kLoadEntry, 6, OnLoadWorld, &stub) : 0;
     g_loadHookOn = lh == 1;
     int r7 = 0;
-    for (int i = 0; i < kR7N; i++) r7 += Readable(kR7[i].a, kR7[i].n) && !memcmp((const void*)(DWORD_PTR)kR7[i].a, kR7[i].b, kR7[i].n);
+    for (int i = 0; p3 && i < kR7N; i++) r7 += Readable(ATLAS_A(kR7[i].a), kR7[i].n) && !AtlasShapeCmp(kR7[i].a, 0, kR7[i].b, kR7[i].n);
     Log("P3: load hook 0xC6CF80 %s; G map sites %d/%d (GridKeys=%d%s); R-7 key sites %d/%d match (CellKeys=%d); InferredSlots=%d",
         lh == 1 ? "on" : lh == 0 ? "SKIP shape" : "SKIP memory", gOk, (int)(sizeof kShapeGrid / sizeof kShapeGrid[0]), g_gridKeys,
         g_gridKeys && !g_gridShape ? ", off: shape" : "", r7, kR7N, g_cellKeys, g_inferred);

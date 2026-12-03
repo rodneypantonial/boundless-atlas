@@ -22,9 +22,9 @@ static R9Grid g_r9g[4]; static int g_r9gN;
 static int g_r9gTest;   // self-check: the scratch TDs are fakes made by the check (no load, no release)
 
 static DWORD R9TdNew() {
-  DWORD td = ((DWORD(__cdecl*)(DWORD, DWORD, DWORD, const char*, DWORD, DWORD, DWORD, DWORD))(DWORD_PTR)0x004E3FB0)(0xD4, 4, 0, "Atlas/StripTD", 0, 0, 0, 0);
+  DWORD td = ((DWORD(__cdecl*)(DWORD, DWORD, DWORD, const char*, DWORD, DWORD, DWORD, DWORD))(DWORD_PTR)ATLAS_A(0x004E3FB0))(0xD4, 4, 0, "Atlas/StripTD", 0, 0, 0, 0);
   if (!td) return 0;
-  ((DWORD(__fastcall*)(P, P))(DWORD_PTR)0x00C2CCD0)((P)(DWORD_PTR)td, 0);
+  ((DWORD(__fastcall*)(P, P))(DWORD_PTR)ATLAS_A(0x00C2CCD0))((P)(DWORD_PTR)td, 0);
   return td;
 }
 static void R9TdRelease(DWORD td) { if (!td) return; RD(td + 4) = 1; ((DWORD(__fastcall*)(P, P, DWORD))(DWORD_PTR)R9V(td, 0))((P)(DWORD_PTR)td, 0, 1); }
@@ -42,7 +42,7 @@ static bool R9RegionPath(int rx, int rz, wchar_t* out) {
   out[MAX_PATH - 1] = 0;
   return true;
 }
-static int R9GridFlag() { const DWORD wm = RD(0x011ECBC4);   // WorldManager (rebase.cpp kWorldMgrPP)
+static int R9GridFlag() { const DWORD wm = RD(ATLAS_A(0x011ECBC4));   // WorldManager (rebase.cpp kWorldMgrPP)
   return wm && !*(volatile BYTE*)(DWORD_PTR)(wm + 0x43); }
 // 1 loaded, 0 failed (logged)
 static int R9GridLoad(R9Grid& g) {
@@ -56,13 +56,13 @@ static int R9GridLoad(R9Grid& g) {
   *(BYTE*)(DWORD_PTR)(td + 0x1C) = 1; *(BYTE*)(DWORD_PTR)(td + 0x1F) = 0;
   WORD ver = 0;
   typedef DWORD(__fastcall* H)(P, P, DWORD, DWORD, DWORD, WORD*);
-  int ok = (BYTE)((H)(DWORD_PTR)0x00C2DC70)((P)(DWORD_PTR)td, 0, db, flag, 1, &ver) != 0;
+  int ok = (BYTE)((H)(DWORD_PTR)ATLAS_A(0x00C2DC70))((P)(DWORD_PTR)td, 0, db, flag, 1, &ver) != 0;
   __declspec(align(16)) BYTE ctx[0x40]; memset(ctx, 0, sizeof ctx);
-  R9T2(0x007D76F0, (DWORD)(DWORD_PTR)ctx, db, flag);
-  if (ok && ver < 0xB) ok = (BYTE)R9T2(0x00C29DB0, td, db, flag) != 0;
-  else if (ok) { ok = (BYTE)R9T2(0x00C2C4D0, td, db, flag) != 0; *(BYTE*)(DWORD_PTR)(td + 0x1F) = 1; }
-  if (ok) ok = (BYTE)R9T1(0x00C29CE0, td, (DWORD)(DWORD_PTR)ctx) != 0;
-  ((DWORD(__fastcall*)(P, P))(DWORD_PTR)0x007D7760)((P)(DWORD_PTR)ctx, 0);
+  R9T2(ATLAS_A(0x007D76F0), (DWORD)(DWORD_PTR)ctx, db, flag);
+  if (ok && ver < 0xB) ok = (BYTE)R9T2(ATLAS_A(0x00C29DB0), td, db, flag) != 0;
+  else if (ok) { ok = (BYTE)R9T2(ATLAS_A(0x00C2C4D0), td, db, flag) != 0; *(BYTE*)(DWORD_PTR)(td + 0x1F) = 1; }
+  if (ok) ok = (BYTE)R9T1(ATLAS_A(0x00C29CE0), td, (DWORD)(DWORD_PTR)ctx) != 0;
+  ((DWORD(__fastcall*)(P, P))(DWORD_PTR)ATLAS_A(0x007D7760))((P)(DWORD_PTR)ctx, 0);
   g.ver = ver;
   Log("R-9 grid: region (%d, %d) %ls: header version %u, scratch TerrainData %s", g.rx, g.rz, path, ver, ok ? "loaded" : "FAILED");
   return ok;

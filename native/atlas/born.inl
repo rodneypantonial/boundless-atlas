@@ -42,7 +42,8 @@
 // Logging: one start line; one "atlas:born load-summary" line per world load with counters; one line per page-in,
 // manifest written or read; one line per skipped lot only with [PagedLots] Verbose=1.
 
-static const DWORD kBornSlot = 0x0106528C, kBornTransformFix = 0x00AB5130;
+#define kBornSlot ATLAS_A(0x0106528C)
+#define kBornTransformFix ATLAS_A(0x00AB5130)
 // born version 4: version 3 (0-lot manifests, fallback rule, dirty byte put back, page-in vs rebase; review 2026-11-27)
 // plus the docs/050 predictor hooks ([Stream] Predict, group 12), merged in atlas-main18
 static const int kBornVersion = 4, kBornMax = 512, kBornKeep = 5;
@@ -540,6 +541,7 @@ static int __cdecl IcBornQuit() { GUARDED("BornQuit", BornQuitImpl()) }
 // ---- self-check and start ----
 
 static int BornSelfCheck() {
+  AtlasSyntheticScope synth_;  // fakes are Steam-shaped: Steam rules on this thread for the check (atlas_sites.h)
   int c0 = g_checks, f0 = g_fails; g_firstFail = NULL;
   BornLot l[4];
   const char* txt = "# x\n00000000004f3a21 214 0a0b0c0d 5120\r\nzz\n0000000000000007 3\n\n";
@@ -615,12 +617,20 @@ static int BornSelfCheck() {
 #pragma comment(linker, "/EXPORT:AtlasBornSelfCheck=_AtlasBornSelfCheck@16")
 extern "C" void CALLBACK AtlasBornSelfCheck(HWND, HINSTANCE, LPSTR, int) { BornSelfCheck(); }
 
+// Gate (atlas_sites.h): the lot vtable +0x24 slot must hold EA's lot load (the dword maps through the table on EA).
+extern "C" bool AtlasGateBorn() {
+  AtlasGate gt; AtlasGateBegin(&gt, "born", kAtlasTagBorn);
+  static const BYTE kSlot[4] = { 0x20, 0x03, 0xC7, 0x00 };  // 0x00C70320
+  AtlasGateShape(&gt, 0x0106528C, 0, kSlot, 4, "lot vtable +0x24 = lot load");
+  return AtlasGateEnd(&gt);
+}
 static bool BornInit(const wchar_t* ini) {
   g_born = (int)GetPrivateProfileIntW(L"PagedLots", L"BornPaged", 0, ini);
   g_bornVerbose = (int)GetPrivateProfileIntW(L"PagedLots", L"Verbose", 0, ini) ? 1 : 0;
   int self = BornSelfCheck();
   if (!self && g_born == 1) Log("atlas:born SKIP self-check failed (first: %s)", g_firstFail);
   const char* why = g_born != 1 ? "off" : !self ? "SKIP self-check failed" : NULL;
+  if (!why && AtlasEdition() == kAtlasEdEa169 && !AtlasGateBorn()) why = "stood down on EA 1.69 (its gate line says why)";
   if (!why) { why = BornSwap(kBornSlot, aLotLoad, (DWORD)(DWORD_PTR)BornThunk); g_bornLive = !why; }
   if (g_bornLive) { int k = BornPruneSaves(); if (k) Log("atlas:born prune manifests=%d of saves that no longer exist", k); }
   Log("atlas:born start version %d BornPaged=%d Verbose=%d self-check %s: %s%s", kBornVersion, g_born, g_bornVerbose, self ? "PASS" : "FAIL",

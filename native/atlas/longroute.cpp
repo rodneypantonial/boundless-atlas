@@ -37,6 +37,11 @@
 #include <string.h>
 #include <math.h>
 #include "atlas_oop.h"
+#ifdef LR_TEST
+#define ATLAS_A(x) (x)  // the host test links this file alone: Steam addresses as they are
+#else
+#include "atlas_sites.h"
+#endif
 
 extern const int g_verLr = 1;  // feature integer on atlas.cpp's start line
 
@@ -257,7 +262,7 @@ uint32_t AtlasLrEnterRead(int sx, int sz, BYTE* out, uint32_t cap) {
 
 // The slide's call for a tile in the dropped column (LR-3): pack from the live R, send, verify. 1 = the host holds it
 // (the slot may now be compacted), 0 = keep the slot live. Routing lock held, sim thread parked (header).
-static const DWORD kRoutingWorldPP = 0x011D9128;
+#define kRoutingWorldPP ATLAS_A(0x011D9128)
 static BYTE* g_tile;
 static uint32_t g_tileCap;
 int AtlasLrLeave(int cx0, int cz0, int32_t tx, int32_t tz, uint32_t epoch) {
@@ -287,7 +292,7 @@ int AtlasLrLeave(int cx0, int cz0, int32_t tx, int32_t tz, uint32_t epoch) {
 // Slots of the live window (16-bit chunk id: at most 256 x 256 chunks = 16 x 16 slots, docs/037 HS-2).
 static volatile LONG g_notLive[8];   // 256 bits, slot sz * 16 + sx
 static volatile LONG g_anyNotLive;   // fast path: 0 = every slot live, the guard only bounds-tests
-static const DWORD kWorldMgrPP = 0x011ECBC4;
+#define kWorldMgrPP ATLAS_A(0x011ECBC4)
 void AtlasLrSlotLive(int sx, int sz, bool live) {
   if (sx < 0 || sz < 0 || sx >= 16 || sz >= 16) return;
   const int b = sz * 16 + sx;
@@ -383,7 +388,7 @@ static int __cdecl IcLrNpcSet(const BYTE* arr, int n) {
 static int __cdecl IcLrHhJoin(uint64_t id) { AtlasLrHhJoin(id); return 1; }
 
 typedef bool(__fastcall* PlanLockedFn)(void* world, void* edx, DWORD list, DWORD starts, DWORD goals, DWORD a4, DWORD a5, DWORD a6, DWORD a7, DWORD a8, DWORD a9, DWORD a10);
-static PlanLockedFn g_planLocked = (PlanLockedFn)(DWORD_PTR)0x0082C6E0;
+static PlanLockedFn g_planLocked;  // Route_PlanLocked 0x82C6E0, set at install (the test sets a fake)
 static DWORD WINAPI WorldMgr() { return *(const DWORD*)(DWORD_PTR)kWorldMgrPP; }
 static DWORD(WINAPI* g_worldMgr)() = WorldMgr;  // the test points it at a fake
 
@@ -409,9 +414,11 @@ static bool __fastcall Guard(void* world, void* edx, DWORD list, DWORD starts, D
 }
 
 // The call site: e8 rel32 -> 0x82C6E0 at 0x760DE1 (Route_PlanCommon 0x7606E0, s3 docs/15 §2) [verified bytes, Steam 1.67].
-static const DWORD kGuardSite = 0x00760DE1;
+#define kGuardSite ATLAS_A(0x00760DE1)
 static const BYTE kGuardBytes[5] = {0xE8, 0xFA, 0xB8, 0x0C, 0x00};
-static bool SiteOk(const BYTE* at) { return !memcmp(at, kGuardBytes, 5); }
+#ifdef LR_TEST
+static bool SiteOk(const BYTE* at) { return !memcmp(at, kGuardBytes, 5); }  // the install compares through AtlasShapeCmp
+#endif
 
 #ifndef LR_TEST
 static bool Write(DWORD at, const BYTE* b, int n) {
@@ -431,13 +438,24 @@ static DWORD WINAPI LrIcBoot(LPVOID) {
   return 0;
 }
 
+// EA 1.69 gate (atlas_sites.h): the guard call site (its rel32 target maps) and the globals the pack and guard read
+extern "C" bool AtlasGateLongRoute() {
+  AtlasGate g; AtlasGateBegin(&g, "long route", kAtlasTagLongRoute);
+  AtlasGateShape(&g, 0x00760DE1, 0, kGuardBytes, 5, "guard call -> Route_PlanLocked");
+  AtlasGateSite(&g, 0x0082C6E0, "Route_PlanLocked");
+  AtlasGateSite(&g, 0x011D9128, "routing world global");
+  AtlasGateSite(&g, 0x011ECBC4, "world manager global");
+  return AtlasGateEnd(&g);
+}
 bool AtlasLongRouteInstall(const char* ini) {
+  if (AtlasEdition() == kAtlasEdEa169 && !AtlasGateLongRoute()) return false;
+  g_planLocked = (PlanLockedFn)(DWORD_PTR)ATLAS_A(0x0082C6E0);
   g_pack = GetPrivateProfileIntA("LongRoute", "Pack", 0, ini) == 1;
   const bool guard = GetPrivateProfileIntA("LongRoute", "Guard", 0, ini) == 1;
   if (g_pack && GetPrivateProfileIntA("PagedLots", "Oop", 0, ini) != 1) { Log("Pack off: needs the region store ([PagedLots] Oop=1, docs/025)"); g_pack = 0; }
   if (g_pack && !(g_io = (BYTE*)VirtualAlloc(NULL, kIo, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE))) { Log("Pack off: no channel buffer"); g_pack = 0; }
   if (guard) {
-    if (!SiteOk((const BYTE*)(DWORD_PTR)kGuardSite)) Log("Guard SKIP: bytes at 0x%08lX differ (not Steam 1.67, or another mod patched the call): nothing patched", kGuardSite);
+    if (AtlasShapeCmp(0x00760DE1, 0, kGuardBytes, 5)) Log("Guard SKIP: bytes at 0x%08lX differ (not Steam 1.67, or another mod patched the call): nothing patched", kGuardSite);
     else {
       BYTE p[5] = {0xE8};
       *(int32_t*)(p + 1) = (int32_t)((DWORD)(DWORD_PTR)Guard - (kGuardSite + 5));
