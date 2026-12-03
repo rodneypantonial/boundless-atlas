@@ -236,7 +236,7 @@ static int R9HCmp(const void* a, const void* b) { const R9HCell *x = (const R9HC
 static void R9HashStrip() {
   R9HCell c[kR9Cap]; for (int i = 0; i < g_r9.n; i++) { c[i].slot = g_r9.c[i].slot; c[i].x = g_r9.c[i].x; c[i].z = g_r9.c[i].z; }
   qsort(c, g_r9.n, sizeof c[0], R9HCmp);
-  const DWORD wm = (DWORD_PTR)GetModuleHandleW(NULL) == 0x00400000 ? RD(0x011ECBC4) : 0;   // WorldManager (rebase.cpp kWorldMgrPP); none in the self-check host
+  const DWORD wm = (DWORD_PTR)GetModuleHandleW(NULL) == 0x00400000 ? RD(ATLAS_A(0x011ECBC4)) : 0;   // WorldManager (rebase.cpp kWorldMgrPP); none in the self-check host
   R9HashSafe("strip", g_r9.owner, g_r9.td, c, g_r9.n, 0, 0, wm ? RD(wm + 0x5C) : 0, wm);
 }
 // reference side ('rebase striphash'): the loaded world's cells with origin in [x0, x1) x [z0, z1); cells hashed or < 0
@@ -252,7 +252,7 @@ static int R9HashRef(DWORD owner, int x0, int z0, int x1, int z1, int ox, int oz
     if (x >= x0 && x < x1 && z >= z0 && z < z1) { c[m].slot = i; c[m].x = x; c[m].z = z; m++; }
   }
   qsort(c, m, sizeof c[0], R9HCmp);
-  const DWORD wm = (DWORD_PTR)GetModuleHandleW(NULL) == 0x00400000 ? RD(0x011ECBC4) : 0;   // WorldManager (rebase.cpp kWorldMgrPP); none in the self-check host
+  const DWORD wm = (DWORD_PTR)GetModuleHandleW(NULL) == 0x00400000 ? RD(ATLAS_A(0x011ECBC4)) : 0;   // WorldManager (rebase.cpp kWorldMgrPP); none in the self-check host
   const int ok = R9HashSafe("ref", owner, td, c, m, ox, oz, wm ? RD(wm + 0x5C) : 0, wm);
   free(c);
   if (ok < 0) return -4;

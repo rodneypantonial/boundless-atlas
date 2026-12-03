@@ -34,7 +34,7 @@ static DWORD g_seaSet[kSeaCap]; static int g_seaN;   // tiles the last step rebu
 
 static int EaSeaTileBuild(DWORD t) {
   const int r[4] = { (int)RF(t + 0x220), (int)RF(t + 0x224), (int)RF(t + 0x228), (int)RF(t + 0x22C) };
-  ((void(__fastcall*)(DWORD, DWORD, const int*))(DWORD_PTR)0x00C0E670)(t, 0, r);
+  ((void(__fastcall*)(DWORD, DWORD, const int*))(DWORD_PTR)ATLAS_A(0x00C0E670))(t, 0, r);
   return 1;
 }
 static DWORD SeaWm() { return g_seaTestWm ? g_seaTestWm : (DWORD_PTR)GetModuleHandleW(NULL) == 0x00400000 ? RD(kWorldMgrPP) : 0; }
@@ -126,10 +126,11 @@ static int SeaClampTiles(DWORD sea) {
   return clamped + dropped;
 }
 static void __cdecl SeaClampC(DWORD sea) { __try { SeaClampTiles(sea); } __except (Fault("sea range", GetExceptionInformation())) {} }
+static DWORD g_seaUpdateBounds = 0x00C0BB60;   // Sea_UpdateBounds; SeaBoot sets the edition's address
 static __declspec(naked) void SeaBoundsThunk() {
   __asm {
     push ecx
-    mov eax, 0x00C0BB60
+    mov eax, g_seaUpdateBounds
     call eax          // EA's layout (thiscall sea, plain ret)
     call SeaClampC    // cdecl, the saved sea is its argument
     add esp, 4
@@ -161,12 +162,12 @@ static void SeaLocalBoot(const wchar_t* ini, bool (*readable)(DWORD, SIZE_T)) {
   g_seaLocalOn = (int)GetPrivateProfileIntW(L"Rebase", L"SeaLocal", 0, ini) == 1;
   if (!g_seaLocalOn) return;
   for (int i = 0; i < 2; i++)
-    if (!readable(kSeaLocalSite[i].a, kSeaLocalSite[i].n) || memcmp((const void*)(DWORD_PTR)kSeaLocalSite[i].a, kSeaLocalSite[i].b, kSeaLocalSite[i].n)) {
+    if (!readable(ATLAS_A(kSeaLocalSite[i].a), kSeaLocalSite[i].n) || AtlasShapeCmp(kSeaLocalSite[i].a, 0, kSeaLocalSite[i].b, kSeaLocalSite[i].n)) {
       g_seaLocalOn = 0; Log("sea local: SeaLocal=1 but %s differs: off", kSeaLocalSite[i].what); return; }
-  BYTE mv[8], w[7]; SeaLocalBytes(mv, w);
+  BYTE mv[8], w[7]; SeaLocalBytes(mv, w);   // opcode bytes and our operands only: no EA operand is kept
   // boot runs before the first world load, so no writer runs between the two writes
-  if (!WrWrite(kSeaLocalSite[1].a, w, 7)) { g_seaLocalOn = 0; Log("sea local: SeaLocal=1 but the patch was not written (protection): off"); return; }
-  if (!WrWrite(kSeaLocalSite[0].a, mv, 8)) { WrWrite(kSeaLocalSite[1].a, kSeaLocalSite[1].b, 7); g_seaLocalOn = 0; Log("sea local: SeaLocal=1 but the patch was not written (protection): off"); return; }
+  if (!WrWrite(ATLAS_A(kSeaLocalSite[1].a), w, 7)) { g_seaLocalOn = 0; Log("sea local: SeaLocal=1 but the patch was not written (protection): off"); return; }
+  if (!WrWrite(ATLAS_A(kSeaLocalSite[0].a), mv, 8)) { WrWrite(ATLAS_A(kSeaLocalSite[1].a), kSeaLocalSite[1].b, 7); g_seaLocalOn = 0; Log("sea local: SeaLocal=1 but the patch was not written (protection): off"); return; }
   g_wrSpan = 32768.0f;
   Log("sea local: SeaLocal=1, 0xB60A11 and 0xB60B33 patched (pond and sea vertices at * 1, w = 1: range [-32768.5, 32767.5) m)");
 }
@@ -177,21 +178,32 @@ static const WrSite kSeaSite[] = {
   { 0xC0E6E5, 5, { 0xE8, 0x16, 0x42, 0xF5, 0xFF }, "sea tile grid init call 0xB62900" },
   { 0xC0E71E, 5, { 0xE8, 0x2D, 0x37, 0xF5, 0xFF }, "sea tile surface call 0xB61E50" } };
 static const WrSite kSeaRangeSite = { 0xC0DD43, 5, { 0xE8, 0x18, 0xDE, 0xFF, 0xFF }, "Sea_PostLoad call of Sea_UpdateBounds 0xC0BB60" };
+extern "C" bool AtlasGateRebaseSea() {
+  AtlasGate g; AtlasGateBegin(&g, "rebase sea", kAtlasTagSea);
+  for (const auto& s : kSeaLocalSite) AtlasGateShape(&g, s.a, 0, s.b, s.n, s.what);
+  AtlasGateShape(&g, kSeaRangeSite.a, 0, kSeaRangeSite.b, kSeaRangeSite.n, kSeaRangeSite.what);
+  for (const auto& s : kSeaSite) AtlasGateShape(&g, s.a, 0, s.b, s.n, s.what);
+  return AtlasGateEnd(&g);
+}
 static void SeaBoot(const wchar_t* ini, bool (*readable)(DWORD, SIZE_T)) {
   g_seaTileBuild = EaSeaTileBuild; g_seaRelease = EaSeaRelease;
+  if (AtlasEdition() == kAtlasEdEa169) {   // SeaLocal, SeaRange and SeaWindow stand down together
+    if (!AtlasGateRebaseSea()) return;
+    g_seaUpdateBounds = ATLAS_A(0x00C0BB60);
+  }
   SeaLocalBoot(ini, readable);
   g_seaRangeOn = (int)GetPrivateProfileIntW(L"Rebase", L"SeaRange", 0, ini) == 1;
   if (g_seaRangeOn) {
-    BYTE nb[5]; WrPatchBytes(nb, kSeaRangeSite.b, kSeaRangeSite.a, (DWORD)(DWORD_PTR)SeaBoundsThunk);
-    if (!readable(kSeaRangeSite.a, 5) || memcmp((const void*)(DWORD_PTR)kSeaRangeSite.a, kSeaRangeSite.b, 5)) { g_seaRangeOn = 0; Log("sea range: SeaRange=1 but %s differs: off", kSeaRangeSite.what); }
-    else if (!WrWrite(kSeaRangeSite.a, nb)) { g_seaRangeOn = 0; Log("sea range: SeaRange=1 but the patch was not written (protection): off"); }
+    BYTE nb[5]; WrPatchBytes(nb, kSeaRangeSite.b, ATLAS_A(kSeaRangeSite.a), (DWORD)(DWORD_PTR)SeaBoundsThunk);
+    if (!readable(ATLAS_A(kSeaRangeSite.a), 5) || AtlasShapeCmp(kSeaRangeSite.a, 0, kSeaRangeSite.b, 5)) { g_seaRangeOn = 0; Log("sea range: SeaRange=1 but %s differs: off", kSeaRangeSite.what); }
+    else if (!WrWrite(ATLAS_A(kSeaRangeSite.a), nb)) { g_seaRangeOn = 0; Log("sea range: SeaRange=1 but the patch was not written (protection): off"); }
     else Log("sea range: SeaRange=1, 0xC0DD43 patched (sea tiles clamped to [-%.0f, %.0f] m after EA's layout)", g_wrSpan, g_wrSpan - 1);
   }
   g_seaOn = (int)GetPrivateProfileIntW(L"Rebase", L"SeaWindow", 0, ini) == 1;
   if (!g_seaOn) return;
   g_seaSites = 0;
   for (int i = 0; i < (int)(sizeof kSeaSite / sizeof kSeaSite[0]); i++) {
-    const bool m = readable(kSeaSite[i].a, kSeaSite[i].n) && !memcmp((const void*)(DWORD_PTR)kSeaSite[i].a, kSeaSite[i].b, kSeaSite[i].n);
+    const bool m = readable(ATLAS_A(kSeaSite[i].a), kSeaSite[i].n) && !AtlasShapeCmp(kSeaSite[i].a, 0, kSeaSite[i].b, kSeaSite[i].n);
     if (m) g_seaSites++; else Log("sea window: site %s differs", kSeaSite[i].what);
   }
   if (g_seaSites != (int)(sizeof kSeaSite / sizeof kSeaSite[0])) { g_seaOn = 0; Log("sea window: SeaWindow=1 but an EA site differs: off"); return; }

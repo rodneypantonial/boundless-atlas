@@ -277,7 +277,11 @@ static void __cdecl OnLoadWorld() {
 // Entry hook: 8 bytes at `at` (8-aligned) replaced in one locked write by E9 rel32 + NOPs up to `move` + the rest. Stub:
 // pushad, pushfd, call pre, popfd, popad, the `move` original bytes (no relative operand), jmp at + move.
 // 1 installed, 0 shape, -1 memory or protection.
-static int EntryHook(DWORD at, const BYTE* want8, int move, void (__cdecl* pre)(), BYTE** stubOut) {
+// `steamAt` is a Steam 1.67 address (or a fake in the self-check): on EA 1.69 the hook goes in at the mapped address with the
+// live bytes that matched the Steam shape (operands mapped), so the stub and the compare-exchange carry EA's own bytes.
+static int EntryHook(DWORD steamAt, const BYTE* want8, int move, void (__cdecl* pre)(), BYTE** stubOut) {
+  const DWORD at = ATLAS_A(steamAt); BYTE live8[8];
+  if (AtlasEdition() == kAtlasEdEa169) { if (!at || !AtlasShapeLive(steamAt, 0, want8, 8, live8)) return 0; want8 = live8; }
   if ((at & 7) || move < 5 || move > 8 || memcmp((const void*)(DWORD_PTR)at, want8, 8)) return 0;
   BYTE* s = (BYTE*)VirtualAlloc(NULL, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
   if (!s) return -1;

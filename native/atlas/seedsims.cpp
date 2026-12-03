@@ -23,11 +23,11 @@
 #include <wchar.h>
 #include "atlas_mem.h"
 #include "atlas_icall.h"
+#include "atlas_sites.h"
 
 #define SD_VERSION 2  // 2: P2-P4 switches
 extern const int g_verSeed = SD_VERSION;  // atlas.cpp start line
 
-static const DWORD kSdHostStamp = 0x52DEC247, kSdHostSize = 0x00E5A000;  // TS3W.exe Steam 1.67
 static const int kSdMaxFile = 65536;                                      // SeedCore.kMaxFileBytes
 
 static wchar_t g_sdDir[MAX_PATH], g_sdRoot[MAX_PATH];
@@ -165,7 +165,8 @@ static DWORD WINAPI SdBoot(LPVOID) {
   const BYTE* img = (const BYTE*)GetModuleHandleA(NULL);
   const BYTE* nt = img + *(const LONG*)(img + 0x3C);
   DWORD stamp = *(const DWORD*)(nt + 8), size = *(const DWORD*)(nt + 0x50);
-  if (stamp != kSdHostStamp || size != kSdHostSize) { SdLog("atlas:seed SKIP not-steam-1.67 (link stamp 0x%08X, image size 0x%08X)", stamp, size); return 0; }
+  if (!AtlasEdition()) {  // Steam 1.67 or EA 1.69 (atlas_sites.h); no own site
+    SdLog("atlas:seed SKIP not-steam-1.67 (link stamp 0x%08X, image size 0x%08X)", stamp, size); return 0; }
   static const AtlasIcall kIcs[] = {
     { "Atlas.SeedNative::Switch", (const void*)IcSdSwitch }, { "Atlas.SeedNative::Log", (const void*)IcSdLog },
     { "Atlas.SeedNative::ReadLen", (const void*)IcSdReadLen }, { "Atlas.SeedNative::ReadChar", (const void*)IcSdReadChar },

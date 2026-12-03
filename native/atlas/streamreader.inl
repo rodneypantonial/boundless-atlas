@@ -193,6 +193,7 @@ static int SrInitSelfCheck(int* checks) {
 // copies; with a file name on the command line also that package's script stream, logged as size and CRC-32 so that
 // tools/stream-reader-check.ts can compare it with its own decoder. Returns the failed count.
 static int SrSelfCheck(const char* file) {
+  AtlasSyntheticScope synth_;  // fakes are Steam-shaped: Steam rules on this thread for the check (atlas_sites.h)
   int fails = 0, checks = 0;
   static const BYTE kVec[] = { 0x10, 0xFB, 0x00, 0x00, 0x0A, 0xE0, 'a', 'b', 'c', 'a', 0x08, 0x02, 0xFD, 'X' };
   DWORD got = 0; BYTE* o = RefPack(kVec, sizeof kVec, &got);

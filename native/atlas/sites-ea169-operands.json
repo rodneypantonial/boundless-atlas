@@ -1,0 +1,69 @@
+{
+  "note": "docs/059 §3: operand rows. Absolute operands and rel32 targets inside Atlas shapes that are no site of their own. Each EA value is the operand at the same offset of the shape at its verified EA site (docs/034), read by AtlasSelfCheckEa169 on the decrypted image; the row only lets the shape compare accept that operand (and lets restore code write it). Addresses only.",
+  "sites": [
+    {
+      "steam": "0x010795A8",
+      "ea169": "0x010C3F48",
+      "how": 2,
+      "feature": "core",
+      "label": "scene box default 2048.0, operand of the movss at 0xEC9D23",
+      "evidence": "operand +4 of verified shape 0xEC9D23 -> 0xEC9D03"
+    },
+    {
+      "steam": "0x00D78130",
+      "ea169": "0x00D783A0",
+      "how": 2,
+      "feature": "loaderA",
+      "label": "loader A list append, rel32 target of the bind shapes 0xD7EE2B / 0xD7F82C",
+      "evidence": "rel32 target of verified shapes 0xD7EE2B -> 0xD7F1EB and 0xD7F82C -> 0xD7FBEC; both EA calls hit the same target"
+    },
+    {
+      "steam": "0x00FD7C84",
+      "ea169": "0x01021EBC",
+      "how": 2,
+      "feature": "rebase",
+      "label": "GameClock pause set / clear: pushed operand",
+      "evidence": "push operand of verified shapes 0x594300 -> 0x594070 and 0x594330 -> 0x5940A0, same value in both"
+    },
+    {
+      "steam": "0x0092E0C0",
+      "ea169": "0x0092E690",
+      "how": 2,
+      "feature": "rebase",
+      "label": "UH shape 0x91BC0A: rel32 call target",
+      "evidence": "rel32 target of verified shape 0x91BC0A"
+    },
+    {
+      "steam": "0x00F95158",
+      "ea169": "0x00FDF158",
+      "how": 2,
+      "feature": "rebase",
+      "label": "gap sweep shape 0x686EDA: import slot operand",
+      "evidence": "absolute operand of verified shape 0x686EDA"
+    },
+    {
+      "steam": "0x0044C470",
+      "ea169": "0x0044C5D0",
+      "how": 2,
+      "feature": "rebase",
+      "label": "gap sweep shape 0x8CEABC: rel32 call target",
+      "evidence": "rel32 target of verified shape 0x8CEABC"
+    },
+    {
+      "steam": "0x006E4920",
+      "ea169": "0x006E56E0",
+      "how": 2,
+      "feature": "rebase",
+      "label": "R-9 strip shape 0x6E84C0: rel32 jmp target",
+      "evidence": "rel32 target of verified shape 0x6E84C0"
+    },
+    {
+      "steam": "0x011CB864",
+      "ea169": "0x012258E4",
+      "how": 2,
+      "feature": "rebase",
+      "label": "window restore shape 0xC6B032: absolute operand",
+      "evidence": "absolute operand of verified shape 0xC6B032"
+    }
+  ]
+}

@@ -30,6 +30,7 @@
 #include <string.h>
 #include "atlas_mem.h"
 #include "atlas_icall.h"
+#include "atlas_sites.h"
 
 #define P1_VERSION 2 // 2: loader A commands (loadera.inl)
 extern const int g_verP1 = P1_VERSION;  // atlas.cpp start line
@@ -102,6 +103,7 @@ static void SeeObjects(DWORD type, DWORD, u64 inst, DWORD size) { if (type == kT
 // Format self-check: no game needed (run at start with Probe=1, and by: rundll32 atlas.asi,AtlasSelfCheck).
 static bool LotTreeCheck(); // the world tree walk, below
 static bool SelfCheck() {
+  AtlasSyntheticScope synth_;  // fakes are Steam-shaped: Steam rules on this thread for the check (atlas_sites.h)
   g_checks = g_fails = 0; g_firstFail = NULL;
   Chk(Crc32((const BYTE*)"123456789", 9) == 0xCBF43926, "crc-32 vector");
   Chk(Fnv("a") == 0xE40C292C, "fnv-1a vector");
@@ -161,14 +163,36 @@ extern "C" void CALLBACK AtlasSelfCheck(HWND, HINSTANCE, LPSTR, int) { SelfCheck
 
 // ---- game addresses (TS3W.exe Steam 1.67) ----
 
-static const DWORD kHostStamp = 0x52DEC247, kHostSize = 0x00E5A000;
-static const DWORD kWorldMgrPP = 0x011ECBC4, kObjSvcPP = 0x011DC350, kScriptHostPP = 0x011EE514, kLastIdP = 0x011D8900;
-static const DWORD kLotVtable = 0x01065268, kScriptCtxVtable = 0x01043F8C, kPkgVtable = 0x00FB2600;
-static const DWORD aNewTagged = 0x004E41F0, aNew = 0x004E4170, aPkgCtor = 0x004A8F70;
-static const DWORD aCtxCtor = 0x007D76F0, aCtxDtor = 0x007D7760, aSetInit = 0x00936EB0, aSetFill = 0x009375A0, aSetMode = 0x00936DB0, aSetDtor = 0x00936CE0;
-static const DWORD aWriterCtor = 0x007D3F70, aWriterInit = 0x007D4420, aWriterDtor = 0x007D3EC0, aReaderCtor = 0x007D3C30, aReaderDtor = 0x007D3C60;
-static const DWORD aTableCtor = 0x007D69B0, aTableDtor = 0x007D6660, aTableSave = 0x007D6710, aTableLoad = 0x007D71C0;
-static const DWORD aScriptSaveBegin = 0x0094ED90, aLotNames = 0x00C71740, aLotToScene = 0x00AC1130, aLotLoad = 0x00C70320, aLotSave = 0x00C6F520;
+#define kWorldMgrPP ATLAS_A(0x011ECBC4)
+#define kObjSvcPP ATLAS_A(0x011DC350)
+#define kScriptHostPP ATLAS_A(0x011EE514)
+#define kLastIdP ATLAS_A(0x011D8900)
+#define kLotVtable ATLAS_A(0x01065268)
+#define kScriptCtxVtable ATLAS_A(0x01043F8C)
+#define kPkgVtable ATLAS_A(0x00FB2600)
+#define aNewTagged ATLAS_A(0x004E41F0)
+#define aNew ATLAS_A(0x004E4170)
+#define aPkgCtor ATLAS_A(0x004A8F70)
+#define aCtxCtor ATLAS_A(0x007D76F0)
+#define aCtxDtor ATLAS_A(0x007D7760)
+#define aSetInit ATLAS_A(0x00936EB0)
+#define aSetFill ATLAS_A(0x009375A0)
+#define aSetMode ATLAS_A(0x00936DB0)
+#define aSetDtor ATLAS_A(0x00936CE0)
+#define aWriterCtor ATLAS_A(0x007D3F70)
+#define aWriterInit ATLAS_A(0x007D4420)
+#define aWriterDtor ATLAS_A(0x007D3EC0)
+#define aReaderCtor ATLAS_A(0x007D3C30)
+#define aReaderDtor ATLAS_A(0x007D3C60)
+#define aTableCtor ATLAS_A(0x007D69B0)
+#define aTableDtor ATLAS_A(0x007D6660)
+#define aTableSave ATLAS_A(0x007D6710)
+#define aTableLoad ATLAS_A(0x007D71C0)
+#define aScriptSaveBegin ATLAS_A(0x0094ED90)
+#define aLotNames ATLAS_A(0x00C71740)
+#define aLotToScene ATLAS_A(0x00AC1130)
+#define aLotLoad ATLAS_A(0x00C70320)
+#define aLotSave ATLAS_A(0x00C6F520)
 
 // thiscall through __fastcall (ecx = self, edx unused, callee pops): every `ret N` below was read in the disassembly
 #define T0(f, s)                 ((DWORD(__fastcall*)(P, P))(DWORD_PTR)(f))((P)(s), 0)
@@ -317,7 +341,7 @@ static bool OurFault(const EXCEPTION_POINTERS* x) {
   DWORD code = x->ExceptionRecord->ExceptionCode;
   DWORD_PTR at = (DWORD_PTR)x->ExceptionRecord->ExceptionAddress;
   bool hardware = code == EXCEPTION_ACCESS_VIOLATION || code == EXCEPTION_ILLEGAL_INSTRUCTION || code == EXCEPTION_INT_DIVIDE_BY_ZERO || code == EXCEPTION_PRIV_INSTRUCTION;
-  return hardware && ((at >= g_img && at < g_img + kHostSize) || (at >= g_self && at < g_self + g_selfSize));
+  return hardware && ((at >= g_img && at < g_img + AtlasImageSize()) || (at >= g_self && at < g_self + g_selfSize));
 }
 
 static DWORD ScriptCtx(const BYTE* set, int* index, int* count) {
@@ -575,7 +599,7 @@ static int In(u64 guid, const char* world, int mode) {
       // private vtable copy for this one context (never EA's table); only when the two slots are EA's own
       memcpy(g_vt, (const void*)(DWORD_PTR)kScriptCtxVtable, sizeof g_vt);
       g_tBegin = g_tEnd = 0;
-      if (g_vt[2] == 0x00950240 && g_vt[3] == 0x0094FB60) {
+      if (g_vt[2] == ATLAS_A(0x00950240) && g_vt[3] == ATLAS_A(0x0094FB60)) {
         g_eaBegin = g_vt[2]; g_eaEnd = g_vt[3];
         g_vt[2] = (DWORD)(DWORD_PTR)BeginThunk; g_vt[3] = (DWORD)(DWORD_PTR)EndThunk;
         RD(script) = (DWORD)(DWORD_PTR)g_vt; swapped = script;
@@ -593,7 +617,7 @@ static int In(u64 guid, const char* world, int mode) {
       if (Readable(script, 0x5C)) { eaRaw = *(const unsigned __int64*)(DWORD_PTR)(script + 0x50); eaMode = RD(script + 0x58); } // EA's own stopwatch, before the set goes
       // the scene part of Lot_LoadObjectLayer 0xACE0D0; 0xAB5130 runs only when the flag stays set (old record versions)
       // born: EA's world load runs the transform fix-up when the flag stays set (0xACE1B2, ecx = lot, plain ret 0xAB5288)
-      if (flag && g_bornReq) { g_step = "transform fix-up (0xAB5130)"; T0(0x00AB5130, lot); }
+      if (flag && g_bornReq) { g_step = "transform fix-up (0xAB5130)"; T0(ATLAS_A(0x00AB5130), lot); }
       else if (flag) Log("p1 in: load left the transform flag set (record version <= 0x11), 0xAB5130 not called");
       tNames = Now();
       g_step = "object names (0xC71740)"; if (ctxOk) T3(aLotNames, lot, g.ctx, (DWORD)h.lotId, (DWORD)(h.lotId >> 32));
@@ -672,10 +696,10 @@ static int Inspect() {
   DWORD wm = World();
   Log("p1 inspect: world manager 0x%08X, loaded %d, save writing %d, +0x40 %d, global layer 0x%08X, object service 0x%08X, script host 0x%08X, last id 0x%08X%08X",
       wm, wm ? RB(wm + 0x41) : -1, wm ? RB(wm + 0x45) : -1, wm ? RB(wm + 0x40) : -1, wm ? RD(wm + 0xB0) : 0, RD(kObjSvcPP), RD(kScriptHostPP), RD(kLastIdP + 4), RD(kLastIdP));
-  static const struct { const char* name; DWORD a; } kEntries[] = {
-    { "lot load", aLotLoad }, { "lot save", aLotSave }, { "script save begin", aScriptSaveBegin }, { "script load begin", 0x0094FF00 }, { "script drain", 0x0094EF80 },
-    { "set init", aSetInit }, { "set fill", aSetFill }, { "set dtor", aSetDtor }, { "ctx ctor", aCtxCtor }, { "ctx open", 0x007D8290 }, { "pkg ctor", aPkgCtor },
-    { "table save", aTableSave }, { "table load", aTableLoad }, { "names", aLotNames }, { "scene add", aLotToScene }, { "destroy by id", 0x00939420 }, { "new id", 0x007CFC00 } };
+  const struct { const char* name; DWORD a; } kEntries[] = {  // per call: the edition's addresses
+    { "lot load", aLotLoad }, { "lot save", aLotSave }, { "script save begin", aScriptSaveBegin }, { "script load begin", ATLAS_A(0x0094FF00) }, { "script drain", ATLAS_A(0x0094EF80) },
+    { "set init", aSetInit }, { "set fill", aSetFill }, { "set dtor", aSetDtor }, { "ctx ctor", aCtxCtor }, { "ctx open", ATLAS_A(0x007D8290) }, { "pkg ctor", aPkgCtor },
+    { "table save", aTableSave }, { "table load", aTableLoad }, { "names", aLotNames }, { "scene add", aLotToScene }, { "destroy by id", ATLAS_A(0x00939420) }, { "new id", ATLAS_A(0x007CFC00) } };
   for (int i = 0; i < (int)(sizeof kEntries / sizeof kEntries[0]); i++) { // a jmp at an entry = somebody's detour
     const BYTE* b = (const BYTE*)(DWORD_PTR)kEntries[i].a;
     Log("p1 inspect: %s 0x%08X starts %02X %02X %02X %02X %02X%s", kEntries[i].name, kEntries[i].a, b[0], b[1], b[2], b[3], b[4], b[0] == 0xE9 || b[0] == 0xEB ? " (detoured)" : "");
@@ -699,7 +723,8 @@ static int Inspect() {
   Log("p1 inspect: fresh io set: %d contexts, script context index %d, world-level (+0x42) %d, load begun %d, save begun %d, set+0x19 %d",
       n, idx, s ? RB(s + 0x42) : -1, s ? RB(s + 0x40) : -1, s ? RB(s + 0x41) : -1, set[0x19]);
   T0(aSetDtor, set);
-  Log("p1 inspect: EA 1.69 addresses are not mapped; this probe runs on Steam 1.67 only (link stamp 0x%08X)", g_stamp);
+  if (AtlasEdition() == kAtlasEdEa169) Log("p1 inspect: EA 1.69 addresses from the site table (link stamp 0x%08X)", g_stamp);
+  else Log("p1 inspect: EA 1.69 addresses are not mapped; this probe runs on Steam 1.67 only (link stamp 0x%08X)", g_stamp);
   return s && !RB(s + 0x42) ? 0 : 2;
 }
 
@@ -844,6 +869,9 @@ static bool LoaderAInstall() { LoaderAInit(g_laIni); StreamReaderInit(g_laIni); 
 // born paged (docs/036) through the same registry: the slot swap happens only when the registry releases it
 static bool BornInstall() { bool on = BornInit(g_laIni); PredictInit(g_laIni); return on; } // [Stream] needs born's state (docs/050)
 
+// Gate (atlas_sites.h): P1 calls EA functions and reads globals, no shape of its own: every p1-tagged site resolved.
+extern "C" bool AtlasGatePagedLots() { AtlasGate gt; AtlasGateBegin(&gt, "paged lots", kAtlasTagP1); return AtlasGateEnd(&gt); }
+
 static DWORD WINAPI Boot(LPVOID) {
   wchar_t ini[MAX_PATH]; _snwprintf(ini, MAX_PATH, L"%satlas.ini", g_dir); ini[MAX_PATH - 1] = 0;
   int probe = (int)GetPrivateProfileIntW(L"PagedLots", L"Probe", 0, ini);
@@ -856,7 +884,8 @@ static DWORD WINAPI Boot(LPVOID) {
   g_img = (DWORD_PTR)img;
   g_stamp = *(const DWORD*)(nt + 8);
   DWORD size = *(const DWORD*)(nt + 0x50);
-  if (g_stamp != kHostStamp || size != kHostSize) { Log("paged lots: SKIP not TS3W.exe Steam 1.67 (link stamp 0x%08X, image size 0x%08X); EA 1.69 is not mapped", g_stamp, size); return 0; }
+  if (!AtlasEdition()) { Log("paged lots: SKIP not TS3W.exe Steam 1.67 (link stamp 0x%08X, image size 0x%08X); EA 1.69 is not mapped", g_stamp, size); return 0; }
+  if (AtlasEdition() == kAtlasEdEa169 && !AtlasGatePagedLots()) { Log("paged lots: SKIP stood down on EA 1.69"); return 0; }
   if (!SelfCheck()) { Log("paged lots: SKIP self-check failed (first: %s)", g_firstFail); return 0; }
   static const AtlasIcall kIcs[] = {
     { "Atlas.Native::Version", (const void*)IcVersion }, { "Atlas.Native::Log", (const void*)IcLog }, { "Atlas.Native::Poll", (const void*)IcPoll },

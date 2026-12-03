@@ -595,9 +595,9 @@ void AtlasOopTestScriptWait(DWORD ms) { g_scriptWaitMs = ms; }
 void AtlasOopTestGuards(const volatile DWORD* routingWorld, const volatile DWORD* worldManager) { g_routingWorld = routingWorld, g_worldManager = worldManager; }
 #else
 #include "atlas_icall.h"
+#include "atlas_sites.h"
 // ---- in the game: start from a static initializer (like pagedlots.cpp) and register the script half's calls ----
 
-static const DWORD kHostStamp = 0x52DEC247, kHostSize = 0x00E5A000; // as pagedlots.cpp
 
 // code: D6 from the script half (0 = save bracket live); wait 1 at world load start (blocks up to 10 s)
 // The first call of each from the script half is logged: tells "the script half never ran" from "it ran, lines lost" (docs/052 §4.2).
@@ -616,13 +616,20 @@ static void __cdecl IcOopWorldQuit() { InterlockedIncrement(&g_scriptCalls); Atl
 static wchar_t g_dir[MAX_PATH];
 
 // Runs after the loader lock is released, so atlas.cpp has started atlas.log; a failure here ends the gate at D6.
+// Gate (atlas_sites.h): the D8 record reads the routing world and world manager globals.
+extern "C" bool AtlasGateOop() { AtlasGate g; AtlasGateBegin(&g, "oop", kAtlasTagOop); return AtlasGateEnd(&g); }
+
 static DWORD WINAPI Register(LPVOID) {
   const BYTE* img = (const BYTE*)GetModuleHandleA(NULL);
   const BYTE* nt = img + *(const LONG*)(img + 0x3C);
+  if (AtlasEdition() == kAtlasEdEa169) {  // the edition's globals, set before the gate can read them (Steam: the initialisers above)
+    g_routingWorld = (const volatile DWORD*)(DWORD_PTR)ATLAS_A(0x011D9128); g_worldManager = (const volatile DWORD*)(DWORD_PTR)ATLAS_A(0x011ECBC4);
+  }
   AtlasOopBoot(g_dir, *(const DWORD*)(nt + 8));
   if (!g_on) return 0;
-  if (*(const DWORD*)(nt + 8) != kHostStamp || *(const DWORD*)(nt + 0x50) != kHostSize) {
-    Log("script calls not registered: not TS3W.exe Steam 1.67 (EA 1.69 is not mapped)");
+  if (!AtlasEdition() || (AtlasEdition() == kAtlasEdEa169 && !AtlasGateOop())) {
+    if (AtlasEdition()) Log("script calls not registered: oop stood down on EA 1.69");
+    else Log("script calls not registered: not TS3W.exe Steam 1.67 (EA 1.69 is not mapped)");
     AtlasOopScriptGate(98);
     return 0;
   }

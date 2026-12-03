@@ -167,7 +167,7 @@ static int TtShape(DWORD owner, DWORD wm, DWORD G, const Win& win, const Item* P
   if (t.cols <= 0 || t.rows <= 0 || t.cols > 64 || t.rows > 64 || TtVecN(owner + 0xB0, 4) != n) TT_NO("r8-slot-grid");
   t.vec = RD(owner + 0xB0);
   t.td = RD(owner + 0x64);
-  if (!t.td || t.td != RD(wm + 0x54) || !Readable(t.td, 0xD4) || RD(t.td) != 0x01076B0C) TT_NO("r8-terraindata-shape");
+  if (!t.td || t.td != RD(wm + 0x54) || !Readable(t.td, 0xD4) || RD(t.td) != ATLAS_A(0x01076B0C)) TT_NO("r8-terraindata-shape");
   if (RD(t.td + 0x08) || *(volatile BYTE*)(DWORD_PTR)(t.td + 0x1C) != 1) TT_NO("r8-heights-live");
   if ((int)RD(t.td + 0xCC) != t.cols || (int)RD(t.td + 0xD0) != t.rows || TtVecN(t.td + 0xAC, 0x70) != n || TtVecN(t.td + 0xBC, 4) != n) TT_NO("r8-descriptor-count");
   t.desc = RD(t.td + 0xAC);
@@ -187,7 +187,7 @@ static int TtShape(DWORD owner, DWORD wm, DWORD G, const Win& win, const Item* P
     if (RD(c + 4) != RD(d) || RD(c + 8) != RD(d + 4)) TT_NO("r8-cell-not-paired");
     DWORD m = RD(c + 0x6C), s = RD(c + 0x70);
     if (m) {
-      if (!Readable(m, 0x2D0) || RD(m) != 0x00FF97F8 || RD(m + 0x100) || TtIn(sV, nV, m) || t.nModel >= 1024) TT_NO("r8-cell-model-shape");
+      if (!Readable(m, 0x2D0) || RD(m) != ATLAS_A(0x00FF97F8) || RD(m + 0x100) || TtIn(sV, nV, m) || t.nModel >= 1024) TT_NO("r8-cell-model-shape");
       t.model[t.nModel] = m; t.mox[t.nModel] = RD(m + 0xB0); t.moz[t.nModel] = RD(m + 0xB8); t.nModel++;
     }
     if (s && !TtIn(sP, nP, s)) TT_NO("r8-cell-shape-not-in-physics");
@@ -207,7 +207,7 @@ static int TtShape(DWORD owner, DWORD wm, DWORD G, const Win& win, const Item* P
   }
   t.blend = RD(t.td + 0x0C); t.nLay = 0;
   if (t.blend) {
-    if (!Readable(t.blend, 0x4C) || RD(t.blend) != 0x01076334) TT_NO("r8-blend-shape");
+    if (!Readable(t.blend, 0x4C) || RD(t.blend) != ATLAS_A(0x01076334)) TT_NO("r8-blend-shape");
     if (AtlasPaintPagerHolds((const void*)(DWORD_PTR)t.blend)) TT_NO("r8-paint-paged");
     t.tw = (int)RD(t.blend + 0x10); t.th = (int)RD(t.blend + 0x14);
     for (int v = 0; v < 3; v++) {

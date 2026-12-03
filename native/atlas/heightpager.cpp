@@ -30,6 +30,11 @@
 #include <stdarg.h>
 #include <string.h>
 #include <stdint.h>
+#ifdef HP_TEST
+#define ATLAS_A(x) (x)  // the host test links this file alone: Steam addresses as they are
+#else
+#include "atlas_sites.h"
+#endif
 
 extern const int g_verHp = 1;  // feature integer on atlas.cpp's start line
 
@@ -103,7 +108,7 @@ static Rec* g_fullRec;
 static volatile LONG c_hits, c_misses, c_mapFail, c_overBudget, c_samples, c_refused, c_loads, c_parked, c_freedParked,
     c_shapesPeak, c_shapesLive, c_saves, c_copy, c_mapUsMax, c_faults, c_bug;
 
-static const float* g_spNum = (const float*)(DWORD_PTR)kSpacingNum;  // 0xAA8410's numerator (the self-check points it at its own)
+static const float* g_spNum;  // 0xAA8410's numerator kSpacingNum, set at install (the self-check points it at its own)
 static double Us() { LARGE_INTEGER q, f; QueryPerformanceCounter(&q); QueryPerformanceFrequency(&f); return q.QuadPart * 1e6 / f.QuadPart; }
 static void Max(volatile LONG* v, LONG x) { for (LONG o = *v; o < x && InterlockedCompareExchange(v, x, o) != o; o = *v) {} }
 
@@ -282,8 +287,11 @@ uint32_t g_hpTarget[kSites];  // the self-check points these at its fakes
 SampleFn g_hpEaSample;
 DtorFn g_hpEaDtor;
 #define TARGET(i) g_hpTarget[i]
+#define SITE_AT(i) g_sites[i].at
 #else
-#define TARGET(i) g_sites[i].target
+static uint32_t g_at[kSites], g_target[kSites];  // the edition's call sites and targets, set at install (Steam: the table)
+#define TARGET(i) g_target[i]
+#define SITE_AT(i) g_at[i]
 #endif
 extern "C" void HpRet0();
 extern "C" void HpRet8();
@@ -292,7 +300,7 @@ static void Load(Frame* f, Rec* r);
 static uint32_t Dispatch(Frame* f) {
   const uint32_t at = f->ret - 5;
   int i = 0;
-  while (i < kSites && g_sites[i].at != at) i++;
+  while (i < kSites && SITE_AT(i) != at) i++;
   if (i == kSites) { InterlockedIncrement(&c_bug); LOGKEY(kKeyBug, "BUG: dispatch from 0x%08X", at); return 0; }
   const Site& s = g_sites[i];
   const uint32_t ea = TARGET(i);
@@ -510,8 +518,8 @@ extern "C" __declspec(naked) void HpRet8() { __asm ret 8 }
 #endif
 
 // ---- vtable slots ----
-static SampleFn g_eaSample = (SampleFn)(DWORD_PTR)kEaSample;
-static DtorFn g_eaDtor = (DtorFn)(DWORD_PTR)kEaDtor;
+static SampleFn g_eaSample;  // kEaSample and kEaDtor, set at install
+static DtorFn g_eaDtor;
 // Slot 10 (0xC29C60): out = splat(float(sample(clamp(x), clamp(z)))). Ours for shapes on a paged map, EA's otherwise.
 static void* __fastcall Sample(void* sh, void*, float* out, int32_t x, int32_t z) {
   if (g_pager) {
@@ -650,7 +658,24 @@ static bool CallTo(uint32_t at, uint32_t target) {
   return p[0] == 0xE8 && at + 5 + *(const int32_t*)(p + 1) == target;
 }
 
+// EA 1.69 gate (atlas_sites.h): every call site (e8 rel32 to its target), both vtable slots and the spacing numerator
+extern "C" bool AtlasGateHeight() {
+  AtlasGate g; AtlasGateBegin(&g, "height pager", kAtlasTagHeight);
+  for (int i = 0; i < kSites; i++) {
+    BYTE p[5] = {0xE8}; *(int32_t*)(p + 1) = (int32_t)(g_sites[i].target - (g_sites[i].at + 5));
+    AtlasGateShape(&g, g_sites[i].at, 0, p, 5, "height pager call site");
+  }
+  const uint32_t ed = kEaDtor, es = kEaSample;
+  AtlasGateShape(&g, kSlotDtor, 0, &ed, 4, "shape vtable destructor slot");
+  AtlasGateShape(&g, kSlotSample, 0, &es, 4, "shape vtable sampler slot");
+  AtlasGateSite(&g, kSpacingNum, "spacing numerator");
+  return AtlasGateEnd(&g);
+}
 bool AtlasHeightPagerInstall(const char* ini) {
+  if (AtlasEdition() == kAtlasEdEa169 && !AtlasGateHeight()) { g_pager = g_guard = 0; return false; }
+  for (int i = 0; i < kSites; i++) g_at[i] = ATLAS_A(g_sites[i].at), g_target[i] = ATLAS_A(g_sites[i].target);
+  g_spNum = (const float*)(DWORD_PTR)ATLAS_A(kSpacingNum);
+  g_eaSample = (SampleFn)(DWORD_PTR)ATLAS_A(kEaSample), g_eaDtor = (DtorFn)(DWORD_PTR)ATLAS_A(kEaDtor);
   g_pager = (int)GetPrivateProfileIntA("Terrain", "HeightPager", 0, ini) == 1;
   g_guard = (int)GetPrivateProfileIntA("Terrain", "HeightShapeGuard", 0, ini) == 1;
   int mb = (int)GetPrivateProfileIntA("Terrain", "HeightViewMb", 24, ini);
@@ -661,14 +686,14 @@ bool AtlasHeightPagerInstall(const char* ini) {
   bool use[kSites];
   for (int i = 0; i < kSites; i++) {
     use[i] = (g_pager && g_sites[i].pager) || (g_guard && g_sites[i].guard);
-    if (use[i] && !CallTo(g_sites[i].at, g_sites[i].target)) {
+    if (use[i] && !CallTo(g_at[i], g_target[i])) {
       Log("SKIP: the call at 0x%08X is not to 0x%08X (not Steam 1.67, or another mod patched it): nothing patched", g_sites[i].at, g_sites[i].target);
       g_pager = g_guard = 0;
       return false;
     }
   }
-  const uint32_t* vt = (const uint32_t*)(DWORD_PTR)kSlotDtor;
-  if (vt[0] != kEaDtor || (g_pager && *(const uint32_t*)(DWORD_PTR)kSlotSample != kEaSample)) {
+  const uint32_t* vt = (const uint32_t*)(DWORD_PTR)ATLAS_A(kSlotDtor);
+  if (vt[0] != ATLAS_A(kEaDtor) || (g_pager && *(const uint32_t*)(DWORD_PTR)ATLAS_A(kSlotSample) != ATLAS_A(kEaSample))) {
     Log("SKIP: the height-field shape's vtable 0x%08X differs: nothing patched", kVtShape);
     g_pager = g_guard = 0;
     return false;
@@ -684,19 +709,19 @@ bool AtlasHeightPagerInstall(const char* ini) {
   // the destructor slot first (it only forgets), the call sites next, the sampler slot last
   const uint32_t dtor = (uint32_t)(DWORD_PTR)Dtor, samp = (uint32_t)(DWORD_PTR)Sample;
   int done = 0;
-  bool ok = Write(kSlotDtor, &dtor, 4);
+  bool ok = Write(ATLAS_A(kSlotDtor), &dtor, 4);
   for (int i = 0; ok && i < kSites; i++, done = i) {
     if (!use[i]) continue;
     BYTE p[5] = {0xE8};
-    *(int32_t*)(p + 1) = (int32_t)((uint32_t)(DWORD_PTR)HpStub - (g_sites[i].at + 5));
-    ok = Write(g_sites[i].at, p, 5);
+    *(int32_t*)(p + 1) = (int32_t)((uint32_t)(DWORD_PTR)HpStub - (g_at[i] + 5));
+    ok = Write(g_at[i], p, 5);
   }
-  if (ok && g_pager) ok = Write(kSlotSample, &samp, 4);
+  if (ok && g_pager) ok = Write(ATLAS_A(kSlotSample), &samp, 4);
   if (!ok) {
     for (int i = 0; i < done; i++)
-      if (use[i]) { BYTE p[5] = {0xE8}; *(int32_t*)(p + 1) = (int32_t)(g_sites[i].target - (g_sites[i].at + 5)); Write(g_sites[i].at, p, 5); }
-    const uint32_t ed = kEaDtor, es = kEaSample;
-    Write(kSlotDtor, &ed, 4), Write(kSlotSample, &es, 4);
+      if (use[i]) { BYTE p[5] = {0xE8}; *(int32_t*)(p + 1) = (int32_t)(g_target[i] - (g_at[i] + 5)); Write(g_at[i], p, 5); }
+    const uint32_t ed = ATLAS_A(kEaDtor), es = ATLAS_A(kEaSample);
+    Write(ATLAS_A(kSlotDtor), &ed, 4), Write(ATLAS_A(kSlotSample), &es, 4);
     Log("SKIP: a write failed: every site restored");
     g_pager = g_guard = 0;
     return false;

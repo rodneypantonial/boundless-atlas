@@ -55,6 +55,7 @@
 #include <string.h>
 #include "atlas_mem.h"
 #include "atlas_icall.h"
+#include "atlas_sites.h"
 #include <math.h>
 
 #define RINGS_VERSION 2  // 2: the save guard decides in the managed SaveBracket gate; 0x742A50 is the backstop
@@ -92,9 +93,15 @@ static bool g_cloudsLive;                       // EdgeClouds: script only (effe
 static bool g_impFaulted, g_fogFaulted;          // sticky for the session: after a fault Reread never turns the feature back on
 static volatile LONG g_cloudCount;              // effects the script half holds (left-at-save check)
 
-static const DWORD kHostStamp = 0x52DEC247, kHostSize = 0x00E5A000;
-static const DWORD kWorldMgrPP = 0x011ECBC4, kLotVtable = 0x01065268;
-static const DWORD aShow = 0x00AD9F80, aImpFree = 0x00AD9C00, aMarkDirty = 0x00AC3680, aSaveImpl = 0x007692B0, aSave = 0x00742A50;
+#define kWorldMgrPP ATLAS_A(0x011ECBC4)
+#define kLotVtable ATLAS_A(0x01065268)
+#define aShow ATLAS_A(0x00AD9F80)
+#define aImpFree ATLAS_A(0x00AD9C00)
+#define aMarkDirty ATLAS_A(0x00AC3680)
+#define aSaveImpl ATLAS_A(0x007692B0)
+#define aSave ATLAS_A(0x00742A50)
+// Game addresses the naked stubs read (inline asm takes no function call): Steam values, set per edition in Boot
+static DWORD g_rkShowRet = 0x00AEB35F, g_rkShowBack = 0x00AD9F86, g_rkRegenBack = 0x00AC368A, g_rkSaveImpl = 0x007692B0, g_rkSaveBack = 0x00742A56;
 
 static bool Readable(DWORD addr, SIZE_T n) { return AtlasReadable((DWORD_PTR)addr, n); }  // atlas_mem.h: every region the range spans
 
@@ -280,7 +287,10 @@ static int __fastcall ImpVeto(BYTE* imp) {
 // (0xADA542 right after a rebuild, 0xAE60F8, 0xAE6356, 0xAEA5DB) always take EA's path; a D0 lot one of them shows
 // is freed again by the next frame's update call.
 static __declspec(naked) void ImpStub() { __asm {
-  cmp dword ptr [esp], 0x00AEB35F
+  push eax
+  mov eax, g_rkShowRet
+  cmp dword ptr [esp + 4], eax
+  pop eax
   jne pass
   push ecx
   call ImpVeto
@@ -292,7 +302,7 @@ pass:
   sub esp, 0x44
   push esi
   mov esi, ecx
-  push 0x00AD9F86
+  push g_rkShowBack
   ret
 } }
 
@@ -384,15 +394,15 @@ pass:
   push esi
   mov esi, ecx
   cmp dword ptr [esi + 0x364], 0
-  push 0x00AC368A
+  push g_rkRegenBack
   ret
 } }
 
 static __declspec(naked) DWORD __cdecl SaveOrigEA(DWORD, DWORD, DWORD) { __asm {
   push esi
-  mov eax, 0x007692B0
+  mov eax, g_rkSaveImpl
   call eax
-  push 0x00742A56
+  push g_rkSaveBack
   ret
 } }
 static DWORD(__cdecl* g_saveOrig)(DWORD, DWORD, DWORD) = SaveOrigEA;  // the self-check puts a fake here
@@ -450,7 +460,7 @@ static DWORD __cdecl IcGate(int travel) {
 static int __cdecl IcBlockSource() { char why[160]; return g_guardLive ? BlockReason(why, sizeof why) : -1; }
 
 // ---- hook sites ----
-struct Hook { const char* name; DWORD addr; BYTE len; BYTE want[10]; void* to; };
+struct Hook { const char* name; DWORD addr; BYTE len; BYTE want[10]; void* to; BYTE orig[10]; };  // orig: the live bytes before the write (rollback)
 static Hook g_hShow = { "show 0xAD9F80", 0x00AD9F80, 6, { 0x83, 0xEC, 0x44, 0x56, 0x8B, 0xF1 }, (void*)ImpStub };
 static Hook g_hRegen = { "regen 0xAC3680", 0x00AC3680, 10, { 0x56, 0x8B, 0xF1, 0x83, 0xBE, 0x64, 0x03, 0x00, 0x00, 0x00 }, (void*)RegenStub };
 static Hook g_hSave = { "save 0x742A50", 0x00742A50, 6, { 0x56, 0xE8, 0x5A, 0x68, 0x02, 0x00 }, (void*)SaveEntry };  // call rel32 -> 0x7692B0
@@ -469,11 +479,23 @@ static const Shape kGuardShape[] = { { "regen call 0x784F74", 0x00784F74, 5, { 0
                                      { "save slot 0x11601E0", 0x011601E0, 4, { 0x50, 0x2A, 0x74, 0x00 } } };
 
 static int g_shapeOk, g_shapeAll;
+// EA 1.69 gate (atlas_sites.h): the three hook entries and every read-only shape of the three switches
+extern "C" bool AtlasGateRings() {
+  AtlasGate g; AtlasGateBegin(&g, "rings", kAtlasTagRings);
+  const Hook* hooks[3] = { &g_hShow, &g_hRegen, &g_hSave };
+  for (const Hook* h : hooks) AtlasGateShape(&g, h->addr, 0, h->want, h->len, h->name);
+  const struct { const Shape* s; int n; } sets[3] = { { kFogShape, (int)(sizeof kFogShape / sizeof kFogShape[0]) },
+    { kImpShape, (int)(sizeof kImpShape / sizeof kImpShape[0]) }, { kGuardShape, (int)(sizeof kGuardShape / sizeof kGuardShape[0]) } };
+  for (const auto& t : sets) for (int i = 0; i < t.n; i++) AtlasGateShape(&g, t.s[i].addr, 0, t.s[i].want, t.s[i].len, t.s[i].name);
+  static const DWORD kStub[5] = { 0x00AEB35F, 0x00AD9F86, 0x00AC368A, 0x007692B0, 0x00742A56 };
+  for (DWORD a : kStub) AtlasGateSite(&g, a, "stub address");
+  return AtlasGateEnd(&g);
+}
 static bool ShapesMatch(const Shape* s, int n, const char* sw) {
   bool ok = true;
   for (int i = 0; i < n; i++) {
     g_shapeAll++;
-    if (Readable(s[i].addr, s[i].len) && !memcmp((void*)(DWORD_PTR)s[i].addr, s[i].want, s[i].len)) { g_shapeOk++; continue; }
+    if (Readable(ATLAS_A(s[i].addr), s[i].len) && !AtlasShapeCmp(s[i].addr, 0, s[i].want, s[i].len)) { g_shapeOk++; continue; }
     ok = false; Log("atlas:rings shape-mismatch switch=%s site=%s", sw, s[i].name);
   }
   return ok;
@@ -491,8 +513,11 @@ static const char* HookWrite(const Hook* h, BYTE* at) {
   return memcmp(at, put, h->len) ? "read-back differs" : NULL;
 }
 static bool Install(Hook* h, const char* sw) {
-  BYTE* at = (BYTE*)(DWORD_PTR)h->addr;
-  if (!Readable(h->addr, h->len) || !HookMatch(h, at)) { Log("atlas:rings shape-mismatch switch=%s site=%s (another module's patch or another game build)", sw, h->name); return false; }
+  BYTE* at = (BYTE*)(DWORD_PTR)ATLAS_A(h->addr);
+  g_shapeAll++;  // as HookMatch, with the edition's shape compare
+  const bool match = Readable(ATLAS_A(h->addr), h->len) && !AtlasShapeCmp(h->addr, 0, h->want, h->len);
+  if (match) { g_shapeOk++; memcpy(h->orig, at, h->len); }
+  if (!match) { Log("atlas:rings shape-mismatch switch=%s site=%s (another module's patch or another game build)", sw, h->name); return false; }
   const char* why = HookWrite(h, at);
   if (why) { Log("atlas:rings FAULT step=install site=%s %s", h->name, why); return false; }
   return true;
@@ -509,6 +534,7 @@ static DWORD __cdecl FakeSave(DWORD, DWORD, DWORD) { g_fakeSaveCalls++; g_seenBA
 
 static void __cdecl IcWorldStart(); static int __cdecl IcRefused();
 static bool SelfCheck() {
+  AtlasSyntheticScope synth_;  // fakes are Steam-shaped: Steam rules on this thread for the check (atlas_sites.h)
   g_checks = g_fails = 0; g_firstFail = NULL; g_selfTest = true;
   int sq = g_squareM, d1 = g_d1Rings; g_squareM = 512; g_d1Rings = 4;
   // fog vectors and the FogParams decode
@@ -753,7 +779,10 @@ static DWORD WINAPI Boot(LPVOID) {
   const BYTE* img = (const BYTE*)GetModuleHandleA(NULL);
   const BYTE* nt = img + *(const LONG*)(img + 0x3C);
   DWORD stamp = *(const DWORD*)(nt + 8), size = *(const DWORD*)(nt + 0x50);
-  if (stamp != kHostStamp || size != kHostSize) { Log("%s: SKIP not TS3W.exe Steam 1.67 (link stamp 0x%08lX, image size 0x%08lX)", head, stamp, size); return 0; }
+  if (!AtlasEdition()) { Log("%s: SKIP not TS3W.exe Steam 1.67 (link stamp 0x%08lX, image size 0x%08lX)", head, stamp, size); return 0; }
+  if (AtlasEdition() == kAtlasEdEa169 && !AtlasGateRings()) { Log("%s: SKIP stood down on EA 1.69", head); return 0; }
+  g_rkShowRet = ATLAS_A(0x00AEB35F); g_rkShowBack = ATLAS_A(0x00AD9F86); g_rkRegenBack = ATLAS_A(0x00AC368A);
+  g_rkSaveImpl = ATLAS_A(0x007692B0); g_rkSaveBack = ATLAS_A(0x00742A56);
   if (!SelfCheck()) { Log("%s: SKIP self-check failed (first: %s)", head, g_firstFail); return 0; }
   bool fogShape = g_fogOn == 1 && ShapesMatch(kFogShape, sizeof kFogShape / sizeof kFogShape[0], "Fog");
   bool impShape = g_impOn == 1 && ShapesMatch(kImpShape, sizeof kImpShape / sizeof kImpShape[0], "ImposterPager");
@@ -763,8 +792,8 @@ static DWORD WINAPI Boot(LPVOID) {
   g_guardLive = guardShape && Install(&g_hRegen, "SaveGuard");
   if (g_guardLive && !Install(&g_hSave, "SaveGuard")) {
     // all-or-nothing: put the regen entry back
-    DWORD old = 0; BYTE* at = (BYTE*)(DWORD_PTR)g_hRegen.addr;
-    if (VirtualProtect(at, g_hRegen.len, PAGE_EXECUTE_READWRITE, &old)) { memcpy(at, g_hRegen.want, g_hRegen.len); VirtualProtect(at, g_hRegen.len, old, &old); FlushInstructionCache(GetCurrentProcess(), at, g_hRegen.len); }
+    DWORD old = 0; BYTE* at = (BYTE*)(DWORD_PTR)ATLAS_A(g_hRegen.addr);
+    if (VirtualProtect(at, g_hRegen.len, PAGE_EXECUTE_READWRITE, &old)) { memcpy(at, g_hRegen.orig, g_hRegen.len); VirtualProtect(at, g_hRegen.len, old, &old); FlushInstructionCache(GetCurrentProcess(), at, g_hRegen.len); }
     g_guardLive = false; Log("atlas:rings FAULT step=install SaveGuard rolled back (regen entry restored)");
   }
   g_fogLive = g_fogOk = fogShape;
@@ -810,7 +839,7 @@ static struct RingsStarter {
     char exe[MAX_PATH] = ""; GetModuleFileNameA(NULL, exe, MAX_PATH);
     const char* base = strrchr(exe, '\\'); base = base ? base + 1 : exe;
     strcpy(g_ini + n - 3, "ini");
-    if (_stricmp(base, "TS3W.exe")) return;
+    if (_stricmp(base, "TS3W.exe") && AtlasEdition() != kAtlasEdEa169) return;  // EA 1.69 runs as TS3.exe
     AtlasPatchRegister("rings", RingsInstall);
   }
 } g_ringsStarter;

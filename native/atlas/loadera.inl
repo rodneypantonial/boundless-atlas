@@ -401,19 +401,11 @@ static int LoadAStatus() {
 
 // ---- start: switch and code shape (Steam 1.67 bytes read with capstone, docs/023 §9.8.2) ----
 
-static bool Bytes(DWORD a, const char* hex) {
-  for (; *hex; hex += 3, a++) { if (!Readable(a, 1) || RB(a) != (BYTE)strtoul(hex, NULL, 16)) return false; if (!hex[2]) break; }
-  return true;
-}
+static int HexBytes(const char* hex, BYTE* out, int cap) { int n = 0; for (; *hex && n < cap; hex += 3) { out[n++] = (BYTE)strtoul(hex, NULL, 16); if (!hex[2]) break; } return n; }
+// The shape at Steam address a (atlas_sites.h: the edition's address, EA operands mapped)
+static bool Bytes(DWORD a, const char* hex) { BYTE b[32]; const int n = HexBytes(hex, b, 32); return !AtlasShapeCmp(a, 0, b, (size_t)n); }
 
-static int LaSelfCheck();
-static int Uninit(DWORD H);
-static void LoaderAInit(const wchar_t* ini) {
-  g_loaderA = (int)GetPrivateProfileIntW(L"PagedLots", L"LoaderA", 0, ini);
-  g_budgetMs = (int)GetPrivateProfileIntW(L"PagedLots", L"BudgetMs", 3, ini);
-  if (g_budgetMs < 1) g_budgetMs = 1; if (g_budgetMs > 50) g_budgetMs = 50;
-  g_laVerbose = (int)GetPrivateProfileIntW(L"PagedLots", L"Verbose", 0, ini) ? 1 : 0;
-  static const struct { DWORD a; const char* hex; } kShape[] = {
+static const struct { DWORD a; const char* hex; } kLaShape[] = {
     { 0x00D80C26, "8B 43 20 85 C0" },                    // ScriptTick: state = node+0x20
     { 0x00D80C60, "C7 47 18 01 00 00 00" },              // state 0 -> 1
     { 0x00D80F3D, "83 F8 01" }, { 0x00D810F1, "83 F8 02" },
@@ -423,11 +415,27 @@ static void LoaderAInit(const wchar_t* ini) {
     { 0x00D81CF5, "E8 C6 EE FF FF" }, { 0x00D81D12, "8B CB E8 67 E1 FF FF" }, // ScriptTick, then the init walk
     { 0x00D7F35D, "8D 48 08 A3 14 E5 1E 01" },           // [0x11EE514] = host object, interface at +8
     { 0x00D7F82C, "8D 8E D8 0B 00 00 E8 F9 88 FF FF" },  // second append path 0xD7F6F0 (host methods 0xD80B80 / 0xD80BA0)
-  };
+};
+extern "C" bool AtlasGateLoaderA() {
+  AtlasGate gt; AtlasGateBegin(&gt, "loader A", kAtlasTagLoaderA);
+  for (const auto& s : kLaShape) { BYTE b[32]; const int n = HexBytes(s.hex, b, 32); AtlasGateShape(&gt, s.a, 0, b, (size_t)n, s.hex); }
+  return AtlasGateEnd(&gt);
+}
+
+static int LaSelfCheck();
+static int Uninit(DWORD H);
+static void LoaderAInit(const wchar_t* ini) {
+  g_loaderA = (int)GetPrivateProfileIntW(L"PagedLots", L"LoaderA", 0, ini);
+  g_budgetMs = (int)GetPrivateProfileIntW(L"PagedLots", L"BudgetMs", 3, ini);
+  if (g_budgetMs < 1) g_budgetMs = 1; if (g_budgetMs > 50) g_budgetMs = 50;
+  g_laVerbose = (int)GetPrivateProfileIntW(L"PagedLots", L"Verbose", 0, ini) ? 1 : 0;
+  const auto& kShape = kLaShape;
+  // EA 1.69: the gate's line says which shape differs; the shape count below then reads 0 and loadA takes EA's path
+  const bool gate = AtlasEdition() != kAtlasEdEa169 || AtlasGateLoaderA();
   int ok = 0, n = (int)(sizeof kShape / sizeof kShape[0]);
   DWORD bad = 0;
-  for (int i = 0; i < n; i++) if (Bytes(kShape[i].a, kShape[i].hex)) ok++; else if (!bad) bad = kShape[i].a;
-  g_laShape = ok == n;
+  for (int i = 0; i < n && gate; i++) if (Bytes(kShape[i].a, kShape[i].hex)) ok++; else if (!bad) bad = kShape[i].a;
+  g_laShape = gate && ok == n;
   int self = LaSelfCheck();
   if (!self) { g_laShape = false; Log("atlas:loadA SKIP self-check failed (first: %s)", g_firstFail); }
   Log("atlas:loadA start version %d LoaderA=%d BudgetMs=%d Verbose=%d shape %d/%d self-check %s: %s", kLaVersion, g_loaderA, g_budgetMs, g_laVerbose, ok, n, self ? "PASS" : "FAIL",
@@ -456,6 +464,7 @@ static void FakeTick(DWORD H) {                // as 0xD80BC0 + 0xD7FE80: 0 -> i
 }
 
 static int LaSelfCheck() {
+  AtlasSyntheticScope synth_;  // fakes are Steam-shaped: Steam rules on this thread for the check (atlas_sites.h)
   int c0 = g_checks, f0 = g_fails; g_firstFail = NULL;
   BYTE* mem = (BYTE*)calloc(1, 0x1800); DWORD H = (DWORD)(DWORD_PTR)mem, s = H + kListNext;
   RD(s) = s; RD(s + 4) = s;

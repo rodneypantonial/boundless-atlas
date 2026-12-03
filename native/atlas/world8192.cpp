@@ -34,6 +34,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include "atlas_mem.h"
+#include "atlas_sites.h"
 #include <stdio.h>
 #include <stdarg.h>
 #include <string.h>
@@ -45,7 +46,6 @@ extern const int g_verW8192 = 1;
 static bool g_quiet;  // the self-check's own install test: its FAILED / rolled back lines are not the game's
 static void Log(const char* fmt, ...) { if (g_quiet) return; va_list a; va_start(a, fmt); AtlasLogV(fmt, a); va_end(a); }
 
-static const DWORD kHostStamp = 0x52DEC247, kHostSize = 0x00E5A000;  // TS3W.exe Steam 1.67
 static bool Readable(DWORD_PTR addr, SIZE_T n);
 
 // ---- routing: rebuild on read (docs/010 §2.1) ----
@@ -538,6 +538,7 @@ static BYTE s_written[8]; static int s_writtenN; static void* s_writtenTo;
 static DWORD __cdecl FakeWrite(void* stream, DWORD value) { s_writtenTo = stream; s_written[s_writtenN++ & 7] = (BYTE)value; return 1; }
 
 static bool SelfCheck() {
+  AtlasSyntheticScope synth_;  // fakes are Steam-shaped: Steam rules on this thread for the check (atlas_sites.h)
   g_checks = g_fails = 0; g_firstFail = NULL;
   int how = 0;
   // 1. formula, docs/010 J1: every chunk of a 256 x 256 graph, portal in the same chunk and in each of its 8 neighbours
@@ -732,6 +733,37 @@ static DWORD WINAPI Counters(LPVOID) {
   }
 }
 
+// EA 1.69 gate (atlas_sites.h): R1-R6 and the seven paint sites with their checked bytes (the saver calls completed with
+// the Steam call target, as the install does). R7 is only a site: ts3native's PortalFlagRefs may own its bytes, and R7
+// keeps its own stand-down below.
+extern "C" bool AtlasGateW8192() {
+  AtlasGate g; AtlasGateBegin(&g, "w8192", kAtlasTagW8192);
+  for (int i = 0; i < 6; i++) AtlasGateShape(&g, g_route[i].addr, -g_route[i].pre, g_route[i].want, (size_t)g_route[i].pre + g_route[i].len, g_route[i].name);
+  AtlasGateSite(&g, g_route[6].addr, g_route[6].name);
+  for (int i = 0; i < 7; i++) {
+    BYTE w[32]; memcpy(w, g_paint[i].want, sizeof w);
+    if (i >= 5) Rel32(w + 4, g_paint[i].addr, (DWORD_PTR)0x004DDA90);
+    AtlasGateShape(&g, g_paint[i].addr, -g_paint[i].pre, w, (size_t)g_paint[i].pre + g_paint[i].len, g_paint[i].name);
+  }
+  static const DWORD kMore[] = { 0x005FE380, 0x004DDA90, 0x00C23C75, 0x00C23FD1, 0x011D9128, 0x011ECBC4, 0x0082A1CF };
+  for (DWORD a : kMore) AtlasGateSite(&g, a, "call, exit or global");
+  return AtlasGateEnd(&g);
+}
+// EA 1.69: each site moves to its EA address and its expected bytes become the live bytes that matched the Steam shape
+// (absolute operands and rel32 mapped), so the match, write and rollback below work as on Steam. A site that does not
+// match keeps its Steam bytes at the EA address and fails its own match (R7 under ts3native's hook). Steam: nothing.
+static void EditionSites(Site* s, int n) {
+  static const Site* moved[2]; static int nMoved;  // once per table: a second call would map EA addresses again
+  if (AtlasEdition() != kAtlasEdEa169) return;
+  for (int k = 0; k < nMoved; k++) if (moved[k] == s) return;
+  if (nMoved < 2) moved[nMoved++] = s;
+  for (int i = 0; i < n; i++) {
+    BYTE live[32];
+    const size_t len = (size_t)s[i].pre + s[i].len;
+    if (AtlasShapeLive(s[i].addr, -s[i].pre, s[i].want, len, live)) memcpy(s[i].want, live, len);
+    s[i].addr = ATLAS_A(s[i].addr);
+  }
+}
 void World8192Install(const char* ini, DWORD stamp) {
   const int routing = (int)GetPrivateProfileIntA("World8192", "Routing", 0, ini);
   const int paint = (int)GetPrivateProfileIntA("World8192", "PaintIndex", 0, ini);
@@ -740,13 +772,19 @@ void World8192Install(const char* ini, DWORD stamp) {
   if (!routing && !paint) return;
   const BYTE* img = (const BYTE*)GetModuleHandleA(NULL);
   const DWORD size = img ? *(const DWORD*)(img + *(const LONG*)(img + 0x3C) + 0x50) : 0;
-  if (stamp != kHostStamp || size != kHostSize) {
+  if (!AtlasEdition()) {
     Log("w8192: SKIP not TS3W.exe Steam 1.67 (link stamp 0x%08lX, image size 0x%08lX); Routing=%d and PaintIndex=%d not installed, EA 1.69 is not mapped", stamp, size, routing, paint);
     return;
   }
+  if (AtlasEdition() == kAtlasEdEa169 && !AtlasGateW8192()) { Log("w8192: SKIP stood down on EA 1.69; Routing=%d and PaintIndex=%d not installed", routing, paint); return; }
   if (!SelfCheck()) { Log("w8192: SKIP self-check failed (first: %s); Routing=%d and PaintIndex=%d not installed", g_firstFail, routing, paint); return; }
+  // EA's stream calls, read-fail exits and globals for this edition (Steam: the same addresses as before)
+  g_readByte = (ReadByteFn)(DWORD_PTR)ATLAS_A(0x005FE380); g_writeByte = (WriteByteFn)(DWORD_PTR)ATLAS_A(0x004DDA90);
+  g_paintFail1 = ATLAS_A(0x00C23C75); g_paintFail2 = ATLAS_A(0x00C23FD1);
+  g_ppRouteWorld = (BYTE**)(DWORD_PTR)ATLAS_A(0x011D9128); g_ppWorldMgr = (BYTE**)(DWORD_PTR)ATLAS_A(0x011ECBC4);
   int done = 0;
   if (routing) {
+    EditionSites(g_route, 7);
     // R7: sims3-modernization's PortalFlagRefs replaces 11 bytes at 0x82A1CF, which cover R7. Read its switch from its
     // ini next to us, so the answer does not depend on which module loads first; a jump already there counts too.
     const char* down[7] = { NULL, NULL, NULL, NULL, NULL, NULL, NULL };
@@ -755,14 +793,15 @@ void World8192Install(const char* ini, DWORD stamp) {
     if (slash && slash + 16 < modIni + MAX_PATH) strcpy(slash + 1, "ts3native.ini");
     if (GetPrivateProfileIntA("EaCrashFixes", "PortalFlagRefs", 0, modIni))
       down[6] = "ts3native.ini [EaCrashFixes] PortalFlagRefs=1 owns 0x0082A1CF..0x0082A1D9; its stub keeps the 14-bit decode";
-    else if (Readable(0x0082A1CF, 1) && *(const BYTE*)(DWORD_PTR)0x0082A1CF == 0xE9)
+    else if (Readable(ATLAS_A(0x0082A1CF), 1) && *(const BYTE*)(DWORD_PTR)ATLAS_A(0x0082A1CF) == 0xE9)
       down[6] = "a jump is already at 0x0082A1CF (another module owns the site)";
     else if (Match(&g_route[6], (const BYTE*)(DWORD_PTR)g_route[6].addr))
       down[6] = "bytes differ at R7 only; R1-R6 do not depend on it";
     done += InstallGroup("Routing", g_route, 7, down);
   }
   if (paint) {
-    for (int i = 5; i < 7; i++) Rel32(g_paint[i].want + 4, g_paint[i].addr, (DWORD_PTR)0x004DDA90);  // the call the wrapper takes over
+    for (int i = 5; i < 7; i++) Rel32(g_paint[i].want + 4, g_paint[i].addr, (DWORD_PTR)0x004DDA90);  // the call the wrapper takes over (Steam form)
+    EditionSites(g_paint, 7);
     done += InstallGroup("PaintIndex", g_paint, 7, NULL);
   }
   if (done) { HANDLE t = CreateThread(NULL, 0, Counters, NULL, 0, NULL); if (t) CloseHandle(t); }

@@ -59,7 +59,10 @@ static DWORD (*g_fpLevels)(DWORD fp);                  // footprint vtable +0 (0
 static void (*g_lotW2L)(DWORD lotLike, float* out);    // 0xAB2F00
 static void (*g_lotL2W)(DWORD lotLike, float* out);    // 0xAB2E30
 static void (*g_plannerFlush)(DWORD planner);          // 0x627100
-static const DWORD kUhTreeVt = 0x00FED994, kUhInnerVt = 0x00FEC0C0, kUhFrameDbPP = 0x011CDD2C, kUhSomPP = 0x011D1CF8;
+#define kUhTreeVt ATLAS_A(0x00FED994)
+#define kUhInnerVt ATLAS_A(0x00FEC0C0)
+#define kUhFrameDbPP ATLAS_A(0x011CDD2C)
+#define kUhSomPP ATLAS_A(0x011D1CF8)
 static DWORD g_uhTreeVt = kUhTreeVt;                   // the self-check's fakes carry their own
 static const char* g_uhWhy;                            // refusal or abort reason of the last UH step
 
@@ -367,7 +370,9 @@ static int UhGate(DWORD rw, DWORD wm, DWORD R, const Win& win, float dx, float d
 // shared: each is planned once. A point outside the window stays (as every holder's); a route with points on both sides
 // refuses a one-way slide. EA has no asynchronous route job (0x82C6E0 runs it under world+0x918); our [RouteAsync]
 // worker is parked by [Rewind] Park through the gate (atlas.ini).
-static const DWORD kUhRouteMgrPP = 0x011D40C4, kUhRouteVt = 0x010047CC, kUhPortalPath = 0x50660D52, kUhPlainPath = 0xC6600B67;
+#define kUhRouteMgrPP ATLAS_A(0x011D40C4)
+#define kUhRouteVt ATLAS_A(0x010047CC)
+static const DWORD kUhPortalPath = 0x50660D52, kUhPlainPath = 0xC6600B67;
 static DWORD UhRouteMgrNow() { return RD(kUhRouteMgrPP); }
 static DWORD (*g_uhRouteMgr)() = UhRouteMgrNow;
 struct UhSeen { DWORD* p; int n, cap; };
@@ -402,9 +407,9 @@ static int UhRoute1(DWORD r, const Win& win, float dx, float dz, int oneWay, UhS
     for (DWORD n = RD(C + 0x18); ok && n && n != C + 0x18; n = RD(n)) {
       if (++g > 10000) { g_uhWhy = "uh7-goal-shape"; rc = -1; break; }
       DWORD d = n - 4, vt = RD(d);
-      if (vt == 0x010041C8) ok &= UhRtPt(d + 0x30, win, dx, dz);
-      else if (vt == 0x0100423C) ok &= UhRtPt(d + 0x40, win, dx, dz);
-      else if (vt != 0x0100421C && vt != 0x0100425C && oneWay) { g_uhWhy = "uh7-goal-unknown"; rc = -1; break; }
+      if (vt == ATLAS_A(0x010041C8)) ok &= UhRtPt(d + 0x30, win, dx, dz);
+      else if (vt == ATLAS_A(0x0100423C)) ok &= UhRtPt(d + 0x40, win, dx, dz);
+      else if (vt != ATLAS_A(0x0100421C) && vt != ATLAS_A(0x0100425C) && oneWay) { g_uhWhy = "uh7-goal-unknown"; rc = -1; break; }
     }
   }
   int pc = 0;
@@ -505,7 +510,7 @@ static int UhLoose(const Win& win, float dx, float dz, int oneWay) {
   if (!plan) { ReleaseSRWLockShared(&g_uhFpLock); g_uhWhy = "uh-memory"; return -1; }
   for (int i = 0; i < g_uhFpCap && rc >= 0; i++) {
     DWORD fp = g_uhFpSet[i]; if (fp <= 1) continue;
-    bool poly = false; for (DWORD v : kUhFpVts) poly |= RD(fp) == v;
+    bool poly = false; for (DWORD v : kUhFpVts) poly |= RD(fp) == ATLAS_A(v);
     if (!poly || ((RD(fp + 0x34) >> 26) & 0x1F)) continue;
     DWORD lv = g_fpLevels ? g_fpLevels(fp) : 1, cache = RD(fp + 0x38);
     if (!cache) continue;
@@ -691,8 +696,11 @@ static int UhFogUndo(DWORD som) {
 // read by the sim [inferred]).
 static int g_uhFx;
 static long g_uhFxVe, g_uhFxParts, g_uhFxRibbon, g_uhFxRestart, g_uhFxInexact, g_uhFxChild, g_uhFxBackSkipped;
-static const DWORD kUhFxMgrPP = 0x011D2E50;
-static const DWORD kFxParticles = 0x0103EDD0, kFxRibbon = 0x0103F9E8, kFxNested = 0x01042528, kFxBeam = 0x0103B9D8;
+#define kUhFxMgrPP ATLAS_A(0x011D2E50)
+#define kFxParticles ATLAS_A(0x0103EDD0)
+#define kFxRibbon ATLAS_A(0x0103F9E8)
+#define kFxNested ATLAS_A(0x01042528)
+#define kFxBeam ATLAS_A(0x0103B9D8)
 static const DWORD kFxCached[] = { 0x01040810, 0x01040B58, 0x01040A88, 0x0103BF20, 0x0103E408, 0x010405E0, 0x0103D428, 0x0103B9D8 };
 static const struct { DWORD vt; int base; WORD f[4]; } kFxRestart[] = {
   { 0x0103E150, 0, { 0x40, 0x48, 0x140, 0x148 } },    // MetaParticles: xf +0x3C, emitter +0x140
@@ -701,7 +709,7 @@ static const struct { DWORD vt; int base; WORD f[4]; } kFxRestart[] = {
   { 0x0103C3D8, 0, { 0, 0, 0, 0 } },                  // Decal: restart re-places it
 };
 static struct { DWORD* ve; int n, cap; float dx, dz; int on; } g_uhFxDir[2];
-static bool UhFxOnMain() { return GetCurrentThreadId() == RD(0x011D8A88); }   // kMainIdP (rebase.cpp)
+static bool UhFxOnMain() { return GetCurrentThreadId() == RD(ATLAS_A(0x011D8A88)); }   // kMainIdP (rebase.cpp)
 static bool (*g_uhIsMain)() = UhFxOnMain;
 static DWORD UhFxMgrNow() { return RD(kUhFxMgrPP); }
 static DWORD (*g_uhFxMgr)() = UhFxMgrNow;
@@ -737,10 +745,10 @@ static int UhFxVe(DWORD ve, float dx, float dz, int restart) {
       if (RF(o + 0x54) <= RF(o + 0x60)) { UhFxXZ(o + 0x54, dx, dz); UhFxXZ(o + 0x60, dx, dz); }
       g_uhFxRibbon++; continue;
     }
-    bool cached = false; for (DWORD x : kFxCached) cached |= x == vt;
+    bool cached = false; for (DWORD x : kFxCached) cached |= ATLAS_A(x) == vt;
     if (cached) continue;
     int base = 0; const WORD* f = NULL;
-    for (const auto& r : kFxRestart) if (r.vt == vt) { base = r.base; f = r.f; }
+    for (const auto& r : kFxRestart) if (ATLAS_A(r.vt) == vt) { base = r.base; f = r.f; }
     if (f) for (int i = 0; i < 4; i += 2) if (f[i]) UhFxXZ(c + base + f[i], dx, dz);   // f[i + 1] = f[i] + 8 in every row
     if (restart) { UhFxCall(c, 3, 1); UhFxCall(c, 2, (int)RD(ve + 0x3C)); g_uhFxRestart++; }
   }
@@ -829,9 +837,9 @@ static void UhCounters(const char* when) {
 
 // ---- EA calls and the sites UH relies on (capstone, Steam 1.67 copy, 2026-11-27): a differing byte turns UH off ----
 static DWORD EaFpLevels(DWORD fp) { return ((DWORD(__fastcall*)(void*, void*))(DWORD_PTR)RD(RD(fp)))((void*)(DWORD_PTR)fp, 0); }
-static void EaLotW2L(DWORD l, float* o) { ((void(__fastcall*)(void*, void*, float*))(DWORD_PTR)0x00AB2F00)((void*)(DWORD_PTR)l, 0, o); }
-static void EaLotL2W(DWORD l, float* o) { ((void(__fastcall*)(void*, void*, float*))(DWORD_PTR)0x00AB2E30)((void*)(DWORD_PTR)l, 0, o); }
-static void EaPlannerFlush(DWORD p) { ((void(__fastcall*)(void*, void*))(DWORD_PTR)0x00627100)((void*)(DWORD_PTR)p, 0); }
+static void EaLotW2L(DWORD l, float* o) { ((void(__fastcall*)(void*, void*, float*))(DWORD_PTR)ATLAS_A(0x00AB2F00))((void*)(DWORD_PTR)l, 0, o); }
+static void EaLotL2W(DWORD l, float* o) { ((void(__fastcall*)(void*, void*, float*))(DWORD_PTR)ATLAS_A(0x00AB2E30))((void*)(DWORD_PTR)l, 0, o); }
+static void EaPlannerFlush(DWORD p) { ((void(__fastcall*)(void*, void*))(DWORD_PTR)ATLAS_A(0x00627100))((void*)(DWORD_PTR)p, 0); }
 static const struct { DWORD a; BYTE n; BYTE b[16]; const char* what; } kUhShape[] = {
   { 0x00593550, 12, { 0x0F, 0xB6, 0x44, 0x24, 0x04, 0x81, 0xC1, 0xF8, 0x00, 0x00, 0x00, 0x87 }, "UH-4 consume switch 0x593550: xchg [this+0xF8]" },
   { 0x00693796, 8, { 0x8B, 0x87, 0xF8, 0x00, 0x00, 0x00, 0x85, 0xC0 }, "UH-4 consume skips while +0xF8 is set" },
@@ -865,9 +873,20 @@ static const struct { DWORD a; BYTE n; BYTE b[16]; const char* what; } kUhShape[
   { 0x00907AD9, 7, { 0xC7, 0x40, 0x04, 0xE8, 0xF9, 0x03, 0x01 }, "UH-6 Ribbon interface vtable at +4" },
   { 0x009086B1, 6, { 0x8D, 0xBE, 0x3C, 0x01, 0x00, 0x00 }, "UH-6 Ribbon points +0x13C" },
 };
-static const DWORD kUhArrayVt = 0x00FF99D8;   // SceneModelArray (ctor 0x6F9A10, +0x20 = 0x6F80A0 ignores the matrix): derived, not in V
+#define kUhArrayVt ATLAS_A(0x00FF99D8)   // SceneModelArray (ctor 0x6F9A10, +0x20 = 0x6F80A0 ignores the matrix): derived, not in V
+// UH-8 footprint registry entries (EntryHook: 8 bytes compared, the first 5..7 moved)
+static const BYTE kUhCtor8[8] = { 0x53, 0x56, 0x57, 0x8B, 0xF1, 0xE8, 0x46, 0x8B }, kUhFree8[8] = { 0x83, 0xEC, 0x08, 0x56, 0x8B, 0xF1, 0x83, 0x7E }, kUhDtor8[8] = { 0x56, 0x57, 0x8B, 0xF9, 0x8D, 0x77, 0x24, 0x8B };
+extern "C" bool AtlasGateRebaseUh() {
+  AtlasGate g; AtlasGateBegin(&g, "rebase UH", 0);
+  for (const auto& s : kUhShape) AtlasGateShape(&g, s.a, 0, s.b, s.n, s.what);
+  AtlasGateShape(&g, 0x0080EED0, 0, kUhCtor8, 8, "UH-8 footprint ctor entry");
+  AtlasGateShape(&g, 0x0080F2F0, 0, kUhFree8, 8, "UH-8 footprint free entry");
+  AtlasGateShape(&g, 0x00807AA0, 0, kUhDtor8, 8, "UH-8 footprint dtor entry");
+  return AtlasGateEnd(&g);
+}
 // Boot: switches read back, sites checked; any mismatch turns every UH part off
 static void UhBoot(const wchar_t* ini, bool (*readable)(DWORD, SIZE_T)) {
+  g_uhTreeVt = kUhTreeVt;   // the edition's address (also the static default)
   g_uhTree = (int)GetPrivateProfileIntW(L"Rebase", L"WorldLotTree", 0, ini) == 1;
   g_uhLot = (int)GetPrivateProfileIntW(L"Rebase", L"LotEntries", 0, ini) == 1;
   g_uhFrame = (int)GetPrivateProfileIntW(L"Rebase", L"FrameBlock", 0, ini) == 1;
@@ -875,11 +894,12 @@ static void UhBoot(const wchar_t* ini, bool (*readable)(DWORD, SIZE_T)) {
   g_uhFx = (int)GetPrivateProfileIntW(L"Rebase", L"Effects", 0, ini) == 1;
   g_uhRoute = (int)GetPrivateProfileIntW(L"Rebase", L"RoutePaths", 0, ini) == 1;
   g_uhLoose = (int)GetPrivateProfileIntW(L"Rebase", L"LooseFootprints", 0, ini) == 1;
+  if (AtlasEdition() == kAtlasEdEa169 && !AtlasGateRebaseUh()) g_uhTree = g_uhLot = g_uhFrame = g_uhScene = g_uhFx = g_uhRoute = g_uhLoose = 0;   // stands down whole
   int n = (int)(sizeof kUhShape / sizeof kUhShape[0]), ok = 0; const char* first = NULL;
-  for (int i = 0; i < n; i++) { bool m = readable(kUhShape[i].a, kUhShape[i].n) && !memcmp((const void*)(DWORD_PTR)kUhShape[i].a, kUhShape[i].b, kUhShape[i].n); ok += m; if (!m && !first) first = kUhShape[i].what; }
+  for (int i = 0; i < n; i++) { bool m = readable(ATLAS_A(kUhShape[i].a), kUhShape[i].n) && !AtlasShapeCmp(kUhShape[i].a, 0, kUhShape[i].b, kUhShape[i].n); ok += m; if (!m && !first) first = kUhShape[i].what; }
   if (ok != n && (g_uhTree || g_uhLot || g_uhFrame || g_uhScene || g_uhFx || g_uhRoute || g_uhLoose)) { Log("UH off: site %d/%d, first mismatch: %s", ok, n, first); g_uhTree = g_uhLot = g_uhFrame = g_uhScene = g_uhFx = g_uhRoute = g_uhLoose = 0; }
   if (g_uhLoose) {   // UH-8 registry: all three hooks, before the first world load, or the part stays off
-    static const BYTE kCtor[8] = { 0x53, 0x56, 0x57, 0x8B, 0xF1, 0xE8, 0x46, 0x8B }, kFree[8] = { 0x83, 0xEC, 0x08, 0x56, 0x8B, 0xF1, 0x83, 0x7E }, kDtor[8] = { 0x56, 0x57, 0x8B, 0xF9, 0x8D, 0x77, 0x24, 0x8B };
+    const BYTE* const kCtor = kUhCtor8; const BYTE* const kFree = kUhFree8; const BYTE* const kDtor = kUhDtor8;
     const bool early = g_loadHookOn && g_loadResets == 0;
     int a = early ? EntryHook(0x0080EED0, kCtor, 5, UhFpOnCtor, NULL) : 0;
     int b = a == 1 ? EntryHook(0x0080F2F0, kFree, 6, UhFpOnFree, NULL) : 0;

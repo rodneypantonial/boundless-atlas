@@ -30,6 +30,11 @@
 #include <string.h>
 #include "atlas_oop.h"
 #include "terrainopt.h"
+#ifdef TP_TEST
+#define ATLAS_A(x) (x)  // the host test links this file alone: Steam addresses as they are
+#else
+#include "atlas_sites.h"
+#endif
 
 extern const int g_verTp = 1;  // feature integer on atlas.cpp's start line
 
@@ -46,7 +51,7 @@ const void* AtlasHeightFullView(const void* src);
 extern uint32_t g_tpTestFlag;
 static uint32_t ErrorPassFlag() { return g_tpTestFlag; }
 #else
-static uint32_t ErrorPassFlag() { return *(volatile BYTE*)0x118454C; }  // the byte 0xC87C60 tests (docs/044 §1.1 O3)
+static uint32_t ErrorPassFlag() { return *(volatile BYTE*)(DWORD_PTR)ATLAS_A(0x118454C); }  // the byte 0xC87C60 tests (docs/044 §1.1 O3)
 #endif
 
 static void LogRaw(const char* fmt, ...) { va_list a; va_start(a, fmt); AtlasLogV(fmt, a); va_end(a); }
@@ -87,7 +92,7 @@ typedef void(__cdecl* EaFreeFn)(void*);
 static O1Fn g_van1;    // EA's code through the trampolines (the test sets fakes)
 static O9Fn g_van9;
 static O10Fn g_van10;
-static EaFreeFn g_eaFree = (EaFreeFn)0x4E3F70;
+static EaFreeFn g_eaFree;  // EA's free 0x4E3F70, set at install (the test sets a fake)
 
 // ---- state ----
 static int g_on, g_verbose, g_watch;  // g_watch: [Terrain] TilePager=2, only O9 hooked, EA's result hashed (exactness arm)
@@ -580,7 +585,7 @@ static void Rel(BYTE* p, BYTE op, uint32_t from, const void* to, int n) {  // op
 }
 static void* Tramp(BYTE* mem, const Site& s) {  // the original first bytes, then jmp back
   memcpy(mem, s.expect, s.n);
-  Rel(mem + s.n, 0xE9, (uint32_t)(DWORD_PTR)(mem + s.n), (void*)(DWORD_PTR)(s.at + s.n), 5);
+  Rel(mem + s.n, 0xE9, (uint32_t)(DWORD_PTR)(mem + s.n), (void*)(DWORD_PTR)(ATLAS_A(s.at) + s.n), 5);
   return mem;
 }
 
@@ -601,9 +606,20 @@ static bool Setup() {
 }
 
 #ifndef TP_TEST
+// EA 1.69 gate (atlas_sites.h): the five sites and their shapes, the error-pass byte and EA's free
+extern "C" bool AtlasGateTerrain() {
+  AtlasGate g; AtlasGateBegin(&g, "terrain pager", kAtlasTagTerrain);
+  const Site* all[5] = {&kO1, &kO9, &kO10, &kO4, &kO5};
+  for (const Site* s : all) AtlasGateShape(&g, s->at, 0, s->expect, s->n, "terrain pager site");
+  AtlasGateSite(&g, 0x118454C, "error-pass byte");
+  AtlasGateSite(&g, 0x4E3F70, "EA free");
+  return AtlasGateEnd(&g);
+}
 bool AtlasTilePagerInstall(const char* ini) {
   const int mode = (int)GetPrivateProfileIntA("Terrain", "TilePager", 0, ini);
   g_on = mode == 1, g_watch = mode == 2;
+  g_eaFree = (EaFreeFn)(DWORD_PTR)ATLAS_A(0x4E3F70);
+  if (AtlasEdition() == kAtlasEdEa169 && !AtlasGateTerrain()) { g_on = 0, g_watch = 0; return false; }
   InitializeCriticalSection(&g_hashCs);
   g_verbose = (int)GetPrivateProfileIntA("Terrain", "Verbose", 0, ini);
   int mb = (int)GetPrivateProfileIntA("Terrain", "TileBudgetMb", 16, ini);
@@ -611,10 +627,10 @@ bool AtlasTilePagerInstall(const char* ini) {
   if (g_watch) {  // exactness arm: EA's copy in process, only 0xC88B30 detoured to hash EA's own result
     BYTE* tr = (BYTE*)VirtualAlloc(NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
     BYTE p[10];
-    if (!tr || memcmp((void*)(DWORD_PTR)kO9.at, kO9.expect, kO9.n)) { Log("SKIP: watch: bytes at 0x%08X differ: nothing patched", kO9.at); g_watch = 0; return false; }
+    if (!tr || AtlasShapeCmp(kO9.at, 0, kO9.expect, kO9.n)) { Log("SKIP: watch: bytes at 0x%08X differ: nothing patched", kO9.at); g_watch = 0; return false; }
     g_van9 = (O9Fn)Tramp(tr, kO9);
-    Rel(p, 0xE9, kO9.at, (void*)O9, kO9.n);
-    if (!Write(kO9.at, p, kO9.n)) { Log("SKIP: watch: write failed"); g_watch = 0; return false; }
+    Rel(p, 0xE9, ATLAS_A(kO9.at), (void*)O9, kO9.n);
+    if (!Write(ATLAS_A(kO9.at), p, kO9.n)) { Log("SKIP: watch: write failed"); g_watch = 0; return false; }
     Log("watch: O9 0xC88B30 hashed, EA's copy in process (TilePager=2, exactness arm)");
     return true;
   }
@@ -624,7 +640,7 @@ bool AtlasTilePagerInstall(const char* ini) {
   if (GetPrivateProfileIntA("PagedLots", "Oop", 0, ini) != 1) { Log("off: needs the region store ([PagedLots] Oop=1, docs/025)"); g_on = 0; return false; }
   const Site* all[5] = {&kO1, &kO9, &kO10, &kO4, &kO5};
   for (const Site* s : all)
-    if (memcmp((void*)(DWORD_PTR)s->at, s->expect, s->n)) {
+    if (AtlasShapeCmp(s->at, 0, s->expect, s->n)) {
       Log("SKIP: bytes at 0x%08X differ (not Steam 1.67, or another mod patched it): nothing patched", s->at);
       g_on = 0;
       return false;
@@ -633,13 +649,13 @@ bool AtlasTilePagerInstall(const char* ini) {
   if (!tr || !Setup()) { Log("SKIP: setup failed (error %lu): nothing patched", GetLastError()); g_on = 0; return false; }
   g_van1 = (O1Fn)Tramp(tr, kO1), g_van9 = (O9Fn)Tramp(tr + 32, kO9), g_van10 = (O10Fn)Tramp(tr + 64, kO10);
   BYTE p[5][10];
-  Rel(p[0], 0xE9, kO1.at, (void*)O1, kO1.n), Rel(p[1], 0xE9, kO9.at, (void*)O9, kO9.n), Rel(p[2], 0xE9, kO10.at, (void*)O10, kO10.n);
-  Rel(p[3], 0xE8, kO4.at, (void*)TpStubE, kO4.n), Rel(p[4], 0xE8, kO5.at, (void*)TpStubH, kO5.n);
+  Rel(p[0], 0xE9, ATLAS_A(kO1.at), (void*)O1, kO1.n), Rel(p[1], 0xE9, ATLAS_A(kO9.at), (void*)O9, kO9.n), Rel(p[2], 0xE9, ATLAS_A(kO10.at), (void*)O10, kO10.n);
+  Rel(p[3], 0xE8, ATLAS_A(kO4.at), (void*)TpStubE, kO4.n), Rel(p[4], 0xE8, ATLAS_A(kO5.at), (void*)TpStubH, kO5.n);
   // loads first (they serve vanilla objects unchanged), the entries last; any failure puts every site back
   const int order[5] = {3, 4, 2, 1, 0};
   for (int i = 0; i < 5; i++)
-    if (!Write(all[order[i]]->at, p[order[i]], all[order[i]]->n)) {
-      for (int j = 0; j <= i; j++) Write(all[order[j]]->at, all[order[j]]->expect, all[order[j]]->n);
+    if (!Write(ATLAS_A(all[order[i]]->at), p[order[i]], all[order[i]]->n)) {
+      for (int j = 0; j <= i; j++) Write(ATLAS_A(all[order[j]]->at), all[order[j]]->expect, all[order[j]]->n);
       Log("SKIP: write at 0x%08X failed: every site restored", all[order[i]]->at);
       g_on = 0;
       return false;

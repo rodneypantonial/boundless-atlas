@@ -37,7 +37,7 @@ static void Chk(bool ok, const char* what);
 static int g_cellKeys;                     // [Rebase] CellKeys
 static LONG g_r7On;                        // every site installed
 static volatile DWORD g_r7Owner;           // last cell owner seen at sites A / B
-static const DWORD kCellOwnerVt = 0x0107A664;
+#define kCellOwnerVt ATLAS_A(0x0107A664)
 static volatile LONG g_r7Calls[8], g_r7Src, g_r7Stale, g_r7OwnerSeen, g_r7Refused;   // g_r7Shifted: rebase.cpp  // counters (plain adds at the sites)
 
 enum { RI_EDI, RI_ESI, RI_EBP, RI_ESP, RI_EBX, RI_EDX, RI_ECX, RI_EAX, RI_NONE = 0xFF };
@@ -245,7 +245,7 @@ static void R7Install() {
   if (!g_cellKeys) { Log("R-7 off (CellKeys=0): terrain cells not shifted, key sites untouched"); return; }
   BYTE* stubs = (BYTE*)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
   if (!stubs) { g_r7Refused++; Log("R-7 REFUSED r7-memory: no stub page; nothing written"); return; }
-  DWORD addr[16]; for (int i = 0; i < g_r7Sites; i++) addr[i] = kR7[i].a;
+  DWORD addr[16]; for (int i = 0; i < g_r7Sites; i++) addr[i] = ATLAS_A(kR7[i].a);   // no operand bytes: the Steam shape is EA's too
   const char* why; int bad;
   if (!R7InstallAt(kR7, addr, stubs, &why, &bad, true)) {
     g_r7Refused++; VirtualFree(stubs, 0, MEM_RELEASE);

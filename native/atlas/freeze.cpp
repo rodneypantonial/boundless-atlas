@@ -19,11 +19,11 @@
 #include <wchar.h>
 #include "atlas_mem.h"
 #include "atlas_icall.h"
+#include "atlas_sites.h"
 
 #define FZ_VERSION 3
 extern const int g_verFz = FZ_VERSION;  // atlas.cpp start line
 
-static const DWORD kFzHostStamp = 0x52DEC247, kFzHostSize = 0x00E5A000;  // TS3W.exe Steam 1.67 (same as pagedlots.cpp)
 static const int kFzPlaceMax = 32768;  // ParkCore.kPlaceMaxBytes
 
 static wchar_t g_fzDir[MAX_PATH], g_fzRoot[MAX_PATH];
@@ -170,7 +170,8 @@ static DWORD WINAPI FzBoot(LPVOID) {
   const BYTE* img = (const BYTE*)GetModuleHandleA(NULL);
   const BYTE* nt = img + *(const LONG*)(img + 0x3C);
   DWORD stamp = *(const DWORD*)(nt + 8), size = *(const DWORD*)(nt + 0x50);
-  if (stamp != kFzHostStamp || size != kFzHostSize) { FzLog("atlas:freeze SKIP not-steam-1.67 (link stamp 0x%08X, image size 0x%08X)", stamp, size); return 0; }
+  if (!AtlasEdition()) {  // Steam 1.67 or EA 1.69 (atlas_sites.h); no own site
+    FzLog("atlas:freeze SKIP not-steam-1.67 (link stamp 0x%08X, image size 0x%08X)", stamp, size); return 0; }
   // the script half asks at tuning time: AtlasIcallsAdd polls the script domain every 5 ms so the calls exist before the
   // tuning loader runs. Fail-safe when this thread loses the race: the script half asks AtlasNative.Has(4) first, sees no
   // flag and the feature stays off: nothing is swapped, no hold is possible, and the queue's required startup line fails.

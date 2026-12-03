@@ -33,6 +33,11 @@
 #include <string.h>
 #include <math.h>
 #include "atlas_oop.h"
+#ifdef PP_TEST
+#define ATLAS_A(x) (x)  // the host test links this file alone: Steam addresses as they are
+#else
+#include "atlas_sites.h"
+#endif
 
 extern const int g_verPp = 1;  // feature integer on atlas.cpp's start line
 
@@ -661,7 +666,14 @@ static bool Setup() {
 }
 
 #ifndef PP_TEST
+// EA 1.69 gate (atlas_sites.h): the nine hook sites and their shapes
+extern "C" bool AtlasGatePaint() {
+  AtlasGate g; AtlasGateBegin(&g, "paint pager", kAtlasTagPaint);
+  for (int i = 0; i < kSites; i++) AtlasGateShape(&g, g_sites[i].at, 0, g_sites[i].expect, g_sites[i].n, "paint pager site");
+  return AtlasGateEnd(&g);
+}
 bool AtlasPaintPagerInstall(const char* ini) {
+  if (AtlasEdition() == kAtlasEdEa169 && !AtlasGatePaint()) return false;
   const int mode = (int)GetPrivateProfileIntA("Terrain", "PaintPager", 0, ini);
   g_hashOn = GetPrivateProfileIntA("Terrain", "PaintHash", 0, ini) == 1;
   const int mb = (int)GetPrivateProfileIntA("Terrain", "PaintBudgetMb", 8, ini);
@@ -671,7 +683,7 @@ bool AtlasPaintPagerInstall(const char* ini) {
   if (mode == 1 && GetPrivateProfileIntA("PagedLots", "Oop", 0, ini) != 1) { Log("off: needs the region store ([PagedLots] Oop=1, docs/025)"); return false; }
   auto use = [mode](int i) { return mode == 1 || (i >= 3 && i != 7); };  // watch arm: the four readers and the loader
   for (int i = 0; i < kSites; i++)
-    if (use(i) && memcmp((void*)(DWORD_PTR)g_sites[i].at, g_sites[i].expect, g_sites[i].n)) {
+    if (use(i) && AtlasShapeCmp(g_sites[i].at, 0, g_sites[i].expect, g_sites[i].n)) {
       Log("SKIP: bytes at 0x%08X differ (not Steam 1.67, or another mod patched it): nothing patched", g_sites[i].at);
       return false;
     }
@@ -681,15 +693,15 @@ bool AtlasPaintPagerInstall(const char* ini) {
     if (!use(i)) continue;
     BYTE* t = tr + 32 * i;
     memcpy(t, g_sites[i].expect, g_sites[i].n);
-    Rel(t + g_sites[i].n, (uint32_t)(DWORD_PTR)(t + g_sites[i].n), (void*)(DWORD_PTR)(g_sites[i].at + g_sites[i].n), 5);
+    Rel(t + g_sites[i].n, (uint32_t)(DWORD_PTR)(t + g_sites[i].n), (void*)(DWORD_PTR)(ATLAS_A(g_sites[i].at) + g_sites[i].n), 5);
     *g_sites[i].tramp = t;
   }
   for (int i = 0; i < kSites; i++) {
     if (!use(i)) continue;
     BYTE p[8];
-    Rel(p, g_sites[i].at, g_sites[i].to, g_sites[i].n);
-    if (!Write(g_sites[i].at, p, g_sites[i].n)) {
-      for (int j = 0; j <= i; j++) if (use(j)) Write(g_sites[j].at, g_sites[j].expect, g_sites[j].n);
+    Rel(p, ATLAS_A(g_sites[i].at), g_sites[i].to, g_sites[i].n);
+    if (!Write(ATLAS_A(g_sites[i].at), p, g_sites[i].n)) {
+      for (int j = 0; j <= i; j++) if (use(j)) Write(ATLAS_A(g_sites[j].at), g_sites[j].expect, g_sites[j].n);
       Log("SKIP: write at 0x%08X failed: every site restored", g_sites[i].at);
       return false;
     }
