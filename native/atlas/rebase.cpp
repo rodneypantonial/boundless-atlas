@@ -2919,7 +2919,8 @@ static void SelfCheckDrive(const Item* objItems, int nObj, const Win& w) {
 static void FakeModelDrop(DWORD, const float*) {}
 static void SelfCheckHoldFallback() {
   double (*now0)() = g_now; LONG (*fr0)() = g_frame; int (*po0)() = g_post; int sm0 = g_sliceMs, fb0 = g_fallbackMs, fs0 = g_firstSliceMs;
-  void (*mw)(DWORD, const float*) = g_modelWrite; bool (*im)() = g_isMain; const DWORD sp = g_rSomPP, cp = g_rCamPP; const int bud = g_splitBudgetMs, hf = g_holdFb;
+  void (*mw)(DWORD, const float*) = g_modelWrite; bool (*im)() = g_isMain; const DWORD sp = g_rSomPP, cp = g_rCamPP; const int bud = g_splitBudgetMs, hf = g_holdFb, ff = g_forceFb;
+  const LONG rfs = g_rFromSim, rfs0 = g_rFromSim0;   // case 6 makes a fake off-main SplitTick; ForceFallback is read from the ini before the self-check: keep both live values
   if (!g_qpf.QuadPart) QueryPerformanceFrequency(&g_qpf);
   g_now = QpcNow; g_frame = FakeFrame; g_post = FakePost; g_sliceMs = 1; g_fallbackMs = 50; g_firstSliceMs = 400;
   g_modelWrite = FakeModelWrite; g_isMain = FakeIsMain; g_splitBudgetMs = 1;
@@ -3001,7 +3002,7 @@ static void SelfCheckHoldFallback() {
   InterlockedExchange(&g_job, 0); InterlockedExchange(&g_hold, 0);
   free(gate); free(ser); _aligned_free(som); _aligned_free(models); ResetRun();
   g_now = now0; g_frame = fr0; g_post = po0; g_sliceMs = sm0; g_fallbackMs = fb0; g_firstSliceMs = fs0;
-  g_modelWrite = mw; g_isMain = im; g_rSomPP = sp; g_rCamPP = cp; g_splitBudgetMs = bud; g_holdFb = hf; g_forceFb = 0;
+  g_modelWrite = mw; g_isMain = im; g_rSomPP = sp; g_rCamPP = cp; g_splitBudgetMs = bud; g_holdFb = hf; g_forceFb = ff; g_rFromSim = rfs; g_rFromSim0 = rfs0;
 }
 
 // ---- internal calls (cdecl) ----
