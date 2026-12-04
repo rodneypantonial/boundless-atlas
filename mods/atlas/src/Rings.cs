@@ -69,8 +69,16 @@ namespace Atlas
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int PxClouds(int x, int z, int max);
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern int PxCloudAt(int i, int axis);
         // docs/066 PX-3: born lots to page in this second for the map-to-live fill (0 = none running), and the nth in fill order
-        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int PxFillLots();
+        // (paused = 1: speculative work is not allowed now, no fill lot)
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int PxFillLots(int paused);
         [MethodImpl(MethodImplOptions.InternalCall)] public static extern ulong PxFillNext(int nth);
+        // docs/066 review 2026-12-04, each pager update after Begin (whole metres): the camera position (PX-3 measures the
+        // fog from the eye), a point a household-scope Sim is going to (PX-2 ring viewer only), a born lot Born holds back
+        // after a failed page-in (not pending for PX-3); PxStale = 1: the window shifted, the table was dropped, feed again
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern void PxEye(int x, int z);
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern void PxGoal(int x, int z);
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern void PxBackoff(ulong lotId);
+        [MethodImpl(MethodImplOptions.InternalCall)] public static extern int PxStale();
         // docs/022 §8.8.29 item 5 (Fog.cs): boot switch (0 FogStages, 1 CrossGate, 2 Prefetch); the clouded-lot table
         // (Begin, Lot per lot with 1 clouded / 2 a Sim waits, Commit); a producer's terrain mark; the marks taken this
         // update (FogTiles, then FogTileAt i: 0 tx, 1 tz, 2 pending, 3 terrain ms, 4 routing ms); prefetch's next terrain tile
@@ -141,6 +149,7 @@ namespace Atlas
                 if ((live & 64) != 0) Rings.MapViewEdge();   // docs/066 PX-4: the hold follows the map view at once
                 if (++n % kPagerEvery == 0)
                 {
+                    if ((live & 16) != 0) Rings.PixelsStale();   // docs/066 PX-1: a window shift moved every lot: the table is built again
                     if ((live & (2 | 32 | 2048)) != 0) Rings.PagerUpdate(live);   // 32: docs/066 PX-2 / PX-4 read the same viewer points; 2048: StripPrebuild
                     Rings.CloudsUpdate(live);
                     Fog.Update(live);          // docs/022 §8.8.29 item 5: stages, clouded table, prefetch plan
@@ -154,7 +163,7 @@ namespace Atlas
 
     public static class Rings
     {
-        public const string kBuild = "rings-7"; // read back by the queue
+        public const string kBuild = "rings-8"; // read back by the queue
         internal const int kOk = 0, kNotLive = 1, kMapView = 2, kNoHousehold = 3, kSave = 4, kTravel = 7;
         static int sFaults;
         static bool sPagerOff;
@@ -286,6 +295,7 @@ namespace Atlas
                 if (why == kOk)
                 {
                     foreach (Vector3 p in views) Viewer(p);
+                    if ((live & 32) != 0) PixelViews(sims);
                     if (pager) foreach (object o in LotManager.AllLots)
                     {
                         Lot lot = o as Lot;
@@ -304,7 +314,41 @@ namespace Atlas
             }
         }
 
-        // docs/066 PX-1: the pixel table from every lot's centre, once per world load (the same lot walk as the pager)
+        // docs/066 review 2026-12-04: what only the pixel half reads each update. The camera position: the fog is measured
+        // from the eye. Where each household-scope Sim is going: its route's end, and the end of a route the crossing gate
+        // holds at the edge (Fog.Hold: not started, so not the current route). These are ring viewers only, so a
+        // destination is R0 before the Sim arrives; the pager, the strip pick, "seen" and the fill head do not read them.
+        // The born lots Born holds back after a failed page-in: not pending for the fill or its fog.
+        static void PixelViews(List<Sim> sims)
+        {
+            if (!AtlasNative.Has(AtlasNative.kRings)) return; // never call a missing internal call (icall-guard-check)
+            try
+            {
+                Vector3 eye = CameraController.GetPosition();
+                RingsNative.PxEye((int)Math.Floor(eye.x), (int)Math.Floor(eye.z));
+                foreach (Sim s in sims)
+                {
+                    if (s.HasBeenDestroyed) continue;
+                    Route r = s.SimRoutingComponent == null ? null : s.SimRoutingComponent.GetCurrentRoute();
+                    Vector3 dest;
+                    if (r != null && r.GetDestPoint(out dest)) RingsNative.PxGoal((int)Math.Floor(dest.x), (int)Math.Floor(dest.z));
+                }
+                Fog.HeldGoals();
+                Born.BackedOffFeed();
+            }
+            catch (Exception e) { Fault("pixel-views", e); }   // the update goes on with the standing viewers
+        }
+
+        // docs/066 PX-1: a window shift (docs/022) moved every lot; the native half drops the table, the lots go in again.
+        // Not while the slide runs (the lots are still moving): the native half rates nothing on a stale table meanwhile.
+        internal static void PixelsStale()
+        {
+            if (!AtlasNative.Has(AtlasNative.kRings) || Rebase.Busy) return; // never call a missing internal call (icall-guard-check)
+            try { if (RingsNative.PxStale() != 0) PixelsBuild(); } catch (Exception e) { Fault("pixels-stale", e); }
+        }
+
+        // docs/066 PX-1: the pixel table from every lot's centre, once per world load and after a window shift (the same
+        // lot walk as the pager)
         internal static void PixelsBuild()
         {
             if (!AtlasNative.Has(AtlasNative.kRings)) return; // never call a missing internal call (icall-guard-check)
@@ -342,11 +386,12 @@ namespace Atlas
             catch (Exception e) { Fault("map-view", e); }
         }
 
-        // [Pixels] Fill: lots Born may page in this second for the fill, 0 when none runs; the nth lot in fill order
-        internal static int FillLots()
+        // [Pixels] Fill: lots Born may page in this second for the fill, 0 when none runs or speculative work is not
+        // allowed (paused: no sim-state work in a pause, as the docs/050 queue); the nth lot in fill order
+        internal static int FillLots(bool allowed)
         {
             if (!AtlasNative.Has(AtlasNative.kRings)) return 0; // never call a missing internal call (icall-guard-check)
-            try { return RingsNative.PxFillLots(); } catch (Exception) { return 0; }
+            try { return RingsNative.PxFillLots(allowed ? 0 : 1); } catch (Exception) { return 0; }
         }
         internal static ulong FillNext(int nth)
         {

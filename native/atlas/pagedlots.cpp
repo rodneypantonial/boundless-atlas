@@ -841,6 +841,7 @@ bool AtlasBornBusy() { return g_bornReq != 0; }
 
 static int __cdecl IcVersion() { return P1_VERSION; }
 static int __cdecl IcFarM() { return g_farM; }
+int AtlasFarM() { return g_farM; }  // rings.cpp PX-3 (docs/066): the fill's reach is born's
 static int g_lotRect;   // [PagedLots] LotRect (docs/058 G-666): the script's PagedLots.Dist measures to the lot rectangle
 static int __cdecl IcLotRect() { return g_lotRect; }
 static int g_routeAware;   // [PagedLots] RouteAware (docs/020 §12): route-aware page-out in the script (RouteAware.cs)

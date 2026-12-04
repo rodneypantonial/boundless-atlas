@@ -57,9 +57,13 @@ pass; **[inferred]** = reasoned here.
 
 1. The camera target's pixel and every pixel holding a household Sim load first. They are the docs/050 TTV-0 set.
 2. Then rings out from the camera target, nearest first, within the per-frame slice docs/050 already uses for S4.
-3. EA's fog end follows the **loaded radius**: the largest radius whose pixels are all published (S4p). The fog
-   start is 512 m inside it. The fog recedes as rings finish and never comes closer than the docs/029 defaults
-   (1536 / 2048 m) once everything is in [inferred; inputs verified 029 §2].
+   The reach is born's own (`FarM` + one pixel, review 2026-12-04): the fill reorders what born would load anyway.
+   A wider reach waits for the 512 m square budget (G-066-7).
+3. EA's fog end follows the **loaded radius**: the largest radius whose pixels are all published (S4p), measured from
+   the camera position (the eye), not from its target. The fog start is 512 m inside it. Only lots born would load
+   now count as unloaded: inside the reach and not backed off. The end is never nearer than the docs/029 start
+   (1536 m) unless the camera target's own pixel is still loading, and never nearer than the docs/029 defaults
+   (1536 / 2048 m) once everything is in [inferred; inputs verified 029 §2; review 2026-12-04, §7.6].
 4. A pixel that loads but is then not needed is kept, not dropped. Under pressure the 512 m square budget demotes by
    least recently viewed. The camera-jump replay measured 0.0 s mean wait for keep against 15.3 s for always-demote
    [verified 050 §13.4, synthetic].
@@ -74,8 +78,11 @@ pass; **[inferred]** = reasoned here.
 ## 3. Far-sim rings in pixels
 
 Ring distance = Chebyshev distance in pixels from the nearest viewer point. Viewer points come from docs/029: the
-camera target, every active household Sim, the selected Sim, every Sim of unknown scope. Hysteresis is one pixel each
-way, as the window edges have [verified 049].
+camera target, every active household Sim, the selected Sim, every Sim of unknown scope. For the rings only, the
+points those Sims are going to count too: the end of the route each is on, and the end of a route the crossing gate
+holds at the edge (docs/022 §8.8.29 `CrossGate`, the wait of docs/046 H-2). A destination is then R0 before the Sim
+arrives, so its NPCs go live unseen (review 2026-12-04, §7.6). Hysteresis is one pixel each way, as the window edges
+have [verified 049].
 
 | Ring (pixels) | Distance | Tier (docs/060) | What runs |
 |---|---|---|---|
@@ -90,6 +97,13 @@ way, as the window edges have [verified 049].
   stage ahead of time (docs/050 predictor, docs/046 H-2 window hold) [verified 050, 046].
 - **The R1 band exists to hide the go-live cost.** A Desc Sim that walks into R0 would create its Sim object in view.
   R1 holds Parked objects, so crossing into R0 only wakes them [inferred from 060 §4.3 order].
+- **Live stays inside born-loaded lots (review 2026-12-04; the lot-based test wins).** R0 is a Chebyshev square: at
+  `R0=6` it reaches 384-448 m along an axis and up to ~630 m across the diagonal. Born loads a lot only within `FarM`
+  (250 m, Euclidean) of the camera or a household Sim. So an R0 pixel can hold a born lot that is still empty. The
+  rule for PX-5: a far Sim in R0 is Live only when neither the lot it stands on nor the lot its route ends on is a
+  born lot still empty; else it stays Parked until the page-in (`PxSimTier` in `pixelcore.h`). The other option,
+  `R0` no larger than `FarM`, would cut `R0` to 1 (181 m across the diagonal), under the 300-450 m live radius
+  of docs/049, so it loses. Household, selected and unknown-scope Sims never take the test: always Live.
 
 ## 4. Other games: what went right and what went wrong [community]
 
@@ -125,7 +139,7 @@ Our own record points the same way:
 | PX-2 | ring evaluator: viewer set, Chebyshev rings, one-pixel hysteresis, every 30 ticks like the pager | replay of recorded viewer tracks: no flapping | 60 min natural, ring log |
 | PX-3 | progressive fill and receding fog on map-to-live | order test (nearest first, TTV-0 first) | map round trips; time to fully loaded, fog log |
 | PX-4 | map view hold (no loads, no demotions) and the optional "not seen" clouds | unit test of the hold | pan the map 2 min; no page-in lines, no route stall |
-| PX-5 | ring to docs/060 tier through FM-6; household Sims and unknown scope pinned to R0 | scope test against 060's census | 60 min with far Sims in R1-R3; no household Sim ever leaves Live |
+| PX-5 | ring to docs/060 tier through FM-6; household Sims and unknown scope pinned to R0; Live only inside born-loaded lots (§3) | scope test against 060's census | 60 min with far Sims in R1-R3; no household Sim ever leaves Live |
 | PX-6 | calibration: live transition counts per state, compared with the far model's | statistics script | two 60 min runs, far against live |
 
 Order: PX-1, PX-2, PX-4, PX-3, PX-5, PX-6. PX-4 comes before PX-3 because holding in map view is the cheaper win and
@@ -148,7 +162,9 @@ offline (§7.1-7.4); PX-5 and PX-6 blocked (§7.5).
   Whether either direction pumps visibly is a look job.
 - G-066-7 (PX-3 build): the fill applies no memory or retention gate of its own: it loads the born lots docs/036
   would load anyway when the camera comes near, and keeps them (keep beats demote, §2.2 item 4). The 512 m square
-  budget that demotes by least recently viewed is not built.
+  budget that demotes by least recently viewed is not built. Until it is, the reach stays at born's (`FarM` + one
+  pixel, review 2026-12-04); the reach is a square of pixels, so its corner pixels lie up to 1.4 x farther than
+  born's circle (open: cut the corners, or leave them to the budget).
 - G-066-8 (PX-4 build): in the hold the imposter pager still lifts as docs/029 does in map view (EA shows every
   imposter); the terrain, paint and height pagers still serve EA's own reads. Whether either costs a stall during a
   2 min pan is the PX-4 game job.
@@ -156,8 +172,18 @@ offline (§7.1-7.4); PX-5 and PX-6 blocked (§7.5).
   session, a proxy for "loaded and looked at"; it is not saved, so every load starts unseen.
 - G-066-10 (PX-3 build): the fill orders from `CameraController.GetTarget()` as the map closes; whether that is the
   map's look-at point or the live camera's last target is not verified [inferred: the same controller].
+- G-066-11 (review 2026-12-04): EA's fog distance is taken as measured from the camera position
+  (`CameraController.GetPosition`) [inferred, not read in EA's fog code]. A look job with the camera pulled far back
+  settles it.
+- G-066-12 (review 2026-12-04): "the window hold" is read as the crossing gate's hold of a household-scope route
+  (`Fog.Hold`, `[Rings] CrossGate=1`): its end point is a ring viewer. Without `CrossGate` only the route a Sim is on
+  gives a point. Whether the slide refusal for a household Sim in the dropped column (docs/022 §8.5) needs a viewer
+  point of its own is open.
+- G-066-13 (review 2026-12-04): after a window shift the table is built again from `Lot.GetCenterPosition`; whether
+  every lot reports its shifted centre by the next pager update (30 ticks) is not verified in game. "Seen" marks are
+  dropped by the shift, so `MapClouds` shows visited pixels as unseen again after a slide.
 
-## 7. Build status (branch `feature/pixels-1202`, 2026-12-02; offline checks only, no game run)
+## 7. Build status (branch `feature/pixels-1202`, 2026-12-02; offline checks only, no game run; review changes 2026-12-04 in §7.6)
 
 Code: the pure core `native/atlas/pixelcore.h` (no EA types, no Windows calls), wired into `native/atlas/rings.cpp`
 (the `rings` internal-call group) and the script half `mods/atlas/src/Rings.cs`. Section `[Pixels]` in `atlas.ini`,
@@ -182,6 +208,7 @@ run at boot as `atlas:pixels self-check`; a FAIL keeps every Pixels switch off a
   reading (`tools/world-stitch.ts`, docs/004) [inferred from a verified reading].
 - **Untested in game:** the bounds read at the moment of the build, `GetCenterPosition` against the census centre,
   the build time at world load, the summary line on the stitched world (game job: load it, read the line).
+- **Review 2026-12-04 (§7.6):** the table is built again after a window shift.
 
 ### 7.2 PX-2 ring evaluator: built
 
@@ -209,6 +236,8 @@ run at boot as `atlas:pixels self-check`; a FAIL keeps every Pixels switch off a
 - **Untested in game:** the cost of the update (pixels x viewers: 4,096 x up to 64 at 4096 m, about 16,000 x 64 at
   8192 m; a distance transform if it shows in the tick), the ring log over 60 min of natural play (game job), and
   whether the houseboat shown points need their own rule.
+- **Review 2026-12-04 (§7.6):** route ends and held routes of household-scope Sims are ring viewers too (`goals=` in
+  the rings line).
 
 ### 7.3 PX-4 map view hold and the "not seen" marker: built
 
@@ -242,8 +271,11 @@ run at boot as `atlas:pixels self-check`; a FAIL keeps every Pixels switch off a
 ### 7.4 PX-3 progressive fill and receding fog: built
 
 - **Switch** `[Pixels] Fill=1` (Tick bits 32 and 64), tunables `FillLots=1` (lots per second, 1..4; G-066-1 open,
-  so the conservative 1 that Born already uses), `FillM=0` (reach in metres; 0 = the docs/029 fog end, `D1Rings` x
+  so the conservative 1 that Born already uses), `FillM=0` (a shorter reach in metres; 0 = born's reach, `FarM` + one
+  pixel, and a larger value is cut to that: review 2026-12-04, §7.6; before it 0 meant the docs/029 fog end, `D1Rings` x
   `SquareM`), `FillMaxS=120` (give up), `FogStepM=64` (outward fog step per update, G-066-2 open).
+- **Changed by the review of 2026-12-04 (§7.6):** the reach, what counts as pending, the fog floor, the fog measured
+  from the eye, and no fill lot in a pause. The text below is the first build; §7.6 says what differs.
 - **What it does:** each time the map view closes (the PX-4 edge, so it needs no `MapHold`) a fill starts. The lots
   it loads are the born lots still empty (docs/036: the only lots that page in during play; `AtlasBornPending` in
   `born.inl` hands rings.cpp the pending ids, the one in flight included). Every pager update (30 sim ticks) it
@@ -280,6 +312,43 @@ run at boot as `atlas:pixels self-check`; a FAIL keeps every Pixels switch off a
 ### 7.5 PX-5 and PX-6: blocked, not built
 
 - PX-5 (ring to docs/060 tier through FM-6) waits for docs/060's FM-6 bridge, which is not on this branch's base
-  (docs/060 lives on `design/far-state-machine-1127`). PX-2's tiers are logged only until then.
+  (docs/060 lives on `design/far-state-machine-1127`). PX-2's tiers are logged only until then. Its Live test is
+  decided and in the core (§3, §7.6): `PxSimTier`, lot based.
 - PX-6 (calibration of far transition rates against live) needs the far model and two 60 min game runs; no far
   model to compare is built.
+
+### 7.6 Review changes 2026-12-04 (branch `fix/px-review-1204`; offline checks only, no game run)
+
+The owner's static review of PR #5 (`docs/data/review-dalexlol-atlas-1203.md`, A-M1..A-M5, A-m2) asked for these
+before any `[Pixels]` switch is turned on. Every switch stays 0. Rings version 8, script build `rings-8`.
+
+| Review item | Change | Where | Check (`test-pixels\build.cmd`) |
+|---|---|---|---|
+| A-M5 fault mid-fill | the owner's fix, taken as is: a `PxCommit` fault ends the fill and puts the fog back | `rings.cpp` `IcCommit` | build |
+| A-M1 fill reach | reach = `[PagedLots] FarM` + one pixel (4 rings at 250 m), not the 2048 m fog end; `FillM` only shortens it | `PxFillReach`; `rings.cpp` `PxFillBegin` | "PX-3 reach"; both replays: no lot past the reach loads |
+| A-M2 (a) pending set | pending = lots born would load now: inside the reach, and not backed off (the script half feeds Born's backed-off lots each update) | `PxDropIds`, `PxLoadedRings`; `Born.BackedOffFeed`, `IcPxBackoff` | "PX-3 pending = what born would load now" |
+| A-M2 (b) floor | the fog end is never nearer than the docs/029 start unless the camera target's own pixel is pending | `PxFogTarget` | "PX-3 fog floor"; the small fill; both replays |
+| A-M2 (c) eye | loaded rings are counted around the camera position's pixel; only pixels inside the target's reach count | `PxLoadedRings`; `Rings.PixelViews`, `IcPxEye` | "PX-3 fog measured from the eye pixel" |
+| A-M3 PX-5 Live | decided: the lot-based test (§3). A Sim in R0 on, or routing to, an empty born lot stays Parked | `PxSimTier` (PX-5 calls it; no caller yet) | "PX-5 Live only inside born-loaded lots" |
+| A-M4 (1) viewer points | ring viewers also take the end of each household-scope Sim's route and of each route the crossing gate holds; rings only (not the pager, the strip pick, "seen" or the fill head) | `PxViewJoin`; `Rings.PixelViews`, `Fog.HeldGoals`, `IcPxGoal` | "PX-2 a household route destination is a ring viewer" |
+| A-M4 (2) window shift | the table remembers the window shift it was built at; a new shift drops the table, tiers, seen marks and fill (fog back at the docs/029 pair) and the script half feeds the lots again within 30 ticks of the slide's end; nothing is rated on the stale table meanwhile | `PxFrameStale`; `IcPxStale`, `Rings.PixelsStale` | "PX-1 a window shift makes the table stale" |
+| A-m2 pause | no fill lot while speculative work is not allowed (`Predict.Allowed`: paused, CAS, build, a rebase) | `PxFillLotsNow`; `Born.Tick`, `IcPxFillLots` | "PX-3 no fill lot while the game is paused" |
+
+- **Check:** 70 checks PASS (60 before; the 5 census checks of `--lots` not run here). Mutations: each of these eight fails at least one check:
+  floor removed, fog from the target, reach at the fog end, backed-off lots kept, no Live test, pause ignored, shift
+  not seen, goals dropped. The replay now holds 3,000 lots (1,203 pending) with the reach at 4 rings: the fixed camera
+  loads 24 lots (3 TTV-0) in 41 updates and leaves 1,179 past the reach.
+- **Fog during a fill now:** camera target's pixel pending: the end sits at the loaded radius from the eye (64 m at
+  least). Otherwise the end is the docs/029 start (1536 m, start 1024 m) until the reach is in, then it steps back
+  to 2048 m. The 0-256 m fog of the first build is gone.
+- **Not changed:** the fill's TTV-0 head (the standing viewers' pixels), the map view hold, the order inside the
+  reach. A-m3 (a lot's tier is its centre pixel) and A-m9 (viewer 0 is the camera) are open.
+- **Log:** `atlas:pixels rings ... viewers= goals=`, `atlas:pixels table stale: window shift (a, b) -> (c, d): ...`
+  followed by a new `atlas:pixels table` line, `atlas:pixels fill cancelled (window shift)`.
+- **Untested in game:** all of it. Game jobs, each on the stitched 4096 m world with `[PagedLots] Probe=1`,
+  `BornPaged=1`: (1) `[Pixels] Fill=1`, `[Rings] Fog=1`, open and close the map away from home: read `fill start
+  rings=4 (256 m)`, every `why=pixels fill` lot within 4 pixels of the camera's pixel, the fog pair in the `fill update`
+  lines (1024-1536 unless the camera's pixel was pending), and that nothing loads while paused; (2) the same with
+  the camera pulled far back, for G-066-11; (3) `[Pixels] Rings=1`, `[Rings] CrossGate=1`, send a household Sim
+  across town: read `goals=` above 0 and the R0 count rising before arrival; (4) `[Rebase]` window mode with
+  `[Pixels] Table=1`, one slide: read the `table stale` line and the new table summary (G-066-13).

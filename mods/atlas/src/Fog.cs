@@ -219,8 +219,16 @@ namespace Atlas
         }
 
         // ---- crossing gate ----
-        sealed class Held { public ulong Lot; public int Tx, Tz, AtM, LenM, HeldMs; public bool Household, Top, Terrain, Approached; public int T0; public Route Edge; }
+        sealed class Held { public ulong Lot; public int Tx, Tz, AtM, LenM, HeldMs; public bool Household, Top, Terrain, Approached; public int T0; public Route Edge; public float DestX, DestZ; }
         static readonly Dictionary<ulong, Held> sHeld = new Dictionary<ulong, Held>();   // by Sim object id
+
+        // docs/066 §3 (Rings.PixelViews): the end of each household-scope route held here is a pixel ring viewer, so the
+        // far side is R0 before the Sim crosses (a held route has not started: the Sim's current route does not show it)
+        internal static void HeldGoals()
+        {
+            if (!AtlasNative.Has(AtlasNative.kRings)) return; // never call a missing internal call (icall-guard-check)
+            foreach (Held h in sHeld.Values) if (h.Household) RingsNative.PxGoal((int)Math.Floor(h.DestX), (int)Math.Floor(h.DestZ));
+        }
 
         internal static bool Waited(ulong lotId) { foreach (Held h in sHeld.Values) if (h.Lot == lotId) return true; return false; }
 
@@ -312,6 +320,7 @@ namespace Atlas
                     if (i < 0) return kRun;
                     h = new Held(); h.Lot = terrain ? 0 : lot; h.Terrain = terrain; h.Tx = FogCore.Tile(px[i]); h.Tz = FogCore.Tile(pz[i]);
                     h.Household = HouseholdOf(sim); h.T0 = Now(); h.AtM = (int)(Math.Min(i, n - 1) * step); h.LenM = (int)r.GetRouteLength();
+                    h.DestX = px[n - 1]; h.DestZ = pz[n - 1];   // the route's end (Samples puts it last)
                     sHeld[simId] = h;
                     HoldLine(h.Household, Who(simId, h) + " tile " + FogCore.TileName(h.Tx, h.Tz) + " why=" + (terrain ? "terrain" : "lot") + " held path " + h.AtM + "/" + h.LenM + " m");
                     if (mayApproach && h.AtM > FogCore.kApproachMinM)

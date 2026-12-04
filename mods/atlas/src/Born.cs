@@ -203,7 +203,7 @@ namespace Atlas
             bool predict = Predict.On();                       // [Stream] Predict=1 (docs/050): reactive reasons in the planner's order
             if (predict && !Predict.Allowed()) predict = false;   // paused: the reactive rule only, no planning (F12)
             List<ulong> order = predict ? Predict.Plan(far) : null;
-            int fillLots = Rings.FillLots();                   // docs/066 PX-3: a map-to-live fill runs: the camera's lots go in its order
+            int fillLots = Rings.FillLots(Predict.Allowed());  // docs/066 PX-3: a map-to-live fill runs: the camera's lots go in its order; not while paused
             int count = predict ? order.Count : Native.BornCount();
             string jwhy; ulong jump = Fog.QueueJump(out jwhy);   // docs/022 §8.8.29 7c: a lot a Sim waits to enter goes first
             if (jump != 0 && !BackedOff(jump, now))
@@ -264,6 +264,14 @@ namespace Atlas
         }
 
         static bool BackedOff(ulong id, ulong now) { Fail f; return sFails.TryGetValue(id, out f) && now < f.next; }
+
+        // docs/066 PX-3 (Rings.PixelViews, each pager update): the lots backed off now are not pending for the fill or its fog
+        internal static void BackedOffFeed()
+        {
+            if (!AtlasNative.Has(AtlasNative.kBorn) || !AtlasNative.Has(AtlasNative.kRings)) return; // never call a missing internal call (icall-guard-check)
+            ulong now = Native.Micros();
+            foreach (KeyValuePair<ulong, Fail> kv in sFails) if (now < kv.Value.next) RingsNative.PxBackoff(kv.Key);
+        }
 
         // logs the page-in line once per lot and code; back-off 5 s doubling to 5 min; one notice after 3 household failures
         static void Failed(ulong id, string why, int rc, string line, ulong now)

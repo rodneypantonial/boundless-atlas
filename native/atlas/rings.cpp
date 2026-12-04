@@ -51,10 +51,13 @@
 // [Pixels] Table=1        docs/066 PX-1: the pixel table (64 m pixels: lot -> centre pixel, pixel -> lots) built once per
 //                         world load from every lot's centre (the script half walks LotManager.AllLots) and the world
 //                         bounds WM+0xB4..+0xC0 read at that moment; one summary line. Our own allocation, freed at world
-//                         start and quit. The pure part is pixelcore.h (offline check native/atlas/test-pixels).
+//                         start and quit. The pure part is pixelcore.h (offline check native/atlas/test-pixels). A window
+//                         shift ([Rebase] slide) makes it stale: nothing is rated on it, PxStale drops it with the tiers,
+//                         seen marks and fill, and the script half feeds the lots again (after the slide, within 30 ticks).
 // [Pixels] Rings=1        docs/066 PX-2: every pager update (30 sim ticks) rates each pixel by its Chebyshev distance in
 //                         pixels to the nearest viewer point (the pager's viewer set: camera target, household, selected
-//                         and unknown-scope Sims): R0 <= R0 (6), R1 <= R1 (9), R2 <= R2 (0 = no R3), else R3, with one
+//                         and unknown-scope Sims, plus the route ends of those Sims and of their routes held at the edge:
+//                         PxGoal, rings only): R0 <= R0 (6), R1 <= R1 (9), R2 <= R2 (0 = no R3), else R3, with one
 //                         pixel of hysteresis. Rated only when the pager's reason is "ok" (live mode, a household): map
 //                         view, saves, travel and no household keep the last tiers. A log only until PX-5 reads it.
 // [Pixels] MapHold=1      docs/066 PX-4: while the map view is open (the script half reports each change of
@@ -66,10 +69,12 @@
 //                         session, nearest the camera target first; placed again when the camera changes square.
 // [Pixels] Fill=1         docs/066 PX-3: when the map view closes a fill starts: born lots (docs/036; the only lots that
 //                         page in during play) load in pixel order, the TTV-0 set first (camera target's pixel, then
-//                         each household-viewer pixel), then rings out from the camera pixel, nearest first, up to
-//                         FillM (0 = the docs/029 fog end, D1Rings x SquareM). Born.Tick takes FillLots lots per second
-//                         (its own one-per-second slot) through PxFillNext. With [Rings] Fog=1 the fog end follows the
-//                         loaded radius (complete rings x 64 m, start 512 m inside it): inward at once, outward at most
+//                         each household-viewer pixel), then rings out from the camera pixel, nearest first, up to born's
+//                         reach ([PagedLots] FarM + one pixel; FillM > 0 only shortens it). Born.Tick takes FillLots lots per second
+//                         (its own one-per-second slot, not while paused) through PxFillNext; backed-off lots are left out.
+//                         With [Rings] Fog=1 the fog end follows the
+//                         loaded radius (complete rings around the camera position x 64 m, never nearer than the docs/029
+//                         start unless the camera target's pixel is pending; start 512 m inside it): inward at once, outward at most
 //                         FogStepM per update (30 ticks); the fill ends when every ring is in and the fog is back at the
 //                         docs/029 pair, after FillMaxS seconds, or when the map opens again (fog back at once).
 //
@@ -92,7 +97,7 @@
 #include <math.h>
 #include "pixelcore.h"
 
-#define RINGS_VERSION 7  // 7: pager hook on the shown test 0xAEB34F (frees lots shown before D0), save guard travel = isTravelSave only; 2: the save guard decides in the managed SaveBracket gate; 0x742A50 is the backstop; 3: [Pixels] Table (docs/066 PX-1); 4: [Pixels] Rings (PX-2); 5: MapHold, MapClouds (PX-4); 6: Fill (PX-3)
+#define RINGS_VERSION 8  // 7: pager hook on the shown test 0xAEB34F (frees lots shown before D0), save guard travel = isTravelSave only; 2: the save guard decides in the managed SaveBracket gate; 0x742A50 is the backstop; 3: [Pixels] Table (docs/066 PX-1); 4: [Pixels] Rings (PX-2); 5: MapHold, MapClouds (PX-4); 6: Fill (PX-3); 8: docs/066 review 2026-12-04 (fill reach FarM + one pixel, fog from the eye with a floor, PxGoal / PxBackoff / PxStale, no fill in a pause)
 extern const int g_verRings = RINGS_VERSION;  // atlas.cpp start line
 static const int kFogVersion = 1;  // [Rings] FogStages / CrossGate / Prefetch (docs/022 §8.8.29 item 5), read back by the start line
 typedef unsigned __int64 u64;
@@ -283,16 +288,27 @@ static unsigned char* g_pend;        // PX-3: lots still to load per pixel, refr
 static const int kPendCap = 1024;    // born keeps at most 512 (kBornMax)
 static u64 g_pendIds[kPendCap];
 int AtlasBornPending(u64* out, int cap);  // born.inl
+int AtlasFarM();                          // pagedlots.cpp: [PagedLots] FarM, born's reach around the camera and household Sims
+void AtlasRebaseShiftNow(int out[2]);     // rebase-pageshift.inl: the window shift (metres) right now
+static const int kBackCap = 64;      // backed-off lots past this still count as pending (Born skips them itself)
+static u64 g_backIds[kBackCap]; static int g_backN;  // PX-3: born lots backed off after a failed page-in, fed each pager update
+static int g_eyeX, g_eyeZ; static bool g_eyeSet;     // PX-3: the camera position's pixel this update (the fog is measured from the eye)
+static int g_vgx[kMaxViewers], g_vgz[kMaxViewers], g_goals; static bool g_goalOverflow;  // PX-2: where household-scope Sims are going (pixels)
+static PxFrame g_pxFrame;            // the window shift the table was built at
 static PxRingCfg g_pxCfg = { 6, 9, 0 };
 static PxRings g_pxRings;
 static bool g_pxLive;                // a Pixels switch on and the pixel self-check passed
-static PxTable g_px;                 // built at world load; empty before and after
+static PxTable g_px;                 // built at world load and after a window shift; empty before and after
 static PxLot* g_pxIn; static int g_pxInN, g_pxInCap;  // lot centres fed by the script half, consumed by the build
 
-static void PxReset() {
+// the table and everything keyed on its pixels; the map view hold stays as it is
+static void PxDrop() {
   PxFillFree(&g_fill); free(g_pend); g_pend = NULL; g_wantS = g_fogStart; g_wantE = g_fogEnd;
-  PxFree(&g_px); PxRingsFree(&g_pxRings); free(g_seen); g_seen = NULL; g_cloudPixN = 0; PxHoldSet(&g_hold, 0); free(g_pxIn); g_pxIn = NULL; g_pxInN = g_pxInCap = 0;
+  PxFree(&g_px); PxRingsFree(&g_pxRings); free(g_seen); g_seen = NULL; g_cloudPixN = 0; free(g_pxIn); g_pxIn = NULL; g_pxInN = g_pxInCap = 0; g_pxFrame.have = 0;
 }
+static void PxReset() { PxDrop(); PxHoldSet(&g_hold, 0); }
+// the window shifted since the table was built (docs/022 window mode: every position moved)
+static bool PxStaleNow() { int s[2]; AtlasRebaseShiftNow(s); return PxFrameStale(&g_pxFrame, s[0], s[1]) != 0; }
 static int g_pxChecks, g_pxFails; static const char* g_pxFirstFail;
 static void PxBootChk(bool ok, const char* what) { g_pxChecks++; if (!ok) { g_pxFails++; if (!g_pxFirstFail) g_pxFirstFail = what; Log("atlas:pixels self-check FAIL %s", what); } }
 
@@ -820,7 +836,7 @@ static int __cdecl IcTick() {
 }
 // PX-3: a fill starts when the map view closes and ends when every ring is in, after FillMaxS or when the map opens
 static void PxFillBegin() {
-  int rings = (g_fillM > 0 ? g_fillM : g_d1Rings * g_squareM) / kPxM;
+  int rings = PxFillReach(g_fillM, AtlasFarM());  // born's reach + one pixel: the fill reorders, it does not load more
   PxFillStart(&g_fill, rings, g_fogStart, g_fogEnd, (float)g_fogStepM);
   g_fillSince = GetTickCount64(); g_fills++;
   Log("atlas:pixels fill start (map view closed) rings=%d (%d m) FillLots=%d FogStepM=%d FillMaxS=%d fog %s", rings, rings * kPxM, g_fillLots, g_fogStepM, g_fillMaxS,
@@ -834,9 +850,11 @@ static void PxFillEnd(const char* why) {
 static void PxFillTick() {
   if (!g_pend && !(g_pend = (unsigned char*)malloc((size_t)g_px.w * g_px.h))) { PxFillEnd("ended (no memory)"); return; }
   int n = AtlasBornPending(g_pendIds, kPendCap);
-  PxPendMap(&g_px, g_pend, g_pendIds, n > 0 ? n : 0);
+  n = PxDropIds(g_pendIds, n > 0 ? n : 0, g_backIds, g_backN);  // pending = what born would load now: not the backed-off lots
+  PxPendMap(&g_px, g_pend, g_pendIds, n);
   int loaded = g_fill.loaded; float end = g_fill.fogEnd;
-  int more = PxFillUpdate(&g_fill, &g_px, g_pend, g_vpx[0], g_vpz[0], g_vpx + 1, g_vpz + 1, g_viewers - 1);  // viewer 0 = camera target (Rings.Viewers)
+  int ex = g_eyeSet ? g_eyeX : g_vpx[0], ez = g_eyeSet ? g_eyeZ : g_vpz[0];  // no eye fed: the target
+  int more = PxFillUpdate(&g_fill, &g_px, g_pend, g_vpx[0], g_vpz[0], ex, ez, g_vpx + 1, g_vpz + 1, g_viewers - 1);  // viewer 0 = camera target (Rings.Viewers)
   if (((loaded != g_fill.loaded || end != g_fill.fogEnd) && Allow(kPxFill)) || g_verbose)
     Log("atlas:pixels fill update=%d pending=%d rings complete %d of %d fog %.0f-%.0f", g_fill.updates, n, g_fill.loaded, g_fill.rings + 1, g_fill.fogStart, g_fill.fogEnd);
   if (more) { g_wantS = g_fill.fogStart; g_wantE = g_fill.fogEnd; } else PxFillEnd("done");
@@ -845,17 +863,20 @@ static void PxFillTick() {
 static void PxCommit(int why) {
   // checked under every reason: a fill held by a save, travel or no household never keeps the fog near
   if (g_fill.on && GetTickCount64() - g_fillSince > (ULONGLONG)g_fillMaxS * 1000) PxFillEnd("gave up (FillMaxS)");
-  if (!g_px.start || why != 0) return;
+  if (!g_px.start || why != 0 || PxStaleNow()) return;  // a table of the frame before a window shift rates nothing: PxStale drops it
   if (g_pxCloudsOn == 1) {
     if (!g_seen) g_seen = (unsigned char*)calloc((size_t)g_px.w * g_px.h, 1);
     if (g_seen) PxSeenMark(g_seen, &g_px, g_vpx, g_vpz, g_viewerOverflow ? 0 : g_viewers, g_pxCfg.r0);
   }
   if (g_pxFillOn == 1 && g_fill.on && g_viewers > 0) PxFillTick();
   if (g_pxRingsOn != 1) return;
-  int n = PxRingsUpdate(&g_pxRings, &g_px, &g_pxCfg, g_vpx, g_vpz, g_viewers, g_viewerOverflow ? 1 : 0);
+  // ring viewers = the standing viewers plus where household-scope Sims are going, so a destination is R0 before they arrive
+  int vx[2 * kMaxViewers], vz[2 * kMaxViewers], full = g_viewerOverflow || g_goalOverflow;
+  int nv = g_viewers > 0 ? PxViewJoin(vx, vz, g_vpx, g_vpz, g_viewers, g_vgx, g_vgz, g_goals) : 0;
+  int n = PxRingsUpdate(&g_pxRings, &g_px, &g_pxCfg, vx, vz, nv, full ? 1 : 0);
   if (n < 0) { if (Allow(kPxRings)) Log("atlas:pixels rings FAILED no memory for %dx%d tiers", g_px.w, g_px.h); return; }
   if ((n > 0 && Allow(kPxRings)) || g_verbose)
-    Log("atlas:pixels rings update=%d viewers=%d%s R0=%d R1=%d R2=%d R3=%d changes=%d flaps=%d", g_pxRings.updates, g_viewers, g_viewerOverflow ? " (list full: all R0)" : "",
+    Log("atlas:pixels rings update=%d viewers=%d goals=%d%s R0=%d R1=%d R2=%d R3=%d changes=%d flaps=%d", g_pxRings.updates, g_viewers, g_goals, full ? " (list full: all R0)" : "",
         g_pxRings.count[0], g_pxRings.count[1], g_pxRings.count[2], g_pxRings.count[3], n, g_pxRings.flaps);
 }
 // PX-4: the script half reports each change of the map view (1 open, 0 closed); returns the hold state
@@ -875,12 +896,14 @@ static int __cdecl IcPxView(int on) {
   }
   return g_hold.on;
 }
-// PX-3: born lots Born.Tick may page in this second for the fill (FillLots), 0 = no fill running or the hold is on
-static int __cdecl IcPxFillLots() { return g_pxLive && g_pxFillOn == 1 && g_fill.on && !g_hold.on ? g_fillLots : 0; }
-// PX-3: the nth born lot still to load in fill order (pending checked now), 0 = none or held
+// PX-3: born lots Born.Tick may page in this second for the fill (FillLots), 0 = no fill running, the hold is on or
+// the script half says speculative work is not allowed now (paused, CAS, build, a rebase: Predict.Allowed)
+static int __cdecl IcPxFillLots(int paused) { return g_pxLive && g_pxFillOn == 1 && !PxStaleNow() ? PxFillLotsNow(&g_fill, &g_hold, paused, g_fillLots) : 0; }
+// PX-3: the nth born lot still to load in fill order (pending checked now, backed-off lots left out), 0 = none or held
 static u64 __cdecl IcPxFillNext(int nth) {
   if (!g_pxLive || !g_fill.on || !g_pend || nth < 0 || !PxHoldAsk(&g_hold, kPxWorkFill)) return 0;
   int n = AtlasBornPending(g_pendIds, kPendCap);
+  n = PxDropIds(g_pendIds, n > 0 ? n : 0, g_backIds, g_backN);
   if (n <= 0) return 0;
   PxIdList l = { g_pendIds, n };
   return PxFillNext(&g_fill, &g_px, g_pend, nth, PxInList, &l);
@@ -927,12 +950,34 @@ static int __cdecl IcPxBuild() {
   int fed = g_pxInN;
   free(g_pxIn); g_pxIn = NULL; g_pxInN = g_pxInCap = 0;
   if (rc) { Log("atlas:pixels table FAILED rc=%d lots=%d bounds %.0f,%.0f-%.0f,%.0f (-1 bounds not usable, -2 out of memory, -3 no world)", rc, fed, b[0], b[1], b[2], b[3]); return rc; }
+  int shift[2]; AtlasRebaseShiftNow(shift);
+  g_pxFrame.sx = shift[0]; g_pxFrame.sz = shift[1]; g_pxFrame.have = 1;
   int busy, most; long long bytes;
   PxStats(&g_px, &busy, &most, &bytes);
   Log("atlas:pixels table pixels=%dx%d bounds %.0f,%.0f-%.0f,%.0f lots=%d inside=%d outside=%d skipped=%d busy=%d most=%d kb=%lld",
       g_px.w, g_px.h, b[0], b[1], b[2], b[3], g_px.lots, g_px.inside, g_px.outside, g_px.skipped, busy, most, (bytes + 1023) / 1024);
   return 0;
 }
+// PX-1: 1 = the window shifted since the table was built (docs/022 window mode: every position moved): the table, tiers,
+// seen marks and a running fill are dropped, the fog is back at the docs/029 pair, and the script half feeds the lots again
+static int __cdecl IcPxStale() {
+  if (!g_pxLive || !g_px.start || !PxStaleNow()) return 0;
+  int s[2]; AtlasRebaseShiftNow(s);
+  Log("atlas:pixels table stale: window shift (%d, %d) -> (%d, %d): table, tiers, seen marks and fill dropped, rebuild", g_pxFrame.sx, g_pxFrame.sz, s[0], s[1]);
+  if (g_fill.on) PxFillEnd("cancelled (window shift)");
+  PxDrop();
+  return 1;
+}
+// PX-3: the camera position of this update (whole metres): EA measures the fog from the eye, not from the target
+static void __cdecl IcPxEye(int x, int z) { g_eyeX = PxFloor((float)x); g_eyeZ = PxFloor((float)z); g_eyeSet = true; }
+// PX-2: a point a household-scope Sim is going to (its route's end, or the end of a route held at the edge), whole
+// metres: a ring viewer only, never a pager viewer, a "seen" mark or a fill head
+static void __cdecl IcPxGoal(int x, int z) {
+  if (g_goals >= kMaxViewers) { g_goalOverflow = true; return; }
+  g_vgx[g_goals] = PxFloor((float)x); g_vgz[g_goals++] = PxFloor((float)z);
+}
+// PX-3: a born lot Born holds back after a failed page-in (fed each update): born would not load it now
+static void __cdecl IcPxBackoff(DWORD lo, DWORD hi) { if (g_backN < kBackCap) g_backIds[g_backN++] = lo | (u64)hi << 32; }
 static int __cdecl IcMaxClouds() { return g_maxClouds; }
 static int __cdecl IcBound(int what) {  // world bounds WM+0xB4 min x, +0xB8 min z, +0xBC max x, +0xC0 max z [verified 021 §8]
   if (what < 0 || what > 3 || !Readable(kWorldMgrPP, 4)) return 0;
@@ -942,7 +987,7 @@ static int __cdecl IcBound(int what) {  // world bounds WM+0xB4 min x, +0xB8 min
 }
 static int __cdecl IcD1Rings() { return g_d1Rings; }
 static int __cdecl IcSquareM() { return g_squareM; }
-static void __cdecl IcBegin() { SetClear(&g_build); g_viewers = 0; g_viewerOverflow = false; }
+static void __cdecl IcBegin() { SetClear(&g_build); g_viewers = 0; g_viewerOverflow = false; g_goals = 0; g_goalOverflow = false; g_backN = 0; g_eyeSet = false; }
 // metres as int: the Mono internal-call ABI for int is certain, for float it is not checked here
 static void __cdecl IcViewer(int x, int z) {
   if (g_viewers >= kMaxViewers) { g_viewerOverflow = true; return; }
@@ -960,7 +1005,10 @@ static int __cdecl IcLot(DWORD lo, DWORD hi, int x, int z, int exempt) {
 static int __cdecl IcCommit(int why) {
   if (why < 0 || why >= (int)(sizeof kLiftWhy / sizeof kLiftWhy[0])) why = 1;
   if (why == 0 && g_pxLive && !PxHoldAsk(&g_hold, kPxWorkDemote)) why = 2;  // PX-4: in the hold the pager lifts as in map view, no new veto
-  if (g_pxLive) __try { PxCommit(why); } __except (Fault("pixels", "commit", GetExceptionInformation())) { g_pxLive = false; Log("atlas:pixels FAULT pixels off for the session"); }
+  if (g_pxLive) __try { PxCommit(why); } __except (Fault("pixels", "commit", GetExceptionInformation())) {
+    g_pxLive = false; g_fill.on = 0; g_wantS = g_fogStart; g_wantE = g_fogEnd;  // a fault mid-fill must not leave the fog at the fill's near pair for the session
+    Log("atlas:pixels FAULT pixels off for the session (fog back at the docs/029 pair)");
+  }
   if (!g_impLive) return 0;
   __try { Commit(why); } __except (Fault("imp", "commit", GetExceptionInformation())) { g_impLive = false; g_impFaulted = true; Log("atlas:imp FAULT pager off for the session"); }
   return (int)g_d0.n;
@@ -1110,6 +1158,8 @@ static DWORD WINAPI Boot(LPVOID) {
     { "Atlas.RingsNative::PxAsk", (const void*)IcPxAsk }, { "Atlas.RingsNative::PxClouds", (const void*)IcPxClouds },
     { "Atlas.RingsNative::PxCloudAt", (const void*)IcPxCloudAt }, { "Atlas.RingsNative::PxFillLots", (const void*)IcPxFillLots },
     { "Atlas.RingsNative::PxFillNext", (const void*)IcPxFillNext }, { "Atlas.RingsNative::FogSwitch", (const void*)IcFogSwitch },
+    { "Atlas.RingsNative::PxStale", (const void*)IcPxStale }, { "Atlas.RingsNative::PxEye", (const void*)IcPxEye },
+    { "Atlas.RingsNative::PxGoal", (const void*)IcPxGoal }, { "Atlas.RingsNative::PxBackoff", (const void*)IcPxBackoff },
     { "Atlas.RingsNative::FogBegin", (const void*)IcFogBegin }, { "Atlas.RingsNative::FogLot", (const void*)IcFogLot },
     { "Atlas.RingsNative::FogCommit", (const void*)IcFogCommit }, { "Atlas.RingsNative::FogMark", (const void*)IcFogMark },
     { "Atlas.RingsNative::FogTiles", (const void*)IcFogTiles }, { "Atlas.RingsNative::FogTileAt", (const void*)IcFogTileAt },
