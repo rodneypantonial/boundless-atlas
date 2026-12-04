@@ -247,6 +247,7 @@ static const char kHolderClass[H_N + 1] = "SSSSRSSSSSSS";   // object shape lot 
 static DWORD FakeViewF() { return 0x1234; }
 static bool FakeInView(DWORD f, const float* s) { return f == 0x1234 && s[0] >= 300.0f && s[3] > 0.0f; }   // half-space x >= 300
 static void SelfCheckSplit() {
+  const LONG rfs = g_rFromSim, rfs0 = g_rFromSim0;   // its off-main SplitTick calls are fakes: the live `R from sim` counter must not keep them
   { int r = 0, s2 = 0; for (int h = 0; h < H_N; h++) { r += kHolderClass[h] == 'R'; s2 += kHolderClass[h] == 'S'; }
     Chk(r + s2 == H_N && kHolderClass[H_CAM] == 'S' && kHolderClass[H_MODEL] == 'R', "split: every holder has a class (R = scene models only)");
     const int all = (1 << PS_N) - 1;
@@ -304,6 +305,7 @@ static void SelfCheckSplit() {
     reset();
   }
   g_now = nw; g_modelWrite = mw; g_isMain = im; g_frame = fr; g_rSomPP = sp; g_rCamPP = cp; g_splitBudgetMs = bud;
+  g_rFromSim = rfs; g_rFromSim0 = rfs0;
   free(gate); free(ser); _aligned_free(som); _aligned_free(models); ResetRun();
 }
 
