@@ -186,6 +186,8 @@ async function slideSet(o: { root: string; staging: boolean; carry: string; work
   } else if (!o.staging) wr.refuseIfBusy(); // every step writes; CAW or the game holds files open (a staging root the game never reads: split's own rule)
   const work = resolve(o.work), carry = resolve(o.carry), world = join(work, `${SLIDE.set}_4096.world`), jobFile = join(work, `${SLIDE.job}.json`);
   const mf = join(wr.NAMES.setDir(resolve(o.root), SLIDE.set), wr.NAMES.manifest(SLIDE.set)), routingId = `region-routing-${SLIDE.set}`;
+  // the stitch's layout hash (grid.json, docs/065 §7.4): split writes it into the manifest, the last check refuses another
+  const lh: string | undefined = existsSync(join(carry, 'grid.json')) ? JSON.parse(readFileSync(join(carry, 'grid.json'), 'utf8')).layoutHash : undefined;
   mkdirSync(work, { recursive: true });
   let finished = false, lastCaw = '';
   for (;;) {
@@ -232,7 +234,7 @@ async function slideSet(o: { root: string; staging: boolean; carry: string; work
       const d = wr.readRegion(readFileSync(world)), g = d.roads ? worldGateProblems(d.roads, seamsOf(gridN(d.S, 2))) : { gates: 0, problems: [] };
       console.log(`gate check ${world}: ${g.gates} gate(s), ${g.problems.length} problem(s)`);
       if (!g.gates || g.problems.length) throw new Error(`gate check: ${g.gates ? g.problems.join('; ') : 'no junction on a seam'}; move ${world} aside and plan again (node tools/seam-roads.ts check <world> for detail)`);
-      console.log(run('world-stitch.ts', ['split', world, '--set', SLIDE.set, '--root', resolve(o.root), ...(o.staging ? ['--staging'] : [])], 'split'));
+      console.log(run('world-stitch.ts', ['split', world, '--set', SLIDE.set, '--root', resolve(o.root), ...(o.staging ? ['--staging'] : []), ...(lh ? ['--layout-hash', lh] : [])], 'split'));
       const gates = wr.readManifest(mf).seams.reduce((a: number, x: { gates: unknown[] }) => a + x.gates.length, 0);
       if (gates < 1) throw new Error(`split: ${mf} has 0 gates (the world had ${g.gates})`);
     }
@@ -240,7 +242,7 @@ async function slideSet(o: { root: string; staging: boolean; carry: string; work
       if (finished) throw new Error(`regions still stale after finish: ${stale.map((r: { file: string }) => r.file).join(', ')}`);
       console.log(run('caw/region-chain.ts', ['finish', mf, '--routed', lastJobDir(routingId)!], 'finish')); finished = true;
     } else if (step === 'strip') console.log(run('strip-pack.ts', ['pack', mf], 'strip-pack'));
-    else { console.log(run('world-stitch.ts', ['check', mf], 'check')); return; }
+    else { console.log(run('world-stitch.ts', ['check', mf, ...(lh ? ['--layout', lh] : [])], 'check')); return; }
   }
 }
 

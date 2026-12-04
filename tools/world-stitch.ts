@@ -665,6 +665,14 @@ export function parseLayerObjects(b: Buffer): { id: bigint; name: string }[] {
 }
 
 const csv = (rows: (string | number)[][]) => rows.map(r => r.map(v => `"${String(v).replace(/"/g, '""')}"`).join(',')).join('\n') + '\n';
+// Layout hash of a stitched set (Rodney's review 2026-12-04: tie a save to the stitched layout): grid, slot size and the
+// world in each slot (row by row, null = sea) only, so the same layout always hashes the same and moving, swapping or
+// dropping a world changes it. World contents are not in it (the save sidecars already key the world file's size and time).
+export const layoutHash = (cols: number, rows: number, slotM: number, worlds: (string | null)[]) =>
+  createHash('sha256').update(JSON.stringify(['atlas-layout', 1, cols, rows, slotM, worlds])).digest('hex').slice(0, 16);
+// A load check: undefined when nothing is expected or the hashes are equal, else why (a missing hash refuses: fail safe).
+export const layoutDiffers = (want: string | undefined, have: string | undefined) =>
+  !want || want === have ? undefined : have ? `layout hash ${have} differs from the expected ${want} (stitched with another layout)` : `no layout hash (stitched before layout hashes), expected ${want}`;
 // Step 2 on the loaded worlds in a given layout of a square grid (stitch() returns both; -1 = a sea slot, nothing carried).
 // Each item is tried on its own; a failure is reported as blocked. grid.json: the slots and each slot's road piece
 // ranges in the merged road resource, for tools/seam-roads.ts.
@@ -791,8 +799,8 @@ export function carry(worlds: World[], layout: number[], shifts: number[] = worl
     report.push(`8 lots whole: ${lots} lots, ${resN} resources moved (quadrant offset + sea lift), ${objs} placed roots moved, ${routing} lot routing dropped, lots not carried (blend dropped them or no lot record): ${skipped}, blank lot names set: ${named}`);
   });
   report.push('routing: not merged; Create a World rebuilds it');
-  files['grid.json'] = JSON.stringify({ cols: grid.cols, rows: grid.rows, slotM: S, sideM: grid.cols * S,
-    slots: slots.map(([c, r], s) => { const k = order.findIndex(o => o.slot === s); return { c, r, world: k < 0 ? null : order[k].w.name, pieces: k < 0 ? null : pieceRanges[k] ?? null }; }) }, null, 1) + '\n';
+  const gs = slots.map(([c, r], s) => { const k = order.findIndex(o => o.slot === s); return { c, r, world: k < 0 ? null : order[k].w.name, pieces: k < 0 ? null : pieceRanges[k] ?? null }; });
+  files['grid.json'] = JSON.stringify({ cols: grid.cols, rows: grid.rows, slotM: S, sideM: grid.cols * S, layoutHash: layoutHash(grid.cols, grid.rows, S, gs.map(x => x.world)), slots: gs }, null, 1) + '\n';
   return { files, report };
 }
 
@@ -1069,6 +1077,12 @@ function selfCheck() {
   const cr2 = carry(cws, [3, 2, 1, 0]), jr = parseRoads(cr2.files['res/9063660E.bin'] as Buffer);
   assert.equal(cr2.report.filter(l => l.includes('BLOCKED:')).length, 0, cr2.report.join('\n'));
   assert.deepEqual([jr.nodes[0].length, jr.nodes[0][0].x, jr.nodes[0][1].x, jr.nodes[0][2].z, jr.nodes[0][3].x, jr.nodes[0][3].z], [4, 10, 266, 276, 266, 276]);
+  // layout hash in grid.json: the same layout hashes the same, a swap or a sea slot changes it, the load check sees the change
+  const gh = (c: { files: Record<string, Buffer | string> }) => JSON.parse(c.files['grid.json'] as string).layoutHash as string;
+  const h1 = gh(cr2), h2 = gh(carry(cws, [3, 2, 1, 0])), h3 = gh(carry(cws, [2, 3, 1, 0])), h4 = gh(carry(cws, [3, 2, 1, -1]));
+  assert.ok(/^[0-9a-f]{16}$/.test(h1) && h1 === h2 && h1 === layoutHash(2, 2, 256, [3, 2, 1, 0].map(i => cws[i].name)) && new Set([h1, h3, h4]).size === 3, `${h1} ${h2} ${h3} ${h4}`);
+  assert.deepEqual([layoutDiffers(undefined, h3), layoutDiffers(h1, h1)], [undefined, undefined]);
+  assert.match(layoutDiffers(h1, h3)!, new RegExp(`layout hash ${h3} differs from the expected ${h1}`)); assert.match(layoutDiffers(h1, undefined)!, /no layout hash/);
   console.log('world-stitch self-check OK');
 }
 

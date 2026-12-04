@@ -115,7 +115,9 @@ Our own record points the same way:
 - The script heap never shrinks [verified 045].
 - The map-view stall was routing, not render [verified 064].
 - A stitched world must be checked for input oddities. Today's find: two Obsidian Falls bridge pieces lie past its
-  world edge, one 525 m out, and `tools/seam-roads.ts` now leaves them out.
+  world edge, one 525 m out, and `tools/seam-roads.ts` now leaves them out. Since 2026-12-04 its rule T1 fails the
+  plan (exit 1 unless `--allow-split`) when leaving such a piece out splits the world's road network, and bridge chains
+  inside a world's edge are laid, not left out (docs/065 §7).
 
 ## 5. Packages (all default off, each with an automated check and a game job)
 

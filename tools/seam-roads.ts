@@ -3,8 +3,10 @@
 // (world-stitch.ts stitch --out), writes a carved heightmap, a plan report and a CAW job; CAW lays the junctions and
 // roads (host ops `junction` and `road`) and rebuilds routing.
 //   node tools/seam-roads.ts plan <carry> --sea <m> --out <dir> [--template <job.json>] [--id <job id>] [--max-height 300] [--gates]
-//   [--walk-fill-max <m>]
+//   [--walk-fill-max <m>] [--allow-split]
 // --walk-fill-max: rule C2's fill limit for S4 walk corridors on this run (default 20 m); road connectors keep 20 m.
+// Rule T1 fails closed: a source world's road or sidewalk network split by the re-lay, or a world reached by boat only,
+// exits 1 with only the report written; --allow-split writes the heightmap and job anyway (the report keeps the failures).
 // --gates (world sets, docs/067): every road connector crosses its seam once and is cut there into two roads that meet at a
 // junction exactly on the seam line, so world-stitch split pairs that junction as a gate; a corridor crossing twice is refused.
 // The carry folder's grid.json (world-stitch.ts carry) gives the grid: every inner seam of a cols x rows grid of slots
@@ -16,20 +18,22 @@
 // Why the whole network: the stitch carries the merged road resource (res/9063660E.bin), but the CAW job makes a new
 // world from the PNG and the lot injector adds lots only, so without this the stitched world has no roads at all
 // (docs/004 §5: "Roads in step 1: none carried over. Roads are laid in CAW along the old alignments").
-// Not kept by the re-lay: road textures (CAW's default set), junction shapes (CAW's default intersection), bridges
-// (a chain with a bridge reference over water is left out and reported).
+// Not kept by the re-lay: road textures (CAW's default set), junction shapes (CAW's default intersection). Bridge chains
+// over water are laid like any chain and counted in the report (whether CAW makes the bridge is checked in CAW).
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { inflateSync } from 'node:zlib';
-import { lotPoints, parseRoads, png16, type Lot, type Roads } from './world-stitch.ts';
+import { lotPoints, parseRoads, png16, writeRoads, type Lot, type Roads } from './world-stitch.ts';
 import { HALF, SNAP_M, curvePts, fair, portsOf, roadProblems } from './caw/road-geom.ts';
 
 // One decision per seam, in this order. Printed in the report so every connector can be traced to its rule.
 export const RULES = [
-  'L1 layout first: stitch with the layout that has the fewest land seams (world-stitch.ts layout --prefer-water), so worlds meet on their water sides as islands; land seams only where no all-water layout exists',
-  'S1 water seam: a sea slot on a side, or a side whose seam band (20-150 m in) is under 15% land, gets no road and no corridor; the shared sea joins the worlds (Island Paradise boats and water taxi [community-reported; check in game])',
+  'L1 layout first: stitch with a layout where every world meets another on a land seam (world-stitch.ts layout without --prefer-water); worlds that meet only on water are reached by boat only, which T1 refuses',
+  'S1 water seam: a sea slot on a side, or a side whose seam band (20-150 m in) is under 15% land, gets no road and no corridor; the shared sea joins the worlds by boat only (Island Paradise boats and water taxi [community-reported; check in game])',
   'S2 road seam: both sides have a road end (a dead-end road or a junction with a free port) within 600 m (then 1000 m) of the seam: up to 2 road connectors',
   'S3 spacing: the second connector crosses the seam at least max(400 m, a quarter of the seam) from the first and uses other road ends',
   'S4 walk seam: no road connector fits (no ends on a side, or every pair refused): if the seam is already walkable in 2 places 400 m apart, nothing is made; otherwise up to 2 walk corridors',
@@ -39,9 +43,10 @@ export const RULES = [
   'C4 lots: never through a lot or within 15 m of one; terrain under a lot (and 3 m around it) is never changed',
   'C5 roads: never across another road, except within 40 m of the corridor ends',
   'C6 width: road corridor 10 m each side of the centre line (road and sidewalks), walk corridor 4 m',
-  'R1 re-lay: every source junction, then every chain; left out: bridge chains with a knot over water (the road op lays no bridge) and chains past their own world\'s edge (past the stitched edge when the carry has no grid.json)',
+  'R1 re-lay: every source junction, then every chain, bridge chains over water included (laid like any chain; CAW\'s road tool makes a bridge where a road spans water [community-reported; check in CAW]); left out: chains past their own world\'s edge (past the stitched edge when the carry has no grid.json)',
   'R2 CAW shape: a road is laid along its curve (the handles of a source piece are never path points) every 12 m, and a bend CAW would refuse (its surface overlapping itself: tighter than the 6 m half width, or a hairpin where a corridor leaves a dead end backwards) is smoothed until every piece passes tools/caw/road-geom.ts; the plan refuses a job with a piece that does not',
   'G1 gates (--gates): a junction centred on the seam point, turned along the crossing; the road of each side ends on the port facing it (6 m out, CAW snaps within 1 m) with snap: end; a crossing more than 60 degrees off square is refused; S4 walk corridors run from dry land to dry land (150-600 m out) and the report says whether dry land is linked',
+  'T1 travel: per source world, the road and sidewalk places (junctions and road ends) its network joined stay joined after the re-lay (laid chains plus connectors); each seam pair is road (the joined road network links the two worlds), walk (an S4 dry walk link) or boat-only; every world must reach every other by road or on foot. A failure exits 1 and writes only the report, unless --allow-split',
 ];
 
 type V2 = [number, number];
@@ -223,16 +228,16 @@ export function carve(g: Grid, keep: Uint8Array, c: Corr, half: number): number 
 }
 
 // --- the plan ---------------------------------------------------------------------------------------------------------
-export type Seam = { name: string; axis: 'x' | 'z'; at: number; from: number; to: number; sea?: boolean }; // sea: a side is a sea slot
+export type Seam = { name: string; axis: 'x' | 'z'; at: number; from: number; to: number; sea?: boolean; slots: [V2, V2] }; // sea: a side is a sea slot; slots: [c, r] of side A, side B
 // grid.json of a carry folder (world-stitch.ts carry); world null = a sea slot; pieces[list] = [first, end) of the slot's
-// pieces in the merged list
-export type GridInfo = { cols: number; rows: number; slotM: number; slots: { c: number; r: number; world: string | null; pieces: number[][] | null }[] };
+// pieces in the merged list; layoutHash: world-stitch.ts layoutHash of the slots (carried into the report and the job note)
+export type GridInfo = { cols: number; rows: number; slotM: number; layoutHash?: string; slots: { c: number; r: number; world: string | null; pieces: number[][] | null }[] };
 export const grid2 = (n: number): GridInfo => ({ cols: 2, rows: 2, slotM: n / 2, slots: [[0, 0], [1, 0], [0, 1], [1, 1]].map(([c, r]) => ({ c, r, world: '?', pieces: null })) });
 // x lines row by row, then z lines (the 2 x 2 order: x = S over rows 0 and 1, then z = S over columns 0 and 1)
 export const seamsOf = (G: GridInfo): Seam[] => {
   const S = G.slotM, out: Seam[] = [], sea = (c: number, r: number) => G.slots.find(x => x.c === c && x.r === r)?.world === null;
-  for (let r = 0; r < G.rows; r++) for (let c = 1; c < G.cols; c++) out.push({ name: `x=${c * S}, z ${r * S}..${(r + 1) * S}`, axis: 'x', at: c * S, from: r * S, to: (r + 1) * S, sea: sea(c - 1, r) || sea(c, r) });
-  for (let r = 1; r < G.rows; r++) for (let c = 0; c < G.cols; c++) out.push({ name: `z=${r * S}, x ${c * S}..${(c + 1) * S}`, axis: 'z', at: r * S, from: c * S, to: (c + 1) * S, sea: sea(c, r - 1) || sea(c, r) });
+  for (let r = 0; r < G.rows; r++) for (let c = 1; c < G.cols; c++) out.push({ name: `x=${c * S}, z ${r * S}..${(r + 1) * S}`, axis: 'x', at: c * S, from: r * S, to: (r + 1) * S, sea: sea(c - 1, r) || sea(c, r), slots: [[c - 1, r], [c, r]] });
+  for (let r = 1; r < G.rows; r++) for (let c = 0; c < G.cols; c++) out.push({ name: `z=${r * S}, x ${c * S}..${(c + 1) * S}`, axis: 'z', at: r * S, from: c * S, to: (c + 1) * S, sea: sea(c, r - 1) || sea(c, r), slots: [[c, r - 1], [c, r]] });
   return out;
 };
 const across = (s: Seam, p: V2) => (s.axis === 'x' ? p[0] : p[1]) - s.at; // < 0: side A
@@ -310,7 +315,7 @@ export function plan(g: Grid, roads: Roads, lots: Lot[], sea: number, grid: Grid
   const usedChain = new Set<number>(), usedNode = new Set<number>(), connectors: { corr: Corr; a: End; b: End; seam: string }[] = [];
   const key = (e: End) => 'chain' in e.ref ? `c${e.ref.chain}` : `n${e.ref.node}`;
   // the distances below were set for 2048 m worlds; on smaller slots they stop at the neighbouring slot (no change at 2048 m)
-  const S = grid.slotM, near1 = (m: number) => Math.min(m, S), lines = seamsOf(grid);
+  const S = grid.slotM, near1 = (m: number) => Math.min(m, S), lines = seamsOf(grid), walkLink = new Set<string>(); // seams that dry land links (T1 walk)
   for (const s of lines) {
     const land = (side: number) => { let k = 0, t = 0; for (let u = s.from + 8; u < s.to; u += 16) for (let off = 20; off <= Math.min(150, S - 20); off += 26) { const p = pt(s, u, side * off); t++; if (hAt(g, p[0], p[1]) > sea + 0.5) k++; } return k / t; };
     const la = land(-1), lb = land(1);
@@ -357,7 +362,7 @@ export function plan(g: Grid, roads: Roads, lots: Lot[], sea: number, grid: Grid
       if (fine) ok.push(u);
     }
     const spread = ok.length && ok[ok.length - 1] - ok[0] >= 400;
-    if (spread) { report.push(`seam ${s.name}: S4 already walkable at ${ok.length} of ${Math.floor((s.to - s.from - 80) / 16)} checks (${ok[0]}..${ok[ok.length - 1]} m), nothing made${refused.length ? `; road pairs refused: ${refused.slice(0, 4).join('; ')}` : ''}`); continue; }
+    if (spread) { walkLink.add(s.name); report.push(`seam ${s.name}: S4 already walkable at ${ok.length} of ${Math.floor((s.to - s.from - 80) / 16)} checks (${ok[0]}..${ok[ok.length - 1]} m), nothing made${refused.length ? `; road pairs refused: ${refused.slice(0, 4).join('; ')}` : ''}`); continue; }
     let walks = 0;
     // a corridor runs from dry land to dry land: each end at the first point from 150 m out (to 600 m) with 32 m of dry land
     // beyond it; ends in the sea made dry dikes that link nothing (AtlasSlide4096 x=2048 south seam, 2026-12-04)
@@ -371,7 +376,7 @@ export function plan(g: Grid, roads: Roads, lots: Lot[], sea: number, grid: Grid
       report.push(`seam ${s.name}: S4 walk corridor at ${u.toFixed(0)} m: ${c.len.toFixed(0)} m, grade max ${(100 * c.maxGrade).toFixed(0)}%, cut max ${c.maxCut.toFixed(1)} m, fill max ${c.maxFill.toFixed(1)} m`);
     }
     if (!walks) report.push(`seam ${s.name}: no road and no walk corridor: this seam is closed`);
-    else { const at = dryLinks((x, z) => hAt(g, x, z), sea, s); report.push(`seam ${s.name}: S4 dry walk link after carving: ${at.length ? `yes, at ${at[0]}..${at[at.length - 1]} m` : 'NO (the corridors link no dry land on both sides)'}`); }
+    else { const at = dryLinks((x, z) => hAt(g, x, z), sea, s); if (at.length) walkLink.add(s.name); report.push(`seam ${s.name}: S4 dry walk link after carving: ${at.length ? `yes, at ${at[0]}..${at[at.length - 1]} m` : 'NO (the corridors link no dry land on both sides)'}`); }
   }
   // CAW ops: every junction first, then every chain (a connector joins its chains into one road)
   for (const list of [0, 1] as const) roads.nodes[list].forEach(nd => { if (nd.links.length) ops.push({ op: 'junction', x: +nd.x.toFixed(2), z: +nd.z.toFixed(2), rot: +nd.a.toFixed(5), sidewalk: list ? '1' : '0', timeoutS: 60 }); });
@@ -379,7 +384,7 @@ export function plan(g: Grid, roads: Roads, lots: Lot[], sea: number, grid: Grid
   // a chain along its curve, ending at its end `endLast` (R2)
   const oriented = (ci: number, endLast: 'a' | 'b') => { const c = curvePts(rc[ci].knots, HALF.road); return endLast === 'b' ? c : c.reverse(); };
   const faired = (p: V2[], half: number) => fair(p, half).pts;
-  const joined = new Set<number>(); let skipped = 0, off = 0, crossing = 0;
+  const joined = new Set<number>(); let bridges = 0, off = 0, crossing = 0;
   // a source piece past its world's edge (Obsidian Falls has two bridge pieces up to 525 m out) is not laid
   const slotOf = (c: Chain) => grid.slots.find(x => x.pieces && c.piece >= x.pieces[c.list][0] && c.piece < x.pieces[c.list][1]);
   const outside = (c: Chain) => {
@@ -400,13 +405,15 @@ export function plan(g: Grid, roads: Roads, lots: Lot[], sea: number, grid: Grid
       { op: 'road', path: path(rb), seg: 32, timeoutS: 300, snap: 'end', note: `connector ${k.seam}, gate side B` });
     report.push(`gate ${cuts[0].seam}: junction at ${gr.centre[0].toFixed(2)}, ${gr.centre[1].toFixed(2)} rot ${gr.rot} (connector ${k.seam}); roads end on its ports ${ra.at(-1)!.map(v => v.toFixed(2))} / ${rb.at(-1)!.map(v => v.toFixed(2))}`);
   }
+  const laid = new Set<number>(), why = new Map<number, string>(); // index in all: laid (alone or in a connector), or why not
   all.forEach((c, i) => {
-    if (i < rc.length && joined.has(i)) return;
-    if (outside(c)) { off++; return; }
-    if (gates && seamCuts(c.pts, lines).length) { crossing++; return; } // a piece across a seam refuses the split
-    if (c.bridge && c.pts.some(q => hAt(g, q[0], q[1]) < sea + 0.5)) { skipped++; return; }
+    if (i < rc.length && joined.has(i)) { laid.add(i); return; }
+    if (outside(c)) { off++; why.set(i, 'past its world\'s edge'); return; }
+    if (gates && seamCuts(c.pts, lines).length) { crossing++; why.set(i, 'across a seam line'); return; } // a piece across a seam refuses the split
+    if (c.bridge && c.pts.some(q => hAt(g, q[0], q[1]) < sea + 0.5)) bridges++; // laid as any chain (R1)
     const half = c.list ? HALF.footpath : HALF.road;
-    if (c.pts.length >= 2) ops.push({ op: 'road', path: path(faired(curvePts(c.knots, half), half)), seg: 32, timeoutS: 300, ...(c.list ? { sidewalk: '1' } : {}) });
+    if (c.pts.length >= 2) { ops.push({ op: 'road', path: path(faired(curvePts(c.knots, half), half)), seg: 32, timeoutS: 300, ...(c.list ? { sidewalk: '1' } : {}) }); laid.add(i); }
+    else why.set(i, 'under 0.5 m long');
   });
   // R2: every road step as the host lays it (path rounded to 0.01 m) must pass CAW's test, so the job never stops halfway
   const refused = roadProblems([{ steps: ops }]);
@@ -414,9 +421,41 @@ export function plan(g: Grid, roads: Roads, lots: Lot[], sea: number, grid: Grid
   // G1: every gate road ends on a port CAW snaps, one on each side; no road crosses a seam line
   const gp = gates ? gateProblems(ops, lines).problems : [];
   if (gp.length) throw new Error(`G1: ${gp.length} gate problem(s): ${gp.slice(0, 5).join('; ')}`);
-  report.unshift(`network: ${rc.length} road chains, ${sc.length} sidewalk chains, ${roads.nodes[0].length} + ${roads.nodes[1].length} junctions; road ends near no junction or with a free port: ${ends.length}; bridge chains over water left out: ${skipped}; chains past the world's edge left out: ${off}${gates ? `; chains across a seam line left out: ${crossing}` : ''}`,
+  // T1: places = chain ends (a junction, or a chain's own dead end); before = every source chain, after = the laid chains
+  // plus the connectors. A laid chain's ends snap back to their junctions in CAW (host Snap), so it joins them as before.
+  const uf = () => { const p = new Map<string, string>(), f = (v: string): string => { for (let q; (q = p.get(v)) !== undefined && q !== v; v = q) p.set(v, p.get(q) ?? q); return v; }; return { f, u: (a: string, b: string) => { p.set(f(a), f(b)); } }; };
+  const vx = (i: number, e: 'a' | 'b') => { const t = all[i][e]; return t.kind === 'junction' ? `j${all[i].list}:${t.node}` : `d${i}${e}`; };
+  const endV = (e: End) => 'chain' in e.ref ? vx(e.ref.chain, e.ref.end) : `j0:${e.ref.node}`;
+  const B = uf(), A = uf();
+  all.forEach((_, i) => B.u(vx(i, 'a'), vx(i, 'b')));
+  for (const i of laid) A.u(vx(i, 'a'), vx(i, 'b'));
+  for (const k of connectors) A.u(endV(k.a), endV(k.b));
+  const slotAt = (p: V2) => `${Math.min(grid.cols - 1, Math.max(0, Math.floor(p[0] / S)))},${Math.min(grid.rows - 1, Math.max(0, Math.floor(p[1] / S)))}`;
+  const chainSlot = (c: Chain) => { const sl = slotOf(c); return sl ? `${sl.c},${sl.r}` : slotAt(c.pts[0]); };
+  const worldAt = (k: string) => `${grid.slots.find(x => `${x.c},${x.r}` === k)?.world ?? '(sea)'} (${k})`;
+  const splits: string[] = [], parts = new Map<string, { i: number; after: Set<string> }>();
+  for (const i of laid) for (const e of ['a', 'b'] as const) { const v = vx(i, e), b = B.f(v), x = parts.get(b) ?? { i, after: new Set<string>() }; x.after.add(A.f(v)); parts.set(b, x); }
+  for (const [b, x] of parts) if (x.after.size > 1) {
+    const out = [...why].filter(([i]) => B.f(vx(i, 'a')) === b).map(([i, w]) => `chain at ${all[i].pts[0].map(v => v.toFixed(0))} (${w})`);
+    splits.push(`${worldAt(chainSlot(all[x.i]))}: ${all[x.i].list ? 'sidewalk' : 'road'} network in ${x.after.size} parts where it was one; left out: ${out.slice(0, 3).join(', ') || 'none'}`);
+  }
+  // seam pairs: road when one joined road component reaches both worlds, else walk when dry land links the seam, else boat-only
+  const reach = new Map<string, Set<string>>(), mark = (v: string, k: string) => { const r = A.f(v); (reach.get(r) ?? reach.set(r, new Set()).get(r)!).add(k); };
+  for (const i of laid) if (!all[i].list) mark(vx(i, 'a'), chainSlot(all[i]));
+  for (const k of connectors) for (const e of [k.a, k.b]) mark(endV(e), slotAt([e.x, e.z]));
+  const pairs = lines.filter(s => !s.sea).map(s => {
+    const [a, b] = s.slots.map(q => q.join()), road = [...reach.values()].some(r => r.has(a) && r.has(b));
+    return { seam: s.name, a, b, kind: road ? 'road' : walkLink.has(s.name) ? 'walk' : 'boat-only' };
+  });
+  const W = uf(), groups = new Map<string, string[]>();
+  for (const p of pairs) if (p.kind !== 'boat-only') W.u(p.a, p.b);
+  for (const x of grid.slots) if (x.world !== null) { const k = `${x.c},${x.r}`, r = W.f(k); groups.set(r, [...(groups.get(r) ?? []), k]); }
+  if (groups.size > 1) splits.push(`cross-world travel boat-only between ${[...groups.values()].map(gr => gr.map(worldAt).join(' + ')).join(' | ')}`);
+  report.push(...pairs.map(p => `pair ${worldAt(p.a)} | ${worldAt(p.b)} across ${p.seam}: ${p.kind}`),
+    `T1 travel: ${splits.length ? `FAIL, ${splits.length} problem(s)` : 'PASS'}: ${laid.size} of ${all.length} chains laid, ${pairs.length} seam pairs, ${groups.size} land-linked group(s) of worlds`, ...splits.map(x => '  ' + x));
+  report.unshift(`network: ${rc.length} road chains, ${sc.length} sidewalk chains, ${roads.nodes[0].length} + ${roads.nodes[1].length} junctions; road ends near no junction or with a free port: ${ends.length}; bridge chains over water laid: ${bridges}; chains past the world's edge left out: ${off}${gates ? `; chains across a seam line left out: ${crossing}` : ''}`,
     `connectors: ${connectors.length}; CAW ops: ${ops.filter(o => o.op === 'junction').length} junction, ${ops.filter(o => o.op === 'road').length} road`, 'rules:');
-  return { report, ops, connectors, gates: gates ? connectors.length : 0 };
+  return { report, ops, connectors, gates: gates ? connectors.length : 0, pairs, splits };
 }
 
 // ---- gate check (offline): every gate and seam crossing ends on a port CAW snaps (road-geom.ts portsOf / SNAP_M)
@@ -503,10 +542,10 @@ async function checkCli(file: string | undefined, gridArg = '2') {
 
 function main() {
   const { values: o, positionals: [cmd, carryDir] } = parseArgs({ allowPositionals: true, options: {
-    'self-check': { type: 'boolean' }, sea: { type: 'string' }, out: { type: 'string' }, template: { type: 'string' }, id: { type: 'string' }, 'max-height': { type: 'string', default: '300' }, gates: { type: 'boolean' }, 'walk-fill-max': { type: 'string', default: String(WALK.maxFill) }, grid: { type: 'string', default: '2' } } });
+    'self-check': { type: 'boolean' }, sea: { type: 'string' }, out: { type: 'string' }, template: { type: 'string' }, id: { type: 'string' }, 'max-height': { type: 'string', default: '300' }, gates: { type: 'boolean' }, 'walk-fill-max': { type: 'string', default: String(WALK.maxFill) }, grid: { type: 'string', default: '2' }, 'allow-split': { type: 'boolean' } } });
   if (o['self-check']) return selfCheck();
   if (cmd === 'check') return checkCli(carryDir, o.grid);
-  if (cmd !== 'plan' || !carryDir || !o.sea || !o.out) throw new Error('usage: plan <carry> --sea <m> --out <dir> [--template <job.json>] [--id <job id>] [--gates] [--walk-fill-max <m>] | --self-check');
+  if (cmd !== 'plan' || !carryDir || !o.sea || !o.out) throw new Error('usage: plan <carry> --sea <m> --out <dir> [--template <job.json>] [--id <job id>] [--gates] [--walk-fill-max <m>] [--allow-split] | --self-check');
   const walkFill = +o['walk-fill-max']!; if (!(walkFill > 0 && walkFill <= 45)) throw new Error(`--walk-fill-max ${o['walk-fill-max']}: 0 < m <= 45 expected`);
   const gf = join(carryDir, 'grid.json'), gj = existsSync(gf) ? JSON.parse(readFileSync(gf, 'utf8')) as GridInfo & { sideM: number } : undefined;
   const sea = +o.sea, maxH = +o['max-height']!, png = readPng16(readFileSync(join(carryDir, `stitched-${gj?.sideM ?? 4096}.png`)));
@@ -517,13 +556,19 @@ function main() {
   for (let i = 0; i < g.h.length; i++) if (g.h[i] !== before[i]) { moved++; if (keep[i]) under++; }
   assert.equal(under, 0, 'terrain under a lot changed');
   mkdirSync(o.out, { recursive: true });
+  if (gj?.layoutHash) r.report.push(`layout hash ${gj.layoutHash} (grid.json)`);
+  if (r.splits.length && !o['allow-split']) { // T1 fails closed: no heightmap, no job
+    writeFileSync(join(o.out, 'seam-roads-report.txt'), r.report.join('\n') + '\n'); console.log(r.report.join('\n'));
+    throw new Error(`T1: ${r.splits.length} travel problem(s), only ${join(o.out, 'seam-roads-report.txt')} written (--allow-split writes the heightmap and job anyway): ${r.splits.slice(0, 3).join('; ')}`);
+  }
+  if (r.splits.length) r.report.push(`T1: ${r.splits.length} travel problem(s) allowed by --allow-split`);
   const outPng = join(o.out, `stitched-${g.n}-roads.png`);
   writeFileSync(outPng, png16(toPx(g), g.n, g.n));
   r.report.push(`terrain: ${moved} samples changed (${(100 * moved / g.h.length).toFixed(2)}%), none under a lot; heightmap ${outPng}`);
   if (o.template) {
     const job = JSON.parse(readFileSync(o.template, 'utf8'));
     job.id = o.id ?? `${job.id}-roads`;
-    job.note = `${job.note ?? ''} Roads: tools/seam-roads.ts (re-laid network + seam connectors), carved heightmap ${outPng}.`;
+    job.note = `${job.note ?? ''} Roads: tools/seam-roads.ts (re-laid network + seam connectors), carved heightmap ${outPng}${gj?.layoutHash ? `, layout hash ${gj.layoutHash}` : ''}.`;
     const newStep = job.runs[0].steps.find((s: { op: string }) => s.op === 'new'); if (!newStep) throw new Error('template run 1 has no new step');
     newStep.image = outPng.replace(/\\/g, '/');
     const info = job.runs[0].steps.find((s: { op: string; expect?: Record<string, number> }) => s.op === 'info' && s.expect);
@@ -615,7 +660,35 @@ function selfCheck() {
   assert.deepEqual(seamCuts([[500, 600], [524, 600]], L).map(c => c.p), [[512, 600]]);
   const gr = gateRoads([[400, 600], [511, 600], [524, 600], [600, 600]], { k: 2, p: [512, 600] });
   assert.deepEqual([gr.centre, gr.rot, gr.a, gr.b], [[512, 600], 1.5708, [[400, 600], [506, 600]], [[600, 600], [524, 600], [518, 600]]]);
-  console.log(`seam-roads self-check: PASS (chains, PNG, corridor ${cc.len.toFixed(0)} m over the saddle at z ${crest[1].toFixed(0)}, grade ${(100 * cc.maxGrade).toFixed(1)}%, cut ${cc.maxCut.toFixed(1)} m, ${ch} samples carved, lot kept; wall refused: ${steep}; walk fill ${(wf30 as Corr).maxFill.toFixed(1)} m: 20 m refuses, 30 m takes it; gate at ${ea})`);
+  assert.deepEqual(gp.splits, []);
+  // R1: a bridge chain over a water channel (x 210-290) is laid, not left out
+  const wet: Grid = { n, h: new Float32Array(n * n).map((_, i) => Math.abs((i % n) - 250) < 40 ? 0 : 20), maxH: 300 };
+  const br: Roads = { nodes: [[], []], pieces: [[P([150, 300], [350, 300], [])], []], refs: [{ id: 1, obj: 9n, f: 1 }], types: [] };
+  const bp = plan(wet, br, [], 2, grid2(n));
+  assert.ok(chains(br, 0)[0].bridge && bp.ops.filter(o => o.op === 'road').length === 1 && bp.report.some(l => /bridge chains over water laid: 1;/.test(l)) && !bp.splits.length, bp.report.join(' | '));
+  // T1 pairs on a 2 x 2 grid whose slot (1,1) is sea: one road connector on x = 512 north, z = 512 west walkable, the two seams
+  // of (1,1) water, so (1,1) is reached by boat only
+  const isl: Grid = { n, h: new Float32Array(n * n).map((_, i) => (i % n) >= 512 && i / n >= 512 ? 0 : 20), maxH: 300 };
+  const pp = plan(isl, { nodes: [[], []], pieces: [[P1([300, 250], [440, 250]), P1([580, 250], [720, 250])], []], refs: [], types: [] }, [], 2, grid2(n));
+  assert.deepEqual(pp.pairs.map(p => `${p.a}|${p.b} ${p.kind}`), ['0,0|1,0 road', '0,1|1,1 boat-only', '0,0|0,1 walk', '1,0|1,1 boat-only'], pp.report.join(' | '));
+  assert.ok(pp.splits.length === 1 && /boat-only between .*\| \? \(1,1\)$/.test(pp.splits[0]), pp.splits.join(' | '));
+  // T1 split through the CLI: junctions J1 (200, 100) and J2 (300, 100) of world A are joined by a chain that leaves A's square
+  // (R1 leaves it out), so A's road network falls in two; exit 1 and only the report, then --allow-split writes the job
+  const Lk = (slot: number, id: number, flag = 0) => ({ slot, id, flag }), Jn = (x: number, links: ReturnType<typeof Lk>[]) => ({ x, z: 100, a: 0, kind: 0, links }); // kind 0: no road type record needed
+  const sp: Roads = { nodes: [[Jn(200, [Lk(0, 3, 1), Lk(1, 4)]), Jn(300, [Lk(0, 4, 1), Lk(1, 5)])], []], refs: [], types: [],
+    pieces: [[P([100, 100], [200, 100], [Lk(1, 1)]), { pts: [200, 100, 230, -30, 270, -30, 300, 100], kind: 1, b: 0, links: [Lk(0, 1), Lk(1, 2)] }, P([300, 100], [400, 100], [Lk(0, 2)])], []] };
+  for (const q of sp.pieces[0]) q.kind = 0;
+  const tmp = mkdtempSync(join(tmpdir(), 'seam-roads-')), cli = (...a: string[]) => spawnSync(process.execPath, [import.meta.filename, 'plan', tmp, '--sea', '2', '--out', join(tmp, 'out'), ...a], { encoding: 'utf8' });
+  try {
+    mkdirSync(join(tmp, 'res'));
+    writeFileSync(join(tmp, 'stitched-1024.png'), png16(toPx({ n, h: new Float32Array(n * n).fill(20), maxH: 300 }), n, n)); writeFileSync(join(tmp, 'res', '9063660E.bin'), writeRoads(sp)); writeFileSync(join(tmp, 'lots.csv'), '"a"\n');
+    writeFileSync(join(tmp, 'grid.json'), JSON.stringify({ cols: 2, rows: 2, slotM: 512, sideM: 1024, layoutHash: '0123456789abcdef', slots: [[0, 0, 'A', 3], [1, 0, 'B', 3], [0, 1, 'C', 3], [1, 1, 'D', 3]].map(([c, r, world, a], k) => ({ c, r, world, pieces: [[k ? 3 : 0, a], [0, 0]] })) }));
+    const r1 = cli();
+    assert.ok(r1.status === 1 && /T1: 1 travel problem.*A \(0,0\): road network in 2 parts where it was one; left out: chain at 200,100 \(past its world's edge\)/.test(r1.stderr) && !existsSync(join(tmp, 'out', 'stitched-1024-roads.png')), r1.stderr);
+    const r2 = cli('--allow-split'), rep = readFileSync(join(tmp, 'out', 'seam-roads-report.txt'), 'utf8');
+    assert.ok(r2.status === 0 && existsSync(join(tmp, 'out', 'stitched-1024-roads.png')) && /T1: 1 travel problem\(s\) allowed by --allow-split/.test(rep) && rep.includes('layout hash 0123456789abcdef (grid.json)'), r2.stderr + rep);
+  } finally { rmSync(tmp, { recursive: true, force: true }); }
+  console.log(`seam-roads self-check: PASS (chains, PNG, corridor ${cc.len.toFixed(0)} m over the saddle at z ${crest[1].toFixed(0)}, grade ${(100 * cc.maxGrade).toFixed(1)}%, cut ${cc.maxCut.toFixed(1)} m, ${ch} samples carved, lot kept; wall refused: ${steep}; walk fill ${(wf30 as Corr).maxFill.toFixed(1)} m: 20 m refuses, 30 m takes it; gate at ${ea}; bridge chain laid; T1 pairs road / walk / boat-only, split exits 1, --allow-split writes)`);
 }
 
 if (import.meta.main) { try { await main(); } catch (e) { console.error(String((e as Error).message ?? e)); process.exitCode = 1; } }

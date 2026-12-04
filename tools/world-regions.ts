@@ -5,7 +5,9 @@
 // split and repair refuse while TS3W / TS3 / CAW / AtlasCawHost runs. repair finds save use by scanning Saves\*.sims3 for
 // <world>_0x<hex>.nhd; when it cannot tell, it does not re-key lot ids unless --no-save-uses-set.
 //   node tools/world-stitch.ts repair <manifest> [--band 96] [--slope 0.5] [--save-uses-set | --no-save-uses-set] [--game-worlds <dir>]
-//   node tools/world-stitch.ts check <manifest> [--json] [--game-worlds <dir>]   exit 1 when a region is closed or the set refused
+//   node tools/world-stitch.ts check <manifest> [--json] [--game-worlds <dir>] [--layout <hex>]   exit 1 when a region is closed or the set refused
+// split --layout-hash <hex> writes the stitch's grid.json layoutHash into the manifest; check --layout <hex> refuses the set when
+// its manifest holds another layout hash or none (docs/065 §7.4).
 // Layout (docs/027 §2, NAMES below): <root>\InstalledWorlds\<Set>.world (main), <Set>_rXX_ZZ.world (regions);
 // <root>\ts3native\atlas\sets\<Set>\<Set>.atlas.json. A set breaking docs/027 rules 1, 7-11 is refused.
 //   node tools/world-stitch.ts split|repair|check --self-check                 synthetic worlds, no game data
@@ -28,7 +30,7 @@ import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseObjectList, rootsXZ, shiftObjectList } from './world-objects.ts';
-import { lotPoints, parseBlend, parseLayerHeader, parseLayerObjects, parseLot, parseRoads, parseWtxt, unpackSims3Pack, writeBlend, writeRoads as wsWriteRoads, type BlendMap, type Lot, type Roads, type Tile } from './world-stitch.ts';
+import { layoutDiffers, lotPoints, parseBlend, parseLayerHeader, parseLayerObjects, parseLot, parseRoads, parseWtxt, unpackSims3Pack, writeBlend, writeRoads as wsWriteRoads, type BlendMap, type Lot, type Roads, type Tile } from './world-stitch.ts';
 
 const S3M = resolve(process.env.S3M_ROOT ?? join(import.meta.dirname, '..', '..', 'sims-3-modernization'));
 const load = (f: string) => import(pathToFileURL(join(S3M, 'tools', f)).href);
@@ -124,7 +126,8 @@ export type RegionEntry = { x: number; z: number; file: string; main: boolean; r
 export type SeamGate = { offsetM: number; kind: string; junctionOwner: number; junctionOther: number };
 export type Seam = { a: [number, number]; b: [number, number]; axis: 'x' | 'z'; owner: [number, number]; gates: SeamGate[] };
 export type Manifest = { set: string; formatVersion: number; toolVersion: string; gridM: number; heightScale: number; maxHeightM: number; seaLevelM: number;
-  saveUsesSet: boolean; regions: RegionEntry[]; seams: Seam[]; palette: { key: string; layer: number }[]; blocks: unknown[]; ids: { lots: number; objects: number; hash: string } };
+  saveUsesSet: boolean; regions: RegionEntry[]; seams: Seam[]; palette: { key: string; layer: number }[]; blocks: unknown[]; ids: { lots: number; objects: number; hash: string };
+  layoutHash?: string }; // world-stitch.ts layoutHash of the stitch the set was split from (grid.json); absent before 2026-12-04
 
 // ---- One region (or source) world in memory
 type LotRec = Lot & { id: bigint };
@@ -351,7 +354,7 @@ function cropRoads(r: Roads, c: number, rr: number, g: number, pieceHome: Map<nu
 }
 
 // ---- split (docs/022 §3.4 step 2)
-export type SplitOpts = { grid?: number; sea?: number; gameWorlds?: string; processes?: string[]; staging?: boolean; liveRoot?: string };
+export type SplitOpts = { grid?: number; sea?: number; gameWorlds?: string; processes?: string[]; staging?: boolean; liveRoot?: string; layoutHash?: string };
 // The game's own user folder (Documents\Electronic Arts\The Sims 3, or TS3_USER as the s3 harness): a staging split never writes there.
 export const liveUserRoot = () => resolve(process.env.TS3_USER ?? join(homedir(), 'Documents', 'Electronic Arts', 'The Sims 3'));
 // real path of p, or of its deepest existing ancestor plus the rest (junctions and symlinks followed)
@@ -443,7 +446,7 @@ export function split(src: string, set: string, root: string, o: SplitOpts = {})
     .flatMap(r => { try { return rootsXZ(parseObjectList(w.body(r))); } catch { undecoded++; return []; } }).filter(o => o.x < 0 || o.z < 0 || o.x > g || o.z > g).length;
   log.push(`layer object data (0x4D1A5589, 0x04A4D951, 0x05ED1226) kept in the main region only (${layerOut} placed objects lie outside its square${undecoded ? `, ${undecoded} lists not decoded` : ''}); lot object lists moved with their lots; routing R written empty in every region (stale until the CAW routing job)`);
   const manifest: Manifest = { set, formatVersion: FORMAT_VERSION, toolVersion: TOOL_VERSION, gridM: g, heightScale: d.scale, maxHeightM: d.maxH, seaLevelM: o.sea ?? 0,
-    saveUsesSet: false, regions: entries, seams: seamsOf(entries, data), palette: d.keys.map((key, layer) => ({ key, layer })), blocks: [], ids: setIds(entries) };
+    saveUsesSet: false, regions: entries, seams: seamsOf(entries, data), palette: d.keys.map((key, layer) => ({ key, layer })), blocks: [], ids: setIds(entries), ...(o.layoutHash ? { layoutHash: o.layoutHash } : {}) };
   const bad = setRules(manifestFile, manifest); if (bad.length) throw new Error(`split output breaks docs/027: ${bad.join('; ')}`);
   writeManifest(manifestFile, manifest);
   log.push(`manifest ${NAMES.manifest(set)}: ${entries.length} regions, ${manifest.seams.length} seams, ${manifest.seams.reduce((s, x) => s + x.gates.length, 0)} gates, ${manifest.palette.length} palette layers, ${manifest.ids.lots} lots`);
@@ -578,7 +581,8 @@ export function repair(manifestFile: string, o: RepairOpts = {}): { manifest: Ma
 
 // ---- check (docs/022 §5.1): size and time, then hash, then edge hashes. Never refuses the main world.
 export type CheckResult = { x: number; z: number; file: string; result: 'ok' | 'drift-logged' | 'closed'; reasons: string[]; now?: { sha256: string; edges: Record<Side, Edge> } };
-export function checkSet(manifestFile: string, o: { gameWorlds?: string } = {}): { mainOnly: boolean; refused: boolean; setErrors: string[]; regions: CheckResult[]; note?: string; notes: string[] } {
+// o.layout: the layout hash the set must have (grid.json of its stitch); any other or none refuses the set (fail safe).
+export function checkSet(manifestFile: string, o: { gameWorlds?: string; layout?: string } = {}): { mainOnly: boolean; refused: boolean; setErrors: string[]; regions: CheckResult[]; note?: string; notes: string[] } {
   let m: Manifest; try { m = readManifest(manifestFile); } catch (err) { return { mainOnly: true, refused: false, setErrors: [], regions: [], note: `manifest missing or unreadable: ${(err as Error).message}`, notes: [] }; }
   const key = (e: { x: number; z: number }) => `${e.x},${e.z}`;
   const out = new Map<string, CheckResult>(), now = new Map<string, { e: RegionEntry; d: RegionData }>();
@@ -629,7 +633,7 @@ export function checkSet(manifestFile: string, o: { gameWorlds?: string } = {}):
   const stale = m.regions.filter(e => e.routing === 'stale').map(e => e.file);
   if (stale.length) notes.push(`routing stale in ${stale.join(', ')}: run the CAW routing job (tools/caw/region-chain.ts post-save writes it)`);
   // a set that breaks docs/027 is refused: every region closed (the main world still loads, it is never refused)
-  const setErrors = [...setRules(manifestFile, m, o.gameWorlds), ...creatorErrors];
+  const lw = layoutDiffers(o.layout, m.layoutHash), setErrors = [...setRules(manifestFile, m, o.gameWorlds), ...creatorErrors, ...(lw ? [lw] : [])];
   if (setErrors.length) for (const e of m.regions) { const r = out.get(key(e))!; if (isMainAt(e)) r.reasons.push('set refused (docs/027)'); else { r.result = 'closed'; r.reasons.push('set refused (docs/027)'); } }
   return { mainOnly: false, refused: setErrors.length > 0, setErrors, regions: [...out.values()], notes };
 }
@@ -726,7 +730,10 @@ export function selfCheckSplit() {
       const st = split(src, 'Syn', join(tmp, 'stage'), { grid: g, staging: true, liveRoot: join(tmp, 'live') });
       assert.equal(st.manifest.regions.length, 4, 'staging: split while TS3W runs, into a root that is not the user folder');
       TEST.processes = busy; }
-    const { manifest: m, log } = split(src, 'Syn', tmp, { grid: g, sea: 3 }), wd = NAMES.worldsDir(tmp), mf = join(NAMES.setDir(tmp, 'Syn'), 'Syn.atlas.json');
+    const { manifest: m, log } = split(src, 'Syn', tmp, { grid: g, sea: 3, layoutHash: 'a'.repeat(16) }), wd = NAMES.worldsDir(tmp), mf = join(NAMES.setDir(tmp, 'Syn'), 'Syn.atlas.json');
+    // layout hash (docs/065 §7.4): split writes it; check refuses the set when it expects another one, or one and there is none
+    assert.equal(readManifest(mf).layoutHash, 'a'.repeat(16)); assert.deepEqual(checkSet(mf, { layout: 'a'.repeat(16) }).setErrors, []);
+    assert.ok(checkSet(mf, { layout: 'b'.repeat(16) }).refused && /layout hash a{16} differs from the expected b{16}/.test(checkSet(mf, { layout: 'b'.repeat(16) }).setErrors.join()));
     assert.equal(m.regions.length, 4); assert.deepEqual(m.regions.map(r => r.file), ['Syn.world', 'Syn_r01_00.world', 'Syn_r00_01.world', 'Syn_r01_01.world']);
     assert.deepEqual([m.gridM, m.heightScale, m.maxHeightM, m.seaLevelM, m.palette.length], [256, SCALE, 300, 3, 2]);
     assert.deepEqual(m.seams.map(s => `${s.a}|${s.b}|${s.axis}|${s.owner}`), ['0,0|1,0|x|0,0', '0,0|0,1|z|0,0', '1,0|1,1|z|1,0', '0,1|1,1|x|0,1']);
@@ -928,9 +935,10 @@ export function regionsMain(cmd: string, args: string[]) {
   const pos = args.filter((a, i) => !a.startsWith('--') && !(i > 0 && args[i - 1].startsWith('--') && !['--self-check', '--json', '--save-uses-set', '--no-save-uses-set'].includes(args[i - 1])));
   if (flag('self-check')) { selfCheckNames(); ({ split: selfCheckSplit, repair: selfCheckRepair, check: selfCheckCheck } as Record<string, () => void>)[cmd](); return; }
   const num = (n: string, def: number) => { const v = val(n) === undefined ? def : Number(val(n)); if (!Number.isFinite(v)) throw new Error(`--${n} needs a number`); return v; };
+  const hash = (n: string) => { const v = val(n); if (v !== undefined && !/^[0-9a-f]{16}$/.test(v)) throw new Error(`--${n} needs 16 hex digits (grid.json layoutHash)`); return v; };
   if (cmd === 'split') {
-    if (pos.length !== 1 || !val('set') || !val('root')) throw new Error('usage: split <block.world> --set <name> --root <Documents\\Electronic Arts\\The Sims 3> [--sea 0] [--staging]');
-    const { log } = split(resolve(pos[0]), val('set')!, resolve(val('root')!), { grid: num('grid', GRID_M), sea: num('sea', 0), gameWorlds: val('game-worlds'), staging: flag('staging') }); log.forEach(l => console.log(l));
+    if (pos.length !== 1 || !val('set') || !val('root')) throw new Error('usage: split <block.world> --set <name> --root <Documents\\Electronic Arts\\The Sims 3> [--sea 0] [--staging] [--layout-hash <hex>]');
+    const { log } = split(resolve(pos[0]), val('set')!, resolve(val('root')!), { grid: num('grid', GRID_M), sea: num('sea', 0), gameWorlds: val('game-worlds'), staging: flag('staging'), layoutHash: hash('layout-hash') }); log.forEach(l => console.log(l));
   } else if (cmd === 'repair') {
     if (pos.length !== 1) throw new Error('usage: repair <set>.atlas.json [--band 96] [--slope 0.5] [--save-uses-set]');
     if (flag('save-uses-set') && flag('no-save-uses-set')) throw new Error('--save-uses-set and --no-save-uses-set exclude each other');
@@ -938,8 +946,8 @@ export function regionsMain(cmd: string, args: string[]) {
     r.log.forEach(l => console.log(l)); console.log(`written ${r.written.length}: ${r.written.join(', ') || 'none'}; refused ${Object.keys(r.refused).length}`);
     if (Object.keys(r.refused).length) process.exitCode = 1;
   } else if (cmd === 'check') {
-    if (pos.length !== 1) throw new Error('usage: check <set>.atlas.json [--json]');
-    const c = checkSet(resolve(pos[0]), { gameWorlds: val('game-worlds') });
+    if (pos.length !== 1) throw new Error('usage: check <set>.atlas.json [--json] [--layout <hex>]');
+    const c = checkSet(resolve(pos[0]), { gameWorlds: val('game-worlds'), layout: hash('layout') });
     if (flag('json')) console.log(JSON.stringify(c, null, 1));
     else { if (c.mainOnly) console.log(`main world only: ${c.note}`); for (const b of c.setErrors) console.log(`SET REFUSED (docs/027, docs/047): ${b}`); for (const n of c.notes) console.log(`note: ${n}`); for (const r of c.regions) console.log(`${r.file}: ${r.result}${r.reasons.length ? ' (' + r.reasons.join('; ') + ')' : ''}`); }
     if (c.mainOnly || c.refused || c.regions.some(r => r.result === 'closed')) process.exitCode = 1;
