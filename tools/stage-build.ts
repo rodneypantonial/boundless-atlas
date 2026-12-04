@@ -1,8 +1,8 @@
-// Stage an Atlas build into game-copy/<name>: copy atlas.asi, atlas.package, atlas.ini, drop intermediates, self-check, print sha256.
+// Stage an Atlas build into the s3 repo's game-copy/<name>: copy atlas.asi, atlas.package, atlas.ini, drop intermediates, self-check, print sha256.
 //   node tools/stage-build.ts <name> [--from <atlas worktree>] [--to <dir under a game-copy folder>] [--no-asi] [--no-package] [--no-selfcheck]
 //   node tools/stage-build.ts --self-check     path-safety refusals and the copy list, on temp dirs
 // Replaces the inline bash (cd, rm on $VAR/*.obj, $(...)) that Claude Code's Bash check blocks with a permission prompt.
-// Target default: <main repo root>/game-copy/<name>. Deletes only files named *.obj *.lib *.exp directly inside the resolved target.
+// Target default: <s3 root>/game-copy/<name> (S3M_ROOT, else ../sims-3-modernization), where the harness queues pin builds. Deletes only files named *.obj *.lib *.exp directly inside the resolved target.
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -44,17 +44,18 @@ export function checkTarget(target: string): string {
   return t;
 }
 
-// <repo root>/game-copy/<name> for the main checkout, also from inside .claude/worktrees/<x>.
-function mainRoot(from: string): string {
-  const common = execFileSync('git', ['-C', from, 'rev-parse', '--path-format=absolute', '--git-common-dir'], { encoding: 'utf8', timeout: 30000 }).trim();
-  return dirname(common);
+// Same rule as tools/world-build.ts: S3M_ROOT, else ../sims-3-modernization next to the Atlas root. Throws if missing.
+export function s3Root(atlasRoot: string, env: NodeJS.ProcessEnv = process.env): string {
+  const r = resolve(env.S3M_ROOT ?? join(atlasRoot, '..', 'sims-3-modernization'));
+  if (!existsSync(r)) throw new Error(`s3 repo not found at ${r}: set S3M_ROOT or clone sims-3-modernization next to this repo, or pass --to`);
+  return r;
 }
 
-export function targetFor(o: Opts, from: string): string {
+export function targetFor(o: Opts, atlasRoot: string, env: NodeJS.ProcessEnv = process.env): string {
   if (o.to) return checkTarget(o.to);
   if (!o.name) throw new Error('give a build <name> or --to <dir>');
-  if (!/^[\w.-]+$/.test(o.name) || o.name === '.' || o.name === '..') throw new Error(`bad build name ${o.name} (letters, digits, . _ - only)`);
-  return checkTarget(join(mainRoot(from), 'game-copy', o.name));
+  if (!/^[w.-]+$/.test(o.name) || o.name === '.' || o.name === '..') throw new Error(`bad build name ${o.name} (letters, digits, . _ - only)`);
+  return checkTarget(join(s3Root(atlasRoot, env), 'game-copy', o.name));
 }
 
 export function copyList(from: string, o: Opts): [string, string][] {
@@ -121,7 +122,7 @@ function main(argv: string[]): number {
   try {
     const from = resolve(o.from ?? join(dirname(fileURLToPath(import.meta.url)), '..'));
     if (!existsSync(from)) throw new Error(`--from ${from} does not exist`);
-    const target = targetFor(o, from);
+    const target = targetFor(o, join(dirname(fileURLToPath(import.meta.url)), '..'));
     const removed = stage(o, from, target);
     console.log(`staged ${target} (from ${from}); removed ${removed.length ? removed.join(' ') : 'nothing'}`);
     let bad = false;
@@ -141,7 +142,7 @@ if (/stage-build\.ts$/.test(process.argv[1] ?? '')) {
   const argv = process.argv.slice(2);
   if (argv.includes('--self-check')) selfCheck();
   else if (!argv.length || argv.includes('--help') || argv.includes('-h')) {
-    console.log('usage: node tools/stage-build.ts <name> [--from <atlas worktree>] [--to <dir under game-copy>] [--no-asi] [--no-package] [--no-selfcheck]\n  copies native/atlas/out/atlas.asi, mods/atlas/out/atlas.package, native/atlas/atlas.ini into <main repo>/game-copy/<name>,\n  removes *.obj *.lib *.exp there, runs tools/asi-selfcheck.ts (Windows), prints sha256 of asi and package. exit 0 ok, 1 failure, 2 bad arguments');
+    console.log('usage: node tools/stage-build.ts <name> [--from <atlas worktree>] [--to <dir under game-copy>] [--no-asi] [--no-package] [--no-selfcheck]\n  copies native/atlas/out/atlas.asi, mods/atlas/out/atlas.package, native/atlas/atlas.ini into <s3 root>/game-copy/<name> (S3M_ROOT, else ../sims-3-modernization),\n  removes *.obj *.lib *.exp there, runs tools/asi-selfcheck.ts (Windows), prints sha256 of asi and package. exit 0 ok, 1 failure, 2 bad arguments');
     process.exit(argv.length ? 0 : 2);
   } else process.exit(main(argv));
 }
