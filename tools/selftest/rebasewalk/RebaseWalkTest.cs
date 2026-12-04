@@ -21,6 +21,10 @@ namespace Fake
     public class Effect { public Vector3 mPos; public Guid mParentId; }
     public class LotLike { public Matrix44 mInv; }
     public class Closure { public static Action Make(Vector3 v, List<string> sink) { return delegate { sink.Add(v.x.ToString()); }; } }
+    // §8.8.41 sentinels: a tagged hit struct (GameObjectHit / ScenePickArgs shape), a zero-unset field, a family-named field
+    public enum HitType { None, Obj }
+    public struct Hit { public HitType mType; public Vector3 mPoint; }
+    public class HitHolder { public Hit mHit; public Vector3 mPrev; public Vector3 mFacingDirection; public Vector3 mOther; public Vector3[] mPts; }
 }
 
 static class RebaseWalkTest
@@ -92,6 +96,68 @@ static class RebaseWalkTest
         back.MaxDepth = census.HitDepth; back.Run(Atlas.RebaseWalk.RegistryRoots(roots, census), null, Atlas.RebaseWalk.RegistryStatics(statics, census));
         Chk(back.Apply() == 4 && deep.mNext.mNext.mPos.x == 300 && fx.mPos.x == 400 && Fake.NoInit.sHolder.mPos.x == 500 && hid.mPos.x == 700, "registry: -d brings every holder back bit for bit");
         Fake.NoInit.sHolder = null;
+    }
+
+    // §8.8.41: "if <tag>" rows, zero-unset rows, fixed (world frame) holders and the family rule
+    static Atlas.RebaseWalk SW(int mode, int dx)
+    {
+        Atlas.RebaseWalk w = new Atlas.RebaseWalk();
+        w.X0 = 0; w.X1 = 2048; w.Z0 = 0; w.Z1 = 2048; w.Dx = dx; w.Dz = 0; w.Mode = mode;   // (0, 0) inside: the dropped column at dx < 0
+        w.AddRow("shift Fake.Hit.mPoint if mType"); w.AddRow("shift Fake.HitHolder.mPrev zero-unset"); w.AddRow("shift Fake.HitHolder.mOther"); w.AddRow("shift Fake.HitHolder.mPts[]");
+        return w;
+    }
+    static void Sentinels()
+    {
+        Fake.HitHolder unset = new Fake.HitHolder(), set = new Fake.HitHolder();
+        set.mHit.mType = Fake.HitType.Obj; set.mHit.mPoint = new Sims3.SimIFace.Vector3(512, 3, 700); set.mPrev = new Sims3.SimIFace.Vector3(600, 2, 600);
+        Atlas.RebaseWalk w = SW(0, -256); w.Record = true;
+        w.Run(new object[] { unset, set }, null, null);
+        Chk(w.Rows.ContainsKey("Fake.Hit.mPoint (mType unset)") && w.Rows["Fake.Hit.mPoint (mType unset)"].Kind == Atlas.RebaseWalk.Kind.Leave
+            && w.Rows["Fake.Hit.mPoint"].Kind == Atlas.RebaseWalk.Kind.Shift && w.Rows["Fake.Hit.mPoint"].Hits == 1 && w.Rows["Fake.Hit.mPoint"].Dropped == 0,
+            "if: a hit tagged None is an unset leave value; a tagged one is a shift hit (struct holder read through its container)");
+        Chk(w.Rows.ContainsKey("Fake.HitHolder.mPrev (zero, unset)") && w.Rows["Fake.HitHolder.mPrev (zero, unset)"].Kind == Atlas.RebaseWalk.Kind.Leave
+            && w.Rows["Fake.HitHolder.mPrev"].Hits == 1 && w.Rows["Fake.HitHolder.mPrev"].Dropped == 0, "zero-unset: (0, 0, 0) is unset, not in the dropped column; a set value is a shift hit");
+        // without a row option (0, 0, 0) is a world position: in the dropped column at -256, and it refuses
+        Chk(w.Rows.ContainsKey("Fake.HitHolder.mOther") && w.Rows["Fake.HitHolder.mOther"].Dropped == 2 && w.Block() != null && w.Block().StartsWith("shift positions in the dropped column: 2"),
+            "zero without the option: a world position, counted in the dropped column (" + w.Block() + ")");
+        // (0, y, 0) with y != 0 is not the unset sentinel
+        Fake.HitHolder y = new Fake.HitHolder(); y.mPrev = new Sims3.SimIFace.Vector3(0, 1, 0); y.mHit.mPoint = new Sims3.SimIFace.Vector3(9, 0, 9); y.mOther = new Sims3.SimIFace.Vector3(900, 0, 900);
+        Atlas.RebaseWalk wy = SW(0, -256); wy.Run(new object[] { y }, null, null);
+        Chk(!wy.Rows.ContainsKey("Fake.HitHolder.mPrev (zero, unset)") && wy.Rows["Fake.HitHolder.mPrev"].Dropped == 1 && wy.Rows["Fake.Hit.mPoint (mType unset)"].Hits == 1,
+            "zero-unset: (0, 1, 0) is a world position; an untagged hit at (9, 9) is still unset");
+        // one-way: only the tagged hit and the set mPrev move; the unset ones keep their bits
+        unset.mOther = set.mOther = new Sims3.SimIFace.Vector3(300, 0, 300);
+        Atlas.RebaseWalk w1 = SW(0, -256); w1.Record = true; w1.Run(new object[] { unset, set }, null, null);
+        Chk(w1.Block() == null && w1.Validate() && w1.Apply() == 4 && set.mHit.mPoint.x == 256 && set.mPrev.x == 344 && unset.mPrev.x == 0 && unset.mHit.mPoint.x == 0 && unset.mOther.x == 44,
+            "one-way: tagged and set values move by the step, unset sentinels stay (0, 0, 0) (" + w1.Line() + ")");
+        // round trip +d/-d over the tagged hit: bit-exact
+        Atlas.RebaseWalk w2 = SW(2, 256); w2.Run(new object[] { unset, set }, null, null);
+        Chk(w2.Mismatches == 0 && w2.Moved == 4 && set.mHit.mPoint.x == 256 && set.mHit.mPoint.z == 700, "round trip: +d/-d bit-exact on tagged and set values (" + w2.Line() + ")");
+        // fixed holders: the world lot's position field and point array are left (world frame), its other fields shift
+        Fake.HitHolder wl = new Fake.HitHolder(); wl.mOther = new Sims3.SimIFace.Vector3(0, 0, 0); wl.mPrev = new Sims3.SimIFace.Vector3(1024, 0, 1024);
+        wl.mPts = new Sims3.SimIFace.Vector3[] { new Sims3.SimIFace.Vector3(0, 0, 0), new Sims3.SimIFace.Vector3(100, 0, 0) };
+        Atlas.RebaseWalk wf = SW(0, -256); wf.Record = true; wf.Fixed[wl] = "mOther"; wf.Fixed[wl.mPts] = null;
+        wf.Run(new object[] { wl }, null, null);
+        Chk(wf.Rows["Fake.HitHolder.mOther (world frame)"].Kind == Atlas.RebaseWalk.Kind.Leave && wf.Rows["Fake.HitHolder.mPts[] (world frame)"].Hits == 2
+            && wf.Rows["Fake.HitHolder.mPrev"].Kind == Atlas.RebaseWalk.Kind.Shift && wf.Block() == null && wf.Apply() == 1 && wl.mPrev.x == 768 && wl.mPts[1].x == 100 && wl.mOther.x == 0,
+            "fixed: the world lot's corner (0, 0) and position are left, not in the dropped column; other fields still shift");
+        // family rule: a key not in the table named for a direction, colour or rotation is leave; others stay unclassified
+        Chk(Atlas.RebaseWalk.Family("A.B.mBuildBuyForward") == "direction" && Atlas.RebaseWalk.Family("A.B.mUp") == "direction" && Atlas.RebaseWalk.Family("A.B.mMeetUpConeDir") == "direction"
+            && Atlas.RebaseWalk.Family("A.B.mSavedColors[]") == "colour" && Atlas.RebaseWalk.Family("A.B.mOldRotation") == "rotation" && Atlas.RebaseWalk.Family("A.B+C.mFwd") == "direction"
+            && Atlas.RebaseWalk.Family("A.B.mPickUp") == null && Atlas.RebaseWalk.Family("A.B.mPosition") == null && Atlas.RebaseWalk.Family("A.B.mDirtPos") == null && Atlas.RebaseWalk.Family("A.B.Up") == "direction",
+            "family: direction / colour / rotation names only");
+        Fake.HitHolder fh = new Fake.HitHolder(); fh.mFacingDirection = new Sims3.SimIFace.Vector3(0, 0, 1); fh.mHit.mType = Fake.HitType.Obj; fh.mHit.mPoint = new Sims3.SimIFace.Vector3(400, 0, 400); fh.mOther = new Sims3.SimIFace.Vector3(900, 0, 900);
+        Atlas.RebaseWalk wm = SW(0, -256); wm.Run(new object[] { fh }, null, null);
+        Chk(wm.Rows["Fake.HitHolder.mFacingDirection"].Kind == Atlas.RebaseWalk.Kind.Leave && wm.Rows["Fake.HitHolder.mFacingDirection"].Family == "direction" && wm.Block() == null,
+            "family: an unlisted direction field is leave and does not block");
+        // table: the pond-set keys and their siblings carry the verified classes
+        Atlas.RebaseWalk t = new Atlas.RebaseWalk();
+        Chk(t.Table["Sims3.Gameplay.Core.DynamicSimFootprint.mDynamicFootprintVertices[]"] == Atlas.RebaseWalk.Kind.Derived
+            && t.Table["Sims3.Gameplay.Objects.Environment.Sprinkler.mDiscourageFootprintPoints[]"] == Atlas.RebaseWalk.Kind.Shift
+            && t.Table["Sims3.SimIFace.GameObjectHit.mPoint (mType unset)"] == Atlas.RebaseWalk.Kind.Leave && t.Table["Sims3.UI.ScenePickArgs.mWorldPos (mObjectType unset)"] == Atlas.RebaseWalk.Kind.Leave
+            && t.Table["Sims3.Gameplay.Careers.CareerSelectionModel.mPrevPosition (zero, unset)"] == Atlas.RebaseWalk.Kind.Leave
+            && t.Table["Sims3.Gameplay.Objects.SnowWaterFight+PlayWith+Definition.mHitPosition"] == Atlas.RebaseWalk.Kind.Leave,
+            "table: footprint scratch derived, sprinkler polygon shift, unset hit / pick / camera rows leave, snowball scratch leave");
     }
 
     static int Main(string[] args)
@@ -204,7 +270,11 @@ static class RebaseWalkTest
             "Sims3.Gameplay.Objects.HobbiesSkills.BandInstrument.mInstrumentFwd", "Sims3.Gameplay.Objects.HobbiesSkills.BandInstrument.mInstrumentPos",
             "Sims3.Gameplay.CAS.CASFairyData.mWingColor", "Sims3.Gameplay.ActorSystems.PetManager.FavoriteSleepingSpotPosition",
             "Sims3.Gameplay.ThoughtBalloons.ThoughtBalloonManager+BalloonData.mOffset", "Sims3.Gameplay.Core.DynamicRegionBase.mFootprintPosition",
-            "Sims3.Gameplay.Core.Lot.mBestRouteIntoLotLocation" };
+            "Sims3.Gameplay.Core.Lot.mBestRouteIntoLotLocation",
+            // AtlasPondSet 12-04 (§8.8.41)
+            "Sims3.Gameplay.Core.DynamicSimFootprint.mDynamicTurnHelperFootprintVertices[]", "Sims3.Gameplay.Core.DynamicSimFootprint.mDynamicFootprintVertices[]",
+            "Sims3.UI.ScenePickArgs.mDisplayPos", "Sims3.UI.ScenePickArgs.mWorldPos", "Sims3.Gameplay.Careers.CareerSelectionModel.mPrevPosition",
+            "Sims3.Gameplay.Objects.SnowWaterFight+PlayWith+Definition.mHitPosition", "Sims3.SimIFace.GameObjectHit.mPoint" };
         Atlas.RebaseWalk tbl = new Atlas.RebaseWalk();
         int missing = 0, refuse = 0; foreach (string key in live) { Atlas.RebaseWalk.Kind kk; if (!tbl.Table.TryGetValue(key, out kk)) { missing++; Console.WriteLine("unclassified live key " + key); } else if (kk == Atlas.RebaseWalk.Kind.Refuse) refuse++; }
         Chk(missing == 0 && refuse == 0, "table: all " + live.Length + " live keys classified, none refuse");
@@ -239,6 +309,7 @@ static class RebaseWalkTest
         u1.Run(new object[] { e1, e2, lot }, null, null);
         Chk(u1.Block() == null && u1.Validate() && u1.Apply() == 1 && e1.mPos.x == 132 && e2.mPos.x == 110 && lot.mInv.pos.x == 120, "one-way: only the unparented effect moves; derived and parented do not block");
 
+        Sentinels();
         Registry();
         Console.WriteLine("rebasewalk selftest: " + (sFails == 0 ? "PASS" : "FAIL") + " (" + sChecks + " checks, " + sFails + " failed)");
         return sFails == 0 ? 0 : 1;

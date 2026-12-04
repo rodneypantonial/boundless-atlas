@@ -18,6 +18,14 @@
 //   refuse  a position the walk cannot move correctly (a dictionary key): refuses a slide
 // A shift row may carry "unless <field>": a hit whose holder has that sibling field set (not its default value) is a
 // relative value (an effect parented to a slot) and is left, under its own row "<key> (<field> set)".
+// "shift <key> if <field>" is the inverse: shifted only while the holder's tag field is set; a hit whose tag is its
+// default (GameObjectHitType.None, ScenePickObjectType.None: no hit, no pick) is an unset value and goes to the leave
+// row "<key> (<field> unset)". "shift <key> zero-unset": a hit whose x, y and z are all +0 bit for bit is EA's
+// never-written default (Vector3.Empty) and goes to the leave row "<key> (zero, unset)": not a world position, so it is
+// never counted in the dropped column and never moved. Without a row option (0, 0, 0) is a world position as any other.
+// Fixed holders (the caller's world lot: corners, position and entry point from the terrain extents) are left under
+// "<key> (world frame)". Family rule: a key not in the table whose field name ends in a direction, colour or rotation
+// word (Fwd, Forward, Direction, Dir, Normal, Color, Rotation, or the name Up) is leave; the row carries Family.
 // A key not in the table is unclassified and refuses a one-way slide; once classified it no longer blocks. A position
 // used as a dictionary or set key is always refuse (moving it breaks the hash). Household scope: a root the caller
 // marks household (household, selected or unknown-scope Sim) and every static root count as household; a shift hit
@@ -52,7 +60,7 @@ namespace Atlas
         // per type: the walked fields, their keys and whether a collection field name says "key"
         sealed class TypeInfo { public FieldInfo[] F; public string[] Key; public bool[] KeyName; public bool Inner; }
 
-        public sealed class Row { public string Key; public Kind Kind; public int Hits, Dropped, Inexact, Household; public float X, Z; }
+        public sealed class Row { public string Key; public Kind Kind; public int Hits, Dropped, Inexact, Household; public float X, Z; public string Family; }
 
         // Every key the live census showed (SV 12-04, two jobs, docs/022 §8.8.28) plus same-pattern siblings read in the
         // decompile (Steam 1.67 scripts). [verified] = meaning read in the decompile: writers and readers of the field.
@@ -89,8 +97,22 @@ namespace Atlas
             "leave Sims3.Gameplay.Objects.HobbiesSkills.BandInstrument.mInstrumentFwd",          // ForwardVector [verified]
             "leave Sims3.Gameplay.CAS.CASFairyData.mWingColor",                                  // an RGB colour [verified]
             "leave Sims3.Gameplay.ThoughtBalloons.ThoughtBalloonManager+BalloonData.mOffset",    // added to a slot position [verified]
+            // AtlasPondSet 12-04 (docs/022 §8.8.41): 7 more live keys plus same-code siblings
+            "derived Sims3.Gameplay.Core.DynamicSimFootprint.mDynamicFootprintVertices[]",         // scratch: rewritten from PositionOnFloor right before its only reader, Route.AddDiscourageFootprint (native copy moves natively) [verified]
+            "derived Sims3.Gameplay.Core.DynamicSimFootprint.mDynamicTurnHelperFootprintVertices[]", // same, for Route.AddPrivateFootprint (large animals, boats) [verified]
+            "shift Sims3.Gameplay.Objects.Environment.Sprinkler.mDiscourageFootprintPoints[]",      // built once, read later by SetPuddles: a world polygon [verified]
+            "shift Sims3.UI.ScenePickArgs.mWorldPos if mObjectType",                              // last mouse pick, read by PickObjectTask / hover; None = no pick [verified]
+            "shift Sims3.UI.ScenePickArgs.mDisplayPos if mObjectType",                            // camera lerp target of the pick [verified]
+            "shift Sims3.SimIFace.GameObjectHit.mPoint if mType",                                 // held by queued interactions (GoHere targets); None = no hit [verified]
+            "shift Sims3.Gameplay.Careers.CareerSelectionModel.mPrevPosition zero-unset",         // camera target to restore (CameraController.GetTarget) [verified]; zero = never written [inferred]
+            "shift Sims3.UI.MapTagPickerDialog.mPrevPosition zero-unset",                         // same pattern [verified writer]
+            "shift Sims3.UI.Hud.OpportunityDialog.mPrevPosition zero-unset",                      // same pattern [verified writer]
+            "leave Sims3.Gameplay.Objects.SnowWaterFight+PlayWith+Definition.mHitPosition",       // scratch: set from the pick at the top of Test, read in the same Test [verified]
         };
-        readonly Dictionary<string, string> mUnless = new Dictionary<string, string>();
+        readonly Dictionary<string, string> mUnless = new Dictionary<string, string>(), mIf = new Dictionary<string, string>();
+        readonly Dictionary<string, bool> mZero = new Dictionary<string, bool>();
+        // holders whose positions stay in the terrain frame (the world lot's): value null = every field, else that field only
+        public readonly Dictionary<object, string> Fixed = new Dictionary<object, string>(new RefEq());
 
         sealed class RefEq : IEqualityComparer<object>
         {
@@ -141,13 +163,15 @@ namespace Atlas
             foreach (string s in kTable) AddRow(s);
         }
 
-        // one table row: "<kind> <key>" or "shift <key> unless <field>"
+        // one table row: "<kind> <key>", "shift <key> unless <field>", "shift <key> if <field>" or "shift <key> zero-unset"
         public void AddRow(string s)
         {
             int sp = s.IndexOf(' ');
             string k = s.Substring(0, sp), key = s.Substring(sp + 1);
-            int u = key.IndexOf(" unless ");
+            int u = key.IndexOf(" unless "), f = key.IndexOf(" if ");
             if (u > 0) { string g = key.Substring(u + 8); key = key.Substring(0, u); mUnless[key] = g; Table[key + " (" + g + " set)"] = Kind.Leave; }
+            else if (f > 0) { string g = key.Substring(f + 4); key = key.Substring(0, f); mIf[key] = g; Table[key + " (" + g + " unset)"] = Kind.Leave; }
+            else if (key.EndsWith(" zero-unset")) { key = key.Substring(0, key.Length - 11); mZero[key] = true; Table[key + " (zero, unset)"] = Kind.Leave; }
             Table[key] = k == "shift" ? Kind.Shift : k == "leave" ? Kind.Leave : k == "derived" ? Kind.Derived : Kind.Refuse;
         }
 
@@ -302,16 +326,40 @@ namespace Atlas
             }
         }
 
-        // "shift <key> unless <field>": the holder's sibling field is set (not its type's default value)
+        // "unless <field>" / "if <field>": is the holder's sibling field set (not its type's default value); a holder that is
+        // a struct is read through its container
         string Unless(string key, Loc l)
         {
-            string g;
-            if (!mUnless.TryGetValue(key, out g) || l.P != null || l.F == null || l.H == null) return key;
-            FieldInfo f = F(l.H.GetType(), g);
+            string g; bool inv = false;
+            if (!mUnless.TryGetValue(key, out g)) { if (!mIf.TryGetValue(key, out g)) return key; inv = true; }
+            if (l.F == null) return key;
+            object h = l.P != null ? Get(l.P.L) : l.H;
+            if (h == null) return key;
+            FieldInfo f = F(h.GetType(), g);
             if (f == null) return key;   // no such sibling: the row's own kind
-            object v = f.GetValue(l.H);
+            object v = f.GetValue(h);
             object zero = f.FieldType.IsValueType ? Activator.CreateInstance(f.FieldType) : null;
-            return (v == null ? zero == null : v.Equals(zero)) ? key : key + " (" + g + " set)";
+            bool set = !(v == null ? zero == null : v.Equals(zero));
+            if (inv) return set ? key : key + " (" + g + " unset)";
+            return set ? key + " (" + g + " set)" : key;
+        }
+        bool IsFixed(Loc l)
+        {
+            while (l.P != null) l = l.P.L;
+            string f;
+            return l.H != null && Fixed.TryGetValue(l.H, out f) && (f == null || (l.F != null && l.F.Name == f));
+        }
+        // family rule: a field named for a direction, colour or rotation is not a world position [inferred: names; the 61
+        // such Vector3 fields of the 1.67 scripts are all directions, colours or rotations, 9 of them read and verified]
+        public static string Family(string key)
+        {
+            string n = key; while (n.EndsWith("[]")) n = n.Substring(0, n.Length - 2);
+            n = n.Substring(n.LastIndexOf('.') + 1);
+            if (n.StartsWith("m_") || n.StartsWith("s_")) n = n.Substring(2); else if (n.Length > 1 && (n[0] == 'm' || n[0] == 's') && char.IsUpper(n[1])) n = n.Substring(1);
+            if (n == "Up") return "direction";
+            foreach (string w in new string[] { "Fwd", "Forward", "Direction", "Dir", "Normal" }) if (n.EndsWith(w)) return "direction";
+            foreach (string w in new string[] { "Color", "Colour", "Colors", "Colours" }) if (n.EndsWith(w)) return "colour";
+            return n.EndsWith("Rotation") ? "rotation" : null;
         }
 
         static FieldInfo F(Type t, string n) { return t.GetField(n, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic); }
@@ -333,12 +381,19 @@ namespace Atlas
             if (!In(x, z)) return;
             InWindow++;
             key = Unless(key, l);
+            bool fixedHit = Fixed.Count > 0 && IsFixed(l);
+            if (fixedHit) key += " (world frame)";
+            else if (Bits(x) == 0 && Bits(z) == 0 && mZero.ContainsKey(key)) { FieldInfo fy = F(p.GetType(), "y"); if (fy != null && Bits((float)fy.GetValue(p)) == 0) key += " (zero, unset)"; }
             Row row;
             if (!Rows.TryGetValue(key, out row))
             {
                 row = new Row(); row.Key = key; row.X = x; row.Z = z;
                 Kind k;
-                row.Kind = keyed ? Kind.Refuse : Table.TryGetValue(key, out k) ? k : Kind.Unclassified;
+                if (keyed) row.Kind = Kind.Refuse;
+                else if (fixedHit) row.Kind = Kind.Leave;
+                else if (Table.TryGetValue(key, out k)) row.Kind = k;
+                else if ((row.Family = Family(key)) != null) row.Kind = Kind.Leave;
+                else row.Kind = Kind.Unclassified;
                 Rows[key] = row;
             }
             row.Hits++;

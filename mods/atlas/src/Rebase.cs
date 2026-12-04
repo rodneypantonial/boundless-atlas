@@ -847,6 +847,7 @@ namespace Atlas
             w.X0 = b[0]; w.X1 = b[1]; w.Z0 = b[2]; w.Z1 = b[3]; w.Dx = dx; w.Dz = dz; w.Mode = mode;
             w.Record = record; w.BudgetMs = dry ? kSliceMs : kBlackSliceMs; w.MaxTotalMs = dry ? 120000 : 60000;
             w.NowUs = ClockUs; w.Yield = delegate { Simulator.Sleep(0); }; w.MaxDepth = maxDepth;
+            WorldFrame(w);
             w.Run(roots, RootScope, statics);
             Say("pass Rd " + what + " (script half): " + w.Line());
             int n = 0;
@@ -854,9 +855,28 @@ namespace Atlas
             {
                 if (++n > 200) { Say("Rd row: and " + (w.Rows.Count - 200) + " more keys"); break; }   // every key the census saw (25 on SV 12-04)
                 Say("Rd row: " + r.Kind.ToString().ToLowerInvariant() + " " + r.Key + " hits " + r.Hits + " (household scope " + r.Household + ", dropped column " + r.Dropped
-                    + ", inexact " + r.Inexact + ") first (" + r.X + ", " + r.Z + ")");
+                    + ", inexact " + r.Inexact + ") first (" + r.X + ", " + r.Z + ")" + (r.Family != null ? " [family " + r.Family + "]" : ""));
             }
             return w;
+        }
+
+        // §8.8.41 the world lot's corners, position and entry point come from World.GetTerrainExtents() (UpdateLotPosition,
+        // world branch) [verified]; the terrain extents are the window's and do not move with a slide [inferred: the
+        // window logs the same bounds before and after]: left, never shifted, never counted in the dropped column
+        static void WorldFrame(RebaseWalk w)
+        {
+            try
+            {
+                Lot wl = LotManager.GetWorldLot();
+                if (wl == null) return;
+                w.Fixed[wl] = "mPosition";
+                BindingFlags bf = BindingFlags.Instance | BindingFlags.NonPublic;
+                FieldInfo e = typeof(Lot).GetField("mLotEntryPnts", bf), p = typeof(Corners).GetField("mPoints", bf);
+                object ea = e != null ? e.GetValue(wl) : null, pa = p != null && wl.Corners != null ? p.GetValue(wl.Corners) : null;
+                if (ea != null) w.Fixed[ea] = null;
+                if (pa != null) w.Fixed[pa] = null;
+            }
+            catch (Exception) { }   // not found: the world lot's rows stay shift (the old behaviour)
         }
 
         // "rebase walk dx dz": the census of the script-held positions for that step, nothing written
