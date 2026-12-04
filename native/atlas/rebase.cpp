@@ -1478,6 +1478,9 @@ static bool SelfCheck() {
   int savedInferred = g_inferred; g_inferred = 1;   // the fakes carry the inferred slots too
   // the live ini (StripPack, StripProve) is read before the self-check; the checks expect neither (G-683: an ini with both failed r9 gate / r9 unmapped)
   wchar_t savedPack[MAX_PATH]; wcscpy(savedPack, g_r9Pack); const int savedProven = g_r9Proven; g_r9Pack[0] = 0; g_r9Proven = 0;
+  // [Rebase] SplitRender is read before the self-check too; the P2 checks drive Slice serially and expect its bridge
+  // recompute after O, which SplitRender=1 skips (the split driver runs T after O): every split job SKIPped rebase (12-04)
+  const int savedSplit = g_split; g_split = 0;
 
   // exactness (§8.1)
   Chk(Exact(4100.5f, 2048.0f), "exact: top binade +2048");
@@ -1737,6 +1740,7 @@ static bool SelfCheck() {
   ResetRun();
   g_now = now0; g_reinsert = ri; g_lotMoved = lm; g_lockEnter = le; g_lockLeave = ll; g_beforeL = bl; g_afterL = al; g_verbose = savedVerbose; g_quiet = 0; g_inferred = savedInferred;
   wcscpy(g_r9Pack, savedPack); g_r9Proven = savedProven;
+  g_split = savedSplit;
   Log("self-check: %s (%d checks, %d failed)", g_fails ? "FAIL" : "PASS", g_checks, g_fails);
   return !g_fails;
 }
@@ -1749,6 +1753,10 @@ extern "C" void CALLBACK AtlasRebaseSelfCheck(HWND, HINSTANCE, LPSTR, int) {
   Log("self-check run 2: StripPack=AtlasStripSet StripProve=1 (a StripProve job's ini)"); SelfCheck();
   if (g_r9Proven != 1 || wcscmp(g_r9Pack, pack)) Log("self-check: FAIL the ini StripPack / StripProve were not restored");
   g_r9Pack[0] = 0; g_r9Proven = 0;
+  // again as a SplitRender job's ini leaves it; restored after
+  g_split = 1; Log("self-check run 3: SplitRender=1 (a split job's ini)"); SelfCheck();
+  if (g_split != 1) Log("self-check: FAIL the ini SplitRender was not restored");
+  g_split = 0;
 }
 
 // P2 passes on fakes: scene models (V), rail track table, road elements, bridges, ponds (T), locomotion bodies (M);
