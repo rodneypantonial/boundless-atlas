@@ -5392,3 +5392,42 @@ now counts round-trip roundings too).
 **Checks.** Self-check: a route point at 0.00541703403 under -32 goes out to `(float)((double)v - 32)` and comes back to
 its gate bits through `UhApplyBody(0)` / `(1)`; a fake fog map record does the same through `UhFogShift` both ways, x copy
 +0x1C included. Mutation: the old `if (!g_r.oneWay) uh-binade` line back fails both checks.
+
+### 8.8.54 Rd walk: allocation-free visited set, walks no longer slow down one after another (branch `bugfix/rd-walk-slice-budget-1204`, 2026-12-04; built, self-checked offline, no game run)
+
+**Case.** s3 queue `atlas-r1-roundtrip-1204v`, job `atlas-rebase-p2-sv` (Sunset Valley, RdRegistry=0): the fourth
+script-half walk of the job (`rebase 0 0` after the two round trips) logged `RESULT FAIL rebase 0 0, script half: objects
+1467654 (... statics read 5255 in 7631 types ...) ... TRUNCATED, 61448 ms in 568 slices (max 2802 ms)`. The same build's
+p1 job (the same commands) passed with the same trend, just under the cap. Walk times and worst slices per walk:
+
+| job | walk 1 | walk 2 | walk 3 | walk 4 |
+|---|---|---|---|---|
+| p1 | 44925 ms (max 789) | 43983 ms (max 1243) | 50724 ms (max 1793) | 56848 ms (max 2529) |
+| p2 | 43864 ms (max 761) | 46656 ms (max 1385) | 52686 ms (max 1938) | 61448 ms (max 2802), TRUNCATED |
+
+The objects walked stay at ~1.50-1.53 M, so the work does not grow; the time around it does. Fewer types (7631 of 9835)
+is the truncation itself: `RunStatics` stops at the first `Slice()` past `MaxTotalMs` (60 s, black layer), so the types
+after the cut were never read [verified in code]; no script domain change. TRUNCATED -> FAIL is right: the round trip
+checked only part of the heap.
+
+**Cause.** The visited set was `Dictionary<object, object>`. EA's mscorlib Dictionary is the old chained one: one `Slot`
+object per entry (1.5 M per walk, ~36 MB) and a `Resize` that allocates a new `Slot[]` table and relinks every entry in
+one go, with no clock read inside [verified in the 1.67 mscorlib decompile]. The last table on SV is ~1.8 M slots, 7.2 MB;
+the job's `gcBlackOkMaxKB` rose from 3876 at load to 7124 (a 7 MB block taken despite black-listed pages) and `gwExpands`
+from 0 to 10 (Boehm heap grown 10 times in the job) [measured, native.json]. Each walk churns ~50 MB of large blocks and
+1.5 M small objects; the Boehm GC (stop-the-world, cost by heap size) runs inside a slice, between two clock reads, and the
+heap it scans grows walk by walk [inferred: no per-GC timestamps in this job]. That matches the max slice rising ~600 ms
+per walk and the total crossing 60 s on the fourth.
+
+**Fix.** `RebaseWalk.SeenMap`: identity keys in open addressing over two arrays (odd size, linear probing, load at most
+3/4), presized from the largest walk so far (`sSeenHint`); the work queue is presized the same way (`sQueueHint`). No
+allocation per visited object, no growth after the first walk of the session. Same caps (MaxTotalMs, slice budgets).
+New line `Rd gc <what>: collections N in K of S slices, worst slice without one M ms (max X ms)` (GC.CollectionCount(0)
+per slice) to prove or refute the GC attribution on the next run.
+
+**Checks.** Self-check `Seen`: SeenMap equals a reference Dictionary over 50000 keys with growth (null values, misses,
+re-set), load at most 3/4, a walk after a 20000-object walk starts presized (no growth). Mutation: dropping the
+ReferenceEquals probe (first slot wins) fails it.
+
+**Unproven.** That GC pauses are the 0.8-2.8 s slices: the `Rd gc` line on the R1 rerun says (worst slice without a GC
+under ~100 ms = attribution holds).

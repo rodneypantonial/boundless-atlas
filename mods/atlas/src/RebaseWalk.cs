@@ -191,6 +191,39 @@ namespace Atlas
             public new bool Equals(object a, object b) { return ReferenceEquals(a, b); }
             public int GetHashCode(object o) { return RuntimeHelpers.GetHashCode(o); }
         }
+        // §8.8.54 the visited set: identity keys, open addressing with linear probing on two arrays (odd size, load <= 3/4)
+        internal sealed class SeenMap
+        {
+            object[] mK, mV; int mN;
+            public SeenMap(int hint) { int c = hint + hint / 8; c = c + c / 3; Alloc(c < 64 ? 64 : c); }
+            void Alloc(int c) { c |= 1; mK = new object[c]; mV = new object[c]; }
+            public int Count { get { return mN; } }
+            public int Capacity { get { return mK.Length; } }
+            int Find(object o)
+            {
+                int i = (int)(((uint)RuntimeHelpers.GetHashCode(o) * 2654435761u) % (uint)mK.Length);
+                while (mK[i] != null && !ReferenceEquals(mK[i], o)) if (++i == mK.Length) i = 0;
+                return i;
+            }
+            public bool ContainsKey(object o) { return mK[Find(o)] != null; }
+            public bool TryGetValue(object o, out object v) { int i = Find(o); v = mV[i]; return mK[i] != null; }
+            public object this[object o]
+            {
+                set
+                {
+                    int i = Find(o);
+                    if (mK[i] == null) { mK[i] = o; mN++; }
+                    mV[i] = value;
+                    if (mN * 4L > mK.Length * 3L) Grow();
+                }
+            }
+            void Grow()   // only past the largest earlier walk (the hint)
+            {
+                object[] k = mK, v = mV;
+                Alloc(k.Length * 2);
+                for (int j = 0; j < k.Length; j++) if (k[j] != null) { int i = Find(k[j]); mK[i] = k[j]; mV[i] = v[j]; }
+            }
+        }
         struct Work { public object O, Root, Coll; public string Label; public bool Hh, Keyed, Pk; public int Depth; }   // Root: the census root (an object or a static's Type) it was first reached from (§8.8.48); Coll: G-689
 
         // settings
@@ -237,8 +270,16 @@ namespace Atlas
         public static void Forget() { sFields.Clear(); sF.Clear(); sSet.Clear(); }
         public static int CachedTypes { get { return sFields.Count; } }
 
-        readonly Dictionary<object, object> mSeen = new Dictionary<object, object>(new RefEq());   // object -> the root it was first reached from
-        readonly Queue<Work> mQ = new Queue<Work>();
+        // §8.8.54 (12-04, R1 p2 FAIL): EA's Dictionary allocates one Slot object per entry (1.5M per SV walk) and rehashes
+        // its whole chain table on every growth; both run inside a slice (the GC pauses and rehash between clock reads were
+        // the 0.8-2.8 s slices, growing walk by walk until the fourth walk passed MaxTotalMs). The visited set is two
+        // arrays sized from the largest walk so far, the queue too: no per-object allocation, no growth after the first walk.
+        static int sSeenHint = 1024, sQueueHint = 1024;
+        readonly SeenMap mSeen = new SeenMap(sSeenHint);   // object -> the root it was first reached from
+        readonly Queue<Work> mQ = new Queue<Work>(sQueueHint);
+        public int SeenCapacity { get { return mSeen.Capacity; } }
+        int mGc0;   // GC.CollectionCount(0) at the slice start (the "Rd gc" line)
+        public int Gcs, GcSlices, MaxSliceNoGcMs;   // collections during the walk, slices that held one, worst slice without one
         int mTick;   // objects since the last clock read
 
         public RebaseWalk()
@@ -268,6 +309,7 @@ namespace Atlas
         public void Run(IEnumerable<object> roots, Scope scope, IEnumerable<Type> staticTypes)
         {
             mTotal0 = mSlice0 = Now();
+            int gc = mGc0 = GC.CollectionCount(0);
             // §8.8.48 Lazy: household-scope roots first, drained before the rest, so every object they reach is attributed to
             // a household root (first sight wins); off: one pass in the caller's order (today's census)
             for (int pass = Lazy ? 0 : 1; pass < 2; pass++)
@@ -292,6 +334,8 @@ namespace Atlas
             if (!Lazy) RunStatics(staticTypes);
             Snap(Mode == 2);
             int last = SliceMs(); if (last > MaxSliceMs) MaxSliceMs = last;
+            if (GC.CollectionCount(0) != mGc0) GcSlices++; else if (last > MaxSliceNoGcMs) MaxSliceNoGcMs = last;
+            Gcs = GC.CollectionCount(0) - gc;
             Ms = TotalMs();
         }
 
@@ -318,8 +362,10 @@ namespace Atlas
             if (mDepth + 1 > MaxDepth) { DepthCut++; return; }
             if (mSeen.Count >= MaxObjects) { Truncated = true; return; }
             mSeen[o] = mRoot;
+            if (mSeen.Count > sSeenHint) sSeenHint = mSeen.Count;
             Work w; w.O = o; w.Root = mRoot; w.Label = label; w.Hh = hh; w.Keyed = keyed; w.Pk = mPk; w.Coll = mColl; w.Depth = mDepth + 1;
             mQ.Enqueue(w);
+            if (mQ.Count > sQueueHint) sQueueHint = mQ.Count;
         }
 
         // Rd leaves (§8.8.51): a leaf has nothing the walk follows (an array of primitives, enums or strings, or an object
@@ -351,7 +397,10 @@ namespace Atlas
             int ms = SliceMs();
             if (BudgetUs >= 0 ? Now() - mSlice0 < BudgetUs : ms < BudgetMs) return true;
             if (ms > MaxSliceMs) MaxSliceMs = ms;
+            int g = GC.CollectionCount(0);
+            if (g != mGc0) GcSlices++; else if (ms > MaxSliceNoGcMs) MaxSliceNoGcMs = ms;
             Slices++; Yield();
+            mGc0 = GC.CollectionCount(0);
             mSlice0 = Now();
             if (TotalMs() <= MaxTotalMs) return true;
             Truncated = true;

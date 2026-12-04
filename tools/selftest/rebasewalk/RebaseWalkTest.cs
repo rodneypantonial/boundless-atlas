@@ -1021,7 +1021,34 @@ static class RebaseWalkTest
         LazyShift();
         LazyGate();
         Idle();
+        Seen();
         Console.WriteLine("rebasewalk selftest: " + (sFails == 0 ? "PASS" : "FAIL") + " (" + sChecks + " checks, " + sFails + " failed)");
         return sFails == 0 ? 0 : 1;
+    }
+
+    // §8.8.54 the visited set: same answers as a reference Dictionary over growth, probing and null values; a walk
+    // after a big one starts presized (no growth); the GC counters are read
+    static void Seen()
+    {
+        Atlas.RebaseWalk.SeenMap m = new Atlas.RebaseWalk.SeenMap(0);
+        Dictionary<object, object> r = new Dictionary<object, object>();
+        List<object> keys = new List<object>();
+        for (int i = 0; i < 50000; i++) { object k = new object(); keys.Add(k); object v = (i % 3 == 0) ? null : (object)i; m[k] = v; r[k] = v; }
+        bool same = m.Count == r.Count;
+        foreach (object k in keys) { object a; same &= m.TryGetValue(k, out a) && Equals(a, r[k]) && m.ContainsKey(k); }
+        for (int i = 0; i < 1000; i++) { object a, k = new object(); same &= !m.TryGetValue(k, out a) && a == null && !m.ContainsKey(k); }
+        m[keys[7]] = "again"; object g; m.TryGetValue(keys[7], out g);
+        Chk(same && m.Count == 50000 && (string)g == "again", "SeenMap: equal to a reference map over growth, misses miss, re-set keeps the count");
+        Chk(m.Count * 4L <= m.Capacity * 3L, "SeenMap: load at most 3/4 after growth");
+        // presize: a chain of 20000 holders walked once; the next walk's set needs no growth
+        Fake.Holder h0 = new Fake.Holder(), hp = h0;
+        for (int i = 0; i < 20000; i++) { Fake.Holder n = new Fake.Holder(); hp.mNext = n; hp = n; }
+        Atlas.RebaseWalk w1 = new Atlas.RebaseWalk(); w1.X0 = 0; w1.X1 = 2048; w1.Z0 = 0; w1.Z1 = 2048;
+        w1.Run(new object[] { h0 }, null, null);
+        Atlas.RebaseWalk w2 = new Atlas.RebaseWalk(); w2.X0 = 0; w2.X1 = 2048; w2.Z0 = 0; w2.Z1 = 2048;
+        int cap = w2.SeenCapacity;
+        w2.Run(new object[] { h0 }, null, null);
+        Chk(w1.Objects == w2.Objects && w2.Objects > 20000 && w2.SeenCapacity == cap, "SeenMap: the walk after a big walk starts presized: objects " + w2.Objects + ", capacity " + cap + " -> " + w2.SeenCapacity);
+        Chk(w2.Gcs >= 0 && w2.GcSlices >= 0 && w2.MaxSliceNoGcMs >= 0, "GC counters read");
     }
 }

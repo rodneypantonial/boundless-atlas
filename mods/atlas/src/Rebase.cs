@@ -1482,6 +1482,7 @@ namespace Atlas
             w.Run(roots, RootScope, statics);
             Say("pass Rd " + what + " (script half): " + w.Line());
             Say("Rd leaves " + what + ": " + w.Leaves + " leaf references not entered (§8.8.51), " + w.Objects + " objects walked in " + w.Ms + " ms");
+            Say("Rd gc " + what + ": collections " + w.Gcs + " in " + w.GcSlices + " of " + w.Slices + " slices, worst slice without one " + w.MaxSliceNoGcMs + " ms (max " + w.MaxSliceMs + " ms; §8.8.54)");
             int n = 0;
             foreach (RebaseWalk.Row r in w.Sorted())
             {
