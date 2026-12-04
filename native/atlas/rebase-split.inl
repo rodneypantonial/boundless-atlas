@@ -23,6 +23,18 @@ struct SplitCost { double sSimMs, sMainMs, rMs, rFirstMs, holdMs; int rFrames, r
 static SplitCost g_sc;
 static float g_camX, g_camZ;             // the camera point the R-set sorts by (slot +0x650 of the first controller [inferred])
 static int g_rRes;
+// [Rebase] HoldFallback (default 0; docs/022 §8.8.28): the gate waits for the R-set; a split run that cannot finish
+// cleanly is rolled back (S and the R models written so far, to their gate values) and runs again under HoldMain.
+// Triggers: 1 an R write that did not land after its retry, 2 R-set code entered off the main thread, 3 the model list
+// changed while the R-set ran, 4 a worker thread woke while the R-set was pending, 5 the frame-begin hook did not fire
+// within FirstSliceMs. [Rebase] ForceFallback=n (test only; refused with [Kit] Release=1) forces trigger n once.
+static int g_holdFb, g_forceFb;
+static volatile LONG g_rWait;            // the sim thread waits in the gate for this R-set (HoldFallback)
+static volatile LONG g_fbTrig;           // the trigger the R-set ended with (0 none)
+static LONG g_rFromSim0, g_fallbacks;
+static const int kFbRerun = -20;        // Session: rolled back clean for the fallback; RunImpl runs the slide again under HoldMain
+static const char* const kFbName[6] = { "-", "r-readback", "r-from-sim", "list-changed", "cross-thread", "frame-hook-timeout" };
+static bool FbForced(int n) { if (g_forceFb != n) return false; g_forceFb = 0; Log("fallback: ForceFallback=%d forces %s once (test only)", n, kFbName[n]); return true; }
 static DWORD g_rSomPP = 0x011D1CF8, g_rCamPP = 0x011E9400;   // kSomPP, kCamSvcPP (the self-check points them at fakes)                       // the gate's result, printed on the cost line at the R-set end
 
 static int ByCamDist(const void* a, const void* b) {
@@ -51,6 +63,8 @@ static void ModelCheck(int dir, int lo, int hi) {
   }
 }
 static void CostLine(int res);
+// HoldFallback: the walk's list goes to the gate (its rollback writes each model back, FreeRun frees it)
+static void SplitKeepList() { if (g_r.items[PS_V] != g_items[3]) { free(g_items[3]); g_items[3] = g_r.items[PS_V]; } }
 static void SplitEnd(const char* why) {
   if (why) { g_rDamaged++; SetDamaged(why); }
   UhFrameEnd(!why && g_r.oneWay && g_uhFrame);
@@ -58,10 +72,32 @@ static void SplitEnd(const char* why) {
   Log("split R done: %s, models %d, chunks %d over %d frames, %.2f ms (first %.2f ms), retried %ld, mismatches %d, R from sim %ld",
       why ? why : "ok", g_sc.rModels, g_sc.rChunks, g_sc.rFrames, g_sc.rMs, g_sc.rFirstMs, g_rRetried, g_sc.rMis, g_rFromSim);
   g_rDone++;
-  CostLine(g_rRes);
-  free(g_r.items[PS_V]);
-  FreeRun();
+  if (g_rWait) SplitKeepList();   // the waiting gate prints the cost line and frees the run
+  else { CostLine(g_rRes); free(g_r.items[PS_V]); FreeRun(); }
   g_passMask = (1 << PS_N) - 1;
+  InterlockedExchange(&g_rq, 0);
+}
+// HoldFallback: the models walked again; r.items[PS_V] keeps only the ones still listed (a model erased since the
+// R-set's walk is never written again). 1 = the list changed, 0 = the same, -1 = the walk failed.
+static int ByPtr(const void* a, const void* b) { const DWORD x = ((const Item*)a)->p, y = ((const Item*)b)->p; return x < y ? -1 : x > y; }
+static int SplitRelist() {
+  RunState& r = g_r; int att = 0, cap = r.n[PS_V] + 64; Item* now = NULL;
+  const int n = Walk([&](Item* o, int c) { return EnumModels(RD(g_rSomPP), o, c, &att); }, &now, &cap, kWalkMax);
+  if (n < 0) { free(now); return -1; }
+  Item* v = r.items[PS_V]; const int n0 = r.n[PS_V]; int k = 0;
+  if (n0 > 1) qsort(v, (size_t)n0, sizeof(Item), ByPtr);
+  if (n > 1) qsort(now, (size_t)n, sizeof(Item), ByPtr);
+  for (int i = 0, j = 0; i < n0; i++) { while (j < n && now[j].p < v[i].p) j++; if (j < n && now[j].p == v[i].p && now[j].id == v[i].id) v[k++] = v[i]; }
+  free(now); r.n[PS_V] = k;
+  return k != n0 || n != n0;
+}
+// HoldFallback: the R-set stops; the gate rolls back (models from r.items[PS_V] at their walk values) and runs again
+static void SplitFallbackEnd(int t) {
+  g_sc.rMs = g_now() - g_sc.rMs; g_sc.rFrames = (int)(g_frame() - g_sc.f0) + 1;
+  Log("split R: fallback %s after %d chunks (%d models back to their gate values in the rollback)", kFbName[t], g_sc.rChunks, g_r.n[PS_V]);
+  SplitKeepList();
+  g_passMask = (1 << PS_N) - 1;
+  InterlockedExchange(&g_fbTrig, t);
   InterlockedExchange(&g_rq, 0);
 }
 // one frame of R-set work, main thread only
@@ -69,10 +105,12 @@ static void SplitStep() {
   RunState& r = g_r;
   const double t = g_now();
   if (g_rq == 1) {
+    if (InterlockedCompareExchange(&g_rq, 2, 1) != 1) return;   // HoldFallback: the gate took it back (trigger 5)
     g_sc.rMs = t; g_sc.f0 = g_frame();
     int attached = 0, capV = 16384;
     Item* v = NULL;
     const int nV = Walk([&](Item* o, int c) { return EnumModels(RD(g_rSomPP), o, c, &attached); }, &v, &capV, kWalkMax);
+    if (nV < 0 && g_rWait) { free(v); SplitFallbackEnd(3); return; }   // nothing written yet
     if (nV < 0) { free(v); r.items[PS_V] = NULL; SplitEnd("split R lists of unexpected shape"); return; }
     g_camX = g_camZ = 0;   // the camera slid with the S-set: its point now is the new frame's
     { const DWORD cs = RD(g_rCamPP), glue = cs ? RD(cs + 0x14) : 0, c = glue ? RD(glue + 0x94) : 0;
@@ -81,7 +119,6 @@ static void SplitStep() {
     r.items[PS_V] = v; r.n[PS_V] = nV; g_sc.rModels = nV;
     r.dir = r.step = r.cursor = 0; r.done = 0; r.abortWhy = NULL;
     g_passMask = 1 << PS_V;
-    InterlockedExchange(&g_rq, 2);
   }
   // models: budget per frame (the first frame also has the camera, so the models nearest it land with it)
   const int d0 = r.dir, c0 = r.cursor;
@@ -96,6 +133,15 @@ static void SplitStep() {
   }
   if (g_sc.rChunks == 1) g_sc.rFirstMs = g_now() - t;
   if (r.abortWhy) { SplitEnd(r.abortWhy); return; }   // UH-6 / UH-5 shapes changed under us: unknown state, damaged
+  if (g_rWait) {   // HoldFallback: triggers 1, 2, 4 after every chunk, 3 at the end
+    int f = g_sc.rMis || FbForced(1) ? 1 : g_rFromSim != g_rFromSim0 || FbForced(2) ? 2 : (g_park && !g_park->idle) || MonoBusy() || FbForced(4) ? 4 : 0;
+    if (f || done) {
+      const int ch = SplitRelist();
+      if (ch < 0) { SplitEnd("split R lists of unexpected shape"); return; }
+      if (!f && (ch || FbForced(3))) f = 3;
+      if (f) { SplitFallbackEnd(f); return; }
+    }
+  }
   if (done) SplitEnd(g_sc.rMis ? "split R write did not land" : NULL);
 }
 // the frame-begin hook (main thread): nothing to do costs one load
@@ -104,6 +150,21 @@ static void SplitTick() {
   if (!g_isMain()) { InterlockedIncrement(&g_rFromSim); return; }
   __try { SplitStep(); }
   __except (Fault("split R", GetExceptionInformation())) { InterlockedExchange(&g_rq, 0); g_rDamaged++; Log("RESULT FAIL split R fault (damaged; do not save)"); }
+}
+// HoldFallback, sim thread, after the S verify: wait for the R-set. 0 done (or damaged), 1..5 the trigger, -1 the R-set
+// started and the main thread stopped running it for 30 s (its writer is main-only: nothing to roll back from here)
+static int SplitAwaitR() {
+  const double t0 = g_now();
+  for (;;) {
+    if (!g_rq) return g_fbTrig;
+    const bool late = g_now() - t0 >= (double)(g_firstSliceMs > 0 ? g_firstSliceMs : g_fallbackMs);
+    if (g_rq == 1 && (late || g_forceFb == 5) && InterlockedCompareExchange(&g_rq, 0, 1) == 1) {   // never started: nothing written
+      if (!late) FbForced(5);
+      return 5;
+    }
+    if (g_now() - t0 >= kCeilingMs) return -1;
+    Sleep(1);
+  }
 }
 // sim thread, top of Session: the last run's R-set first (it owns g_r until its end). 0 = idle; -1 = still pending at
 // the 30 s ceiling (the main thread stopped running frames: a safety net, not a known case)

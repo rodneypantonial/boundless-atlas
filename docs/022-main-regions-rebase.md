@@ -2784,6 +2784,50 @@ thread is covered by the Drain wait, not the gate wait].
 EA's whole-graph rebuild 0xC6BCCC -> 0xC6BE53 first), `one-way-unmapped` (map each remaining holder), R-7 cells skipped
 while the run continues (find the owner in the gate, not only from key builds).
 
+### 8.8.28 HoldFallback: HoldMain as SplitRender's automatic fallback (2026-12-04, branch `feature/rebase-holdfallback-1204`; built, default off, no game run)
+
+Rodney 2026-12-04: SplitRender stays the normal path (no main hold); HoldMain is kept only as the automatic fallback for
+SplitRender's extreme cases. Rodney wants it ON in this design; test queues set `HoldFallback=1`.
+
+**Switches.** `[Rebase] HoldFallback=1` (default 0, Atlas rule: new switches off; needs `SplitRender=1`, does nothing
+without it). `[Rebase] ForceFallback=n` (test only, default 0): 1..5 forces trigger n once on the next split run; refused
+with `[Kit] Release=1` like the other test-only bypasses; needs `HoldFallback=1`.
+
+**Flow.** With HoldFallback=1 the gate (sim thread) hands the R-set to the main thread after the S verify, as before, but
+waits for its end before the commit (shift, epoch, seam stash), so a run that cannot finish can still roll back. On a
+trigger the main thread stops the R-set, walks the models again and keeps only the ones still listed; the gate's
+existing rollback puts S and every listed model back to its gate value (targets are absolute, so a model's walk value
+is its gate value) and a model that does not read back fails the rollback (damaged, safety net). RunImpl then runs the
+same slide once more with SplitRender off and HoldMain on, so the result equals the serial pass. HoldMain keeps its
+own safety nets: a main thread that does not take the hold refuses (`main-not-running`, nothing written), a dispatch
+that runs inline (EA single-threaded) runs unheld instead of deadlocking, the held main thread leaves on its own after
+60 s. Cost [inferred until a live run]: the sim thread also waits for the R-set (V on SV 2.87 ms, about 2 frames at
+SplitBudgetMs=2) plus one model walk at its end; the main thread is still never held on the normal path.
+
+**Triggers** (checked by the main thread after every R chunk unless noted):
+
+| n | Name | Signal | Tag |
+|---|---|---|---|
+| 1 | `r-readback` | an R chunk's write did not read back after its one retry (mismatch count > 0) | verified (self-check) |
+| 2 | `r-from-sim` | the `R from sim` counter grew since the hand-over (R-set code entered off the main thread) | verified (self-check) |
+| 3 | `list-changed` | the model list walked again at the R-set end differs from its first walk (count, or a pointer + id missing), or the first walk fails | verified (self-check, an erased model) |
+| 4 | `cross-thread` | the route worker left its park or the mono worker is in a job while the R-set is pending: another thread runs that may read a scene model through the unproven virtual readers (§8.8.26 table) | inferred (proxy: no worker read of a model is traced; reads are not hooked) |
+| 5 | `frame-hook-timeout` | the frame-begin hook 0xECA9B4 did not start the R-set within FirstSliceMs of the hand-over (sim thread; the gate takes it back, nothing of R written) | verified (self-check) |
+
+An R-set that started and then stalls (main thread stops for 30 s mid-R) is not a fallback: its writer is main-only, so
+nothing can restore it; the session is marked damaged (safety net, as before).
+
+**Lines.** One per fallback: `hold fallback: trigger <name>, re-run under HoldMain: result <r>, hold <ms> ms (fallbacks
+<n>)`, after `split R: fallback <name> after <c> chunks (<m> models back to their gate values in the rollback)` and
+`rollback for the fallback (<name>): ...`. The `cost classes:` line gains `fallbacks <n>` (session count) at its end;
+`gate:` gains `HoldFallback=h ForceFallback=f`. RESULT PASS with HoldFallback says `(S-set; R-set done on the main thread)`.
+
+Self-check: 777 checks (744 before; +33: no trigger completes and equals serial; ForceFallback 1..5, a real R-from-sim
+call and a real erased model each end the R-set with their trigger, the rollback puts every listed model back (the
+erased one never written again), pass V again under the hold (fake main thread) completes and equals the serial pass V;
+ForceFallback fires once; HoldFallback=0 keeps today's rule: an R write that did not land marks the session damaged).
+Not covered offline: the full Session re-run (needs a world); the live queue checks it with ForceFallback=1..5.
+
 ### 8.9 Routing tiles beyond the live window (design, Rodney 2026-11-26; not built)
 
 Framing: the 16-bit routing chunk id (shorelineMap key `chunk << 16 | wp`, §8.8.12; the lot portal's 14 stored bits,

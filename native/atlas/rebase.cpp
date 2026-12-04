@@ -1037,6 +1037,7 @@ static int VerifyPar(int holderMask, int* slots) {
 // ---- rollback: every snapshot value written back, then EA's follow-ups (a FAIL, a fault, a lock timeout, the ceiling) ----
 
 // 1 = done; 0 = the routing lock was not taken (tables left as they are)
+static bool g_fbRb;   // HoldFallback's rollback: a model that does not read back its gate value fails it (the re-run would double its step)
 static int RollbackBody() {
   RunState& r = g_r; int wrote = 0;
   // R-9 first: the cells that wrapped in, rebuilt EA's way at their place after R-8's add (main thread), with pass P and
@@ -1069,6 +1070,7 @@ static int RollbackBody() {
     if (RD(it.p + 0xB0) == it.ox && RD(it.p + 0xB8) == it.oz) continue;
     __declspec(align(16)) float m[16]; memcpy(m, (const void*)(DWORD_PTR)(it.p + 0x80), 64);
     m[12] = Flt(it.ox); m[14] = Flt(it.oz); if (g_modelWrite) g_modelWrite(it.p, m); models++;
+    if (g_fbRb && (RD(it.p + 0xB0) != it.ox || RD(it.p + 0xB8) != it.oz)) ok = 0;
   }
   for (int i = 0; i < r.n[PS_T]; i++) { const Item& it = r.items[PS_T][i]; if ((it.holder == H_ROAD || it.holder == H_BRIDGE) && g_elemFix) { g_elemFix(it.p); roads++; } }
   if (roads) RoadsDirty(r.rn);
@@ -1143,6 +1145,7 @@ static void Chk(bool ok, const char* what) { g_checks++; if (!ok) { g_fails++; i
 static void SelfCheckWr();   // rebase-wr-check.inl (included with rebase-wr.inl before Session)
 static void SelfCheckSea();  // rebase-sea-check.inl
 static void SelfCheckSplit();   // rebase-split.inl
+static void SelfCheckHoldFallback();   // below SelfCheckDrive (needs the fake main thread)
 static void SelfCheckPageShift();   // rebase-pageshift.inl
 #include "rebase-gaps-check.inl"
 static double g_fakeT;
@@ -1553,6 +1556,7 @@ static bool SelfCheck() {
     SelfCheckGs();
     SelfCheckLotFoot();
     SelfCheckSplit();
+    SelfCheckHoldFallback();
     SelfCheckPageShift();
     g_seamTaken = c0; g_seamRestored = c1; g_seamDropped = c2; g_seamUndone = c3; }
 
@@ -2494,23 +2498,36 @@ static int Session(int dx, int dz, int oneWay) {
     }
   }
   if (oneWay) Log("slide: routing chunks cleared %d (entered column empty, colours flooded), camera velocities zeroed %d", r.cleared, r.velZeroed);
-  if (ran && !mis && drops == drops0 && !r.workerWoke) {
+  bool ok = ran && !mis && drops == drops0 && !r.workerWoke;
+  int fb = 0;   // HoldFallback (docs/022 §8.8.28): the R-set runs before the commit, while the gate can still roll back
+  if (ok && g_split && g_holdFb) {
+    g_rRes = 1; InterlockedExchange(&g_fbTrig, 0); g_rFromSim0 = g_rFromSim;
+    InterlockedExchange(&g_rWait, 1); InterlockedExchange(&g_rq, 1);
+    fb = SplitAwaitR();
+    InterlockedExchange(&g_rWait, 0);
+    if (fb < 0) SetDamaged("split R stalled: the main thread stopped running the R-set");
+    if (fb > 0) ok = false;
+  }
+  if (ok) {
     if (oneWay) {
       SeamCommit(); g_shift[0] += dx; g_shift[1] += dz; g_epoch++; g_fp = FpOf(R, w * h); g_fpSet = 1;
       RouteMarkChanged(rw);   // R is rotated: EA's next save must carry it
       Log("window: shift (%d, %d), epoch %ld, seam stash %d records (taken %ld, restored %ld, dropped %ld)", g_shift[0], g_shift[1], g_epoch, g_nSeam, g_seamTaken, g_seamRestored, g_seamDropped);
     }
-    Log("RESULT PASS %s step (%d, %d) slots %d%s", mode, dx, dz, slots, g_split ? " (S-set; R-set handed to the main thread)" : "");
-    if (g_split) { g_rRes = 1; InterlockedExchange(&g_rq, 1); return 1; }   // the frame block ends with the R-set
-    UhFrameEnd(oneWay != 0 && g_uhFrame);   // FrameBlock=0: released at the run end, as before the hold
+    if (g_split && g_holdFb && g_damaged) { Log("RESULT FAIL %s step (%d, %d): S-set slid, R-set %s (damaged; do not save)", mode, dx, dz, fb < 0 ? "stalled" : "damaged"); return -99; }
+    Log("RESULT PASS %s step (%d, %d) slots %d%s", mode, dx, dz, slots, !g_split ? "" : g_holdFb ? " (S-set; R-set done on the main thread)" : " (S-set; R-set handed to the main thread)");
+    if (g_split && !g_holdFb) { g_rRes = 1; InterlockedExchange(&g_rq, 1); return 1; }   // the frame block ends with the R-set
+    if (!g_split) UhFrameEnd(oneWay != 0 && g_uhFrame);   // FrameBlock=0: released at the run end, as before the hold
     return 1;
   }
-  // FAIL: every snapshot value back, as one more slice under the same rules
-  const char* fwhy = r.fault ? "fault" : r.abortWhy ? r.abortWhy : d == 2 ? "ceiling" : r.workerWoke ? "route-worker-woke" : "mismatch";
+  // FAIL: every snapshot value back, as one more slice under the same rules (HoldFallback: the R models written so far too)
+  const char* fwhy = fb > 0 ? kFbName[fb] : r.fault ? "fault" : r.abortWhy ? r.abortWhy : d == 2 ? "ceiling" : r.workerWoke ? "route-worker-woke" : "mismatch";
   Log("rollback: %s at dir %d pass %s cursor %d", fwhy, r.dir, PassTag(), r.cursor);
   int mis0 = g_mis; r.rollingBack = 1;
   const double tR = g_now();
+  g_fbRb = fb > 0;
   int rd = Drive();
+  g_fbRb = false;
   bool rbOk = rd == 0 && r.rbOk && !r.rbFault;
   for (int i = 0; i < g_nSnap; i++) g_snap[i].want = g_snap[i].old;   // after a rollback every slot is its gate value
   int rs = 0, left = rbOk ? VerifyPar(kAllButCam | 0x100, &rs) : -1;
@@ -2522,6 +2539,7 @@ static int Session(int dx, int dz, int oneWay) {
   // a lock not taken by its deadline while the sim thread ran the slice: the main thread may be inside that lock's owner
   if (r.abortWhy && strstr(r.abortWhy, "lock") && r.simSlices) SetDamaged("lock timeout on the sim thread");
   if (r.fault) { Log("RESULT FAIL fault (damaged; do not save)"); return -99; }
+  if (fb > 0 && rbOk && !left) { Log("rollback for the fallback (%s): S and R back at their gate values; the slide runs again under HoldMain", fwhy); return kFbRerun; }
   Log("RESULT FAIL %s step (%d, %d): %s, %d mismatches, %ld drops, rollback %s", mode, dx, dz, fwhy, mis, drops - drops0, rbOk && !left ? "clean" : "FAILED (damaged)");
   return 0;
 }
@@ -2539,9 +2557,9 @@ static void CostLine(int res) {
       g_parSnap, g_parVerify, g_parRedo, r.n[PS_O], r.n[PS_P], r.n[PS_V], r.n[PS_L], r.n[PS_T], r.n[PS_M]);
   // per class (docs/022 §8.8.26 table): S = every pass but V, R = V (+ the camera with SplitRender); hold = main held
   Log("cost classes: result %d, split %d, S %.2f ms (sim part %.2f wall, main job %.2f wall), R %.2f ms (wall %.2f, first frame %.2f, chunks %d, frames %d, models %d, mismatches %d, from sim %ld), "
-      "passes O %.2f P %.2f V %.2f T %.2f Rt %.2f M %.2f L %.2f, snapshot %.2f, verify %.2f, rollback %.2f, hold %.2f ms",
+      "passes O %.2f P %.2f V %.2f T %.2f Rt %.2f M %.2f L %.2f, snapshot %.2f, verify %.2f, rollback %.2f, hold %.2f ms, fallbacks %ld",
       res, g_split, sMs, g_sc.sSimMs, g_sc.sMainMs, pm[PS_V], g_sc.rMs, g_sc.rFirstMs, g_sc.rChunks, g_sc.rFrames, g_sc.rModels, g_sc.rMis, g_rFromSim,
-      pm[PS_O], pm[PS_P], pm[PS_V], pm[PS_T], pm[PS_RT], pm[PS_M], pm[PS_L], g_cost.snapMs, g_cost.verifyMs, g_cost.rbMs, g_holdMs);
+      pm[PS_O], pm[PS_P], pm[PS_V], pm[PS_T], pm[PS_RT], pm[PS_M], pm[PS_L], g_cost.snapMs, g_cost.verifyMs, g_cost.rbMs, g_holdMs, g_fallbacks);
 }
 static int RunImpl(int dx, int dz, int oneWay) {
   if (!g_enabled || !g_shapeOk) { Log("RESULT REFUSED off"); return -1; }
@@ -2561,14 +2579,27 @@ static int RunImpl(int dx, int dz, int oneWay) {
       g_park && !g_parkOwn ? " (park request held by another party)" : "");
   g_runs++;
   int r = -99;
+  const int split0 = g_split, hold0 = g_holdMain;
   __try {
     T1(aPauseSet, kClock, 8);
     __try { r = Session(dx, dz, oneWay); }
     __except (Fault("gate", GetExceptionInformation())) { r = -99; Log("RESULT FAIL fault in the gate (damaged; do not save)"); }
     HoldRelease();
+    if (r == kFbRerun) {   // HoldFallback (docs/022 §8.8.28): rolled back clean; the same slide once more under HoldMain
+      const int fb = g_fbTrig;
+      FreeRun(); R9Free();
+      g_split = 0; g_holdMain = 1;
+      __try { r = Session(dx, dz, oneWay); }
+      __except (Fault("gate", GetExceptionInformation())) { r = -99; Log("RESULT FAIL fault in the gate (damaged; do not save)"); }
+      HoldRelease();
+      g_split = split0; g_holdMain = hold0;
+      g_fallbacks++;
+      Log("hold fallback: trigger %s, re-run under HoldMain: result %d, hold %.2f ms (fallbacks %ld)", kFbName[fb], r, g_holdMs, g_fallbacks);
+    }
     if (!g_rq) CostLine(r);   // split: the cost line comes at the R-set end (main thread)
   } __finally {  // any exception type: unpause, free, not busy
     HoldRelease();
+    g_split = split0; g_holdMain = hold0;
     T1(aPauseClear, kClock, 8);
     if (!g_rq) FreeRun();   // split: g_r belongs to the main thread's R-set until its end (SplitEnd frees it)
     R9Free();
@@ -2674,6 +2705,98 @@ static void SelfCheckDrive(const Item* objItems, int nObj, const Win& w) {
   g_now = now0; g_frame = fr0; g_post = po0; g_sliceMs = sm0; g_fallbackMs = fb0; g_firstSliceMs = fs0;
 }
 
+// HoldFallback (docs/022 §8.8.28): case 0 no trigger; 1..5 ForceFallback=n; 6 a real R-from-sim call; 7 a real list change
+// (a model erased after the first chunk). Each: the R-set ends with its trigger, the rollback puts every listed model back
+// to its gate value (the erased one is never written again), and pass V again under the hold (fake main thread) equals
+// the serial pass V. Then HoldFallback=0 with a writer that drops writes: damaged, as before.
+static void FakeModelDrop(DWORD, const float*) {}
+static void SelfCheckHoldFallback() {
+  double (*now0)() = g_now; LONG (*fr0)() = g_frame; int (*po0)() = g_post; int sm0 = g_sliceMs, fb0 = g_fallbackMs, fs0 = g_firstSliceMs;
+  void (*mw)(DWORD, const float*) = g_modelWrite; bool (*im)() = g_isMain; const DWORD sp = g_rSomPP, cp = g_rCamPP; const int bud = g_splitBudgetMs, hf = g_holdFb;
+  if (!g_qpf.QuadPart) QueryPerformanceFrequency(&g_qpf);
+  g_now = QpcNow; g_frame = FakeFrame; g_post = FakePost; g_sliceMs = 1; g_fallbackMs = 50; g_firstSliceMs = 400;
+  g_modelWrite = FakeModelWrite; g_isMain = FakeIsMain; g_splitBudgetMs = 1;
+  if (!g_ev) g_ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+  g_fakeMainEv = CreateEventW(NULL, FALSE, FALSE, NULL); g_fakeStartedEv = CreateEventW(NULL, TRUE, FALSE, NULL); g_fakeMainQuit = 0; g_fakeMainOn = 0;
+  HANDLE th = CreateThread(NULL, 0, FakeMain, NULL, 0, NULL);
+  const bool started = th && WaitForSingleObject(g_fakeStartedEv, 10000) == WAIT_OBJECT_0;
+  Chk(started, "fallback: the fake main thread starts");
+  const int NM = 600; BYTE* som = Z(0x1040); BYTE* models = Z((size_t)NM * 0x220); float* gate = (float*)calloc(NM * 2, sizeof(float)); float* ser = (float*)calloc(NM * 2, sizeof(float));
+  static DWORD somP, camP; somP = A(som); camP = 0; g_rSomPP = A(&somP); g_rCamPP = A(&camP);
+  auto link = [&](int i) { BYTE* m = models + i * 0x220; DWORD b = (7000 + i) % 0x409; *(DWORD*)(m + 8) = *(DWORD*)(som + 4 + 4 * b); *(DWORD*)(som + 4 + 4 * b) = A(m + 8); };
+  auto unlink = [&](int i) { BYTE* m = models + i * 0x220; DWORD* at = (DWORD*)(som + 4 + 4 * ((7000 + i) % 0x409));
+    while (*at && *at != A(m + 8)) at = (DWORD*)(DWORD_PTR)*at; if (*at) *at = *(DWORD*)(m + 8); };
+  for (int i = 0; i < NM; i++) {
+    BYTE* m = models + i * 0x220; *(DWORD*)(m + 0x10) = 7000 + i;
+    float* mat = (float*)(m + 0x80); mat[0] = mat[5] = mat[10] = mat[15] = 1.0f;
+    mat[12] = gate[2 * i] = 100.0f + (i % 30) * 11.5f; mat[14] = gate[2 * i + 1] = 200.0f + (i / 30) * 7.25f;
+    link(i);
+  }
+  const Win w = { 0, 512, 0, 512 };
+  auto plan = [&]() { ResetRun(); g_r.nDirs = 1; g_r.oneWay = 1; g_r.win[0] = w; g_r.d[0][0] = 64; g_r.d[0][1] = -32; g_r.win[1] = Moved(w, 64, -32); g_r.d[1][0] = -64; g_r.d[1][1] = 32; };
+  auto at = [&](int i) { return (const float*)(models + i * 0x220 + 0x80); };
+  auto passV = [&]() { int att = 0; Item* v = (Item*)calloc(NM + 1, sizeof(Item)); g_r.items[PS_V] = v; g_r.n[PS_V] = EnumModels(A(som), v, NM, &att); g_passMask = 1 << PS_V; return v; };
+  plan(); { Item* v = passV(); Slice(0); free(v); } g_passMask = (1 << PS_N) - 1;
+  for (int i = 0; i < NM; i++) { ser[2 * i] = at(i)[12]; ser[2 * i + 1] = at(i)[14]; float* mat = (float*)at(i); mat[12] = gate[2 * i]; mat[14] = gate[2 * i + 1]; }
+  for (int t = 0; t <= 7 && started; t++) {
+    char what[160];
+    plan(); g_sc = SplitCost(); g_holdFb = 1; g_forceFb = t <= 5 ? t : 0; InterlockedExchange(&g_fbTrig, 0); g_rFromSim0 = g_rFromSim;
+    InterlockedExchange(&g_rWait, 1); InterlockedExchange(&g_rq, 1);
+    if (t != 5) {
+      g_now = SlowNow; g_fakeIsMain = true; int ticks = 0;
+      while (g_rq && ticks < 1000) {
+        SplitTick(); ticks++;
+        if (ticks == 1 && t == 6) { g_fakeIsMain = false; SplitTick(); g_fakeIsMain = true; }
+        if (ticks == 1 && t == 7) unlink(0);   // the model nearest the camera point: written in the first chunk
+      }
+      g_now = QpcNow;
+    }
+    const int want = t == 6 ? 2 : t == 7 ? 3 : t;
+    const int fb = SplitAwaitR();
+    InterlockedExchange(&g_rWait, 0);
+    int moved = 0; for (int i = 0; i < NM; i++) moved += Bits(at(i)[12]) != Bits(gate[2 * i]) || Bits(at(i)[14]) != Bits(gate[2 * i + 1]);
+    sprintf(what, "fallback %d: the R-set ends with trigger %s (%s)", t, kFbName[want], t == 0 ? "none, run complete" : t == 5 ? "never started, nothing written" : "after some writes");
+    Chk(fb == want && !g_rq && (t == 5 ? moved == 0 : t == 0 ? moved > 0 : moved > 0 && (t == 3 || t == 7 || moved < NM)), what);
+    bool same = true;
+    if (t) {
+      g_fbRb = true; const int rb = RollbackBody(); g_fbRb = false;
+      bool back = rb == 1 && g_r.n[PS_V] == (t == 7 ? NM - 1 : t == 5 ? 0 : NM);
+      for (int i = t == 7 ? 1 : 0; i < NM; i++) back &= Bits(at(i)[12]) == Bits(gate[2 * i]) && Bits(at(i)[14]) == Bits(gate[2 * i + 1]);
+      sprintf(what, "fallback %d: the rollback puts every listed model back to its gate value%s", t, t == 7 ? " (the erased one never written again)" : "");
+      Chk(back, what);
+      free(g_items[3]); g_items[3] = NULL;
+      plan(); Item* v = passV();
+      InterlockedExchange(&g_fakeMainOn, 1); InterlockedExchange(&g_job, 0); g_lastFrame = -1; g_sameFrame = 0;
+      double hw = 0; const int hold = HoldTake(&hw); const int d = hold == 1 ? Drive() : -1; HoldRelease();
+      InterlockedExchange(&g_fakeMainOn, 0);
+      while (InterlockedCompareExchange(&g_fakeBusy, 0, 0)) Sleep(1);
+      sprintf(what, "fallback %d: pass V again completes under the hold (main thread only)", t);
+      Chk(hold == 1 && d == 0 && g_r.done && g_r.simSlices == 0 && g_r.slicesMain >= 1, what);
+      free(v);
+    } else { free(g_items[3]); g_items[3] = NULL; }
+    for (int i = 0; i < NM; i++) same &= Bits(at(i)[12]) == Bits(ser[2 * i]) && Bits(at(i)[14]) == Bits(ser[2 * i + 1]);
+    sprintf(what, "fallback %d: R result equals the serial pass V", t);
+    Chk(same, what);
+    if (t == 7) link(0);
+    for (int i = 0; i < NM; i++) { float* mat = (float*)at(i); mat[12] = gate[2 * i]; mat[14] = gate[2 * i + 1]; }
+    g_passMask = (1 << PS_N) - 1; ResetRun();
+  }
+  Chk(g_forceFb == 0, "fallback: ForceFallback fires once");
+  // HoldFallback=0: an R write that does not land after its retry marks the session damaged (no fallback)
+  { plan(); g_sc = SplitCost(); g_holdFb = 0; g_modelWrite = FakeModelDrop; const LONG sd = g_damaged, dm0 = g_rDamaged; g_damaged = 0;
+    InterlockedExchange(&g_fbTrig, 0); InterlockedExchange(&g_rq, 1); g_now = SlowNow; g_fakeIsMain = true; int ticks = 0;
+    while (g_rq && ticks < 1000) { SplitTick(); ticks++; }
+    g_now = QpcNow;
+    Chk(!g_rq && g_rDamaged == dm0 + 1 && g_damaged == 1 && g_fbTrig == 0, "fallback: HoldFallback=0 keeps today's rule (an R write that did not land: damaged)");
+    g_damaged = sd; g_modelWrite = FakeModelWrite; ResetRun(); }
+  InterlockedExchange(&g_fakeMainOn, 0); g_fakeMainQuit = 1; if (th) { WaitForSingleObject(th, 2000); CloseHandle(th); }
+  CloseHandle(g_fakeMainEv); g_fakeMainEv = NULL; CloseHandle(g_fakeStartedEv); g_fakeStartedEv = NULL;
+  InterlockedExchange(&g_job, 0); InterlockedExchange(&g_hold, 0);
+  free(gate); free(ser); _aligned_free(som); _aligned_free(models); ResetRun();
+  g_now = now0; g_frame = fr0; g_post = po0; g_sliceMs = sm0; g_fallbackMs = fb0; g_firstSliceMs = fs0;
+  g_modelWrite = mw; g_isMain = im; g_rSomPP = sp; g_rCamPP = cp; g_splitBudgetMs = bud; g_holdFb = hf; g_forceFb = 0;
+}
+
 // ---- internal calls (cdecl) ----
 
 static void Str(const void* ms, char* out, size_t cap) {  // EA MonoString {vtable, length, UTF-16 at +8}
@@ -2747,10 +2870,14 @@ static DWORD WINAPI Boot(LPVOID) {
   g_splitBudgetMs = (int)GetPrivateProfileIntW(L"Rebase", L"SplitBudgetMs", 2, ini);
   if (g_splitBudgetMs < 1) g_splitBudgetMs = 1; if (g_splitBudgetMs > 16) g_splitBudgetMs = 16;
   if (g_offload < 0) g_offload = 0; if (g_offload > 8) g_offload = 8;
+  g_holdFb = (int)GetPrivateProfileIntW(L"Rebase", L"HoldFallback", 0, ini) == 1;
+  g_forceFb = (int)GetPrivateProfileIntW(L"Rebase", L"ForceFallback", 0, ini);
+  if (g_forceFb < 0 || g_forceFb > 5) g_forceFb = 0;
   GetPrivateProfileStringW(L"Rebase", L"StripPack", L"", g_r9Pack, MAX_PATH, ini);
   R9PackPath();   // a bare set name: the pack under the user's game folder (rebase-strip.inl)
   g_r9Proven = (int)GetPrivateProfileIntW(L"Rebase", L"StripProve", 0, ini) == 1;   // test only (the live comparison job)
   g_kitRelease = (int)GetPrivateProfileIntW(L"Kit", L"Release", 0, ini) == 1;
+  if (g_forceFb && g_kitRelease) { Log("ForceFallback=%d refused: [Kit] Release=1 (test only)", g_forceFb); g_forceFb = 0; }
   if (g_r9Proven) Log("PROVE: StripProve=1 (TEST ONLY: generated Atlas test worlds; unmapped entries effects / window-restore / g-footprint may be bypassed)%s", g_kitRelease ? "; [Kit] Release=1: every bypass refused" : "");
   if (g_sliceMs < 0) g_sliceMs = 0; if (g_sliceMs > 50) g_sliceMs = 50;
   if (g_fallbackMs < 50) g_fallbackMs = 50;
@@ -2809,7 +2936,7 @@ static DWORD WINAPI Boot(LPVOID) {
   Log("shape: %d/%d, entries behind a ts3native detour:%s", ok, kShapeN + 1, g_detoured[0] ? g_detoured : " none");
   Log("on (Enable=1, SliceMs=%d, FallbackMs=%d, Verbose=%d), version %d, shape %d/%d, %d internal calls registered", g_sliceMs, g_fallbackMs, g_verbose,
       RB_VERSION, ok, kShapeN + 1, nIc);
-  Log("gate: HoldMain=%d Offload=%d SplitRender=%d SplitBudgetMs=%d, lists read in one walk each, one cost line per run", g_holdMain, g_offload, g_split, g_splitBudgetMs);
+  Log("gate: HoldMain=%d Offload=%d SplitRender=%d SplitBudgetMs=%d HoldFallback=%d ForceFallback=%d, lists read in one walk each, one cost line per run", g_holdMain, g_offload, g_split, g_splitBudgetMs, g_holdFb, g_forceFb);
   return 0;
 }
 
