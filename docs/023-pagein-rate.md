@@ -1,5 +1,7 @@
 # 023. Page-in rate: steps of a lot page-in, threads, slicing, lots per second, cell size (2026-11-26)
 
+See also docs/071 (layered tile page-out: lots and Sims leave the tile first).
+
 Static design for docs/019 §T.2 ("1-2 lots per second while driving") and docs/020 (P1 probe). Static only:
 `TS3W.exe` 1.67 (Steam) in the Ghidra project of sims3-modernization (headless, read-only, three decompile runs,
 about 130 functions), capstone for the host method table and two vtables, the local script decompile. No game

@@ -1,5 +1,7 @@
 # 007. Paged-lot save path: far lots in page files outside the save (2026-11-26)
 
+See also docs/071 (layered tile page-out: lots and Sims leave the tile first).
+
 Design, nothing built or run. Rodney 2026-11-26: "we are fine with a different save path". For 4096 m and 8192 m
 worlds, far lots and their objects may live in page files of ours, so that objects which are not in memory also
 lower the **peak** at save time, the moment the game is closest to Error 12.

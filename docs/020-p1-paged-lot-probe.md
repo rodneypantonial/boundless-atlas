@@ -1,5 +1,7 @@
 # 020. Paged-lot probe: docs/007 P1 built, not run (2026-11-26)
 
+See also docs/071 (layered tile page-out: lots and Sims leave the tile first).
+
 The probe half of docs/007 P1, after the static half (docs/016). Built and self-checked; **no game run yet** (the
 game was in use). Every call into `TS3W.exe` below runs for the first time in the first probe job.
 

@@ -1,5 +1,7 @@
 # 044. Terrain tile pager: census, approach, packages (2026-11-26)
 
+See also docs/071 (layered tile page-out: lots and Sims leave the tile first).
+
 Rodney (2026-11-26): build the terrain tile pager and try to move it out of process; use another thread if
 performance is a concern. Goal: EA's per-world terrain arrays (height samples, optimizer copy, and paint / blend
 layers if they are the same kind) no longer need one contiguous in-process block for the whole live area. Only
