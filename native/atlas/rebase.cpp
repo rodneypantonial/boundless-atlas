@@ -1087,9 +1087,15 @@ static int SnapItems(const Item* it, int lo, int hi, int only, Snap* out, int ca
     for (int j = 0; j < k; j++) {
       if (m >= cap) return -1;
       Snap& x = out[m++];
-      x.addr = s[j].addr; x.old = RD(s[j].addr); x.id = it[i].id; x.holder = it[i].holder; x.isInt = s[j].isInt; x.off = s[j].off;
+      // a scene model's x / z: the gate value pass V writes from and the rollback writes back, not a second read.
+      // atlas-g695-1205e (2026-12-05): EA's main-thread interpolation moved 26 walking models between the model walk
+      // and this snapshot (before UH-4's hold); pass V wrote the walk's value, verify saw it as a mismatch, the rollback
+      // found every model at its walk value and the run was marked damaged
+      const bool gm = it[i].holder == H_MODEL && j < 2;
+      x.addr = s[j].addr; x.old = gm ? (j ? it[i].oz : it[i].ox) : RD(s[j].addr); x.id = it[i].id; x.holder = it[i].holder; x.isInt = s[j].isInt; x.off = s[j].off;
       x.want = x.old;
       float kx, kz; KeyOf(it[i], s, &kx, &kz);
+      if (it[i].holder == H_MODEL) { kx = Flt(it[i].ox); kz = Flt(it[i].oz); }   // Apply's window test
       if (g_r.oneWay && !CamFixed(it[i].holder, it[i].a) && HeldIn(it[i], g_r.win[0], kx, kz)) x.want = WantOf(x.old, s[j].axis, s[j].isInt);
     }
   }
@@ -2538,7 +2544,13 @@ static void SelfCheckP2(Item* objItems, int nObj, Item* shItems, int nSh, Item* 
   static const double kBu[] = { 0.0, 0.05, 8.0 };
   for (int si = 0; si < 3; si++) for (int bi = 0; bi < 3; bi++) {
     float dx = (float)kSt[si][0], dz = (float)kSt[si][1];
-    SetRun(dx || dz ? 2 : 1, dx, dz, w, it, n, R, wm, A(rn)); SnapAll(it, n);
+    SetRun(dx || dz ? 2 : 1, dx, dz, w, it, n, R, wm, A(rn));
+    // atlas-g695-1205e: EA's interpolation moves a model between the walk and the snapshot; pass V puts it back at the walk value
+    int mk = 0; while (mk < nV - 1 && !In(w, Flt(vItems[mk].ox), Flt(vItems[mk].oz))) mk++;
+    const DWORD mv0 = RD(vItems[mk].p + 0xB0);
+    if (bi == 1) RF(vItems[mk].p + 0xB0) = Flt(vItems[mk].ox) + 0.25f;
+    SnapAll(it, n);
+    Chk(bi != 1 || (In(w, Flt(vItems[mk].ox), Flt(vItems[mk].oz)) && RD(vItems[mk].p + 0xB0) != mv0), "models: moved before the snapshot (setup)");
     Pre pr; PrecheckAll(it, n, w, dx, dz, &pr);
     Chk(pr.inexact == 0 && pr.caught == 0, "P2 precheck clean");
     g_fakeModelWrites = g_fakeElemFixes = 0; memset(parts, 0, 2 * 0x38); memset(trr, 0, 32);
